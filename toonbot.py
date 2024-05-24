@@ -1,15 +1,15 @@
 import pyautogui as pg
 from window_capture import WindowCapture
 from states import *
-import cv2 as cv
 
 pg.PAUSE = 0
 
 class ToonBot:
-    def __init__(self):
+    def __init__(self) -> None:
         self.wincap = WindowCapture('Toontown Offline')
         self.wincap.start()
         self.facing_x = self.wincap.w // 2
+<<<<<<< HEAD
         self.running = True
         self.kb_access = True
 
@@ -22,13 +22,18 @@ class ToonBot:
         self.state = StreetNavigation(self, 'loopylane')
         self.state.enter()
         
+=======
+        self.state = StreetNavigation(self)
+
+>>>>>>> parent of e0a548e (commit before refactor)
     def mainloop(self):
-        while self.running:
+        while True:
             screenshot = self.wincap.screenshot
             if screenshot is None:
                 continue
 
             self.state.update(screenshot)
+<<<<<<< HEAD
             #self.visualize()
 
         self.stop_moving()
@@ -45,33 +50,29 @@ class ToonBot:
             self.wincap.stop()
             cv.destroyAllWindows()
             self.running = False
+=======
+>>>>>>> parent of e0a548e (commit before refactor)
 
     def start_moving(self):
-        if self.kb_access:
-            pg.keyDown('up')
+        pg.keyDown('up')
 
     def stop_moving(self):
-        if self.kb_access:
-            pg.keyUp('up')
+        pg.keyUp('up')
 
     def turn_right(self):
-        if self.kb_access:
-            pg.keyDown('right')
-            pg.keyUp('left')
+        pg.keyDown('right')
+        pg.keyUp('left')
 
     def turn_left(self):
-        if self.kb_access:
-            pg.keyDown('left')
-            pg.keyUp('right')
+        pg.keyDown('left')
+        pg.keyUp('right')
 
     def stop_turning(self):
-        if self.kb_access:
-            pg.keyUp('right')
-            pg.keyUp('left')
+        pg.keyUp('right')
+        pg.keyUp('left')
 
     def toggle_minimap(self):
-        if self.kb_access:
-            pg.press('alt')
+        pg.press('alt')
 
 if __name__ == '__main__':
     bot = ToonBot()

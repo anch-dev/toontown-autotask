@@ -392,7 +392,7 @@ class MaxPixelCountFilter(MinimumPixelCountFilter):
     def apply(self, image):
         super().apply(image, min_threshold=False)
 
-class GrayscaleFilter(BaseFilter):
+class Grayscale(BaseFilter):
     def __init__(self):
         super().__init__()
         self.config = {}
@@ -582,7 +582,7 @@ class ContourAreaFilter(ContourFilter):
         super().__init__()
         self.config = {
             "min_area": 0,
-            "max_area": 100000
+            "max_area": 20000
         }
 
     def configure(self):
@@ -590,7 +590,7 @@ class ContourAreaFilter(ContourFilter):
         min_area_slider.set(self.config["min_area"])
         min_area_slider.pack()
 
-        max_area_slider = Scale(self.config_frame, from_=0, to=100000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
+        max_area_slider = Scale(self.config_frame, from_=0, to=20000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
         max_area_slider.set(self.config["max_area"])
         max_area_slider.pack()
 
@@ -777,3 +777,4 @@ class MaskFilter(BaseFilter):
         masked_image = cv.bitwise_and(self.screenshot, self.screenshot, mask=filtered_screenshot)
 
         return masked_image
+        return False

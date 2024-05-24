@@ -12,7 +12,87 @@ class State:
         self.bot = bot
 
     def enter(self):
-        pass
+        self.walkable_det = ApplyFilter('ttc-street-walkable')
+        self.cog_detector = ApplyFilter('cogs')
+        self.arrow_det = ApplyFilter('punchlineplace-arrow')
+
+        # Minimap related
+        self.destination_node = 0
+        self.looking_at_minimap = True
+        self.open_map_every = 3 #seconds
+        self.keep_map_open_for = 1.3
+        self.minimap_graph = self.load_minimap_graph('punchlineplace')
+        self.minimap_path = None
+        self.angle_thresh = (1/12) * np.pi # if angle below (-this/2) turn left
+        self.node_reached_thresh = 10 #pixels
+        self.next_node_idx = 0
+        self.last_time = time.time()
+        self.arrow_pos, self.arrow_dir = None, None
+
+        # Cog avoidance related
+        self.in_danger = False
+        self.dangerous_cog_size = 1800
+        self.dangerous_cog_angle = 180
+
+        # Walkable related
+        self.walkable_x = self.bot.facing_x
+        self.walkable_turn_thresh = 50
+
+        self.enter()
+
+    def enter(self):
+        self.bot.toggle_minimap()
+        self.bot.start_moving()
+    
+    def update(self, screenshot):
+        # Calculate `looking_at_minimap` status
+        if time.time() - self.last_time >= self.open_map_every and not self.looking_at_minimap:
+            self.bot.toggle_minimap()
+            self.looking_at_minimap = True
+            self.last_time = time.time()
+            print("start looking at minimap")
+        
+        if self.looking_at_minimap:
+            arrow = self.arrow_det.apply(screenshot)
+
+            try:
+                self.arrow_pos, self.arrow_dir = self.calc_arrow_vector(arrow)
+            except:
+                pass
+
+            if self.arrow_pos is None or self.arrow_dir is None:
+                return
+            
+            if self.minimap_path is None:
+                self.calc_minimap_path()
+
+            next_node_pos = self.get_node_pos(self.next_node_idx)
+            # Angle between arrow direction and direction to next node
+            angle = self.calc_angle_to_targ(next_node_pos)
+            print(f"angle={angle}")
+
+            if np.abs(angle) > np.pi / 2:
+                self.bot.stop_moving()
+            else:
+                self.bot.start_moving()
+            
+            if angle < -self.angle_thresh / 2:
+                self.bot.turn_left()
+            elif angle > self.angle_thresh / 2:
+                self.bot.turn_right()
+            else:
+                self.bot.stop_turning()
+                if time.time() - self.last_time >= self.keep_map_open_for:
+                    print("quit looking at minimap")
+                    self.bot.toggle_minimap()
+                    self.looking_at_minimap = False
+                    self.last_time = time.time()
+
+            # Update next_node
+            if Utils.euclidean_dist(self.arrow_pos, next_node_pos) < self.node_reached_thresh:
+                self.next_node_idx += 1
+                next_node_pos = self.get_node_pos(self.next_node_idx)
+                print(f"new_target_node={self.minimap_path[self.next_node_idx]}")
 
     def update(self, screenshot):
         pass
@@ -81,8 +161,23 @@ class StreetNavigation(State):
             self.in_danger = True
         else:
             self.in_danger = False
-        
-        if self.in_danger:
+
+        if not self.in_danger:
+            # If not looking_at_minimap, follow mean walkable point
+            if not self.looking_at_minimap:
+                walkable = self.walkable_det.apply(screenshot)
+                if np.count_nonzero(walkable):
+                    walkable_x, _ = Utils.calc_centroid(walkable)
+                else:
+                    walkable_x = self.bot.facing_x
+                
+                if walkable_x < self.bot.facing_x - self.walkable_turn_thresh:
+                    self.bot.turn_left()
+                elif walkable_x > self.bot.facing_x + self.walkable_turn_thresh:
+                    self.bot.turn_right()
+                else:
+                    self.bot.stop_turning()
+        else:
             if diff_x <= 0:
                 self.bot.turn_right()
             else:
@@ -293,28 +388,23 @@ class CheckingMinimap(State):
     
     def calc_minimap_path(self):
         # Find the nearest node to the start point
-        start_nearest_node = None
-        start_min_distance = float('inf')
+        nearest_node = None
+        min_distance = float('inf')
         for node, data in self.minimap_graph.nodes(data=True):
             dist = Utils.manhattan_dist(self.arrow_pos, data['pos'])
-            if dist < start_min_distance:
-                start_nearest_node = node
-                start_min_distance = dist
+            if dist < min_distance:
+                nearest_node = node
+                min_distance = dist
 
-        # Find the nearest node to the final destination
-        end_nearest_node = None
-        end_min_distance = float('inf')
-        for node, data in self.minimap_graph.nodes(data=True):
-            dist = Utils.manhattan_dist(self.task_location, data['pos'])
-            if dist < end_min_distance:
-                end_nearest_node = node
-                end_min_distance = dist
-
-        # Compute the shortest path from the start node to the end node
         self.minimap_path = nx.shortest_path(self.minimap_graph,
-                                            source=start_nearest_node,
-                                            target=end_nearest_node,
-                                            weight='weight')
+                                source=nearest_node,
+                                target=self.destination_node,
+                                weight='weight')
+    
+    @staticmethod
+    def load_minimap_graph(graph_name):
+        with open('graphs.json', 'r') as file:
+            data = json.load(file)
         
     def get_node_pos(self, node_idx):
         return self.minimap_graph.nodes[self.minimap_path[node_idx]]['pos']

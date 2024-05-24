@@ -10,7 +10,7 @@ from math import sqrt
 import time
 
 def main():
-    wincap = WindowCapture("Toontown Offline")
+    wincap = WindowCapture("Toontown Realms")
     wincap.start()
 
     facing_x = wincap.w // 2
