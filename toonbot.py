@@ -9,7 +9,6 @@ class ToonBot:
         self.wincap = WindowCapture('Toontown Offline')
         self.wincap.start()
         self.facing_x = self.wincap.w // 2
-<<<<<<< HEAD
         self.running = True
         self.kb_access = True
 
@@ -22,10 +21,8 @@ class ToonBot:
         self.state = StreetNavigation(self, 'loopylane')
         self.state.enter()
         
-=======
         self.state = StreetNavigation(self)
 
->>>>>>> parent of e0a548e (commit before refactor)
     def mainloop(self):
         while True:
             screenshot = self.wincap.screenshot
@@ -33,7 +30,6 @@ class ToonBot:
                 continue
 
             self.state.update(screenshot)
-<<<<<<< HEAD
             #self.visualize()
 
         self.stop_moving()
@@ -50,8 +46,6 @@ class ToonBot:
             self.wincap.stop()
             cv.destroyAllWindows()
             self.running = False
-=======
->>>>>>> parent of e0a548e (commit before refactor)
 
     def start_moving(self):
         pg.keyDown('up')

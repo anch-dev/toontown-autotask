@@ -9,12 +9,16 @@ class BaseFilter:
         self.config_frame = None
         self.update_callback = None
         self.visible = True
+        self.info = {}
 
     def configure(self):
         raise NotImplementedError
 
     def apply(self, image):
-        raise NotImplementedError
+        return self.apply_filter(image), self.info
+    
+    def apply_filter(self, image):
+        return image
 
     def serialize_config(self):
         # Convert NumPy types to native Python types for JSON serialization
@@ -152,7 +156,7 @@ class HSVFilter(BaseFilter):
 
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         if not self.config['HSV_ranges']:
             return image
 
@@ -168,6 +172,8 @@ class HSVFilter(BaseFilter):
                 upper_bound = np.array(range['HSV_max'], dtype=np.uint8)
                 current_mask = cv.inRange(hsv_image, lower_bound, upper_bound)
                 final_mask = cv.bitwise_or(final_mask, current_mask)
+
+        self.info["test"] = "testing_is_cool"
 
         return cv.bitwise_and(image, image, mask=final_mask)
     
@@ -218,7 +224,7 @@ class ContrastFilter(BaseFilter):
         self.config['Contrast'] = float(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         # Convert to float for more precision for transformations
         image_float = image.astype(np.float32)
 
@@ -247,7 +253,7 @@ class SaturationFilter(BaseFilter):
         self.config['Saturation'] = float(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         if self.config['Saturation'] == 1.0:
             return image
 
@@ -274,7 +280,7 @@ class DilationFilter(BaseFilter):
         self.config['dilation_size'] = int(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         kernel_size = self.config['dilation_size']
         kernel = cv.getStructuringElement(cv.MORPH_RECT, (kernel_size, kernel_size))
         return cv.dilate(image, kernel)
@@ -295,7 +301,7 @@ class ErosionFilter(BaseFilter):
         self.config['erosion_size'] = int(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         kernel_size = self.config['erosion_size']
         kernel = cv.getStructuringElement(cv.MORPH_RECT, (kernel_size, kernel_size))
         return cv.erode(image, kernel)
@@ -326,7 +332,7 @@ class ThresholdFilter(BaseFilter):
         self.config['max_value'] = int(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         # Convert the image to grayscale if it's not already
         if len(image.shape) == 3:
             image = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
@@ -367,7 +373,7 @@ class MinimumPixelCountFilter(BaseFilter):
         self.config['pixel_count_threshold'] = int(val)
         self.update_callback()
 
-    def apply(self, image, min_threshold=True):
+    def apply_filter(self, image, min_threshold=True):
         if len(image.shape) == 2:
             grayscale = image
         else:
@@ -389,10 +395,10 @@ class MaxPixelCountFilter(MinimumPixelCountFilter):
     def __init__(self):
         super().__init__()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         super().apply(image, min_threshold=False)
 
-class Grayscale(BaseFilter):
+class GrayscaleFilter(BaseFilter):
     def __init__(self):
         super().__init__()
         self.config = {}
@@ -400,7 +406,7 @@ class Grayscale(BaseFilter):
     def configure(self):
         pass
 
-    def apply(self, image):
+    def apply_filter(self, image):
         return cv.cvtColor(image, cv.COLOR_BGR2GRAY)
     
 class CropFilter(BaseFilter):
@@ -455,7 +461,7 @@ class CropFilter(BaseFilter):
             else:
                 self.temporary_crop_start = (x, y)
 
-    def apply(self, image):
+    def apply_filter(self, image):
         if not self.config['crops']:
             return image
 
@@ -482,7 +488,7 @@ class BlockFilter(CropFilter):
     def configure(self, mode='Block'):
         return super().configure(mode)
     
-    def apply(self, image):
+    def apply_filter(self, image):
         if not self.config['crops']:
             return image
 
@@ -504,7 +510,7 @@ class BlackFilter(BaseFilter):
     def configure(self):
         pass
     
-    def apply(self, image):
+    def apply_filter(self, image):
         # Create a mask where black pixels are marked
         # Assuming the image is in RGB format
         black_pixels_mask = (image[:, :, 0] == 0) & \
@@ -526,7 +532,7 @@ class ContourFilter(BaseFilter):
     def configure(self):
         pass
 
-    def apply(self, image):
+    def apply_filter(self, image):
         # Check if the image is binary
         if not self._is_binary(image):
             return image
@@ -562,7 +568,7 @@ class SelectiveContourFilter(ContourFilter):
                 return contour
         return None
 
-    def apply(self, image):
+    def apply_filter(self, image):
         # Use base class's apply method to find all contours
         contour_image = super().apply(image)
 
@@ -582,7 +588,7 @@ class ContourAreaFilter(ContourFilter):
         super().__init__()
         self.config = {
             "min_area": 0,
-            "max_area": 20000
+            "max_area": 100000
         }
 
     def configure(self):
@@ -590,7 +596,7 @@ class ContourAreaFilter(ContourFilter):
         min_area_slider.set(self.config["min_area"])
         min_area_slider.pack()
 
-        max_area_slider = Scale(self.config_frame, from_=0, to=20000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
+        max_area_slider = Scale(self.config_frame, from_=0, to=100000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
         max_area_slider.set(self.config["max_area"])
         max_area_slider.pack()
 
@@ -600,7 +606,7 @@ class ContourAreaFilter(ContourFilter):
     def _on_max_change(self, val):
         self.config['max_area'] = int(val)
 
-    def apply(self, img):
+    def apply_filter(self, img):
         if not self._is_binary(img):
             return img
         
@@ -619,7 +625,7 @@ class ContourCropFilter(CropFilter):
     def __init__(self):
         super().__init__()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         if not self.config['crops'] or not self._is_binary(image):
             return image
 
@@ -694,7 +700,7 @@ class CannyEdgeDetector(BaseFilter):
         self.config['L2Gradient'] = bool(self.l2_gradient_var.get())
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         return cv.Canny(image,
                             self.config['Threshold1'],
                             self.config['Threshold2'],
@@ -717,7 +723,7 @@ class GaussianBlur(BaseFilter):
         self.config['Kernel Size'] = int(val)
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         # Ensure the kernel size is odd
         kernel_size = int(self.config['Kernel Size'])
         if kernel_size % 2 == 0:
@@ -746,7 +752,7 @@ class MeanFilter(BaseFilter):
         self.images_queue = deque(maxlen=self.config['num_images'])  # Reset the queue with new maxlen
         self.update_callback()
 
-    def apply(self, image):
+    def apply_filter(self, image):
         self.images_queue.append(image)
 
         # Calculate the mean of images in the queue
@@ -765,7 +771,7 @@ class MaskFilter(BaseFilter):
         # No additional configuration required for this filter
         pass
 
-    def apply(self, filtered_screenshot):
+    def apply_filter(self, filtered_screenshot):
         # Check if the original screenshot is set
         if self.screenshot is None:
             return
@@ -777,4 +783,14 @@ class MaskFilter(BaseFilter):
         masked_image = cv.bitwise_and(self.screenshot, self.screenshot, mask=filtered_screenshot)
 
         return masked_image
-        return False
+    
+class paddleOCR(CropFilter):
+    def __init__(self):
+        super().__init__()
+        from paddleocr import PaddleOCR
+        self.ocr = PaddleOCR(use_angle_cls=True, lang='en')
+
+    def apply_filter(self, image):
+        image = super().apply_filter(image)
+        self.info = self.ocr.ocr(image, cls=True)
+        return image

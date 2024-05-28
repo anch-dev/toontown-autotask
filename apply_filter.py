@@ -24,12 +24,16 @@ class ApplyFilter:
             filter_type = filter_config["type"]
 
             filter_obj = getattr(filters, filter_type)()
-            filter_obj.config = filter_config["config"]
+            filter_obj.config = filter_obj.deserialize_config(filter_config["config"])
             preset_filters.append(filter_obj)
 
         return preset_filters
 
     def apply(self, image):
-        for filter_obj in self.filters:
-            image = filter_obj.apply(image)
-        return image
+        infos = {}
+        for i, filter_obj in enumerate(self.filters):
+            image, info = filter_obj.apply(image)
+            if info != {}:
+                # infos[HSVFilter0] = info
+                infos[f'{filter_obj.__class__.__name__}{i}'] = info
+        return image, infos

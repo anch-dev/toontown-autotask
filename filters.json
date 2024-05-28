@@ -1340,5 +1340,24 @@
                 "max_value": 255
             }
         }
+    ],
+    "coords-detector": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            411,
+                            178
+                        ],
+                        "bottom_right": [
+                            494,
+                            248
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

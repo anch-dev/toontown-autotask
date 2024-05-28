@@ -31,7 +31,7 @@ def main():
     looking_at_minimap = True
     directions = {'right':np.array([1,0]), 'left':np.array([-1,0]), 'up':np.array([0,-1]), 'down':np.array([0,1])}
     pos, direction = None, directions['right']
-    minimap_graph = load_graph_to_networkx('graphs.json', "ttc-punchlineplace")
+    minimap_graph = load_graph_to_networkx('graphs.json', "punchlineplace")
     path_calculated = False
     path_viz = None
     angle_thresh = (1/12) * np.pi # if angle below (-this/2) turn left
