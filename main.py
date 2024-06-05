@@ -8,8 +8,131 @@ import json
 import networkx as nx
 from math import sqrt
 import time
+from text_recognition import CoordsDetector
 
 def main():
+    wincap = WindowCapture("Toontown Rewritten")
+    wincap.start()
+
+    coords_det = CoordsDetector()
+    map = MapVisualiser()
+
+    G = load_graph_to_networkx('graphs.json', 'ddl')
+    graph_img = map.draw_graph(G)
+    graph_img_copy = graph_img.copy()
+
+    # The bot's position
+    bot_pos = None
+
+    # Minimap related
+    path_calculated = False
+    angle_thresh = 15 # degrees
+    stop_to_turn_thresh = 45 # degrees
+    node_reached_thresh = 10 # radius
+
+    pg.PAUSE = 0
+    #sleep(2)
+    while True:
+        if wincap.screenshot is None:
+            continue
+        screenshot = wincap.screenshot
+        
+        try:
+            pg.press('f1')
+            bot_pos = coords_det.get_coords(screenshot)
+            map_viz = map.draw_arrow(graph_img_copy.copy(), bot_pos)
+            cv.imshow('', map_viz)
+        except Exception as e:
+            print(e)
+
+        if not bot_pos:
+            continue
+
+        if not path_calculated:
+            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node=7) # Node7 = (70,90)
+            path_calculated = True
+            next_node_idx = 0
+            next_node_pos = G.nodes[path[next_node_idx]]['pos']
+
+        next_node_y = next_node_pos[1]
+        next_node_x = next_node_pos[0]
+
+        def convert_angle(angle):
+            """
+            Converts `angle` from frame1 to frame2, where
+
+            - frame1: +y; [0, 360); ccw
+            - frame2: +x; (-180, 180]; ccw
+
+            Good luck deciphering the notation!!!
+            """
+
+            # Convert [0, 360) to (-180, 180]
+            angle -= 180
+            if angle == -180:
+                angle = 180
+
+            # Convert into frame2
+            if -180 < angle <= -90:
+                return angle + 270
+            else:
+                return angle - 90
+            
+        def angle_difference(a1, a2):
+            diff = a1 - a2
+            normalized_diff = ((diff + 180) % 360) - 180
+            return normalized_diff
+        
+        targ_angle = np.arctan2((next_node_y - bot_pos['y']), (next_node_x - bot_pos['x'])) * 180/np.pi
+
+        bot_angle = convert_angle(bot_pos['h'])
+
+        angle = angle_difference(bot_angle, targ_angle)
+
+        print(f'{next_node_pos=}, {angle=}, {bot_angle=}, {targ_angle=}')
+
+        # ----- turning logic -----
+        def turn_left():
+            pg.keyUp('right')
+            pg.keyDown('left')
+
+        def turn_right():
+            pg.keyUp('left')
+            pg.keyDown('right')
+
+        def stop_turning():
+            pg.keyUp('left')
+            pg.keyUp('right')
+
+        if np.abs(angle) > stop_to_turn_thresh :
+            pg.keyUp('up')
+        else:
+            pg.keyDown('up')
+
+        # If angle negative, turn left
+        if angle < -angle_thresh:
+            turn_left()
+        elif angle > angle_thresh:
+            turn_right()
+        else:
+            stop_turning()
+
+        # ----- update next node -----
+        if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
+            if next_node_idx == path[-1]:
+                break
+
+            next_node_idx += 1
+            next_node_pos = G.nodes[path[next_node_idx]]['pos']
+
+
+        key = cv.waitKey(1)
+        if key == ord('q'):
+            wincap.stop()
+            cv.destroyAllWindows()
+            break
+
+def main2():
     wincap = WindowCapture("Toontown Realms")
     wincap.start()
 
@@ -243,6 +366,8 @@ def calculate_path(G, start_point, final_node):
             nearest_node = node
             min_distance = dist
 
+    print(f'nearest_node={nearest_node}, pos={G.nodes[nearest_node]['pos']}')
+
     if nearest_node is None:
         print("No nearest node found.")
         return []
@@ -315,6 +440,84 @@ def find_arrow_direction(binary_image):
     # Return the centroid and direction
     centroid = (int(mean[0,0]), int(mean[0,1]))
     return centroid, tuple(direction)
+
+class MapVisualiser:
+    def __init__(self):
+        self.scale_x, self.scale_y = 1, 1
+
+    def _transform(self, coords: tuple[float, float]) -> tuple[int, int]:
+        """
+        Translate and scale coordinates so points appear in nice places in the UI.
+        """
+        # The scale implementation is wrong; it assumes coords are centered about (0,0)
+        x = self.scale_x * (coords[0] + self.translate_x)
+        y = self.scale_y * (coords[1] + self.translate_y)
+
+        y = self._reflect_y_axis(y, about=self.center_y)
+        return (int(x), int(y))
+    
+    def _reflect_y_axis(self, y, about):
+        return 2 * about - y
+
+    def draw_graph(self, G, image_size=(481, 640, 3)):
+        """
+        Draw networkX graph G using openCV.
+        """
+        img = np.ones(image_size, np.uint8) * 255
+
+        # Calculate center of image
+        self.center_x = image_size[1] // 2
+        self.center_y = image_size[0] // 2
+
+        # Find mean x,y of node
+        sum_x = sum(data['pos'][0] for _, data in G.nodes(data=True))
+        sum_y = sum(data['pos'][1] for _, data in G.nodes(data=True))
+        num_nodes = len(G.nodes)
+
+        mean_x = sum_x / num_nodes
+        mean_y = sum_y / num_nodes
+
+        # Everything must be translated by these
+        # So that the map is centered and visually useful
+        self.translate_x = self.center_x - mean_x
+        self.translate_y = self.center_y - mean_y
+
+        # Draw circles for nodes
+        for _, data in G.nodes(data=True):
+            center = self._transform(data['pos'])
+
+            cv.circle(img, center=center, radius=5, color=(255,0,0), thickness=-1)
+            cv.putText(img, text=f'{data['pos']}', org=center, fontFace=cv.FONT_HERSHEY_COMPLEX,
+                       fontScale=0.3, color=(0,0,0))
+
+        # Draw lines for edges
+        for data in G.edges(data=True):
+            start_node, end_node, _ = data
+            pt1 = self._transform(G.nodes[start_node]['pos'])
+            pt2 = self._transform(G.nodes[end_node]['pos'])
+            cv.line(img, pt1=pt1, pt2=pt2, color=(0,255,0), thickness=2)
+
+        return img
+    
+    def draw_arrow(self, img, coords):
+        """
+        Draw arrow representing bot's position and direction.
+        """
+        pt1 = self._transform((coords['x'], coords['y']))
+        pt1_x, pt1_y = pt1
+
+        # pt2
+        arrow_length = 10
+        theta = coords['h'] - 270
+        pt2_x = int(pt1_x + arrow_length * np.cos(theta * np.pi / 180))
+        pt2_y = int(pt1_y + arrow_length * np.sin(theta * np.pi / 180))
+        pt2_y = self._reflect_y_axis(pt2_y, about=pt1_y)
+        pt2 = (pt2_x, pt2_y)
+
+        cv.arrowedLine(img, pt1, pt2, color=(0,0,255), thickness=2, tipLength=0.5)
+
+        return img
+
 
 def draw_path_on_image(G, path, image_size=(481, 640, 3)):
     # Create a blank image

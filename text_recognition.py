@@ -2,47 +2,77 @@ import cv2 as cv
 import numpy as np
 from window_capture import WindowCapture
 from apply_filter import ApplyFilter
+import logging
+
+class CoordsDetector:
+    def __init__(self) -> None:
+        self.detector = ApplyFilter('coords-detector')
+
+    @staticmethod
+    def _extract_coords(coords_info):
+        coords_info = coords_info['paddleOCR0'][0]
+        nums = '-.1234567890'
+
+        coords_info = [line[-1] for line in coords_info]
+
+        coords = {}
+        for i, (coord, _) in enumerate(coords_info):
+            coord = float(''.join(ch for ch in coord if ch in nums))
+
+            if i==0:
+                coords['x'] = coord
+            elif i==1:
+                coords['y'] = coord
+            elif i==2:
+                coords['z'] = coord
+            elif i==3:
+                coords['h'] = coord
+
+        return coords
+
+    def get_coords(self, screenshot):
+        _, coords_info = self.detector.apply(screenshot)
+        return self._extract_coords(coords_info)
 
 
-def extract_coords(coords_info):
-    coords_info = coords_info['paddleOCR0'][0]
-    nums = '-.1234567890'
+if __name__ == '__main__':
 
-    coords_info = [line[-1] for line in coords_info]
+    def extract_coords(coords_info):
+        coords_info = coords_info['paddleOCR0'][0]
+        nums = '-.1234567890'
 
-    coords = {}
-    for i, (coord, _) in enumerate(coords_info):
-        coord = float(''.join(ch for ch in coord if ch in nums))
+        coords_info = [line[-1] for line in coords_info]
 
-        if i==0:
-            coords['x'] = coord
-        elif i==1:
-            coords['y'] = coord
-        elif i==2:
-            coords['z'] = coord
-        elif i==3:
-            coords['h'] = coord
+        coords = {}
+        for i, (coord, _) in enumerate(coords_info):
+            coord = float(''.join(ch for ch in coord if ch in nums))
 
-    return coords
+            if i==0:
+                coords['x'] = coord
+            elif i==1:
+                coords['y'] = coord
+            elif i==2:
+                coords['z'] = coord
+            elif i==3:
+                coords['h'] = coord
 
-wincap = WindowCapture("Toontown Rewritten")
-wincap.start()
+        return coords
 
-coords_detector = ApplyFilter('coords-detector')
+    wincap = WindowCapture("Toontown Rewritten")
+    wincap.start()
 
-while True:
-    if wincap.screenshot is None:
-        continue
-    screenshot = wincap.screenshot
-    cv.imshow('',screenshot)
+    coords_detector = CoordsDetector()
 
-    _, coords_info = coords_detector.apply(screenshot)
+    while True:
+        if wincap.screenshot is None:
+            continue
+        screenshot = wincap.screenshot
+        cv.imshow('',screenshot)
 
-    coords = extract_coords(coords_info)
-    print(coords)
+        coords = coords_detector.get_coords(screenshot)
 
-    key = cv.waitKey(1)
-    if key == ord('q'):
-        wincap.stop()
-        cv.destroyAllWindows()
-        break
+        key = cv.waitKey(1)
+        if key == ord('q'):
+            wincap.stop()
+            cv.destroyAllWindows()
+            break

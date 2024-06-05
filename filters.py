@@ -788,7 +788,13 @@ class paddleOCR(CropFilter):
     def __init__(self):
         super().__init__()
         from paddleocr import PaddleOCR
-        self.ocr = PaddleOCR(use_angle_cls=True, lang='en')
+        # det_model_dir='./en_PP-OCRv3_det_slim_infer',
+        # rec_model_dir='./en_PP-OCRv3_rec_slim_infer',
+        self.ocr = PaddleOCR(
+                             use_angle_cls=True, 
+                             lang='en',
+                             show_log=False,
+                             use_gpu=True)
 
     def apply_filter(self, image):
         image = super().apply_filter(image)
