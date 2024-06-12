@@ -1359,5 +1359,24 @@
                 ]
             }
         }
+    ],
+    "coords-det2": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            412,
+                            178
+                        ],
+                        "bottom_right": [
+                            498,
+                            248
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

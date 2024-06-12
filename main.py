@@ -17,7 +17,7 @@ def main():
     coords_det = CoordsDetector()
     map = MapVisualiser()
 
-    G = load_graph_to_networkx('graphs.json', 'ddl')
+    G = load_graph_to_networkx('graphs.json', 'ttc-test')
     graph_img = map.draw_graph(G)
     graph_img_copy = graph_img.copy()
 
@@ -29,6 +29,7 @@ def main():
     angle_thresh = 15 # degrees
     stop_to_turn_thresh = 45 # degrees
     node_reached_thresh = 10 # radius
+    target_node = 2
 
     pg.PAUSE = 0
     #sleep(2)
@@ -49,7 +50,7 @@ def main():
             continue
 
         if not path_calculated:
-            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node=7) # Node7 = (70,90)
+            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node=target_node)
             path_calculated = True
             next_node_idx = 0
             next_node_pos = G.nodes[path[next_node_idx]]['pos']
