@@ -11,10 +11,11 @@ import keyboard
 import numpy as np
 
 class Node:
-    def __init__(self, x, y, z=0, h=0, stop_required=False):
+    def __init__(self, x, y, label=None):
         self.x = x
         self.y = y
         self.connections = []
+        self.label = label
 
     def distance(self, other):
         return math.sqrt((self.x - other.x)**2 + (self.y - other.y)**2)
@@ -108,6 +109,10 @@ class Application(tk.Tk):
         keyboard.add_hotkey('f1', self.on_read_coords_button_click)
         keyboard.add_hotkey('f1', lambda: print('f1 pressed'))
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        """Add label to node"""
+        add_label_button = tk.Button(self, text='Add Label', command=self.add_label_to_node)
+        add_label_button.pack(side=tk.TOP)
 
     def calibrate_coords(self):
         # Get in game coord
@@ -236,15 +241,17 @@ class Application(tk.Tk):
     
     def _canvas_to_coord(self, canvas_coords: tuple[int, int]) -> tuple[float, float]:
         canvas_coords = np.array(canvas_coords)
-
-        return tuple(np.dot(self.affine_A, canvas_coords) + self.affine_t)
+        x, y = np.dot(self.affine_A, canvas_coords) + self.affine_t
+        return (float(x), float(y))
 
     def _coord_to_canvas(self, coords: tuple[float, float]) -> tuple[int, int]:
         coords = np.array(coords)
 
         inv_A = np.linalg.inv(self.affine_A)
         
-        return tuple(np.dot(inv_A, coords - self.affine_t))
+        x, y = np.dot(inv_A, coords - self.affine_t)
+
+        return (float(x), float(y))
 
     def take_screenshot(self):
         self.wincap.start()
@@ -294,8 +301,10 @@ class Application(tk.Tk):
         # Draw graph
         for node in self.nodes:
             draw_x1, draw_y1 = self._coord_to_canvas((node.x, node.y))
-            radius = 2
-            self.canvas.create_oval(draw_x1 - radius, draw_y1 - radius, draw_x1 + radius, draw_y1 + radius, fill='blue')
+            radius = 3
+            color = 'red' if node == self.temp_node else 'blue'
+            self.canvas.create_oval(draw_x1 - radius, draw_y1 - radius, draw_x1 + radius, draw_y1 + radius, fill=color)
+            self.canvas.create_text(draw_x1, draw_y1 - 10, text=node.label)
             for conn in node.connections:
                 draw_x2, draw_y2 = self._coord_to_canvas((conn.x, conn.y))
                 self.canvas.create_line(draw_x1, draw_y1, draw_x2, draw_y2)
@@ -337,15 +346,6 @@ class Application(tk.Tk):
 
         self.draw_canvas()
 
-    def on_canvas_middle_click(self, event):
-        for node in self.nodes:
-            radius = 10
-            if abs(node.x - event.x) <= radius and abs(node.y - event.y) <= radius:
-                node.stop_required = not node.stop_required  # Toggle stop_required
-                color = 'red' if node.stop_required else 'blue'
-                self.canvas.create_oval(node.x - 5, node.y - 5, node.x + 5, node.y + 5, fill=color, outline='')
-                return
-
     def on_canvas_right_click(self, event):
         for node in self.nodes:
             radius = 5
@@ -357,6 +357,14 @@ class Application(tk.Tk):
                 self.nodes.remove(node)
                 self.draw_canvas()
                 return
+            
+    def add_label_to_node(self):
+        # If node is clicked i.e. temp_node exists
+        if self.temp_node:
+            node_name = self.preset_name_entry.get()
+            self.temp_node.label = node_name
+            self.temp_node = None
+            self.draw_canvas()
 
     def save_affine_transform(self):
         transform_name = self.preset_name_entry.get()
@@ -409,8 +417,10 @@ class Application(tk.Tk):
                 'id': idx,
                 'x': node.x,
                 'y': node.y,
-                'stop_required': node.stop_required
+                'label': node.label
             })
+
+            print(f'type(x) = {type(node.x)}')
 
             for conn in node.connections:
                 conn_idx = self.nodes.index(conn)
@@ -468,10 +478,14 @@ class Application(tk.Tk):
         else:
             # Create a new file with the preset
             with open(file_path, 'w') as file:
+                print(f'{data_name=}')
+                print(f'{data=}')
+
                 json.dump({data_name: data}, file, indent=4)
 
+
     def load_from_json(self):
-        graph_name = input('graph_name=')
+        graph_name = self.preset_name_entry.get()
 
         with open("graphs.json", "r") as infile:
             all_graph_data = json.load(infile)
@@ -479,15 +493,14 @@ class Application(tk.Tk):
         # Retrieve the specific graph data using the graph name
         graph_data = all_graph_data.get(graph_name)
 
+        # print(f'{graph_name=}, {graph_data=}')
+
         # Clear the canvas and node list first
         self.nodes = []
-        self.redraw_canvas()
 
         # Load nodes
         for node_data in graph_data['nodes']:
-            node = Node(node_data['x'], node_data['y'], node_data.get('stop_required', False))
-            color = 'red' if node.stop_required else 'blue'
-            self.canvas.create_oval(node.x - 5, node.y - 5, node.x + 5, node.y + 5, fill=color)
+            node = Node(node_data['x'], node_data['y'], node_data['label'])
             self.nodes.append(node)
 
         # Load edges/connections
@@ -499,7 +512,7 @@ class Application(tk.Tk):
                 start_node.connections.append(end_node)
                 end_node.connections.append(start_node)
                 
-                self.canvas.create_line(start_node.x, start_node.y, end_node.x, end_node.y)
+        self.draw_canvas()
 
 if __name__ == "__main__":
     app = Application()
