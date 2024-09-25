@@ -1378,5 +1378,24 @@
                 ]
             }
         }
+    ],
+    "coord-detector-22-09": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            415,
+                            56
+                        ],
+                        "bottom_right": [
+                            540,
+                            146
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

@@ -94,7 +94,7 @@ class Application(tk.Tk):
         """Coordinate detection"""
         # Coordinates detector
         self.coords_det = CoordsDetector()
-        self.wincap = WindowCapture('Toontown Realms')
+        self.wincap = WindowCapture('Toontown Rewritten')
         #self.wincap.start()
 
         # Button to read coordinates and add node
@@ -106,13 +106,24 @@ class Application(tk.Tk):
         self.prev_node = None
 
         """Shortcut for reading coordinates"""
-        keyboard.add_hotkey('f1', self.on_read_coords_button_click)
-        keyboard.add_hotkey('f1', lambda: print('f1 pressed'))
+        hotkey = '#'
+        keyboard.add_hotkey(hotkey, self.on_read_coords_button_click)
+        keyboard.add_hotkey(hotkey, lambda: print(f'{hotkey} pressed'))
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         """Add label to node"""
         add_label_button = tk.Button(self, text='Add Label', command=self.add_label_to_node)
         add_label_button.pack(side=tk.TOP)
+
+        """Toggle automatic path"""
+        self.toggle_path = tk.BooleanVar()
+        self.toggle_path.set(True)
+
+        self.toggle_path_button = tk.Checkbutton(self, text="Auto-path", variable=self.toggle_path, command=self.switch_auto_path)
+        self.toggle_path_button.pack(side=tk.BOTTOM)
+
+    def switch_auto_path(self):
+        pass
 
     def calibrate_coords(self):
         # Get in game coord
@@ -336,12 +347,18 @@ class Application(tk.Tk):
                     return
 
         # If we're not clicking on an existing node and no connection is in progress,
-        # create a new node
+        # create a new node.
+        # If auto-path enabled, connect the new node to prev node.
         if not self.temp_node:
             node_coords = self._canvas_to_coord((event.x, event.y))
             print(f'canvas_coords={event.x, event.y}')
             print(f'game_coords={node_coords}')
             node = Node(*node_coords)
+            if self.toggle_path.get():
+                if self.prev_node is not None:
+                    node.connections.append(self.prev_node)
+                    self.prev_node.connections.append(node)
+            self.prev_node = node
             self.nodes.append(node)
 
         self.draw_canvas()
@@ -369,7 +386,7 @@ class Application(tk.Tk):
     def save_affine_transform(self):
         transform_name = self.preset_name_entry.get()
         if not transform_name:
-            print("Please enter a name for the graph.")
+            print("Please enter a name for the transform.")
             return
         
         list_A, list_t = self.affine_A.tolist(), self.affine_t.tolist()
@@ -419,8 +436,6 @@ class Application(tk.Tk):
                 'y': node.y,
                 'label': node.label
             })
-
-            print(f'type(x) = {type(node.x)}')
 
             for conn in node.connections:
                 conn_idx = self.nodes.index(conn)
@@ -517,3 +532,11 @@ class Application(tk.Tk):
 if __name__ == "__main__":
     app = Application()
     app.mainloop()
+
+    # How to create the affine transformations
+    """
+    1. input coordinates (the bottom one is x, top one is y, sorry)
+    2. click calibrate
+    3. repeat this three more times
+    4. click calibrate again, then save the calibration.
+    """

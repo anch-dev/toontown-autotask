@@ -6,7 +6,7 @@ import logging
 
 class CoordsDetector:
     def __init__(self) -> None:
-        self.detector = ApplyFilter('coords-det2')
+        self.detector = ApplyFilter('coord-detector-22-09')
 
     @staticmethod
     def _extract_coords(coords_info):

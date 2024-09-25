@@ -17,7 +17,7 @@ def main():
     coords_det = CoordsDetector()
     map = MapVisualiser()
 
-    G = load_graph_to_networkx('graphs.json', 'ttc-test')
+    G = load_graph_to_networkx('graphs.json', 'ttc')
     graph_img = map.draw_graph(G)
     graph_img_copy = graph_img.copy()
 
@@ -29,7 +29,7 @@ def main():
     angle_thresh = 15 # degrees
     stop_to_turn_thresh = 45 # degrees
     node_reached_thresh = 10 # radius
-    target_node = 2
+    target = 'silly'
 
     pg.PAUSE = 0
     #sleep(2)
@@ -39,7 +39,7 @@ def main():
         screenshot = wincap.screenshot
         
         try:
-            pg.press('f1')
+            pg.press('f8')
             bot_pos = coords_det.get_coords(screenshot)
             map_viz = map.draw_arrow(graph_img_copy.copy(), bot_pos)
             cv.imshow('', map_viz)
@@ -50,7 +50,7 @@ def main():
             continue
 
         if not path_calculated:
-            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node=target_node)
+            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
             path_calculated = True
             next_node_idx = 0
             next_node_pos = G.nodes[path[next_node_idx]]['pos']
@@ -120,167 +120,14 @@ def main():
 
         # ----- update next node -----
         if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
-            if next_node_idx == path[-1]:
-                break
-
-            next_node_idx += 1
-            next_node_pos = G.nodes[path[next_node_idx]]['pos']
-
-
-        key = cv.waitKey(1)
-        if key == ord('q'):
-            wincap.stop()
-            cv.destroyAllWindows()
-            break
-
-def main2():
-    wincap = WindowCapture("Toontown Realms")
-    wincap.start()
-
-    facing_x = wincap.w // 2
-    target_x = facing_x - 200
-
-    cog_dangerous_thresh = 1800
-
-    pg.PAUSE = 0
-
-    walkable_detector = ApplyFilter('ttc-street-walkable')
-    cog_detector = ApplyFilter('cogs')
-    arrow_detector = ApplyFilter('punchlineplace-arrow')
-
-    danger = False
-
-    # minimap related
-    destination_node = 0
-    looking_at_minimap = True
-    directions = {'right':np.array([1,0]), 'left':np.array([-1,0]), 'up':np.array([0,-1]), 'down':np.array([0,1])}
-    pos, direction = None, directions['right']
-    minimap_graph = load_graph_to_networkx('graphs.json', "punchlineplace")
-    path_calculated = False
-    path_viz = None
-    angle_thresh = (1/12) * np.pi # if angle below (-this/2) turn left
-    node_reached_thresh = 10
-    target_node = None
-
-    sleep(2)
-    pg.keyDown('up')
-    pg.press('alt')
-    last_time = time.time()
-    while True:
-        if wincap.screenshot is None:
-            continue
-        screenshot = wincap.screenshot
-
-        cogs = cog_detector.apply(screenshot)
-        contours, _ = cv.findContours(cogs, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
-        contours = sorted(contours, key=cv.contourArea, reverse=True)
-
-        if time.time() - last_time >= 3 and not looking_at_minimap:
-            pg.press('alt')
-            looking_at_minimap = True
-            last_time = time.time()
-            print("start looking at minimap")
-
-        if looking_at_minimap:
-            arrow = arrow_detector.apply(screenshot)
-            try:
-                try:
-                    if time.time() - last_time >= 0.1:
-                        pos, direction = find_arrow_direction(arrow)
-                except Exception as e:
-                    print(f"arrow_detection_error: {e}")
-                if not path_calculated:
-                    path = calculate_path(minimap_graph, pos, destination_node)
-                    path_calculated = True
-                    path_viz = draw_path_on_image(minimap_graph, path)
-                    target_node = 0
-                    target_pos = minimap_graph.nodes[path[target_node]]['pos']
-                    print(f"path={path}")
-
-                angle = calc_angle_to_targ(pos, direction, target_pos)
-                print(f"angle={angle}")
-                if np.abs(angle) > np.pi / 2:
-                    pg.keyUp('up')
-                else:
-                    pg.keyDown('up')
-                if angle < -angle_thresh / 2:
-                    pg.keyDown('left')
-                    pg.keyUp('right')
-                elif angle > angle_thresh / 2:
-                    pg.keyDown('right')
-                    pg.keyUp('left')
-                else:
-                    pg.keyUp('left')
-                    pg.keyUp('right')
-                    if time.time() - last_time >= 2:
-                        print("quit looking at minimap")
-                        pg.press('alt')
-                        looking_at_minimap = False
-                        last_time = time.time()
-
-                # update target node logic
-                if distance(pos, target_pos) < node_reached_thresh:
-                    target_node += 1
-                    target_pos = minimap_graph.nodes[path[target_node]]['pos']
-                    print(f"new_target_node={path[target_node]}")
-            except Exception as e:
-                print(f"exception: {e}")
-            
-        # calculate `danger`
-        try:
-            largest = contours[0]
-            largest_area = cv.contourArea(largest)
-            cog_x, cog_y = calc_centroid(largest)
-        except:
-            largest_area = 0
-            cog_x = 0
-
-        diff_x = cog_x - facing_x # if negative turn right
-        if largest_area > 1800 and np.abs(diff_x) < 180:
-            new_danger_status = True
-        else:
-            new_danger_status = False
-        if new_danger_status != danger:
-            danger = new_danger_status
-            print(f"danger={danger}")
-
-        #cog avoid logic
-        if not danger:
-            if not looking_at_minimap:
-                walkable = walkable_detector.apply(screenshot)
-                target_x, _ = mean_coord(walkable)
-                if target_x < facing_x - 50:
-                    pg.keyDown('left')
-                    pg.keyUp('right')
-                elif target_x > facing_x + 50:
-                    pg.keyDown('right')
-                    pg.keyUp('left')
-                else:
-                    pg.keyUp('left')
-                    pg.keyUp('right')
-        else:
-            if diff_x <= 0:
-                pg.keyDown('right')
-                pg.keyUp('left')
+            if path[next_node_idx] == path[-1]:
+                pg.keyUp('up') # Leads to toon blipping forward every few seconds
+                stop_turning()
+                print('final node reached?')
             else:
-                pg.keyDown('left')
-                pg.keyUp('right')
+                next_node_idx += 1
+                next_node_pos = G.nodes[path[next_node_idx]]['pos']
 
-        minimap_viz = path_viz.copy() if path_viz is not None else np.zeros((481, 640, 3))
-        try:
-            color=(255, 0, 255)
-            thickness=2
-            k = 10
-            endpoint = (pos[0] + int(k*direction[0]), pos[1] + int(k*direction[1]))
-            cv.arrowedLine(minimap_viz, pos, endpoint, color, thickness)
-        except:
-            pass
-        try:
-            viz = visualise([cogs, walkable])
-            cv.imshow('visualisation', viz)
-        except:
-            pass
-        cv.imshow('minimap', minimap_viz)
         key = cv.waitKey(1)
         if key == ord('q'):
             wincap.stop()
@@ -343,7 +190,7 @@ def load_graph_to_networkx(file_path, graph_name):
     edges = data[graph_name]['edges']
 
     for node in nodes:
-        G.add_node(node['id'], pos=(node['x'], node['y']))
+        G.add_node(node['id'], pos=(node['x'], node['y']), label=node['label'])
 
     for edge in edges:
         G.add_edge(edge['start'], edge['end'], weight=edge['distance'])
@@ -353,11 +200,22 @@ def load_graph_to_networkx(file_path, graph_name):
 def distance(p1, p2):
     return sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
 
-def calculate_path(G, start_point, final_node):
+def calculate_path(G, start_point, final_node_label):
     if G is None:
         print("Graph is not loaded.")
         return []
 
+    final_node = None
+    
+    # Find node id with `final_node_label`
+    for node, data in G.nodes(data=True):
+        if data['label'] == final_node_label:
+            final_node = node
+
+    if not final_node:
+        print(f'there is no node with label "{final_node_label}"')
+        return
+    
     # Find the nearest node to the start point
     nearest_node = None
     min_distance = float('inf')
@@ -380,67 +238,6 @@ def calculate_path(G, start_point, final_node):
     except nx.NetworkXNoPath:
         print("No path found.")
         return []
-
-def detect_arrow(filtered, prev_direction, prev_pos):
-    arrow_pixels = np.argwhere(filtered == 255)
-    # if len(arrow_pixels) == 0:
-    #     return prev_pos, prev_direction
-    mean_pixel = np.mean(arrow_pixels, axis=0)
-    centered_data = arrow_pixels - mean_pixel
-
-    _, _, Vt = np.linalg.svd(centered_data, full_matrices=False)
-    direction_estimate_raw = Vt[0][::-1]
-    direction_estimate = (direction_estimate_raw / np.linalg.norm(direction_estimate_raw)) * 10
-
-    # Prevents direction from flipping 180 degrees
-    if np.linalg.norm(prev_direction + direction_estimate) < 10:
-        direction_estimate = -direction_estimate
-
-    pos_estimate = mean_pixel[::-1]
-
-    return tuple(map(int, pos_estimate)), tuple(map(int, direction_estimate))
-
-def find_arrow_direction(binary_image):
-    """
-    Find the centroid and direction of an arrow in a binary image.
-
-    Parameters:
-    binary_image (numpy.ndarray): A binary image containing an arrow.
-
-    Returns:
-    tuple: A tuple containing the centroid (x, y) and the direction vector.
-    """
-    # Ensure the image is binary
-    assert set(np.unique(binary_image)).issubset({0, 255}), "Image must be binary"
-
-    # Find coordinates of all foreground pixels
-    y, x = np.where(binary_image == 255)
-    points = np.column_stack((x, y)).astype(np.float32)
-
-    # Perform PCA
-    mean, eigenvectors = cv.PCACompute(points, mean=None)
-
-    # Calculate the unit vector of the principal axis
-    principal_axis = eigenvectors[0]
-
-    # Project points onto the principal axis
-    projections = np.dot(points - mean, principal_axis)
-
-    # Find the halfway point along the principal component
-    min_proj, max_proj = np.min(projections), np.max(projections)
-    halfway_proj = (min_proj + max_proj) / 2
-
-    # Count the number of pixels above and below the halfway point
-    above_halfway = np.sum(projections > halfway_proj)
-    below_halfway = np.sum(projections < halfway_proj)
-
-    # Determine the direction based on the pixel counts
-    direction = principal_axis if above_halfway >= below_halfway else -principal_axis
-    #direction = (int(direction[0]), int(direction[1]))
-
-    # Return the centroid and direction
-    centroid = (int(mean[0,0]), int(mean[0,1]))
-    return centroid, tuple(direction)
 
 class MapVisualiser:
     def __init__(self):
@@ -518,7 +315,6 @@ class MapVisualiser:
         cv.arrowedLine(img, pt1, pt2, color=(0,0,255), thickness=2, tipLength=0.5)
 
         return img
-
 
 def draw_path_on_image(G, path, image_size=(481, 640, 3)):
     # Create a blank image
