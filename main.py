@@ -9,173 +9,210 @@ import networkx as nx
 from math import sqrt
 import time
 from text_recognition import CoordsDetector
+import asyncio
 
-def main():
-    wincap = WindowCapture("Toontown Rewritten")
-    wincap.start()
+class Bot:
+    def __init__(self):
+        self.wincap = WindowCapture('Toontown Rewritten')
+        self.black_detector_active = False
 
-    coords_det = CoordsDetector()
-    map = MapVisualiser()
+    async def monitor_black_screen(self):
+        while True:
+            print("monitoring...")
+            await asyncio.sleep(.01) 
+            screenshot = self.wincap.screenshot
+            if screenshot is None:
+                continue
 
-    G = load_graph_to_networkx('graphs.json', 'ttc')
-    graph_img = map.draw_graph(G)
-    graph_img_copy = graph_img.copy()
+            percent_black = np.sum(np.all(screenshot == 0, axis=-1)) / (screenshot.shape[0] * screenshot.shape[1])
 
-    # The bot's position
-    bot_pos = None
+            if percent_black > .95: 
+                print("im black")
+                self.final_node_reached = False  # Reset the flag 
+                # return  # Stop monitoring when the screen is black
+    
+    async def main(self):
+        self.wincap.start()
 
-    # Minimap related
-    path_calculated = False
-    angle_thresh = 15 # degrees
-    stop_to_turn_thresh = 45 # degrees
-    node_reached_thresh = 10 # radius
-    target = 'silly'
+        if not self.black_detector_active:
+            asyncio.create_task(self.monitor_black_screen())
+            self.black_detector_active = True
 
-    pg.PAUSE = 0
-    #sleep(2)
-    while True:
-        if wincap.screenshot is None:
-            continue
-        screenshot = wincap.screenshot
-        
-        try:
-            pg.press('f8')
-            bot_pos = coords_det.get_coords(screenshot)
-            map_viz = map.draw_arrow(graph_img_copy.copy(), bot_pos)
-            cv.imshow('', map_viz)
-        except Exception as e:
-            print(e)
+        coords_det = CoordsDetector()
+        map = MapVisualiser()
 
-        if not bot_pos:
-            continue
+        G = load_graph_to_networkx('graphs.json', 'ttc')
+        graph_img = map.draw_graph(G)
+        graph_img_copy = graph_img.copy()
 
-        if not path_calculated:
-            path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
-            path_calculated = True
-            next_node_idx = 0
-            next_node_pos = G.nodes[path[next_node_idx]]['pos']
+        # The bot's position
+        bot_pos = None
 
-        next_node_y = next_node_pos[1]
-        next_node_x = next_node_pos[0]
+        # Minimap related
+        path_calculated = False
+        angle_thresh = 15 # degrees
+        stop_to_turn_thresh = 45 # degrees
+        node_reached_thresh = 10 # radius
+        target = 'loopylane'
 
-        def convert_angle(angle):
-            """
-            Converts `angle` from frame1 to frame2, where
+        pg.PAUSE = 0
+        #sleep(2)
+        while True:
+            if self.wincap.screenshot is None:
+                continue
+            screenshot = self.wincap.screenshot
 
-            - frame1: +y; [0, 360); ccw
-            - frame2: +x; (-180, 180]; ccw
-
-            Good luck deciphering the notation!!!
-            """
-
-            # Convert [0, 360) to (-180, 180]
-            angle -= 180
-            if angle == -180:
-                angle = 180
-
-            # Convert into frame2
-            if -180 < angle <= -90:
-                return angle + 270
-            else:
-                return angle - 90
+            await asyncio.sleep(0)
             
-        def angle_difference(a1, a2):
-            diff = a1 - a2
-            normalized_diff = ((diff + 180) % 360) - 180
-            return normalized_diff
-        
-        targ_angle = np.arctan2((next_node_y - bot_pos['y']), (next_node_x - bot_pos['x'])) * 180/np.pi
+            try:
+                pg.press('f1')
+                bot_pos = coords_det.get_coords(screenshot)
+                map_viz = map.draw_arrow(graph_img_copy.copy(), bot_pos)
+                cv.imshow('', map_viz)
 
-        bot_angle = convert_angle(bot_pos['h'])
+                # if 'h' not in bot_pos:
+                #     bot_pos['h'] # trigger error
+                #     bot_pos = None
 
-        angle = angle_difference(bot_angle, targ_angle)
+                bot_pos['h']
+            except Exception as e:
+                # print(f'Coord detection error: {e}')
+                bot_pos = None
 
-        print(f'{next_node_pos=}, {angle=}, {bot_angle=}, {targ_angle=}')
+            # ----- initialise -----
+            if not bot_pos:
+                continue
 
-        # ----- turning logic -----
-        def turn_left():
-            pg.keyUp('right')
-            pg.keyDown('left')
-
-        def turn_right():
-            pg.keyUp('left')
-            pg.keyDown('right')
-
-        def stop_turning():
-            pg.keyUp('left')
-            pg.keyUp('right')
-
-        if np.abs(angle) > stop_to_turn_thresh :
-            pg.keyUp('up')
-        else:
-            pg.keyDown('up')
-
-        # If angle negative, turn left
-        if angle < -angle_thresh:
-            turn_left()
-        elif angle > angle_thresh:
-            turn_right()
-        else:
-            stop_turning()
-
-        # ----- update next node -----
-        if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
-            if path[next_node_idx] == path[-1]:
-                pg.keyUp('up') # Leads to toon blipping forward every few seconds
-                stop_turning()
-                print('final node reached?')
-            else:
-                next_node_idx += 1
+            if not path_calculated:
+                path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
+                path_calculated = True
+                next_node_idx = 0
                 next_node_pos = G.nodes[path[next_node_idx]]['pos']
 
-        key = cv.waitKey(1)
-        if key == ord('q'):
-            wincap.stop()
-            cv.destroyAllWindows()
-            break
+            next_node_y = next_node_pos[1]
+            next_node_x = next_node_pos[0]
 
-def calc_angle_to_target(pos, direction, target_pos):
-    def unit_vector(vector):
-        return vector / np.linalg.norm(vector)
+            # ----- turning logic -----
+            def convert_angle(angle):
+                """
+                Converts `angle` from frame1 to frame2, where
+
+                - frame1: +y; [0, 360); ccw
+                - frame2: +x; (-180, 180]; ccw
+
+                Good luck deciphering the notation!!!
+                """
+
+                # Convert [0, 360) to (-180, 180]
+                angle -= 180
+                if angle == -180:
+                    angle = 180
+
+                # Convert into frame2
+                if -180 < angle <= -90:
+                    return angle + 270
+                else:
+                    return angle - 90
+                
+            def angle_difference(a1, a2):
+                diff = a1 - a2
+                normalized_diff = ((diff + 180) % 360) - 180
+                return normalized_diff
+            
+            targ_angle = np.arctan2((next_node_y - bot_pos['y']), (next_node_x - bot_pos['x'])) * 180/np.pi
+
+            bot_angle = convert_angle(bot_pos['h'])
+
+            angle = angle_difference(bot_angle, targ_angle)
+
+            # print(f'{next_node_pos=}, {angle=}, {bot_angle=}, {targ_angle=}')
+
+            def turn_left():
+                pg.keyUp('right')
+                pg.keyDown('left')
+
+            def turn_right():
+                pg.keyUp('left')
+                pg.keyDown('right')
+
+            def stop_turning():
+                pg.keyUp('left')
+                pg.keyUp('right')
+
+            if np.abs(angle) > stop_to_turn_thresh:
+                pg.keyUp('up')
+            else:
+                pg.keyDown('up')
+
+            # If angle negative, turn left
+            if angle < -angle_thresh:
+                turn_left()
+            elif angle > angle_thresh:
+                turn_right()
+            else:
+                stop_turning()
+
+            # ----- update next node -----
+            if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
+                if path[next_node_idx] == path[-1]:
+                    pg.keyUp('up') # Leads to toon blipping forward every few seconds
+                    stop_turning()
+                    print('final node reached!')
+                    
+                else:
+                    next_node_idx += 1
+                    next_node_pos = G.nodes[path[next_node_idx]]['pos']
+
+            
+            
+            key = cv.waitKey(1)
+            if key == ord('q'):
+                self.wincap.stop()
+                cv.destroyAllWindows()
+                break
+
+# def calc_angle_to_target(pos, direction, target_pos):
+#     def unit_vector(vector):
+#         return vector / np.linalg.norm(vector)
     
-    def angle_between(v1, v2):
-        return np.arctan2(v1[1], v1[0]) - np.arctan2(v2[1], v2[0])
+#     def angle_between(v1, v2):
+#         return np.arctan2(v1[1], v1[0]) - np.arctan2(v2[1], v2[0])
     
-    direction_to_targ = (target_pos[0] - pos[0], target_pos[1] - pos[1])
+#     direction_to_targ = (target_pos[0] - pos[0], target_pos[1] - pos[1])
 
-    return angle_between(direction_to_targ, direction)
+#     return angle_between(direction_to_targ, direction)
 
-def calc_angle_to_targ(player_pos, player_dir, target_pos):
-    """
-    Calculate the angle from the player's direction to the target.
+# def calc_angle_to_targ(player_pos, player_dir, target_pos):
+#     """
+#     Calculate the angle from the player's direction to the target.
 
-    Parameters:
-    player_pos (tuple): The (x, y) position of the player.
-    player_dir (tuple): The (x, y) direction vector of the player.
-    target_pos (tuple): The (x, y) position of the target.
+#     Parameters:
+#     player_pos (tuple): The (x, y) position of the player.
+#     player_dir (tuple): The (x, y) direction vector of the player.
+#     target_pos (tuple): The (x, y) position of the target.
 
-    Returns:
-    float: The angle in degrees from the player's direction to the target.
-           The range is between -180 and 180, where negative indicates a left turn.
-    """
-    # Convert tuples to numpy arrays for vector operations
-    player_pos = np.array(player_pos)
-    player_dir = np.array(player_dir)
-    target_pos = np.array(target_pos)
+#     Returns:
+#     float: The angle in degrees from the player's direction to the target.
+#            The range is between -180 and 180, where negative indicates a left turn.
+#     """
+#     # Convert tuples to numpy arrays for vector operations
+#     player_pos = np.array(player_pos)
+#     player_dir = np.array(player_dir)
+#     target_pos = np.array(target_pos)
 
-    # Calculate the normalized direction vectors
-    target_dir = target_pos - player_pos
-    target_dir_normalized = target_dir / np.linalg.norm(target_dir)
-    player_dir_normalized = player_dir / np.linalg.norm(player_dir)
+#     # Calculate the normalized direction vectors
+#     target_dir = target_pos - player_pos
+#     target_dir_normalized = target_dir / np.linalg.norm(target_dir)
+#     player_dir_normalized = player_dir / np.linalg.norm(player_dir)
 
-    # Calculate the angle using the dot product and cross product (or determinant)
-    angle_cos = np.dot(player_dir_normalized, target_dir_normalized)
-    angle_sin = np.cross(player_dir_normalized, target_dir_normalized)
+#     # Calculate the angle using the dot product and cross product (or determinant)
+#     angle_cos = np.dot(player_dir_normalized, target_dir_normalized)
+#     angle_sin = np.cross(player_dir_normalized, target_dir_normalized)
 
-    # Calculate the angle in radians, and then convert to degrees
-    angle = np.arctan2(angle_sin, angle_cos)
+#     # Calculate the angle in radians, and then convert to degrees
+#     angle = np.arctan2(angle_sin, angle_cos)
 
-    return angle
+#     return angle
 
 def load_graph_to_networkx(file_path, graph_name):
     with open(file_path, 'r') as file:
@@ -398,4 +435,6 @@ def visualise(binary_images):
     return viz
 
 if __name__ == "__main__":
-    main()
+    bot = Bot()
+
+    asyncio.run(bot.main())
