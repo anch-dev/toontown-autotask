@@ -17,6 +17,8 @@ class Bot:
         self.wincap = WindowCapture('Toontown Rewritten')
         self.black_detector_active = False
         self.graph_lock = asyncio.Lock()
+        self.path_calculated = False
+        self.target = 'loopylane'
 
     async def monitor_black_screen(self):
         while True:
@@ -30,8 +32,10 @@ class Bot:
 
             if percent_black > .95: 
                 print("im black")
-                self.final_node_reached = False  # Reset the flag 
-                # return  # Stop monitoring when the screen is black
+                self.path_calculated = False
+                self.target = 'mml-tunnel'
+                await self.update_graph('loopy-lane')
+                return
     
     async def update_graph(self, target):
         async with self.graph_lock:
@@ -48,32 +52,26 @@ class Bot:
             self.black_detector_active = True
 
         coords_det = CoordsDetector()
-        # map = MapVisualiser()
-
-        # G = load_graph_to_networkx('graphs.json', 'ttc')
-        # graph_img = map.draw_graph(G)
-        # graph_img_copy = graph_img.copy()
 
         await self.update_graph('ttc')
 
         # The bot's position
         bot_pos = None
 
-        # Minimap related
-        path_calculated = False
+        # Navigation settings
         angle_thresh = 15 # degrees
         stop_to_turn_thresh = 45 # degrees
         node_reached_thresh = 10 # radius
-        target = 'loopylane'
 
         pg.PAUSE = 0
-        #sleep(2)
         while True:
             if self.wincap.screenshot is None:
                 continue
             screenshot = self.wincap.screenshot
 
             await asyncio.sleep(0)
+
+            print(f'{self.target=}')
             
             try:
                 pg.press('f1')
@@ -90,9 +88,9 @@ class Bot:
             if not bot_pos:
                 continue
 
-            if not path_calculated:
-                path = calculate_path(self.G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
-                path_calculated = True
+            if not self.path_calculated:
+                path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
+                self.path_calculated = True
                 next_node_idx = 0
                 next_node_pos = self.G.nodes[path[next_node_idx]]['pos']
 
@@ -176,6 +174,135 @@ class Bot:
                 cv.destroyAllWindows()
                 break
 
+    def calculate_path(self, bot_pos, final_node_label):
+        start_point = (bot_pos['x'], bot_pos['y'])
+
+        if self.G is None:
+            raise ValueError("Graph is not loaded.")
+
+        final_node = None
+
+        # Find node id with `final_node_label`
+        for node, data in self.G.nodes(data=True):
+            if data['label'] == final_node_label:
+                final_node = node
+                break
+
+        if final_node is None:
+            raise ValueError(f'There is no node with label "{final_node_label}"')
+
+        # Find the orthogonal projection onto the nearest edge and add node
+        start_node = self.add_node_on_edge(start_point)
+
+        print(f'start_node={start_node}, pos={self.G.nodes[start_node]["pos"]}')
+
+        # Calculate shortest path
+        path = nx.shortest_path(self.G, source=start_node, target=final_node, weight='weight')
+        return path
+
+    def add_node_on_edge(self, coord):
+        min_dist = float('inf')
+        closest_edge = None
+        closest_projection = None
+
+        for u, v, data in self.G.edges(data=True):
+            pos_u = self.G.nodes[u]['pos']
+            pos_v = self.G.nodes[v]['pos']
+
+            projection, t = self.project_point_onto_segment(coord, pos_u, pos_v)
+
+            if 0 <= t <= 1:
+                dist = distance(coord, projection)
+                if dist < min_dist:
+                    min_dist = dist
+                    closest_edge = (u, v)
+                    closest_projection = projection
+            else:
+                # If projection is outside the segment, consider the endpoints
+                dist_u = distance(coord, pos_u)
+                dist_v = distance(coord, pos_v)
+                if dist_u < min_dist:
+                    min_dist = dist_u
+                    closest_edge = None
+                    closest_projection = pos_u
+                if dist_v < min_dist:
+                    min_dist = dist_v
+                    closest_edge = None
+                    closest_projection = pos_v
+
+        if closest_edge is None:
+            # Projection falls on a node
+            for node, data in self.G.nodes(data=True):
+                if data['pos'] == closest_projection:
+                    return node
+            # Add new node at the closest projection point
+            new_node_id = max(self.G.nodes()) + 1  # Assuming integer node IDs
+            self.G.add_node(new_node_id, pos=closest_projection)
+            return new_node_id
+        else:
+            # Create a new node at the projection point
+            new_node_id = max(self.G.nodes()) + 1  # Assuming integer node IDs
+            self.G.add_node(new_node_id, pos=closest_projection)
+
+            # Remove the original edge
+            u, v = closest_edge
+            self.G.remove_edge(u, v)
+
+            # Add new edges with updated weights
+            dist_u_new = distance(self.G.nodes[u]['pos'], closest_projection)
+            dist_new_v = distance(closest_projection, self.G.nodes[v]['pos'])
+            self.G.add_edge(u, new_node_id, weight=dist_u_new)
+            self.G.add_edge(new_node_id, v, weight=dist_new_v)
+            return new_node_id
+
+    def project_point_onto_segment(self, P, A, B):
+        # Compute vectors
+        A = np.array(A)
+        B = np.array(B)
+        P = np.array(P)
+        AB = B - A
+        AP = P - A
+        ab_squared = np.dot(AB, AB)
+
+        if ab_squared == 0:
+            t = 0
+        else:
+            t = np.dot(AP, AB) / ab_squared
+
+        projection = A + t * AB
+        return projection.tolist(), t
+    
+    # def calculate_path(self, bot_pos, final_node_label):
+    #     start_point = (bot_pos['x'], bot_pos['y'])
+
+    #     if self.G is None:
+    #         raise ValueError("Graph is not loaded.")
+
+    #     final_node = None
+        
+    #     # Find node id with `final_node_label`
+    #     for node, data in self.G.nodes(data=True):
+    #         if data['label'] == final_node_label:
+    #             final_node = node
+
+    #     if not final_node:
+    #         raise ValueError(f'there is no node with label "{final_node_label}"')
+        
+    #     # Find the nearest node to the start point
+    #     nearest_node = None
+    #     min_distance = float('inf')
+    #     for node, data in self.G.nodes(data=True):
+    #         dist = distance(start_point, data['pos'])
+    #         if dist < min_distance: 
+    #             nearest_node = node
+    #             min_distance = dist
+
+    #     print(f'nearest_node={nearest_node}, pos={self.G.nodes[nearest_node]['pos']}')
+
+    #     # Calculate shortest path
+    #     path = nx.shortest_path(self.G, source=nearest_node, target=final_node, weight='weight')
+    #     return path
+
 # def calc_angle_to_target(pos, direction, target_pos):
 #     def unit_vector(vector):
 #         return vector / np.linalg.norm(vector)
@@ -242,44 +369,7 @@ def load_graph_to_networkx(file_path, graph_name):
 def distance(p1, p2):
     return sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
 
-def calculate_path(G, start_point, final_node_label):
-    if G is None:
-        print("Graph is not loaded.")
-        return []
 
-    final_node = None
-    
-    # Find node id with `final_node_label`
-    for node, data in G.nodes(data=True):
-        if data['label'] == final_node_label:
-            final_node = node
-
-    if not final_node:
-        print(f'there is no node with label "{final_node_label}"')
-        return
-    
-    # Find the nearest node to the start point
-    nearest_node = None
-    min_distance = float('inf')
-    for node, data in G.nodes(data=True):
-        dist = distance(start_point, data['pos'])
-        if dist < min_distance:
-            nearest_node = node
-            min_distance = dist
-
-    print(f'nearest_node={nearest_node}, pos={G.nodes[nearest_node]['pos']}')
-
-    if nearest_node is None:
-        print("No nearest node found.")
-        return []
-
-    # Calculate shortest path
-    try:
-        path = nx.shortest_path(G, source=nearest_node, target=final_node, weight='weight')
-        return path
-    except nx.NetworkXNoPath:
-        print("No path found.")
-        return []
 
 
 
