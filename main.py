@@ -10,6 +10,7 @@ from math import sqrt
 import time
 from text_recognition import CoordsDetector
 import asyncio
+from map_vis import MapVisualiser
 
 class Bot:
     def __init__(self):
@@ -276,117 +277,42 @@ def calculate_path(G, start_point, final_node_label):
         print("No path found.")
         return []
 
-class MapVisualiser:
-    def __init__(self):
-        self.scale_x, self.scale_y = 1, 1
 
-    def _transform(self, coords: tuple[float, float]) -> tuple[int, int]:
-        """
-        Translate and scale coordinates so points appear in nice places in the UI.
-        """
-        # The scale implementation is wrong; it assumes coords are centered about (0,0)
-        x = self.scale_x * (coords[0] + self.translate_x)
-        y = self.scale_y * (coords[1] + self.translate_y)
 
-        y = self._reflect_y_axis(y, about=self.center_y)
-        return (int(x), int(y))
-    
-    def _reflect_y_axis(self, y, about):
-        return 2 * about - y
+# def draw_path_on_image(G, path, image_size=(481, 640, 3)):
+#     # Create a blank image
+#     img = np.zeros(image_size, np.uint8)
 
-    def draw_graph(self, G, image_size=(481, 640, 3)):
-        """
-        Draw networkX graph G using openCV.
-        """
-        img = np.ones(image_size, np.uint8) * 255
+#     if not path or G is None:
+#         print("No path or graph provided.")
+#         return img
 
-        # Calculate center of image
-        self.center_x = image_size[1] // 2
-        self.center_y = image_size[0] // 2
+#     # Draw the path
+#     for i in range(len(path) - 1):
+#         node_start = path[i]
+#         node_end = path[i + 1]
 
-        # Find mean x,y of node
-        sum_x = sum(data['pos'][0] for _, data in G.nodes(data=True))
-        sum_y = sum(data['pos'][1] for _, data in G.nodes(data=True))
-        num_nodes = len(G.nodes)
+#         if node_start not in G or node_end not in G:
+#             print(f"Node {node_start} or {node_end} not in the graph.")
+#             continue
 
-        mean_x = sum_x / num_nodes
-        mean_y = sum_y / num_nodes
+#         start_pos = G.nodes[node_start]['pos']
+#         end_pos = G.nodes[node_end]['pos']
 
-        # Everything must be translated by these
-        # So that the map is centered and visually useful
-        self.translate_x = self.center_x - mean_x
-        self.translate_y = self.center_y - mean_y
+#         # Draw line for the edge
+#         cv.line(img, start_pos, end_pos, (0, 255, 0), 2)
 
-        # Draw circles for nodes
-        for _, data in G.nodes(data=True):
-            center = self._transform(data['pos'])
+#         # Draw circles for the nodes
+#         cv.circle(img, start_pos, 5, (255, 0, 0), -1)
+#         cv.circle(img, end_pos, 5, (255, 0, 0), -1)
 
-            cv.circle(img, center=center, radius=5, color=(255,0,0), thickness=-1)
-            cv.putText(img, text=f'{data['pos']}', org=center, fontFace=cv.FONT_HERSHEY_COMPLEX,
-                       fontScale=0.3, color=(0,0,0))
+#         # Draw node numbers
+#         cv.putText(img, str(node_start), (start_pos[0] + 10, start_pos[1] + 10), 
+#                    cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
+#         cv.putText(img, str(node_end), (end_pos[0] + 10, end_pos[1] + 10), 
+#                    cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
 
-        # Draw lines for edges
-        for data in G.edges(data=True):
-            start_node, end_node, _ = data
-            pt1 = self._transform(G.nodes[start_node]['pos'])
-            pt2 = self._transform(G.nodes[end_node]['pos'])
-            cv.line(img, pt1=pt1, pt2=pt2, color=(0,255,0), thickness=2)
-
-        return img
-    
-    def draw_arrow(self, img, coords):
-        """
-        Draw arrow representing bot's position and direction.
-        """
-        pt1 = self._transform((coords['x'], coords['y']))
-        pt1_x, pt1_y = pt1
-
-        # pt2
-        arrow_length = 10
-        theta = coords['h'] - 270
-        pt2_x = int(pt1_x + arrow_length * np.cos(theta * np.pi / 180))
-        pt2_y = int(pt1_y + arrow_length * np.sin(theta * np.pi / 180))
-        pt2_y = self._reflect_y_axis(pt2_y, about=pt1_y)
-        pt2 = (pt2_x, pt2_y)
-
-        cv.arrowedLine(img, pt1, pt2, color=(0,0,255), thickness=2, tipLength=0.5)
-
-        return img
-
-def draw_path_on_image(G, path, image_size=(481, 640, 3)):
-    # Create a blank image
-    img = np.zeros(image_size, np.uint8)
-
-    if not path or G is None:
-        print("No path or graph provided.")
-        return img
-
-    # Draw the path
-    for i in range(len(path) - 1):
-        node_start = path[i]
-        node_end = path[i + 1]
-
-        if node_start not in G or node_end not in G:
-            print(f"Node {node_start} or {node_end} not in the graph.")
-            continue
-
-        start_pos = G.nodes[node_start]['pos']
-        end_pos = G.nodes[node_end]['pos']
-
-        # Draw line for the edge
-        cv.line(img, start_pos, end_pos, (0, 255, 0), 2)
-
-        # Draw circles for the nodes
-        cv.circle(img, start_pos, 5, (255, 0, 0), -1)
-        cv.circle(img, end_pos, 5, (255, 0, 0), -1)
-
-        # Draw node numbers
-        cv.putText(img, str(node_start), (start_pos[0] + 10, start_pos[1] + 10), 
-                   cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
-        cv.putText(img, str(node_end), (end_pos[0] + 10, end_pos[1] + 10), 
-                   cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
-
-    return img
+#     return img
 
 def mean_coord(image):
     # Ensure the image is in grayscale
@@ -427,12 +353,12 @@ def find_largest_blob(binary_image, n):
 
     return nth_largest_blob
 
-def visualise(binary_images):
-    colors = [(0,0,255), (255,0,0), (0, 255, 0), (0, 128, 255), (0,255,255), (0,255,128)]
-    viz = np.zeros_like(cv.cvtColor(binary_images[0], cv.COLOR_GRAY2BGR))
-    for i, img in enumerate(binary_images):
-        viz[img != 0] = colors[i]
-    return viz
+# def visualise(binary_images):
+#     colors = [(0,0,255), (255,0,0), (0, 255, 0), (0, 128, 255), (0,255,255), (0,255,128)]
+#     viz = np.zeros_like(cv.cvtColor(binary_images[0], cv.COLOR_GRAY2BGR))
+#     for i, img in enumerate(binary_images):
+#         viz[img != 0] = colors[i]
+#     return viz
 
 if __name__ == "__main__":
     bot = Bot()
