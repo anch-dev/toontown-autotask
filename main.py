@@ -16,6 +16,7 @@ class Bot:
     def __init__(self):
         self.wincap = WindowCapture('Toontown Rewritten')
         self.black_detector_active = False
+        self.graph_lock = asyncio.Lock()
 
     async def monitor_black_screen(self):
         while True:
@@ -32,6 +33,13 @@ class Bot:
                 self.final_node_reached = False  # Reset the flag 
                 # return  # Stop monitoring when the screen is black
     
+    async def update_graph(self, target):
+        async with self.graph_lock:
+            self.G = load_graph_to_networkx('graphs.json', target)
+            self.map = MapVisualiser()
+            self.graph_img = self.map.draw_graph(self.G)
+            self.graph_img_copy = self.graph_img.copy()
+    
     async def main(self):
         self.wincap.start()
 
@@ -40,11 +48,13 @@ class Bot:
             self.black_detector_active = True
 
         coords_det = CoordsDetector()
-        map = MapVisualiser()
+        # map = MapVisualiser()
 
-        G = load_graph_to_networkx('graphs.json', 'ttc')
-        graph_img = map.draw_graph(G)
-        graph_img_copy = graph_img.copy()
+        # G = load_graph_to_networkx('graphs.json', 'ttc')
+        # graph_img = map.draw_graph(G)
+        # graph_img_copy = graph_img.copy()
+
+        await self.update_graph('ttc')
 
         # The bot's position
         bot_pos = None
@@ -68,14 +78,10 @@ class Bot:
             try:
                 pg.press('f1')
                 bot_pos = coords_det.get_coords(screenshot)
-                map_viz = map.draw_arrow(graph_img_copy.copy(), bot_pos)
+                map_viz = self.map.draw_arrow(self.graph_img_copy.copy(), bot_pos)
                 cv.imshow('', map_viz)
 
-                # if 'h' not in bot_pos:
-                #     bot_pos['h'] # trigger error
-                #     bot_pos = None
-
-                bot_pos['h']
+                bot_pos['h'] # make sure it works
             except Exception as e:
                 # print(f'Coord detection error: {e}')
                 bot_pos = None
@@ -85,10 +91,10 @@ class Bot:
                 continue
 
             if not path_calculated:
-                path = calculate_path(G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
+                path = calculate_path(self.G, start_point=(bot_pos['x'], bot_pos['y']), final_node_label=target)
                 path_calculated = True
                 next_node_idx = 0
-                next_node_pos = G.nodes[path[next_node_idx]]['pos']
+                next_node_pos = self.G.nodes[path[next_node_idx]]['pos']
 
             next_node_y = next_node_pos[1]
             next_node_x = next_node_pos[0]
@@ -162,9 +168,7 @@ class Bot:
                     
                 else:
                     next_node_idx += 1
-                    next_node_pos = G.nodes[path[next_node_idx]]['pos']
-
-            
+                    next_node_pos = self.G.nodes[path[next_node_idx]]['pos']         
             
             key = cv.waitKey(1)
             if key == ord('q'):
