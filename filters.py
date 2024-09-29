@@ -54,6 +54,25 @@ class BaseFilter:
         if len(np.unique(image)) == 2 and len(image.shape) <= 2:
             return True
         return False
+    
+class ScreenshotFilter(BaseFilter):
+    # Filter which is just a button that screenshots the current frame
+    # Useful for when ur finding a good HSV filter
+    def __init__(self):
+        super().__init__()
+        self.screenshot = None
+
+    def configure(self):
+        Button(self.config_frame, text="Take Screenshot", command=self.take_screenshot).pack()
+
+    def apply(self, image):
+        if self.screenshot is None:
+            self.screenshot = image
+        
+        return self.screenshot, {}
+    
+    def take_screenshot(self):
+        self.screenshot = None
 
 class HSVFilter(BaseFilter):
     def __init__(self):
@@ -112,6 +131,30 @@ class HSVFilter(BaseFilter):
         slider_window = Toplevel()
         slider_window.title(f"Filter {self.selected_filter_index} Configuration")
 
+        # Hue Entry
+        Label(slider_window, text="Hue Value").pack()
+        hue_var = StringVar()
+        hue_var.set(selected_filter['center'][0])
+        hue_var.trace_add("write", lambda *args: self.on_center_change(hue_var.get(), 0))
+        hue_entry = Entry(slider_window, textvariable=hue_var)
+        hue_entry.pack()
+
+        # Saturation Entry
+        Label(slider_window, text="Saturation Value").pack()
+        sat_var = StringVar()
+        sat_var.set(selected_filter['center'][1])
+        sat_var.trace_add("write", lambda *args: self.on_center_change(sat_var.get(), 1))
+        sat_entry = Entry(slider_window, textvariable=sat_var)
+        sat_entry.pack()
+
+        # Value Entry
+        Label(slider_window, text="Value Value").pack()
+        val_var = StringVar()
+        val_var.set(selected_filter['center'][2])
+        val_var.trace_add("write", lambda *args: self.on_center_change(val_var.get(), 2))
+        val_entry = Entry(slider_window, textvariable=val_var)
+        val_entry.pack()
+        
         # Creating sliders for each HSV component within the config_frame
         Label(slider_window, text="Hue Threshold:").pack()
         hue_scale = Scale(slider_window, from_=0, to=89, orient=HORIZONTAL,
@@ -156,6 +199,25 @@ class HSVFilter(BaseFilter):
 
         self.update_callback()
 
+    def on_center_change(self, val, h_s_v):
+        # Ensure val is valid
+        try:
+            val = int(val)
+        except ValueError:
+            return
+
+        if not self.config['HSV_ranges']:
+            # If no range is defined, return
+            return
+
+        # Assuming we are modifying the thresholds of the first HSV range
+        selected_range = self.config['HSV_ranges'][self.selected_filter_index]
+
+        # Update the threshold based on whether h_s_v is 0 (hue), 1 (saturation), or 2 (value)
+        selected_range['center'][h_s_v] = int(val)
+
+        self.update_callback()
+
     def apply_filter(self, image):
         if not self.config['HSV_ranges']:
             return image
@@ -172,8 +234,6 @@ class HSVFilter(BaseFilter):
                 upper_bound = np.array(range['HSV_max'], dtype=np.uint8)
                 current_mask = cv.inRange(hsv_image, lower_bound, upper_bound)
                 final_mask = cv.bitwise_or(final_mask, current_mask)
-
-        self.info["test"] = "testing_is_cool"
 
         return cv.bitwise_and(image, image, mask=final_mask)
     
@@ -208,6 +268,7 @@ class HSVFilter(BaseFilter):
         }
 
 class ContrastFilter(BaseFilter):
+    """Add contrast to image"""
     def __init__(self):
         super().__init__()
         self.config = {'Contrast':1.0}
@@ -237,6 +298,7 @@ class ContrastFilter(BaseFilter):
         return image_adjusted
     
 class SaturationFilter(BaseFilter):
+    """Add saturation to image"""
     def __init__(self):
         super().__init__()
         self.config = {'Saturation':1.0}
@@ -307,6 +369,8 @@ class ErosionFilter(BaseFilter):
         return cv.erode(image, kernel)
 
 class ThresholdFilter(BaseFilter):
+    """Apply binary thresholding to the image"""
+    """i.e. convert to grayscale and set pixels above threshold to 255 and below threshold to 0"""
     def __init__(self):
         super().__init__()
         self.config = {'threshold_value': 127, 'max_value': 255}
@@ -341,8 +405,46 @@ class ThresholdFilter(BaseFilter):
         max_value = self.config['max_value']
         _, binary_image = cv.threshold(image, threshold_value, max_value, cv.THRESH_BINARY)
         return binary_image
+    
+class RangeFilter(BaseFilter):
+    """Define a range in which pixels are set to 255. Pixels outside the range are set to 0"""
+    def __init__(self):
+        super().__init__()
+        self.config = {'lower_bound': 127, 'upper_bound': 255}
+
+    def configure(self):
+        Label(self.config_frame, text="Lower Bound:").pack()
+        lower_bound_scale = Scale(self.config_frame, from_=0, to=255, orient=HORIZONTAL,
+                                  command=self.on_lower_bound_change)
+        lower_bound_scale.set(self.config['lower_bound'])
+        lower_bound_scale.pack()
+
+        Label(self.config_frame, text="Upper Bound:").pack()
+        upper_bound_scale = Scale(self.config_frame, from_=0, to=255, orient=HORIZONTAL,
+                                  command=self.on_upper_bound_change)
+        upper_bound_scale.set(self.config['upper_bound'])
+        upper_bound_scale.pack()
+
+    def on_lower_bound_change(self, val):
+        self.config['lower_bound'] = int(val)
+        self.update_callback()
+
+    def on_upper_bound_change(self, val):
+        self.config['upper_bound'] = int(val)
+        self.update_callback()
+
+    def apply_filter(self, image):
+        # Convert the image to grayscale if it's not already
+        if len(image.shape) == 3:
+            image = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+        # Apply range thresholding to the grayscale image
+        lower_bound = self.config['lower_bound'] # e.g. 127
+        upper_bound = self.config['upper_bound'] # e.g. 255
+        binary_image = cv.inRange(image, lower_bound, upper_bound)
+        return binary_image
 
 class MinimumPixelCountFilter(BaseFilter):
+    """Useless"""
     def __init__(self):
         super().__init__()
         # Initialize configuration with default values
@@ -504,6 +606,7 @@ class BlockFilter(CropFilter):
         return cv.bitwise_and(image, image, mask=final_mask)
 
 class BlackFilter(BaseFilter):
+    """Keeps only the black pixels. Assumes the image is in RGB format"""
     def __init__(self):
         super().__init__()
     
@@ -513,9 +616,13 @@ class BlackFilter(BaseFilter):
     def apply_filter(self, image):
         # Create a mask where black pixels are marked
         # Assuming the image is in RGB format
-        black_pixels_mask = (image[:, :, 0] == 0) & \
-                            (image[:, :, 1] == 0) & \
-                            (image[:, :, 2] == 0)
+        try:
+            black_pixels_mask = (image[:, :, 0] == 0) & \
+                                (image[:, :, 1] == 0) & \
+                                (image[:, :, 2] == 0)
+        except IndexError:
+            self.info['error'] = "Image is not in RGB format"
+            return image
 
         # Create an empty image in grayscale format
         filtered_image = np.zeros(image.shape[:2], dtype=np.uint8)
@@ -547,6 +654,8 @@ class ContourFilter(BaseFilter):
         return contour_image
     
 class SelectiveContourFilter(ContourFilter):
+    """Broken, I think it's smth to do with selecting a specific contour blob
+    and keeping track of that one specifically"""
     def __init__(self):
         super().__init__()
         self.config = {'selected_point': None}
@@ -584,6 +693,7 @@ class SelectiveContourFilter(ContourFilter):
         return contour_image
 
 class ContourAreaFilter(ContourFilter):
+    """Keep contours with a certain 2D area range"""
     def __init__(self):
         super().__init__()
         self.config = {
@@ -593,11 +703,11 @@ class ContourAreaFilter(ContourFilter):
 
     def configure(self):
         min_area_slider = Scale(self.config_frame, from_=0, to=20000, orient=HORIZONTAL, label="Min Area", command=self._on_min_change)
-        min_area_slider.set(self.config["min_area"])
+        min_area_slider.set(self.config['min_area'])
         min_area_slider.pack()
 
-        max_area_slider = Scale(self.config_frame, from_=0, to=100000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
-        max_area_slider.set(self.config["max_area"])
+        max_area_slider = Scale(self.config_frame, from_=0, to=20000, orient=HORIZONTAL, label="Max Area", command=self._on_max_change)
+        max_area_slider.set(self.config['max_area'])
         max_area_slider.pack()
 
     def _on_min_change(self, val):
@@ -622,6 +732,8 @@ class ContourAreaFilter(ContourFilter):
         return mask
 
 class ContourCropFilter(CropFilter):
+    """It's a crop filter but:"""
+    """Keep a contour blob if any part of the blob is in a cropped area"""
     def __init__(self):
         super().__init__()
 
@@ -734,6 +846,7 @@ class GaussianBlur(BaseFilter):
         return blurred_image
 
 class MeanFilter(BaseFilter):
+    """Take mean of last n images"""
     def __init__(self):
         super().__init__()
         self.config = {'num_images': 5}

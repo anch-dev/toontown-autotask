@@ -1416,5 +1416,117 @@
                 ]
             }
         }
+    ],
+    "cog-alpha": [
+        {
+            "type": "HSVFilter",
+            "config": {
+                "HSV_ranges": [
+                    {
+                        "center": [
+                            30,
+                            17,
+                            90
+                        ],
+                        "thresholds": [
+                            26,
+                            19,
+                            53
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "ErosionFilter",
+            "config": {
+                "erosion_size": 2
+            }
+        },
+        {
+            "type": "DilationFilter",
+            "config": {
+                "dilation_size": 6
+            }
+        },
+        {
+            "type": "GrayscaleFilter",
+            "config": {}
+        }
+    ],
+    "cog-feet-detector": [
+        {
+            "type": "CropFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            139,
+                            501
+                        ],
+                        "bottom_right": [
+                            674,
+                            83
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "RangeFilter",
+            "config": {
+                "lower_bound": 0,
+                "upper_bound": 4
+            }
+        },
+        {
+            "type": "ScreenshotFilter",
+            "config": {}
+        },
+        {
+            "type": "ErosionFilter",
+            "config": {
+                "erosion_size": 2
+            }
+        },
+        {
+            "type": "DilationFilter",
+            "config": {
+                "dilation_size": 10
+            }
+        },
+        {
+            "type": "DilationFilter",
+            "config": {
+                "dilation_size": 10
+            }
+        },
+        {
+            "type": "BlockFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            473,
+                            82
+                        ],
+                        "bottom_right": [
+                            550,
+                            11
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            724,
+                            42
+                        ],
+                        "bottom_right": [
+                            765,
+                            11
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }
