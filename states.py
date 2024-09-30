@@ -1,4 +1,4 @@
-from apply_filter import ApplyFilter
+from apply_filter import FilterApplier
 import numpy as np
 import cv2 as cv
 import time
@@ -12,9 +12,9 @@ class State:
         self.bot = bot
 
     def enter(self):
-        self.walkable_det = ApplyFilter('ttc-street-walkable')
-        self.cog_detector = ApplyFilter('cogs')
-        self.arrow_det = ApplyFilter('punchlineplace-arrow')
+        self.walkable_det = FilterApplier('ttc-street-walkable')
+        self.cog_detector = FilterApplier('cogs')
+        self.arrow_det = FilterApplier('punchlineplace-arrow')
 
         # Minimap related
         self.destination_node = 0
@@ -111,7 +111,7 @@ class StreetNavigation(State):
         self.state = None
         self.prev_state = None
 
-        self.cog_detector = ApplyFilter('cogs')
+        self.cog_detector = FilterApplier('cogs')
         self.dangerous_cog_size = 1800
         self.dangerous_cog_angle = 180
         self.in_danger = False
@@ -194,7 +194,7 @@ class Walking(State):
     def __init__(self, context, bot):
         super().__init__(context, bot)
 
-        self.walkable_det = ApplyFilter('ttc-street-walkable')
+        self.walkable_det = FilterApplier('ttc-street-walkable')
         self.walkable_x = self.bot.facing_x
         self.walkable_turn_thresh = 50
 
@@ -216,9 +216,9 @@ class CheckingMinimap(State):
     def __init__(self, context, bot, street):
         super().__init__(context, bot)
 
-        self.minimap_dets = {'arrow': ApplyFilter('arrow'),
-                             'taskicon': ApplyFilter('taskicon'),
-                             'minimap-mask': ApplyFilter('minimap-mask')}
+        self.minimap_dets = {'arrow': FilterApplier('arrow'),
+                             'taskicon': FilterApplier('taskicon'),
+                             'minimap-mask': FilterApplier('minimap-mask')}
         self.minimap_graph = self.load_minimap_graph(street)
         self.minimap_mask = None
         self.minimap_path = None

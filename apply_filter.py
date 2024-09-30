@@ -2,7 +2,7 @@ import os
 import json
 import filters
 
-class ApplyFilter:
+class FilterApplier:
     def __init__(self, preset_name):
         self.filters = self.load_preset(preset_name)
 

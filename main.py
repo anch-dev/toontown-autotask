@@ -2,7 +2,7 @@ import cv2 as cv
 import numpy as np
 from window_capture import WindowCapture
 from time import sleep
-from apply_filter import ApplyFilter
+from apply_filter import FilterApplier
 import pyautogui as pg
 import json
 import networkx as nx
@@ -19,6 +19,10 @@ class Bot:
         self.graph_lock = asyncio.Lock()
         self.path_calculated = False
         self.target = 'loopylane'
+        
+        self.cog_det = FilterApplier('cog-30-09')
+        self.coord_det_req = 10 # Coordinate must be detected 10 times to confirm we are in walkable
+        self.coord_det_count = 0
 
     async def monitor_black_screen(self):
         while True:
@@ -34,6 +38,7 @@ class Bot:
                 print("im black")
                 self.path_calculated = False
                 self.target = 'mml-tunnel'
+                self.coord_det_count = 0
                 await self.update_graph('loopy-lane')
                 return
     
@@ -81,11 +86,16 @@ class Bot:
 
                 bot_pos['h'] # make sure it works
             except Exception as e:
-                # print(f'Coord detection error: {e}')
+                print(f'Coord detection error: {e}')
                 bot_pos = None
 
+            if bot_pos:
+                self.coord_det_count += 1
+            else:
+                continue
+            
             # ----- initialise -----
-            if not bot_pos:
+            if self.coord_det_count < self.coord_det_req:
                 continue
 
             if not self.path_calculated:

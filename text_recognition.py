@@ -1,12 +1,12 @@
 import cv2 as cv
 import numpy as np
 from window_capture import WindowCapture
-from apply_filter import ApplyFilter
+from apply_filter import FilterApplier
 import logging
 
 class CoordsDetector:
     def __init__(self) -> None:
-        self.detector = ApplyFilter('coord-detector')
+        self.detector = FilterApplier('coord-detector')
 
     @staticmethod
     def _extract_coords(coords_info):
