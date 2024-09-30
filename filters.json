@@ -1640,5 +1640,24 @@
                 "crops": []
             }
         }
+    ],
+    "coord-smallscreen": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            224,
+                            187
+                        ],
+                        "bottom_right": [
+                            352,
+                            285
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

@@ -20,7 +20,7 @@ class Bot:
         self.target = 'loopylane'
         
         self.cog_det = FilterApplier('cog-30-09')
-        self.coords_det = FilterApplier('coord-detector')
+        self.coords_det = FilterApplier('coord-smallscreen')
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
@@ -53,9 +53,7 @@ class Bot:
     async def main(self):
         self.wincap.start()
 
-        if not self.black_detector_active:
-            asyncio.create_task(self.monitor_black_screen())
-            self.black_detector_active = True
+        asyncio.create_task(self.monitor_black_screen())
 
         await self.update_graph('ttc')
 
@@ -104,7 +102,7 @@ class Bot:
             #         await press_tab(5)
             #     elif self.target == 'mml-tunnel':
             #         await press_tab(3)
-            #         self.coords_det = CoordsDetector('coord-street')
+            #         self.coords_det = FilterApplier('coord-street')
                         
             if not self.path_calculated:
                 path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
