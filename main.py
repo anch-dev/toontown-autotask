@@ -21,12 +21,11 @@ class Bot:
         self.target = 'loopylane'
         
         self.cog_det = FilterApplier('cog-30-09')
-        self.coord_det_req = 10 # Coordinate must be detected 10 times to confirm we are in walkable
+        self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
     async def monitor_black_screen(self):
         while True:
-            print("monitoring...")
             await asyncio.sleep(.01) 
             screenshot = self.wincap.screenshot
             if screenshot is None:
@@ -35,7 +34,8 @@ class Bot:
             percent_black = np.sum(np.all(screenshot == 0, axis=-1)) / (screenshot.shape[0] * screenshot.shape[1])
 
             if percent_black > .95: 
-                print("im black")
+                stop_bot()
+
                 self.path_calculated = False
                 self.target = 'mml-tunnel'
                 self.coord_det_count = 0
@@ -75,8 +75,6 @@ class Bot:
             screenshot = self.wincap.screenshot
 
             await asyncio.sleep(0)
-
-            print(f'{self.target=}')
             
             try:
                 pg.press('f1')
@@ -86,7 +84,7 @@ class Bot:
 
                 bot_pos['h'] # make sure it works
             except Exception as e:
-                print(f'Coord detection error: {e}')
+                # print(f'Coord detection error: {e}')
                 bot_pos = None
 
             if bot_pos:
@@ -96,8 +94,16 @@ class Bot:
             
             # ----- initialise -----
             if self.coord_det_count < self.coord_det_req:
+                print(f'coord_det_count={self.coord_det_count}')
                 continue
 
+            # Fix the camera
+            if not self.path_calculated:
+                if self.target == 'loopylane':
+                    await press_tab(5)
+                elif self.target == 'mml-tunnel':
+                    await press_tab(3)
+            
             if not self.path_calculated:
                 path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
                 self.path_calculated = True
@@ -140,20 +146,6 @@ class Bot:
 
             angle = angle_difference(bot_angle, targ_angle)
 
-            # print(f'{next_node_pos=}, {angle=}, {bot_angle=}, {targ_angle=}')
-
-            def turn_left():
-                pg.keyUp('right')
-                pg.keyDown('left')
-
-            def turn_right():
-                pg.keyUp('left')
-                pg.keyDown('right')
-
-            def stop_turning():
-                pg.keyUp('left')
-                pg.keyUp('right')
-
             if np.abs(angle) > stop_to_turn_thresh:
                 pg.keyUp('up')
             else:
@@ -170,8 +162,7 @@ class Bot:
             # ----- update next node -----
             if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
                 if path[next_node_idx] == path[-1]:
-                    pg.keyUp('up') # Leads to toon blipping forward every few seconds
-                    stop_turning()
+                    stop_bot()
                     print('final node reached!')
                     
                 else:
@@ -281,6 +272,27 @@ class Bot:
 
         projection = A + t * AB
         return projection.tolist(), t
+    
+def turn_left():
+    pg.keyUp('right')
+    pg.keyDown('left')
+
+def turn_right():
+    pg.keyUp('left')
+    pg.keyDown('right')
+
+def stop_turning():
+    pg.keyUp('left')
+    pg.keyUp('right')
+
+def stop_bot():
+    pg.keyUp('up')
+    stop_turning()
+
+async def press_tab(n):
+    for _ in range(n):
+        pg.press('tab')
+        await asyncio.sleep(.1)    
     
     # def calculate_path(self, bot_pos, final_node_label):
     #     start_point = (bot_pos['x'], bot_pos['y'])
