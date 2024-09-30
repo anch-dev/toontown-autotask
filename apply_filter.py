@@ -1,6 +1,7 @@
 import os
 import json
 import filters
+from collections import Counter, defaultdict
 
 class FilterApplier:
     def __init__(self, preset_name):
@@ -31,9 +32,14 @@ class FilterApplier:
 
     def apply(self, image):
         infos = {}
-        for i, filter_obj in enumerate(self.filters):
+        filters_cnt = defaultdict(int)
+
+        for filter_obj in self.filters:
             image, info = filter_obj.apply(image)
-            if info != {}:
-                # infos[HSVFilter0] = info
-                infos[f'{filter_obj.__class__.__name__}{i}'] = info
+            # infos[HSVFilter.0] = info
+            # .0 because there can be multiple filters of the same type
+            key = f'{filter_obj.__class__.__name__}.{filters_cnt[filter_obj.__class__.__name__]}'
+            infos[key] = info
+            filters_cnt[filter_obj.__class__.__name__] += 1
+            
         return image, infos

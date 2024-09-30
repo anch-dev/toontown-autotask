@@ -878,21 +878,18 @@ class MeanFilter(BaseFilter):
 class MaskFilter(BaseFilter):
     def __init__(self):
         super().__init__()
-        self.screenshot = None  # This will hold the original unfiltered image
+        self.screenshot = None
 
     def configure(self):
-        # No additional configuration required for this filter
         pass
 
     def apply_filter(self, filtered_screenshot):
-        # Check if the original screenshot is set
         if self.screenshot is None:
             return
 
         if not self._is_binary(filtered_screenshot):
             return
 
-        # Apply the binary mask to the original screenshot
         masked_image = cv.bitwise_and(self.screenshot, self.screenshot, mask=filtered_screenshot)
 
         return masked_image
@@ -912,5 +909,33 @@ class paddleOCR(CropFilter):
 
     def apply_filter(self, image):
         image = super().apply_filter(image)
-        self.info = self.ocr.ocr(image, cls=True)
+        my_ocr = self.ocr.ocr(image, cls=True)
+        try:
+            self.info = self._extract_coords(my_ocr[0])
+        except:
+            self.info = {}
         return image
+    
+    @staticmethod
+    def _extract_coords(coords_info):
+        if coords_info is None:
+            return {}
+
+        nums = '-.1234567890'
+
+        coords_info = [line[-1] for line in coords_info]
+
+        coords = {}
+        for i, (coord, _) in enumerate(coords_info):
+            coord = float(''.join(ch for ch in coord if ch in nums))
+
+            if i==0:
+                coords['x'] = coord
+            elif i==1:
+                coords['y'] = coord
+            elif i==2:
+                coords['z'] = coord
+            elif i==3:
+                coords['h'] = coord
+
+        return coords

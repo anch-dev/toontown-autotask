@@ -13,7 +13,7 @@ class FilterCreator:
         self.current_filtered_image = None
         self.filter_index = None
         self.infos = []
-        self.prev_infos = []
+        self.prev_infos = [] # Store because only print infos if changed
         self.init_tkinter()
 
     def init_tkinter(self):

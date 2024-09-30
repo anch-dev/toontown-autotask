@@ -1615,5 +1615,30 @@
                 ]
             }
         }
+    ],
+    "coord-street": [
+        {
+            "type": "CropFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            419,
+                            79
+                        ],
+                        "bottom_right": [
+                            531,
+                            170
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": []
+            }
+        }
     ]
 }

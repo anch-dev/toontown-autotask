@@ -8,7 +8,6 @@ import json
 import networkx as nx
 from math import sqrt
 import time
-from text_recognition import CoordsDetector
 import asyncio
 from map_vis import MapVisualiser
 
@@ -21,6 +20,7 @@ class Bot:
         self.target = 'loopylane'
         
         self.cog_det = FilterApplier('cog-30-09')
+        self.coords_det = FilterApplier('coord-detector')
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
@@ -39,12 +39,13 @@ class Bot:
                 self.path_calculated = False
                 self.target = 'mml-tunnel'
                 self.coord_det_count = 0
-                await self.update_graph('loopy-lane')
+                await self.update_graph('loopylane')
+
                 return
     
-    async def update_graph(self, target):
+    async def update_graph(self, location):
         async with self.graph_lock:
-            self.G = load_graph_to_networkx('graphs.json', target)
+            self.G = load_graph_to_networkx('graphs.json', location)
             self.map = MapVisualiser()
             self.graph_img = self.map.draw_graph(self.G)
             self.graph_img_copy = self.graph_img.copy()
@@ -55,8 +56,6 @@ class Bot:
         if not self.black_detector_active:
             asyncio.create_task(self.monitor_black_screen())
             self.black_detector_active = True
-
-        coords_det = CoordsDetector()
 
         await self.update_graph('ttc')
 
@@ -78,17 +77,19 @@ class Bot:
             
             try:
                 pg.press('f1')
-                bot_pos = coords_det.get_coords(screenshot)
+                _, bot_pos = self.coords_det.apply(screenshot)
+                bot_pos = bot_pos['paddleOCR.0']
                 map_viz = self.map.draw_arrow(self.graph_img_copy.copy(), bot_pos)
                 cv.imshow('', map_viz)
 
                 bot_pos['h'] # make sure it works
             except Exception as e:
-                # print(f'Coord detection error: {e}')
+                print(f'Coord detection error: {e}')
                 bot_pos = None
 
             if bot_pos:
                 self.coord_det_count += 1
+                print(f'{bot_pos=}')
             else:
                 continue
             
@@ -97,13 +98,14 @@ class Bot:
                 print(f'coord_det_count={self.coord_det_count}')
                 continue
 
-            # Fix the camera
-            if not self.path_calculated:
-                if self.target == 'loopylane':
-                    await press_tab(5)
-                elif self.target == 'mml-tunnel':
-                    await press_tab(3)
-            
+            # # Fix the camera
+            # if not self.path_calculated:
+            #     if self.target == 'loopylane':
+            #         await press_tab(5)
+            #     elif self.target == 'mml-tunnel':
+            #         await press_tab(3)
+            #         self.coords_det = CoordsDetector('coord-street')
+                        
             if not self.path_calculated:
                 path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
                 self.path_calculated = True
