@@ -5,7 +5,7 @@ import json, os
 import math
 from window_capture import WindowCapture
 import cv2
-from text_recognition import CoordsDetector
+# from text_recognition import CoordsDetector
 import pyautogui as pg
 import keyboard
 import numpy as np
@@ -76,7 +76,7 @@ class Application(tk.Tk):
         
         """Saving and loading graphs"""
         # Button to save the graph to JSON
-        self.save_button = tk.Button(self, text="Save to JSON", command=self.save_to_json)
+        self.save_button = tk.Button(self, text="Save Graph", command=self.save_graph)
         self.save_button.pack(side=tk.BOTTOM)
 
         # Entry to name the filter preset
@@ -84,7 +84,7 @@ class Application(tk.Tk):
         self.preset_name_entry.pack()
 
         # Button to load existing graph from JSON
-        self.load_button = tk.Button(self, text="Load Graph", command=self.load_from_json)
+        self.load_button = tk.Button(self, text="Load Graph", command=self.load_graph)
         self.load_button.pack(side=tk.BOTTOM)
 
         """Take screenshot"""
@@ -93,7 +93,7 @@ class Application(tk.Tk):
 
         """Coordinate detection"""
         # Coordinates detector
-        self.coords_det = CoordsDetector()
+        # self.coords_det = CoordsDetector()
         self.wincap = WindowCapture('Toontown Rewritten')
         #self.wincap.start()
 
@@ -185,39 +185,41 @@ class Application(tk.Tk):
 
     def on_read_coords_button_click(self):
         # Capture screenshot
-        self.wincap.start()
-        self.wincap.screenshot = None
-        while self.wincap.screenshot is None:
-            pass
-        screenshot = self.wincap.screenshot
-        self.wincap.stop()
+        # self.wincap.start()
+        # self.wincap.screenshot = None
+        # while self.wincap.screenshot is None:
+        #     pass
+        # screenshot = self.wincap.screenshot
+        # self.wincap.stop()
 
-        # Get coordinates from CoordsDetector
-        try:
-            coords = self.coords_det.get_coords(screenshot)
-            print(coords)
-            x, y, _, _ = coords.values()
-        except:
-            print('Failed to detect coordinates.')
-            return
+        # # Get coordinates from CoordsDetector
+        # try:
+        #     coords = self.coords_det.get_coords(screenshot)
+        #     print(coords)
+        #     x, y, _, _ = coords.values()
+        # except:
+        #     print('Failed to detect coordinates.')
+        #     return
 
-        # Add new node
-        node = Node(x, y)
-        if not self.first_node:
-            print(f'Draw first node')
-            self.first_node = node
+        # # Add new node
+        # node = Node(x, y)
+        # if not self.first_node:
+        #     print(f'Draw first node')
+        #     self.first_node = node
             
-            # For drawing
-            self.translate_x = self.SCREEN_W // 2 - x
-            self.translate_y = self.SCREEN_H // 2 - y
-        else:
-            node.connections.append(self.prev_node)
-            print('Draw node')
+        #     # For drawing
+        #     self.translate_x = self.SCREEN_W // 2 - x
+        #     self.translate_y = self.SCREEN_H // 2 - y
+        # else:
+        #     node.connections.append(self.prev_node)
+        #     print('Draw node')
 
-        self.nodes.append(node)
-        self.prev_node = node
+        # self.nodes.append(node)
+        # self.prev_node = node
 
-        self.draw_canvas()
+        # self.draw_canvas()
+
+        pass
 
     @staticmethod
     def _reflect_y_axis(y, about):
@@ -330,19 +332,20 @@ class Application(tk.Tk):
             radius = 5
             node_x, node_y = self._coord_to_canvas((node.x, node.y))
             if abs(node_x - event.x) <= radius and abs(node_y - event.y) <= radius:
-                if self.temp_node:  # If temp_node exists, we are making a connection
+                if self.temp_node:  # If temp_node exists, we are already making a connection
                     # Check if a connection between these two nodes already exists
                     if node not in self.temp_node.connections:
                         node.connections.append(self.temp_node)
                         self.temp_node.connections.append(node)
+
+                        # Useful for autopath
+                        self.prev_node = node
                     self.temp_node = None
-                    print('Edge complete')
                     self.draw_canvas()
                     return
                 else:
                     # Otherwise, we set the current node as temp_node to make a connection
                     self.temp_node = node
-                    print('Edge mode activated...')
                     self.draw_canvas()
                     return
 
@@ -368,6 +371,8 @@ class Application(tk.Tk):
             radius = 5
             node_x, node_y = self._coord_to_canvas((node.x, node.y))
             if abs(node_x - event.x) <= radius and abs(node_y - event.y) <= radius:
+                if self.prev_node == node:
+                    self.prev_node = None
                 for conn in node.connections:
                     conn.connections.remove(node)
                     # You may also want to delete the line visually from the canvas.
@@ -422,7 +427,7 @@ class Application(tk.Tk):
         # also load the correct background image if it exists
         self.load_bg_image()
     
-    def save_to_json(self):
+    def save_graph(self):
         graph_name = self.preset_name_entry.get()
         if not graph_name:
             print("Please enter a name for the graph.")
@@ -475,31 +480,27 @@ class Application(tk.Tk):
                 json.dump({data_name: data}, file, indent=4)
 
     def _update_json(self, file_path, data_name, data):
-        # Check if the file exists and update or add the preset
         if os.path.exists(file_path):
             with open(file_path, 'r+') as file:
                 file_data = json.load(file)
 
-                # Update if the preset already exists, else add a new preset
                 if data_name in file_data:
                     file_data[data_name] = data
                 else:
                     file_data.update({data_name: data})
 
-                # Write the updated data back to the file
                 file.seek(0)
                 json.dump(file_data, file, indent=4)
                 file.truncate()
         else:
-            # Create a new file with the preset
             with open(file_path, 'w') as file:
                 print(f'{data_name=}')
                 print(f'{data=}')
 
                 json.dump({data_name: data}, file, indent=4)
+        print(f'Saved {data_name} to {file_path}')
 
-
-    def load_from_json(self):
+    def load_graph(self):
         graph_name = self.preset_name_entry.get()
 
         with open("graphs.json", "r") as infile:
@@ -512,6 +513,7 @@ class Application(tk.Tk):
 
         # Clear the canvas and node list first
         self.nodes = []
+        self.prev_node = None
 
         # Load nodes
         for node_data in graph_data['nodes']:

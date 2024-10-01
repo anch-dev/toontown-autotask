@@ -19,10 +19,12 @@ class Bot:
         self.path_calculated = False
         self.target = 'loopylane'
         
-        self.cog_det = FilterApplier('cog-30-09')
+        self.cog_det = FilterApplier('cog-01-10')
         self.coords_det = FilterApplier('coord-smallscreen')
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
+
+        self.cog_area = 10
 
     async def monitor_black_screen(self):
         while True:
@@ -50,10 +52,35 @@ class Bot:
             self.graph_img = self.map.draw_graph(self.G)
             self.graph_img_copy = self.graph_img.copy()
     
+    def detect_cogs(self, screenshot):
+        # Get binary image of predicted cog pixels
+        cogs, _ = self.cog_det.apply(screenshot)
+
+        # cv.imshow('cogs', cogs)
+        # cv.waitKey(1)
+
+        # Find the largest cog
+        contours, _ = cv.findContours(cogs, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+
+        if contours:
+            contour_areas = [cv.contourArea(contour) for contour in contours]
+            largest_contour = contours[np.argmax(contour_areas)]
+            largest_contour_area = max(contour_areas)
+            try:
+                cog_centroid = calc_centroid(largest_contour)
+            except ZeroDivisionError:
+                # Happens if the contour is one pixel or a line
+                return None, None
+            
+            return cog_centroid, largest_contour_area
+        
+        return None, None
+    
     async def main(self):
         self.wincap.start()
 
         asyncio.create_task(self.monitor_black_screen())
+        # asyncio.create_task(self.avoid_cogs())
 
         await self.update_graph('ttc')
 
@@ -62,7 +89,7 @@ class Bot:
 
         # Navigation settings
         angle_thresh = 15 # degrees
-        stop_to_turn_thresh = 45 # degrees
+        stop_to_turn_thresh = 90 # 45 # degrees
         node_reached_thresh = 10 # radius
 
         pg.PAUSE = 0
@@ -87,7 +114,7 @@ class Bot:
 
             if bot_pos:
                 self.coord_det_count += 1
-                print(f'{bot_pos=}')
+                # print(f'{bot_pos=}')
             else:
                 continue
             
@@ -112,6 +139,22 @@ class Bot:
 
             next_node_y = next_node_pos[1]
             next_node_x = next_node_pos[0]
+
+            # ----- cog -----
+            def avoid_cog(cog_x):
+                screen_mid = self.wincap.w // 2
+                pg.keyDown('up')
+                if cog_x < screen_mid:
+                    turn_right()
+                else:
+                    turn_left()
+
+            cog_centroid, cog_area = self.detect_cogs(screenshot)
+            if cog_area is not None and cog_area > self.cog_area:
+                avoiding_cog = True
+                print(f'{cog_centroid=}, {cog_area=}')
+            else:
+                avoiding_cog = False
 
             # ----- turning logic -----
             def convert_angle(angle):
@@ -146,18 +189,24 @@ class Bot:
 
             angle = angle_difference(bot_angle, targ_angle)
 
-            if np.abs(angle) > stop_to_turn_thresh:
-                pg.keyUp('up')
-            else:
-                pg.keyDown('up')
+            def navigate():
+                if np.abs(angle) > stop_to_turn_thresh:
+                    pg.keyUp('up')
+                else:
+                    pg.keyDown('up')
 
-            # If angle negative, turn left
-            if angle < -angle_thresh:
-                turn_left()
-            elif angle > angle_thresh:
-                turn_right()
+                # If angle negative, turn left
+                if angle < -angle_thresh:
+                    turn_left()
+                elif angle > angle_thresh:
+                    turn_right()
+                else:
+                    stop_turning()
+
+            if avoiding_cog:
+                avoid_cog(cog_centroid[0])
             else:
-                stop_turning()
+                navigate()
 
             # ----- update next node -----
             if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
@@ -293,80 +342,6 @@ async def press_tab(n):
     for _ in range(n):
         pg.press('tab')
         await asyncio.sleep(.1)    
-    
-    # def calculate_path(self, bot_pos, final_node_label):
-    #     start_point = (bot_pos['x'], bot_pos['y'])
-
-    #     if self.G is None:
-    #         raise ValueError("Graph is not loaded.")
-
-    #     final_node = None
-        
-    #     # Find node id with `final_node_label`
-    #     for node, data in self.G.nodes(data=True):
-    #         if data['label'] == final_node_label:
-    #             final_node = node
-
-    #     if not final_node:
-    #         raise ValueError(f'there is no node with label "{final_node_label}"')
-        
-    #     # Find the nearest node to the start point
-    #     nearest_node = None
-    #     min_distance = float('inf')
-    #     for node, data in self.G.nodes(data=True):
-    #         dist = distance(start_point, data['pos'])
-    #         if dist < min_distance: 
-    #             nearest_node = node
-    #             min_distance = dist
-
-    #     print(f'nearest_node={nearest_node}, pos={self.G.nodes[nearest_node]['pos']}')
-
-    #     # Calculate shortest path
-    #     path = nx.shortest_path(self.G, source=nearest_node, target=final_node, weight='weight')
-    #     return path
-
-# def calc_angle_to_target(pos, direction, target_pos):
-#     def unit_vector(vector):
-#         return vector / np.linalg.norm(vector)
-    
-#     def angle_between(v1, v2):
-#         return np.arctan2(v1[1], v1[0]) - np.arctan2(v2[1], v2[0])
-    
-#     direction_to_targ = (target_pos[0] - pos[0], target_pos[1] - pos[1])
-
-#     return angle_between(direction_to_targ, direction)
-
-# def calc_angle_to_targ(player_pos, player_dir, target_pos):
-#     """
-#     Calculate the angle from the player's direction to the target.
-
-#     Parameters:
-#     player_pos (tuple): The (x, y) position of the player.
-#     player_dir (tuple): The (x, y) direction vector of the player.
-#     target_pos (tuple): The (x, y) position of the target.
-
-#     Returns:
-#     float: The angle in degrees from the player's direction to the target.
-#            The range is between -180 and 180, where negative indicates a left turn.
-#     """
-#     # Convert tuples to numpy arrays for vector operations
-#     player_pos = np.array(player_pos)
-#     player_dir = np.array(player_dir)
-#     target_pos = np.array(target_pos)
-
-#     # Calculate the normalized direction vectors
-#     target_dir = target_pos - player_pos
-#     target_dir_normalized = target_dir / np.linalg.norm(target_dir)
-#     player_dir_normalized = player_dir / np.linalg.norm(player_dir)
-
-#     # Calculate the angle using the dot product and cross product (or determinant)
-#     angle_cos = np.dot(player_dir_normalized, target_dir_normalized)
-#     angle_sin = np.cross(player_dir_normalized, target_dir_normalized)
-
-#     # Calculate the angle in radians, and then convert to degrees
-#     angle = np.arctan2(angle_sin, angle_cos)
-
-#     return angle
 
 def load_graph_to_networkx(file_path, graph_name):
     with open(file_path, 'r') as file:
@@ -390,45 +365,6 @@ def load_graph_to_networkx(file_path, graph_name):
 
 def distance(p1, p2):
     return sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
-
-
-
-
-
-# def draw_path_on_image(G, path, image_size=(481, 640, 3)):
-#     # Create a blank image
-#     img = np.zeros(image_size, np.uint8)
-
-#     if not path or G is None:
-#         print("No path or graph provided.")
-#         return img
-
-#     # Draw the path
-#     for i in range(len(path) - 1):
-#         node_start = path[i]
-#         node_end = path[i + 1]
-
-#         if node_start not in G or node_end not in G:
-#             print(f"Node {node_start} or {node_end} not in the graph.")
-#             continue
-
-#         start_pos = G.nodes[node_start]['pos']
-#         end_pos = G.nodes[node_end]['pos']
-
-#         # Draw line for the edge
-#         cv.line(img, start_pos, end_pos, (0, 255, 0), 2)
-
-#         # Draw circles for the nodes
-#         cv.circle(img, start_pos, 5, (255, 0, 0), -1)
-#         cv.circle(img, end_pos, 5, (255, 0, 0), -1)
-
-#         # Draw node numbers
-#         cv.putText(img, str(node_start), (start_pos[0] + 10, start_pos[1] + 10), 
-#                    cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
-#         cv.putText(img, str(node_end), (end_pos[0] + 10, end_pos[1] + 10), 
-#                    cv.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv.LINE_AA)
-
-#     return img
 
 def mean_coord(image):
     # Ensure the image is in grayscale
