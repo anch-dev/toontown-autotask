@@ -1618,26 +1618,20 @@
     ],
     "coord-street": [
         {
-            "type": "CropFilter",
+            "type": "paddleOCR",
             "config": {
                 "crops": [
                     {
                         "top_left": [
-                            419,
-                            79
+                            478,
+                            191
                         ],
                         "bottom_right": [
-                            531,
-                            170
+                            415,
+                            140
                         ]
                     }
                 ]
-            }
-        },
-        {
-            "type": "paddleOCR",
-            "config": {
-                "crops": []
             }
         }
     ],
@@ -1705,6 +1699,171 @@
                         "bottom_right": [
                             399,
                             2
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "cog-02-10": [
+        {
+            "type": "HSVFilter",
+            "config": {
+                "HSV_ranges": [
+                    {
+                        "center": [
+                            0,
+                            0,
+                            14
+                        ],
+                        "thresholds": [
+                            44,
+                            127,
+                            127
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "RangeFilter",
+            "config": {
+                "lower_bound": 4,
+                "upper_bound": 15
+            }
+        },
+        {
+            "type": "ErosionFilter",
+            "config": {
+                "erosion_size": 2
+            }
+        },
+        {
+            "type": "BlockFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            561,
+                            69
+                        ],
+                        "bottom_right": [
+                            799,
+                            2
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-sidecam": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            475,
+                            192
+                        ],
+                        "bottom_right": [
+                            415,
+                            140
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-defaultcam-font=0.55": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            478,
+                            191
+                        ],
+                        "bottom_right": [
+                            415,
+                            140
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-defaultcam-font=0.6": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            415,
+                            191
+                        ],
+                        "bottom_right": [
+                            483,
+                            136
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-sidecam-font=0.55": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            475,
+                            192
+                        ],
+                        "bottom_right": [
+                            415,
+                            140
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-sidecam-font=0.6": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            415,
+                            135
+                        ],
+                        "bottom_right": [
+                            483,
+                            190
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "coord-defaultcam-font=1.0": [
+        {
+            "type": "paddleOCR",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            417,
+                            80
+                        ],
+                        "bottom_right": [
+                            535,
+                            170
                         ]
                     }
                 ]

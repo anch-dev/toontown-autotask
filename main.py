@@ -19,8 +19,8 @@ class Bot:
         self.path_calculated = False
         self.target = 'loopylane'
         
-        self.cog_det = FilterApplier('cog-01-10')
-        self.coords_det = FilterApplier('coord-smallscreen')
+        self.cog_det = FilterApplier('cog-02-10')
+        self.coords_det = FilterApplier('coord-detector') # 'coord-street'
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
@@ -41,7 +41,7 @@ class Bot:
                 self.path_calculated = False
                 self.target = 'mml-tunnel'
                 self.coord_det_count = 0
-                await self.update_graph('loopylane')
+                await self.update_graph('loopylane2')
 
                 return
     
@@ -89,7 +89,7 @@ class Bot:
 
         # Navigation settings
         angle_thresh = 15 # degrees
-        stop_to_turn_thresh = 90 # 45 # degrees
+        stop_to_turn_thresh = 60 # 45 # degrees
         node_reached_thresh = 10 # radius
 
         pg.PAUSE = 0
@@ -114,7 +114,7 @@ class Bot:
 
             if bot_pos:
                 self.coord_det_count += 1
-                # print(f'{bot_pos=}')
+                print(f'{bot_pos=}')
             else:
                 continue
             
@@ -123,13 +123,13 @@ class Bot:
                 print(f'coord_det_count={self.coord_det_count}')
                 continue
 
-            # # Fix the camera
-            # if not self.path_calculated:
-            #     if self.target == 'loopylane':
-            #         await press_tab(5)
-            #     elif self.target == 'mml-tunnel':
-            #         await press_tab(3)
-            #         self.coords_det = FilterApplier('coord-street')
+            # Fix the camera
+            if not self.path_calculated:
+                if self.target == 'loopylane':
+                    await press_tab(5)
+                elif self.target == 'mml-tunnel':
+                    await press_tab(3)
+                    self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
                         
             if not self.path_calculated:
                 path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
