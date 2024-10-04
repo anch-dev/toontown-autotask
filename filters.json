@@ -1869,5 +1869,47 @@
                 ]
             }
         }
+    ],
+    "cog-nametag": [
+        {
+            "type": "CropFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            140,
+                            54
+                        ],
+                        "bottom_right": [
+                            677,
+                            519
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "BlockFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            332,
+                            289
+                        ],
+                        "bottom_right": [
+                            469,
+                            261
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "CogNametagDetectorOCR",
+            "config": {
+                "crops": []
+            }
+        }
     ]
 }

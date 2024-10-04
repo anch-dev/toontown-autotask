@@ -49,19 +49,19 @@ class FilterCreator:
         self.info_frame.pack(pady=10)
 
         # Call the method to display infos
-        self.display_infos()
+        # self.display_infos()
 
-    def display_infos(self):
-        print("Displaying infos...")  # Debugging print
-        for widget in self.info_frame.winfo_children():
-            widget.destroy()  # Clear existing widgets
+    # def display_infos(self):
+    #     print("Displaying infos...")  # Debugging print
+    #     for widget in self.info_frame.winfo_children():
+    #         widget.destroy()  # Clear existing widgets
 
-        print(f'infos={self.infos}')
-        for info in self.infos:
-            for key, value in info.items():
-                label = Label(self.info_frame, text=f"{key}: {value}")
-                label.pack(anchor='w')
-                print(f"Created label: {key}: {value}")  # Debugging print
+    #     print(f'infos={self.infos}')
+    #     for info in self.infos:
+    #         for key, value in info.items():
+    #             label = Label(self.info_frame, text=f"{key}: {value}")
+    #             label.pack(anchor='w')
+    #             print(f"Created label: {key}: {value}")  # Debugging print
             
     def add_filter(self):
         filter_window = Toplevel(self.root)
@@ -155,17 +155,23 @@ class FilterCreator:
         if self.current_screenshot is not None:
             self.current_filtered_image = self.current_screenshot.copy()
             self.infos = []
+
             for filter_obj in self.filters:
                 next_filtered_image, info = filter_obj.apply(self.current_filtered_image)
                 if info != {}:
                     self.infos.append(info)
                 if filter_obj.visible:
+                    # Special case for MaskFilter
                     if isinstance(filter_obj, MaskFilter):
                         filter_obj.screenshot = self.current_screenshot
+                    
                     self.current_filtered_image = next_filtered_image
+
+            # Display infos
             if self.prev_infos != self.infos:
                 print(f'self.infos=\n{self.infos}')
             self.prev_infos = self.infos
+
             cv.imshow("Filtered", self.current_filtered_image)
 
     def start(self):

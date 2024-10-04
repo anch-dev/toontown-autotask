@@ -954,6 +954,98 @@ class paddleOCR(CropFilter):
     def apply_filter(self, image):
         image = super().apply_filter(image) # Do the crop
         my_ocr = self.ocr.ocr(image, cls=True)
-        self.info = my_ocr
+        self.info = my_ocr[0]
 
         return image
+    
+class CogNametagDetectorOCR(paddleOCR):
+    def __init__(self):
+        super().__init__()
+
+    def apply_filter(self, image):
+        image = super().apply_filter(image)
+
+        if self.info is None:
+            return image
+
+        # Update self.info with desired data structure
+        self.info = [
+            {
+                'text': textbox[1][0],
+                'x_left': textbox[0][0][0],
+                'x_right': textbox[0][1][0],
+                'y_top': textbox[0][0][1],
+                'y_bot': textbox[0][2][1],
+                'y_center': (textbox[0][0][1] + textbox[0][2][1]) / 2
+            } 
+            for textbox in self.info
+        ]
+
+        # info = []
+        # for textbox in self.info:
+            
+        #     info.append(
+        #         {
+        #             'text': textbox[1][0],
+        #             'x_left': textbox[0][0][0],
+        #             'x_right': textbox[0][1][0],
+        #             'y_top': textbox[0][0][1],
+        #             'y_bot': textbox[0][2][1],
+        #             'y_center': (textbox[0][0][1] + textbox[0][2][1]) / 2
+        #         }
+        #     )
+
+        """
+        Now, we want to group together nearby textboxes.
+        Here, I define "nearby" textboxes as: 
+        - their x values overlap,
+        - their mean y values do not differ by more than 10 pixels.
+        """
+        
+        groups = []
+
+        for textbox in self.info:
+            found_group = False
+            for group in groups:
+                # Check x overlap
+                if textbox['x_left'] <= group['x_right'] and textbox['x_right'] >= group['x_left']:
+                    # x values overlap
+                    # Find the nearest textbox in the group in terms of y_center
+                    nearest_textbox = min(group['textboxes'], key=lambda tb: abs(tb['y_center'] - textbox['y_center']))
+                    y_diff = abs(textbox['y_center'] - nearest_textbox['y_center'])
+                    if y_diff <= 40:
+                        # Add textbox to group
+                        group['textboxes'].append(textbox)
+                        # Update group's x_left and x_right
+                        group['x_left'] = min(group['x_left'], textbox['x_left'])
+                        group['x_right'] = max(group['x_right'], textbox['x_right'])
+                        found_group = True
+                        break  # Found a group, break the loop
+            if not found_group:
+                # Create new group
+                new_group = {
+                    'x_left': textbox['x_left'],
+                    'x_right': textbox['x_right'],
+                    'textboxes': [textbox]
+                }
+                groups.append(new_group)
+
+        # Update self.info to contain grouped text
+        self.info = []
+        for group in groups:
+            group_text = '; '.join([tb['text'] for tb in group['textboxes']])
+            # self.info.append({
+            #     'text': group_text,
+            #     'x_left': group['x_left'],
+            #     'x_right': group['x_right'],
+            #     'textboxes': group['textboxes']
+            # })
+
+            self.info.append(group_text)
+
+        return image
+
+    
+[[ [[616.0, 247.0], [678.0, 247.0], [678.0, 258.0], [616.0, 258.0]] , ('Cold Calle', 0.9664681553840637)], 
+ [ [[623.0, 259.0], [672.0, 259.0], [672.0, 270.0], [623.0, 270.0]] , ('Sellbot', 0.9769295454025269)], 
+ [ [[625.0, 270.0], [670.0, 270.0], [670.0, 280.0], [625.0, 280.0]] , ('Level3', 0.9625901579856873)]]
