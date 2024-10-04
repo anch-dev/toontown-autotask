@@ -1343,7 +1343,7 @@
     ],
     "coords-detector": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1362,7 +1362,7 @@
     ],
     "coords-det2": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1381,7 +1381,7 @@
     ],
     "coord-detector-22-09": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1400,7 +1400,7 @@
     ],
     "coord-detector": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1618,7 +1618,7 @@
     ],
     "coord-street": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1637,7 +1637,7 @@
     ],
     "coord-smallscreen": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1758,7 +1758,7 @@
     ],
     "coord-sidecam": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1777,7 +1777,7 @@
     ],
     "coord-defaultcam-font=0.55": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1796,7 +1796,7 @@
     ],
     "coord-defaultcam-font=0.6": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1815,7 +1815,7 @@
     ],
     "coord-sidecam-font=0.55": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1834,7 +1834,7 @@
     ],
     "coord-sidecam-font=0.6": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {
@@ -1853,7 +1853,7 @@
     ],
     "coord-defaultcam-font=1.0": [
         {
-            "type": "paddleOCR",
+            "type": "CoordDetectorOCR",
             "config": {
                 "crops": [
                     {

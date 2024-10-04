@@ -894,7 +894,7 @@ class MaskFilter(BaseFilter):
 
         return masked_image
     
-class paddleOCR(CropFilter):
+class CoordDetectorOCR(CropFilter):
     def __init__(self):
         super().__init__()
         from paddleocr import PaddleOCR
@@ -939,3 +939,21 @@ class paddleOCR(CropFilter):
                 coords['h'] = coord
 
         return coords
+    
+class paddleOCR(CropFilter):
+    def __init__(self):
+        super().__init__()
+        from paddleocr import PaddleOCR
+        self.ocr = PaddleOCR(
+            use_angle_cls=True,
+            lang='en',
+            show_log=False,
+            use_gpu=True
+            )
+
+    def apply_filter(self, image):
+        image = super().apply_filter(image) # Do the crop
+        my_ocr = self.ocr.ocr(image, cls=True)
+        self.info = my_ocr
+
+        return image

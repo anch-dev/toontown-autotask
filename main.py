@@ -11,13 +11,26 @@ import time
 import asyncio
 from map_vis import MapVisualiser
 
+class ListNode:
+    def __init__(self, data):
+        self.data = data
+        self.next = None 
+
+def ll_from_list(data):
+    head = ListNode(data[0])
+    current = head
+    for i in range(1, len(data)):
+        current.next = ListNode(data[i])
+        current = current.next
+    return head
+
 class Bot:
     def __init__(self):
         self.wincap = WindowCapture('Toontown Rewritten')
         self.black_detector_active = False
         self.graph_lock = asyncio.Lock()
         self.path_calculated = False
-        self.target = 'loopylane'
+        self.target = 'mml'
         
         self.cog_det = FilterApplier('cog-02-10')
         self.coords_det = FilterApplier('coord-detector') # 'coord-street'
@@ -25,6 +38,11 @@ class Bot:
         self.coord_det_count = 0
 
         self.cog_area = 10
+
+        self.targets = ['ttc', 'mml', 'ttc', 'mml']
+        self.locations = ['altoavenue'] * 4
+        self.targets = ll_from_list([None] + self.targets)
+        self.locations = ll_from_list([None] + self.locations)
 
     async def monitor_black_screen(self):
         while True:
@@ -39,7 +57,7 @@ class Bot:
                 stop_bot()
 
                 self.path_calculated = False
-                self.target = 'mml-tunnel'
+                self.target = 'ttc-tunnel'
                 self.coord_det_count = 0
                 await self.update_graph('loopylane2')
 
@@ -82,7 +100,7 @@ class Bot:
         asyncio.create_task(self.monitor_black_screen())
         # asyncio.create_task(self.avoid_cogs())
 
-        await self.update_graph('ttc')
+        await self.update_graph('altoavenue')
 
         # The bot's position
         bot_pos = None
@@ -103,7 +121,7 @@ class Bot:
             try:
                 pg.press('f1')
                 _, bot_pos = self.coords_det.apply(screenshot)
-                bot_pos = bot_pos['paddleOCR.0']
+                bot_pos = bot_pos['CoordDetectorOCR.0']
                 map_viz = self.map.draw_arrow(self.graph_img_copy.copy(), bot_pos)
                 cv.imshow('', map_viz)
 
@@ -123,13 +141,13 @@ class Bot:
                 print(f'coord_det_count={self.coord_det_count}')
                 continue
 
-            # Fix the camera
-            if not self.path_calculated:
-                if self.target == 'loopylane':
-                    await press_tab(5)
-                elif self.target == 'mml-tunnel':
-                    await press_tab(3)
-                    self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
+            # # Fix the camera
+            # if not self.path_calculated:
+            #     if self.target == 'loopylane':
+            #         await press_tab(5)
+            #     elif self.target == 'mml-tunnel':
+            #         await press_tab(3)
+            #         self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
                         
             if not self.path_calculated:
                 path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
