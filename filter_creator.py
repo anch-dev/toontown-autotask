@@ -14,6 +14,8 @@ class FilterCreator:
         self.filter_index = None
         self.infos = []
         self.prev_infos = [] # Store because only print infos if changed
+        self.visualise_info = True
+
         self.init_tkinter()
 
     def init_tkinter(self):
@@ -39,6 +41,7 @@ class FilterCreator:
         Button(self.root, text='Toggle Visibility', command=self.toggle_visibility).pack()
         Button(self.root, text="Save Filter", command=self.save_filters).pack()
         Button(self.root, text="Load Filter", command=self.load_preset).pack()
+        Button(self.root, text="Toggle Info Visualisation", command=self.toggle_info_vis).pack()
 
         # Entry to name the filter preset
         self.preset_name_entry = Entry(self.root)
@@ -174,8 +177,9 @@ class FilterCreator:
             self.prev_infos = self.infos
 
             # Visualise infos
-            for filter_obj in self.filters:
-                self.current_filtered_image = filter_obj.visualise(self.current_filtered_image)
+            if self.visualise_info:
+                for filter_obj in self.filters:
+                    self.current_filtered_image = filter_obj.visualise(self.current_filtered_image)
 
             cv.imshow("Filtered", self.current_filtered_image)
 
@@ -306,6 +310,9 @@ class FilterCreator:
 
         # Close the preset window after applying the preset
         preset_window.destroy()
+
+    def toggle_info_vis(self):
+        self.visualise_info = not self.visualise_info
 
 def main():
     filter = FilterCreator("Toontown Rewritten")
