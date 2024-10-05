@@ -958,7 +958,15 @@ class paddleOCR(CropFilter):
 
         return image
     
+from thefuzz import fuzz
+
 class CogNametagDetectorOCR(paddleOCR):
+    SELLBOTS = ['Cold Caller', 'Telemarketer', 'Name Dropper', 'Gladhander']
+    CASHBOTS = ['Short Change', 'Penny Pincher', 'Tightwad', 'Bean Counter']
+    LAWBOTS = ['Bottomfeeder', 'Bloodsucker', 'Double Talker', 'Ambulance Chaser']
+    BOSSBOTS = ['Flunky', 'Pencil Pusher', 'Yesman', 'Micromanager']
+    COGS = SELLBOTS + CASHBOTS + LAWBOTS + BOSSBOTS
+
     def __init__(self):
         super().__init__()
 
@@ -981,25 +989,32 @@ class CogNametagDetectorOCR(paddleOCR):
             for textbox in self.info
         ]
 
-        # info = []
-        # for textbox in self.info:
-            
-        #     info.append(
-        #         {
-        #             'text': textbox[1][0],
-        #             'x_left': textbox[0][0][0],
-        #             'x_right': textbox[0][1][0],
-        #             'y_top': textbox[0][0][1],
-        #             'y_bot': textbox[0][2][1],
-        #             'y_center': (textbox[0][0][1] + textbox[0][2][1]) / 2
-        #         }
-        #     )
+        self._group_texboxes()
 
+        # Now we must do fuzzy matching to find the cog names
+        for grouped_textbox in self.info:
+
+            max_cog = None
+            max_ratio = 0
+
+            for cog in self.COGS:
+
+                for text in grouped_textbox['texts']:
+                    ratio = fuzz.ratio(text, cog)
+                    if ratio > max_ratio:
+                        max_cog = cog
+                        max_ratio = ratio
+
+            grouped_textbox['cog'] = (max_cog, max_ratio)
+
+        return image
+    
+    def _group_texboxes(self):    
         """
         Now, we want to group together nearby textboxes.
-        Here, I define "nearby" textboxes as: 
+        Here, I define two "nearby" textboxes as: 
         - their x values overlap,
-        - their mean y values do not differ by more than 10 pixels.
+        - their mean y values do not differ by more than 40 pixels.
         """
         
         groups = []
@@ -1019,6 +1034,8 @@ class CogNametagDetectorOCR(paddleOCR):
                         # Update group's x_left and x_right
                         group['x_left'] = min(group['x_left'], textbox['x_left'])
                         group['x_right'] = max(group['x_right'], textbox['x_right'])
+                        group['y_top'] = min(group['y_top'], textbox['y_top'])
+                        group['y_bot'] = max(group['y_bot'], textbox['y_bot'])
                         found_group = True
                         break  # Found a group, break the loop
             if not found_group:
@@ -1026,6 +1043,8 @@ class CogNametagDetectorOCR(paddleOCR):
                 new_group = {
                     'x_left': textbox['x_left'],
                     'x_right': textbox['x_right'],
+                    'y_top': textbox['y_top'],
+                    'y_bot': textbox['y_bot'],
                     'textboxes': [textbox]
                 }
                 groups.append(new_group)
@@ -1033,17 +1052,14 @@ class CogNametagDetectorOCR(paddleOCR):
         # Update self.info to contain grouped text
         self.info = []
         for group in groups:
-            group_text = '; '.join([tb['text'] for tb in group['textboxes']])
-            # self.info.append({
-            #     'text': group_text,
-            #     'x_left': group['x_left'],
-            #     'x_right': group['x_right'],
-            #     'textboxes': group['textboxes']
-            # })
-
-            self.info.append(group_text)
-
-        return image
+            group_texts = [tb['text'] for tb in group['textboxes']]
+            self.info.append({
+                'texts': group_texts,
+                'x_left': group['x_left'],
+                'x_right': group['x_right'],
+                'y_top': group['y_top'],
+                'y_bot': group['y_bot']
+            })
 
     
 [[ [[616.0, 247.0], [678.0, 247.0], [678.0, 258.0], [616.0, 258.0]] , ('Cold Calle', 0.9664681553840637)], 
