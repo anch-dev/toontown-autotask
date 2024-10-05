@@ -156,6 +156,7 @@ class FilterCreator:
             self.current_filtered_image = self.current_screenshot.copy()
             self.infos = []
 
+            # Apply filters
             for filter_obj in self.filters:
                 next_filtered_image, info = filter_obj.apply(self.current_filtered_image)
                 if info != {}:
@@ -171,6 +172,10 @@ class FilterCreator:
             if self.prev_infos != self.infos:
                 print(f'self.infos=\n{self.infos}')
             self.prev_infos = self.infos
+
+            # Visualise infos
+            for filter_obj in self.filters:
+                self.current_filtered_image = filter_obj.visualise(self.current_filtered_image)
 
             cv.imshow("Filtered", self.current_filtered_image)
 

@@ -47,6 +47,9 @@ class BaseFilter:
     def deserialize_config(config):
         return config
     
+    def visualise(self, image):
+        return image
+    
     # UTILITIES
 
     def _is_binary(self, image):
@@ -961,7 +964,7 @@ class paddleOCR(CropFilter):
 from thefuzz import fuzz
 
 class CogNametagDetectorOCR(paddleOCR):
-    SELLBOTS = ['Cold Caller', 'Telemarketer', 'Name Dropper', 'Gladhander']
+    SELLBOTS = ['Cold Caller', 'Telemarketer', 'Name Dropper', 'Glad Hander']
     CASHBOTS = ['Short Change', 'Penny Pincher', 'Tightwad', 'Bean Counter']
     LAWBOTS = ['Bottomfeeder', 'Bloodsucker', 'Double Talker', 'Ambulance Chaser']
     BOSSBOTS = ['Flunky', 'Pencil Pusher', 'Yesman', 'Micromanager']
@@ -1006,6 +1009,30 @@ class CogNametagDetectorOCR(paddleOCR):
                         max_ratio = ratio
 
             grouped_textbox['cog'] = (max_cog, max_ratio)
+
+        return image
+    
+    def visualise(self, image):
+        if self.info is None:
+            return image
+
+        for grouped_textbox in self.info:
+            image = cv.rectangle(
+                image,
+                (int(grouped_textbox['x_left']), int(grouped_textbox['y_top'])),
+                (int(grouped_textbox['x_right']), int(grouped_textbox['y_bot'])),
+                color=(0, 255, 0),
+                thickness=2
+            )
+
+            image = cv.putText(
+                image, 
+                text=str(grouped_textbox['cog']), 
+                org=(int(grouped_textbox['x_left']), int(grouped_textbox['y_top'])), 
+                fontFace=cv.FONT_HERSHEY_COMPLEX,
+                fontScale=.5,
+                color=(0,0,0)
+            )
 
         return image
     
