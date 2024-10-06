@@ -83,7 +83,14 @@ class HSVFilter(BaseFilter):
         self.config = {'HSV_ranges': []}
         self.selected_filter_index = None
 
+        # rapid_fire lets you create a new range with each click.
+        # Usually, clicking modifies the range with index selected_filter_index,
+        # and new ranges are created with a dedicated button.
+        self.rapid_fire = False
+
     def configure(self):
+        Button(self.config_frame, text="Rapid Fire", command=self._switch_rapid_fire).pack()
+
        # Listbox for displaying current filters
         self.filter_listbox = Listbox(self.config_frame)
         self.filter_listbox.pack()
@@ -91,20 +98,22 @@ class HSVFilter(BaseFilter):
 
         self._update_filter_listbox()
 
-        # Buttons for adding/deleting/configuring filters
         Button(self.config_frame, text="Add Range", command = self.add_filter).pack()
         Button(self.config_frame, text="Delete Range", command = self.delete_filter).pack()
         Button(self.config_frame, text="Configure", command = self.configure_range).pack()
 
+    def _switch_rapid_fire(self):
+        self.rapid_fire = not self.rapid_fire
+        print(f'rapid_fire={self.rapid_fire}')
+
     def _update_filter_listbox(self):
-        # Add existing  filters to the listbox
+        # Add existing filters to the listbox
         self.filter_listbox.delete(0, END)
         for i, _ in enumerate(self.config['HSV_ranges']):
             self.filter_listbox.insert(END, f"Filter {i}")
 
-    def add_filter(self):
-        # Add a new filter configuration with default values
-        new_filter_config = {'center': [0, 0, 0], 'thresholds': [89//2, 255//2, 255//2]}
+    def add_filter(self, center=[0, 0, 0]):
+        new_filter_config = {'center': center, 'thresholds': [0, 0, 0]}
         self.config['HSV_ranges'].append(new_filter_config)
         self.filter_listbox.insert(END, f"Filter {len(self.config['HSV_ranges'])-1}")
         self.update_callback()
@@ -178,23 +187,27 @@ class HSVFilter(BaseFilter):
         val_scale.pack()
         
     def on_mouse_click(self, event, x, y, flags, param, image, source=None):
-        if self.selected_filter_index is None:
+        if self.selected_filter_index is None and not self.rapid_fire:
             return
         
-        selected_range = self.config['HSV_ranges'][self.selected_filter_index]
-        # Handle the mouse click event
         if event == cv.EVENT_LBUTTONDOWN and image is not None:
             bgr_color = image[y, x]
             bgr_color_image = np.uint8([[bgr_color]])
             hsv_color = cv.cvtColor(bgr_color_image, cv.COLOR_BGR2HSV)[0][0]
-            selected_range['center'] = hsv_color.tolist()
+            hsv_color = hsv_color.tolist()
+
+            if not self.rapid_fire:
+                selected_range = self.config['HSV_ranges'][self.selected_filter_index]
+                selected_range['center'] = hsv_color
+
+            elif self.rapid_fire:
+                self.add_filter(hsv_color)
 
     def on_threshold_change(self, val, h_s_v):
         if not self.config['HSV_ranges']:
             # If no range is defined, return
             return
 
-        # Assuming we are modifying the thresholds of the first HSV range
         selected_range = self.config['HSV_ranges'][self.selected_filter_index]
 
         # Update the threshold based on whether h_s_v is 0 (hue), 1 (saturation), or 2 (value)
@@ -203,7 +216,7 @@ class HSVFilter(BaseFilter):
         self.update_callback()
 
     def on_center_change(self, val, h_s_v):
-        # Ensure val is valid
+        # An Entry could contain a string; make sure it doesn't
         try:
             val = int(val)
         except ValueError:
@@ -213,7 +226,6 @@ class HSVFilter(BaseFilter):
             # If no range is defined, return
             return
 
-        # Assuming we are modifying the thresholds of the first HSV range
         selected_range = self.config['HSV_ranges'][self.selected_filter_index]
 
         # Update the threshold based on whether h_s_v is 0 (hue), 1 (saturation), or 2 (value)
@@ -254,7 +266,9 @@ class HSVFilter(BaseFilter):
                 {"HSV_min": [0, sat_min, val_min], "HSV_max": [hue_max, sat_max, val_max]}
             ]
         else:
-            return [{"HSV_min": [hue_min, sat_min, val_min], "HSV_max": [hue_max, sat_max, val_max]}]
+            return [
+                {"HSV_min": [hue_min, sat_min, val_min], "HSV_max": [hue_max, sat_max, val_max]}
+            ]
 
     def serialize_config(self):
         # for JSON serialization
