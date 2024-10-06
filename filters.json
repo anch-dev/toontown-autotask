@@ -2001,6 +2001,13 @@
                     }
                 ]
             }
+        },
+        {
+            "type": "ContourFilter",
+            "config": {
+                "min_area": 0,
+                "max_area": 100000
+            }
         }
     ]
 }

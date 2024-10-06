@@ -59,8 +59,8 @@ class BaseFilter:
         return False
     
 class ScreenshotFilter(BaseFilter):
-    # Filter which is just a button that screenshots the current frame
-    # Useful for when ur finding a good HSV filter
+    """Filter which is just a button that screenshots the current frame
+    Useful for when ur finding a good HSV filter"""
     def __init__(self):
         super().__init__()
         self.screenshot = None
@@ -639,30 +639,61 @@ class BlackFilter(BaseFilter):
 class ContourFilter(BaseFilter):
     def __init__(self):
         super().__init__()
+        self.config = {
+            "min_area": 0,
+            "max_area": 100000
+        }
 
     def configure(self):
-        pass
+        Label(self.config_frame, text="Min Contour Area").pack()
+        min_area_var = StringVar()
+        min_area_var.set(self.config['min_area'])
+        min_area_var.trace_add("write", self._on_min_change)
+        min_area_entry = Entry(self.config_frame, textvariable=min_area_var)
+        min_area_entry.pack()
+
+        Label(self.config_frame, text="Max Contour Area").pack()
+        max_area_var = StringVar()
+        max_area_var.set(self.config['max_area'])
+        max_area_var.trace_add("write", self._on_max_change)
+        max_area_entry = Entry(self.config_frame, textvariable=max_area_var)
+        max_area_entry.pack()
+
+    def _on_min_change(self, val):
+        self.config['min_area'] = int(val)
+
+    def _on_max_change(self, val):
+        self.config['max_area'] = int(val)
 
     def apply_filter(self, image):
         # Check if the image is binary
         if not self._is_binary(image):
+            self.info = "Unable to apply ContourFilter; need binary image"
             return image
 
         # Find contours
         contours, _ = cv.findContours(image, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        self.info = contours
 
-        # Draw contours on a blank canvas
-        contour_image = np.zeros_like(image)
-        cv.drawContours(contour_image, contours, -1, (255, 255, 255), thickness=2)
+        return image
 
-        return contour_image
+    def visualise(self, image):
+        return image
+        # if self.info == {} or type(self.info) == str: # if type is str it's prob the above message
+        #     return image
+
+        # # Draw contours on a blank canvas
+        # contour_image = np.zeros_like(image)
+        # cv.drawContours(contour_image, self.info, -1, (255, 255, 255), thickness=2)
+
+        # return contour_image
     
 class SelectiveContourFilter(ContourFilter):
     """Broken, I think it's smth to do with selecting a specific contour blob
     and keeping track of that one specifically"""
     def __init__(self):
         super().__init__()
-        self.config = {'selected_point': None}
+        self.config['selected_point'] = None
 
     def on_mouse_click(self, event, x, y, flags, param, image, source=None):
         # Check for left mouse button click event

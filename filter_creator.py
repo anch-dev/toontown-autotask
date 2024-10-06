@@ -4,6 +4,7 @@ from window_capture import WindowCapture
 import filters
 from filters import MaskFilter
 import json, os
+import numpy as np
 
 class FilterCreator:
     def __init__(self, window_name):
@@ -172,8 +173,8 @@ class FilterCreator:
                     self.current_filtered_image = next_filtered_image
 
             # Display infos
-            if self.prev_infos != self.infos:
-                # print(f'self.infos=\n{self.infos}')
+            if self._check_info_change():
+                print(f'self.infos=\n{self.infos}')
                 pass
             self.prev_infos = self.infos
 
@@ -183,6 +184,25 @@ class FilterCreator:
                     self.current_filtered_image = filter_obj.visualise(self.current_filtered_image)
 
             cv.imshow("Filtered", self.current_filtered_image)
+
+    def _check_info_change(self):
+        """Check if self.info is different to self.prev_info.
+        It needs its own function because numpy arrays get
+        annoyed if you don't use `all()`."""
+
+        if len(self.infos) != len(self.prev_infos):
+            return True
+        
+        for info, prev_info in zip(self.infos, self.prev_infos):
+
+            try:
+                if info != prev_info:
+                    return True
+            except ValueError:
+                if not np.array_equal(info, prev_info):
+                    return True
+                
+        return False
 
     def start(self):
         self.window_capture.start()
