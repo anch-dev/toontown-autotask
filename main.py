@@ -32,17 +32,16 @@ class Bot:
         self.path_calculated = False
         self.target = 'mml'
         
-        self.cog_det = FilterApplier('cog-02-10')
+        self.cog_det = FilterApplier('cog-05-10')
         self.coords_det = FilterApplier('coord-detector') # 'coord-street'
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
-        self.cog_area = 10
+        self.cog_thresh = 5
 
-        self.targets = ['ttc', 'mml', 'ttc', 'mml']
-        self.locations = ['altoavenue'] * 4
-        self.targets = ll_from_list([None] + self.targets)
-        self.locations = ll_from_list([None] + self.locations)
+        self.targets = [13, 1] * 2
+        self.locations = ['seaweedstreet'] * 4
+        self.idx = -1
 
     async def monitor_black_screen(self):
         while True:
@@ -100,7 +99,7 @@ class Bot:
         asyncio.create_task(self.monitor_black_screen())
         # asyncio.create_task(self.avoid_cogs())
 
-        await self.update_graph('altoavenue')
+        await self.update_graph('seaweedstreet')
 
         # The bot's position
         bot_pos = None
@@ -150,7 +149,16 @@ class Bot:
             #         self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
                         
             if not self.path_calculated:
-                path = self.calculate_path(bot_pos=bot_pos, final_node_label=self.target)
+                self.idx += 1
+                if self.idx == len(self.targets):
+                    print("done done done done")
+                    continue
+                target = self.targets[self.idx]
+                location = self.locations[self.idx]
+                if type(target) == str:
+                    path = self.calculate_path(bot_pos=bot_pos, final_node_label=target)
+                elif type(target) == int:
+                    path = self.calculate_path(bot_pos=bot_pos, final_node_id=target)
                 self.path_calculated = True
                 next_node_idx = 0
                 next_node_pos = self.G.nodes[path[next_node_idx]]['pos']
@@ -168,7 +176,7 @@ class Bot:
                     turn_left()
 
             cog_centroid, cog_area = self.detect_cogs(screenshot)
-            if cog_area is not None and cog_area > self.cog_area:
+            if cog_area is not None and cog_area > self.cog_thresh:
                 avoiding_cog = True
                 print(f'{cog_centroid=}, {cog_area=}')
             else:
@@ -226,11 +234,14 @@ class Bot:
             else:
                 navigate()
 
+            # navigate()
+
             # ----- update next node -----
             if distance((bot_pos['x'], bot_pos['y']), next_node_pos) <= node_reached_thresh:
                 if path[next_node_idx] == path[-1]:
                     stop_bot()
                     print('final node reached!')
+                    self.path_calculated = False
                     
                 else:
                     next_node_idx += 1
@@ -242,19 +253,27 @@ class Bot:
                 cv.destroyAllWindows()
                 break
 
-    def calculate_path(self, bot_pos, final_node_label):
+    def calculate_path(self, bot_pos, final_node_label=None, final_node_id=None):
         start_point = (bot_pos['x'], bot_pos['y'])
+
+        if final_node_id and final_node_label:
+            raise ValueError("You cannot pick both a final_node_id and final_node_label. Pick one.")
 
         if self.G is None:
             raise ValueError("Graph is not loaded.")
 
-        final_node = None
+        final_node = None 
 
         # Find node id with `final_node_label`
         for node, data in self.G.nodes(data=True):
-            if data['label'] == final_node_label:
-                final_node = node
-                break
+            if final_node_label is not None:
+                if data['label'] == final_node_label:
+                    final_node = node
+                    break
+            if final_node_id is not None:
+                if node == final_node_id:
+                    final_node = node
+                    break
 
         if final_node is None:
             raise ValueError(f'There is no node with label "{final_node_label}"')

@@ -1911,5 +1911,96 @@
                 "crops": []
             }
         }
+    ],
+    "cog-05-10": [
+        {
+            "type": "HSVFilter",
+            "config": {
+                "HSV_ranges": [
+                    {
+                        "center": [
+                            0,
+                            0,
+                            14
+                        ],
+                        "thresholds": [
+                            44,
+                            127,
+                            127
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "RangeFilter",
+            "config": {
+                "lower_bound": 4,
+                "upper_bound": 15
+            }
+        },
+        {
+            "type": "ErosionFilter",
+            "config": {
+                "erosion_size": 2
+            }
+        },
+        {
+            "type": "BlockFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            561,
+                            69
+                        ],
+                        "bottom_right": [
+                            799,
+                            2
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            409,
+                            254
+                        ],
+                        "bottom_right": [
+                            629,
+                            55
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            514,
+                            50
+                        ],
+                        "bottom_right": [
+                            533,
+                            63
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            424,
+                            283
+                        ],
+                        "bottom_right": [
+                            475,
+                            249
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            590,
+                            261
+                        ],
+                        "bottom_right": [
+                            525,
+                            251
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

@@ -173,7 +173,8 @@ class FilterCreator:
 
             # Display infos
             if self.prev_infos != self.infos:
-                print(f'self.infos=\n{self.infos}')
+                # print(f'self.infos=\n{self.infos}')
+                pass
             self.prev_infos = self.infos
 
             # Visualise infos
@@ -313,6 +314,7 @@ class FilterCreator:
 
     def toggle_info_vis(self):
         self.visualise_info = not self.visualise_info
+        print(f'visualise_info={self.visualise_info}')
 
 def main():
     filter = FilterCreator("Toontown Rewritten")

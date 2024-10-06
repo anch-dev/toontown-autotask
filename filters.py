@@ -410,7 +410,8 @@ class ThresholdFilter(BaseFilter):
         return binary_image
     
 class RangeFilter(BaseFilter):
-    """Define a range in which pixels are set to 255. Pixels outside the range are set to 0"""
+    """Define a range in which pixels are set to 255. Pixels outside the range are set to 0."""
+    """Returns a binary image."""
     def __init__(self):
         super().__init__()
         self.config = {'lower_bound': 127, 'upper_bound': 255}
@@ -965,10 +966,12 @@ from thefuzz import fuzz
 
 class CogNametagDetectorOCR(paddleOCR):
     SELLBOTS = ['Cold Caller', 'Telemarketer', 'Name Dropper', 'Glad Hander']
-    CASHBOTS = ['Short Change', 'Penny Pincher', 'Tightwad', 'Bean Counter']
+    CASHBOTS = ['Short Change', 'Penny Pincher', 'Tightwad', 'Bean Counter', 'Number Cruncher']
     LAWBOTS = ['Bottomfeeder', 'Bloodsucker', 'Double Talker', 'Ambulance Chaser']
     BOSSBOTS = ['Flunky', 'Pencil Pusher', 'Yesman', 'Micromanager']
     COGS = SELLBOTS + CASHBOTS + LAWBOTS + BOSSBOTS
+
+    LEVELS = [f'Level{i}' for i in range(1, 13)]
 
     def __init__(self):
         super().__init__()
@@ -994,7 +997,8 @@ class CogNametagDetectorOCR(paddleOCR):
 
         self._group_texboxes()
 
-        # Now we must do fuzzy matching to find the cog names
+        # Fuzzy matching to find the cog names
+        ratio_thresh = 60
         for grouped_textbox in self.info:
 
             max_cog = None
@@ -1008,7 +1012,22 @@ class CogNametagDetectorOCR(paddleOCR):
                         max_cog = cog
                         max_ratio = ratio
 
-            grouped_textbox['cog'] = (max_cog, max_ratio)
+            grouped_textbox['cog'] = (max_cog, max_ratio) if max_ratio >= ratio_thresh else (None, 0)
+
+        for grouped_textbox in self.info:
+
+            max_level = None
+            max_ratio = 0
+
+            for level in self.LEVELS:
+
+                for text in grouped_textbox['texts']:
+                    ratio = fuzz.ratio(text, level)
+                    if ratio > max_ratio:
+                        max_level = level
+                        max_ratio = ratio
+
+            grouped_textbox['level'] = (max_level, max_ratio) if max_ratio >= ratio_thresh else (None, 0)
 
         return image
     
@@ -1017,21 +1036,35 @@ class CogNametagDetectorOCR(paddleOCR):
             return image
 
         for grouped_textbox in self.info:
+            if grouped_textbox['cog'][0] == None:
+                continue
+
+            color = (0, 255, 0)
+            
             image = cv.rectangle(
                 image,
                 (int(grouped_textbox['x_left']), int(grouped_textbox['y_top'])),
                 (int(grouped_textbox['x_right']), int(grouped_textbox['y_bot'])),
-                color=(0, 255, 0),
+                color=color,
                 thickness=2
             )
 
             image = cv.putText(
                 image, 
                 text=str(grouped_textbox['cog']), 
+                org=(int(grouped_textbox['x_left']), int(grouped_textbox['y_top'] - 20)), 
+                fontFace=cv.FONT_HERSHEY_COMPLEX,
+                fontScale=.5,
+                color=color
+            )
+
+            image = cv.putText(
+                image, 
+                text=str(grouped_textbox['level']), 
                 org=(int(grouped_textbox['x_left']), int(grouped_textbox['y_top'])), 
                 fontFace=cv.FONT_HERSHEY_COMPLEX,
                 fontScale=.5,
-                color=(0,0,0)
+                color=color
             )
 
         return image
@@ -1041,8 +1074,10 @@ class CogNametagDetectorOCR(paddleOCR):
         Now, we want to group together nearby textboxes.
         Here, I define two "nearby" textboxes as: 
         - their x values overlap,
-        - their mean y values do not differ by more than 40 pixels.
+        - their mean y values do not differ by more than y_thresh pixels.
         """
+        
+        y_thresh = 20
         
         groups = []
 
@@ -1055,7 +1090,7 @@ class CogNametagDetectorOCR(paddleOCR):
                     # Find the nearest textbox in the group in terms of y_center
                     nearest_textbox = min(group['textboxes'], key=lambda tb: abs(tb['y_center'] - textbox['y_center']))
                     y_diff = abs(textbox['y_center'] - nearest_textbox['y_center'])
-                    if y_diff <= 40:
+                    if y_diff <= y_thresh:
                         # Add textbox to group
                         group['textboxes'].append(textbox)
                         # Update group's x_left and x_right
