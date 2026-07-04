@@ -1,6 +1,6 @@
 import cv2 as cv
 import numpy as np
-from window_capture import WindowCapture
+from dxcam_capture import DXCamCapture
 from time import sleep
 from apply_filter import FilterApplier
 import pyautogui as pg
@@ -26,7 +26,8 @@ def ll_from_list(data):
 
 class Bot:
     def __init__(self):
-        self.wincap = WindowCapture('Toontown Rewritten')
+        self.wincap = DXCamCapture('Toontown Rewritten')
+        self.screenshot = None
         self.black_detector_active = False
         self.graph_lock = asyncio.Lock()
         self.path_calculated = False
@@ -45,8 +46,8 @@ class Bot:
 
     async def monitor_black_screen(self):
         while True:
-            await asyncio.sleep(.01) 
-            screenshot = self.wincap.screenshot
+            await asyncio.sleep(.01)
+            screenshot = self.screenshot
             if screenshot is None:
                 continue
 
@@ -94,8 +95,6 @@ class Bot:
         return None, None
     
     async def main(self):
-        self.wincap.start()
-
         asyncio.create_task(self.monitor_black_screen())
         # asyncio.create_task(self.avoid_cogs())
 
@@ -111,9 +110,8 @@ class Bot:
 
         pg.PAUSE = 0
         while True:
-            if self.wincap.screenshot is None:
-                continue
-            screenshot = self.wincap.screenshot
+            self.screenshot = self.wincap.get_screenshot()
+            screenshot = self.screenshot
             cv.imshow('', screenshot)
 
             await asyncio.sleep(0)
@@ -252,7 +250,6 @@ class Bot:
             
             key = cv.waitKey(1)
             if key == ord('q'):
-                self.wincap.stop()
                 cv.destroyAllWindows()
                 break
 

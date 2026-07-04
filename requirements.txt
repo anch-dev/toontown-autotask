@@ -4,3 +4,4 @@ pyautogui
 paddleocr
 thefuzz
 pywin32
+numpy>=2.2,<2.3

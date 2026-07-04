@@ -5,6 +5,7 @@ Copyright (c) 2023 Ben Johnson
 
 import numpy as np
 import win32gui, win32ui, win32con
+import traceback
 from threading import Thread, Lock
 
 class WindowCapture:
@@ -57,21 +58,36 @@ class WindowCapture:
     def get_screenshot(self):
 
         # get the window image data
+        print(f'[dbg] hwnd={self.hwnd} w={self.w} h={self.h} cropped=({self.cropped_x},{self.cropped_y})')
+        print(f'[dbg] window visible: {win32gui.IsWindowVisible(self.hwnd)}, iconic: {win32gui.IsIconic(self.hwnd)}')
+
+        print('[dbg] step 1: GetWindowDC')
         wDC = win32gui.GetWindowDC(self.hwnd)
+        print(f'[dbg] step 2: CreateDCFromHandle wDC={wDC}')
         dcObj = win32ui.CreateDCFromHandle(wDC)
+        print('[dbg] step 3: CreateCompatibleDC')
         cDC = dcObj.CreateCompatibleDC()
+        print('[dbg] step 4: CreateBitmap')
         dataBitMap = win32ui.CreateBitmap()
+        print('[dbg] step 5: CreateCompatibleBitmap')
         dataBitMap.CreateCompatibleBitmap(dcObj, self.w, self.h)
+        print('[dbg] step 6: SelectObject')
         cDC.SelectObject(dataBitMap)
-        cDC.BitBlt((0, 0), (self.w, self.h), dcObj, (self.cropped_x, self.cropped_y), win32con.SRCCOPY)
+        print(f'[dbg] cDC handle: {cDC.GetSafeHdc()}, dcObj handle: {dcObj.GetSafeHdc()}')
+        print('[dbg] step 7: BitBlt')
+        result = cDC.BitBlt((0, 0), (self.w, self.h), dcObj, (self.cropped_x, self.cropped_y), win32con.SRCCOPY)
+        print(f'[dbg] BitBlt result: {result}')
 
         # convert the raw data into a format opencv can read
-        #dataBitMap.SaveBitmapFile(cDC, 'debug.bmp')
+        print('[dbg] step 8: SaveBitmapFile')
+        dataBitMap.SaveBitmapFile(cDC, 'debug.bmp')
+        print('[dbg] step 9: GetBitmapBits')
         signedIntsArray = dataBitMap.GetBitmapBits(True)
-        img = np.frombuffer(signedIntsArray, dtype='uint8').reshape((self.h, self.w, 4)).copy()
-
-        print(dataBitMap.GetInfo())
-        print(img.min(), img.max(), img.mean())
+        print(f'[dbg] step 10: frombuffer len={len(signedIntsArray)}')
+        img = np.frombuffer(signedIntsArray, dtype='uint8')
+        print(f'[dbg] step 11: reshape to ({self.h}, {self.w}, 4), img size={img.size}')
+        img.shape = (self.h, self.w, 4)
+        print(f'[dbg] pixel sample [0,0]: {img[0,0]}, [100,100]: {img[100,100]}, nonzero pixels: {np.count_nonzero(img[:,:,0])}')
 
         # free resources
         dcObj.DeleteDC()
