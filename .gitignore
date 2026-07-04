@@ -7,3 +7,4 @@ object-detection-model/
 text_detector.py
 test.py
 notes.md
+venv/

@@ -30,17 +30,17 @@ class Bot:
         self.black_detector_active = False
         self.graph_lock = asyncio.Lock()
         self.path_calculated = False
-        self.target = 'mml'
+        self.target = 'loopylane'
         
-        self.cog_det = FilterApplier('cog-05-10')
+        self.cog_det = FilterApplier('cog-06-10-range_based')
         self.coords_det = FilterApplier('coord-detector') # 'coord-street'
         self.coord_det_req = 15 # Coordinate must be detected n times to confirm we are in walkable
         self.coord_det_count = 0
 
-        self.cog_thresh = 5
+        self.cog_thresh = 1500
 
         self.targets = [13, 1] * 2
-        self.locations = ['seaweedstreet'] * 4
+        self.locations = ['ttc', 'loopylane']
         self.idx = -1
 
     async def monitor_black_screen(self):
@@ -114,6 +114,7 @@ class Bot:
             if self.wincap.screenshot is None:
                 continue
             screenshot = self.wincap.screenshot
+            cv.imshow('', screenshot)
 
             await asyncio.sleep(0)
             
@@ -140,13 +141,15 @@ class Bot:
                 print(f'coord_det_count={self.coord_det_count}')
                 continue
 
-            # # Fix the camera
-            # if not self.path_calculated:
-            #     if self.target == 'loopylane':
-            #         await press_tab(5)
-            #     elif self.target == 'mml-tunnel':
-            #         await press_tab(3)
-            #         self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
+            print(f'{self.target=}')
+
+            # Fix the camera
+            if not self.path_calculated:
+                if self.target == 'loopylane':
+                    await press_tab(5)
+                elif self.target == 'mml-tunnel':
+                    await press_tab(3)
+                    self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
                         
             if not self.path_calculated:
                 self.idx += 1

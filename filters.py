@@ -947,44 +947,39 @@ class CoordDetectorOCR(CropFilter):
     def __init__(self):
         super().__init__()
         from paddleocr import PaddleOCR
-        # det_model_dir='./en_PP-OCRv3_det_slim_infer',
-        # rec_model_dir='./en_PP-OCRv3_rec_slim_infer',
         self.ocr = PaddleOCR(
-            use_angle_cls=True,
+            use_textline_orientation=True,
             lang='en',
-            show_log=False,
-            use_gpu=True
             )
 
     def apply_filter(self, image):
         image = super().apply_filter(image)
-        my_ocr = self.ocr.ocr(image, cls=True)
+        my_ocr = self.ocr.predict(image)
         try:
             self.info = self._extract_coords(my_ocr[0])
         except:
             self.info = {}
         return image
-    
+
     @staticmethod
-    def _extract_coords(coords_info):
-        if coords_info is None:
+    def _extract_coords(ocr_result):
+        if ocr_result is None:
             return {}
 
         nums = '-.1234567890'
-
-        coords_info = [line[-1] for line in coords_info]
-
         coords = {}
-        for i, (coord, _) in enumerate(coords_info):
-            coord = float(''.join(ch for ch in coord if ch in nums))
-
-            if i==0:
+        for i, text in enumerate(ocr_result['rec_texts']):
+            try:
+                coord = float(''.join(ch for ch in text if ch in nums))
+            except ValueError:
+                continue
+            if i == 0:
                 coords['x'] = coord
-            elif i==1:
+            elif i == 1:
                 coords['y'] = coord
-            elif i==2:
+            elif i == 2:
                 coords['z'] = coord
-            elif i==3:
+            elif i == 3:
                 coords['h'] = coord
 
         return coords
@@ -994,17 +989,24 @@ class paddleOCR(CropFilter):
         super().__init__()
         from paddleocr import PaddleOCR
         self.ocr = PaddleOCR(
-            use_angle_cls=True,
+            use_textline_orientation=True,
             lang='en',
-            show_log=False,
-            use_gpu=True
             )
 
     def apply_filter(self, image):
-        image = super().apply_filter(image) # Do the crop
-        my_ocr = self.ocr.ocr(image, cls=True)
-        self.info = my_ocr[0]
-
+        image = super().apply_filter(image)
+        my_ocr = self.ocr.predict(image)
+        result = my_ocr[0]
+        texts = result['rec_texts']
+        scores = result['rec_scores']
+        polys = result['rec_polys']
+        if texts:
+            self.info = [
+                [poly.tolist() if hasattr(poly, 'tolist') else poly, (text, score)]
+                for poly, text, score in zip(polys, texts, scores)
+            ]
+        else:
+            self.info = None
         return image
     
 from thefuzz import fuzz

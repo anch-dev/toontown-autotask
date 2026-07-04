@@ -47,7 +47,7 @@ class MapVisualiser:
             center = self._transform(data['pos'])
 
             cv.circle(img, center=center, radius=5, color=(255,0,0), thickness=-1)
-            cv.putText(img, text=f'{data['pos']}', org=center, fontFace=cv.FONT_HERSHEY_COMPLEX,
+            cv.putText(img, text=f'{data["pos"]}', org=center, fontFace=cv.FONT_HERSHEY_COMPLEX,
                        fontScale=0.3, color=(0,0,0))
 
         # Draw lines for edges

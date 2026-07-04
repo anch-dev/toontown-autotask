@@ -1,0 +1,6 @@
+opencv-python
+networkx
+pyautogui
+paddleocr
+thefuzz
+pywin32

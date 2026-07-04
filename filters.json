@@ -2757,5 +2757,128 @@
                 "upper_bound": 255
             }
         }
+    ],
+    "cog-06-10-range_based": [
+        {
+            "type": "RangeFilter",
+            "config": {
+                "lower_bound": 0,
+                "upper_bound": 45
+            }
+        },
+        {
+            "type": "BlockFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            561,
+                            69
+                        ],
+                        "bottom_right": [
+                            799,
+                            2
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            409,
+                            254
+                        ],
+                        "bottom_right": [
+                            629,
+                            55
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            514,
+                            50
+                        ],
+                        "bottom_right": [
+                            533,
+                            63
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            424,
+                            283
+                        ],
+                        "bottom_right": [
+                            475,
+                            249
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            590,
+                            261
+                        ],
+                        "bottom_right": [
+                            525,
+                            251
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            332,
+                            288
+                        ],
+                        "bottom_right": [
+                            469,
+                            262
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            367,
+                            583
+                        ],
+                        "bottom_right": [
+                            424,
+                            364
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            325,
+                            530
+                        ],
+                        "bottom_right": [
+                            478,
+                            594
+                        ]
+                    },
+                    {
+                        "top_left": [
+                            447,
+                            524
+                        ],
+                        "bottom_right": [
+                            338,
+                            496
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "type": "CropFilter",
+            "config": {
+                "crops": [
+                    {
+                        "top_left": [
+                            140,
+                            70
+                        ],
+                        "bottom_right": [
+                            667,
+                            520
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }
