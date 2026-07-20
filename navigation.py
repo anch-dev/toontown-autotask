@@ -105,7 +105,7 @@ class GraphPlanner:
         start_distance, left, right, projected, t = closest
         if start_distance > self.maximum_start_distance:
             raise ValueError(
-                f"Position is {start_distance:.1f} units from the TTC graph "
+                f"Position is {start_distance:.1f} units from the navigation graph "
                 f"(maximum {self.maximum_start_distance:.1f})"
             )
 

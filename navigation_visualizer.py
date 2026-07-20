@@ -26,6 +26,13 @@ class Viewport:
             round(self.margin + (self.maximum_y - point[1]) * self.scale),
         )
 
+    def inverse(self, point: tuple[int, int]) -> Point:
+        """Convert a graph-panel pixel back into a world coordinate."""
+        return (
+            self.minimum_x + (point[0] - self.margin) / self.scale,
+            self.maximum_y - (point[1] - self.margin) / self.scale,
+        )
+
 
 class GraphVisualizer:
     def __init__(
@@ -41,16 +48,28 @@ class GraphVisualizer:
         self.width = width
         self.height = height
         self.graph_width = graph_width
-        positions = [tuple(data["pos"]) for _, data in graph.nodes(data=True)]
+        self.margin = margin
+        self._recalculate_viewport()
+        self._base = self._draw_base()
+
+    def _recalculate_viewport(self) -> None:
+        positions = [tuple(data["pos"]) for _, data in self.graph.nodes(data=True)]
+        if not positions:
+            positions = [(0.0, 0.0), (1.0, 1.0)]
         xs = [point[0] for point in positions]
         ys = [point[1] for point in positions]
         span_x = max(max(xs) - min(xs), 1.0)
         span_y = max(max(ys) - min(ys), 1.0)
         scale = min(
-            (graph_width - 2 * margin) / span_x,
-            (height - 2 * margin) / span_y,
+            (self.graph_width - 2 * self.margin) / span_x,
+            (self.height - 2 * self.margin) / span_y,
         )
-        self.viewport = Viewport(min(xs), max(ys), scale, margin)
+        self.viewport = Viewport(min(xs), max(ys), scale, self.margin)
+
+    def refresh(self, *, recalculate_viewport: bool = False) -> None:
+        """Redraw cached graph geometry after an editor mutation."""
+        if recalculate_viewport:
+            self._recalculate_viewport()
         self._base = self._draw_base()
 
     def _draw_base(self) -> np.ndarray:

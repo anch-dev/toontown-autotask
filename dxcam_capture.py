@@ -1,6 +1,7 @@
 import numpy as np
 import win32gui
 import dxcam
+import time
 from threading import Thread, Lock
 
 
@@ -44,10 +45,39 @@ class DXCamCapture:
         self.camera = dxcam.create(output_color="BGR")
 
     def get_screenshot(self):
-        frame = self.camera.grab(region=self.region)
+        if self.camera.is_capturing:
+            # Read the most recent buffered frame without waiting for a new
+            # desktop update. Waiting here freezes OpenCV mouse handling and
+            # repainting whenever the game stops presenting while unfocused.
+            frame = self.camera.grab(copy=True)
+            while frame is None:
+                time.sleep(0.001)
+                frame = self.camera.grab(copy=True)
+            return np.ascontiguousarray(frame)
+
+        # Reuse DXCam's cached frame if the desktop has not changed. This also
+        # keeps legacy one-shot callers responsive when their target is idle.
+        frame = self.camera.grab(region=self.region, new_frame_only=False)
         while frame is None:
-            frame = self.camera.grab(region=self.region)
+            time.sleep(0.001)
+            frame = self.camera.grab(
+                region=self.region,
+                new_frame_only=False,
+            )
         return np.ascontiguousarray(frame)
+
+    def start_stream(self, target_fps=60):
+        """Capture continuously so UI work never waits for the next desktop frame."""
+        if not self.camera.is_capturing:
+            self.camera.start(
+                region=self.region,
+                target_fps=max(1, int(target_fps)),
+                video_mode=True,
+            )
+
+    def stop_stream(self):
+        if self.camera.is_capturing:
+            self.camera.stop()
 
     @staticmethod
     def list_window_names():
