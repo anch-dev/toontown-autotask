@@ -31,7 +31,7 @@ class BaseFilter:
                                     np.uint8, np.uint16, np.uint32, np.uint64)):
                 # Convert numpy integers to Python int
                 config_serializable[key] = int(value)
-            elif isinstance(value, (np.float_, np.float16, np.float32, np.float64)):
+            elif isinstance(value, (np.float16, np.float32, np.float64)):
                 # Convert numpy floats to Python float
                 config_serializable[key] = float(value)
             else:
@@ -810,6 +810,223 @@ class ContourCropFilter(CropFilter):
                 return True
         return False
     
+class MorphologyFilter(BaseFilter):
+    """Morphological ops with independent kernel width and height.
+    A wide flat 'close' (e.g. 13x3) merges letters into solid text lines
+    without merging separate lines vertically."""
+    OPERATIONS = ['close', 'open', 'dilate', 'erode']
+
+    def __init__(self):
+        super().__init__()
+        self.config = {'operation': 'close', 'kernel_width': 13, 'kernel_height': 3, 'iterations': 1}
+
+    def configure(self):
+        self.operation_var = StringVar(value=self.config['operation'])
+        op_frame = Frame(self.config_frame)
+        op_frame.pack()
+        for op in self.OPERATIONS:
+            Radiobutton(op_frame, text=op, variable=self.operation_var, value=op,
+                        command=self.on_operation_change).pack(side=LEFT)
+
+        Label(self.config_frame, text="Kernel Width:").pack()
+        width_scale = Scale(self.config_frame, from_=1, to=51, orient=HORIZONTAL,
+                            command=self.on_width_change)
+        width_scale.set(self.config['kernel_width'])
+        width_scale.pack()
+
+        Label(self.config_frame, text="Kernel Height:").pack()
+        height_scale = Scale(self.config_frame, from_=1, to=51, orient=HORIZONTAL,
+                             command=self.on_height_change)
+        height_scale.set(self.config['kernel_height'])
+        height_scale.pack()
+
+        Label(self.config_frame, text="Iterations:").pack()
+        iter_scale = Scale(self.config_frame, from_=1, to=5, orient=HORIZONTAL,
+                           command=self.on_iterations_change)
+        iter_scale.set(self.config['iterations'])
+        iter_scale.pack()
+
+    def on_operation_change(self):
+        self.config['operation'] = self.operation_var.get()
+        self.update_callback()
+
+    def on_width_change(self, val):
+        self.config['kernel_width'] = int(val)
+        self.update_callback()
+
+    def on_height_change(self, val):
+        self.config['kernel_height'] = int(val)
+        self.update_callback()
+
+    def on_iterations_change(self, val):
+        self.config['iterations'] = int(val)
+        self.update_callback()
+
+    def apply_filter(self, image):
+        kernel = cv.getStructuringElement(
+            cv.MORPH_RECT, (self.config['kernel_width'], self.config['kernel_height']))
+        op = {'close': cv.MORPH_CLOSE, 'open': cv.MORPH_OPEN,
+              'dilate': cv.MORPH_DILATE, 'erode': cv.MORPH_ERODE}[self.config['operation']]
+        return cv.morphologyEx(image, op, kernel, iterations=self.config['iterations'])
+
+class ContourHoleFilter(BaseFilter):
+    """Keep outer blobs that contain at least min_holes inner contours (holes).
+    Dark text on a bright panel makes letter-holes in the mask; clouds and
+    walls don't. Run this BEFORE any dilation/closing, since closing fills
+    the holes this filter looks for. Kept blobs are output filled solid."""
+    def __init__(self):
+        super().__init__()
+        self.config = {'min_holes': 3, 'min_hole_area': 3}
+
+    def configure(self):
+        Label(self.config_frame, text="Min Holes:").pack()
+        holes_scale = Scale(self.config_frame, from_=0, to=30, orient=HORIZONTAL,
+                            command=self.on_min_holes_change)
+        holes_scale.set(self.config['min_holes'])
+        holes_scale.pack()
+
+        Label(self.config_frame, text="Min Hole Area:").pack()
+        hole_area_scale = Scale(self.config_frame, from_=1, to=100, orient=HORIZONTAL,
+                                command=self.on_min_hole_area_change)
+        hole_area_scale.set(self.config['min_hole_area'])
+        hole_area_scale.pack()
+
+    def on_min_holes_change(self, val):
+        self.config['min_holes'] = int(val)
+        self.update_callback()
+
+    def on_min_hole_area_change(self, val):
+        self.config['min_hole_area'] = int(val)
+        self.update_callback()
+
+    def apply_filter(self, image):
+        if not self._is_binary(image):
+            self.info = "Unable to apply ContourHoleFilter; need binary image"
+            return image
+
+        # RETR_CCOMP gives a 2-level hierarchy: outer contours and their holes
+        contours, hierarchy = cv.findContours(image, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
+
+        result = np.zeros_like(image)
+        if hierarchy is None:
+            return result
+
+        # Count qualifying holes per outer contour
+        hole_counts = {}
+        for i, h in enumerate(hierarchy[0]):
+            parent = h[3]
+            if parent != -1 and cv.contourArea(contours[i]) >= self.config['min_hole_area']:
+                hole_counts[parent] = hole_counts.get(parent, 0) + 1
+
+        for i, h in enumerate(hierarchy[0]):
+            if h[3] == -1 and hole_counts.get(i, 0) >= self.config['min_holes']:
+                cv.drawContours(result, contours, i, 255, thickness=cv.FILLED)
+
+        return result
+
+class ContourShapeFilter(BaseFilter):
+    """Keep contours whose bounding box looks like a nametag: area, aspect
+    ratio (width/height) and extent (contour area / bbox area) in range.
+    Emits kept bounding boxes as info and draws them in visualise."""
+    def __init__(self):
+        super().__init__()
+        self.config = {
+            'min_area': 100,
+            'max_area': 20000,
+            'min_aspect': 1.0,
+            'max_aspect': 8.0,
+            'min_extent': 0.3
+        }
+
+    def configure(self):
+        min_area_slider = Scale(self.config_frame, from_=0, to=20000, orient=HORIZONTAL,
+                                label="Min Area", command=self.on_min_area_change)
+        min_area_slider.set(self.config['min_area'])
+        min_area_slider.pack()
+
+        max_area_slider = Scale(self.config_frame, from_=0, to=50000, orient=HORIZONTAL,
+                                label="Max Area", command=self.on_max_area_change)
+        max_area_slider.set(self.config['max_area'])
+        max_area_slider.pack()
+
+        min_aspect_slider = Scale(self.config_frame, from_=0.1, to=15.0, resolution=0.1,
+                                  orient=HORIZONTAL, label="Min Aspect (w/h)",
+                                  command=self.on_min_aspect_change)
+        min_aspect_slider.set(self.config['min_aspect'])
+        min_aspect_slider.pack()
+
+        max_aspect_slider = Scale(self.config_frame, from_=0.1, to=15.0, resolution=0.1,
+                                  orient=HORIZONTAL, label="Max Aspect (w/h)",
+                                  command=self.on_max_aspect_change)
+        max_aspect_slider.set(self.config['max_aspect'])
+        max_aspect_slider.pack()
+
+        min_extent_slider = Scale(self.config_frame, from_=0.0, to=1.0, resolution=0.05,
+                                  orient=HORIZONTAL, label="Min Extent",
+                                  command=self.on_min_extent_change)
+        min_extent_slider.set(self.config['min_extent'])
+        min_extent_slider.pack()
+
+    def on_min_area_change(self, val):
+        self.config['min_area'] = int(val)
+        self.update_callback()
+
+    def on_max_area_change(self, val):
+        self.config['max_area'] = int(val)
+        self.update_callback()
+
+    def on_min_aspect_change(self, val):
+        self.config['min_aspect'] = float(val)
+        self.update_callback()
+
+    def on_max_aspect_change(self, val):
+        self.config['max_aspect'] = float(val)
+        self.update_callback()
+
+    def on_min_extent_change(self, val):
+        self.config['min_extent'] = float(val)
+        self.update_callback()
+
+    def apply_filter(self, image):
+        if not self._is_binary(image):
+            self.info = "Unable to apply ContourShapeFilter; need binary image"
+            return image
+
+        contours, _ = cv.findContours(image, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+
+        result = np.zeros_like(image)
+        kept_boxes = []
+        for contour in contours:
+            area = cv.contourArea(contour)
+            if not (self.config['min_area'] <= area <= self.config['max_area']):
+                continue
+
+            x, y, w, h = cv.boundingRect(contour)
+            aspect = w / h
+            extent = area / (w * h)
+            if not (self.config['min_aspect'] <= aspect <= self.config['max_aspect']):
+                continue
+            if extent < self.config['min_extent']:
+                continue
+
+            cv.drawContours(result, [contour], -1, 255, thickness=cv.FILLED)
+            kept_boxes.append((x, y, w, h))
+
+        self.info = {'bboxes': kept_boxes} if kept_boxes else {}
+        return result
+
+    def visualise(self, image):
+        if not self.info or 'bboxes' not in self.info:
+            return image
+
+        if len(image.shape) == 2:
+            image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
+
+        for x, y, w, h in self.info['bboxes']:
+            cv.rectangle(image, (x, y), (x + w, y + h), (0, 255, 0), 2)
+
+        return image
+
 class CannyEdgeDetector(BaseFilter):
     def __init__(self):
         super().__init__()

@@ -8,3 +8,5 @@ text_detector.py
 test.py
 notes.md
 venv/
+datasets/
+runs/

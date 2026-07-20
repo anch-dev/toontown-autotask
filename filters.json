@@ -2880,5 +2880,31 @@
                 ]
             }
         }
+    ],
+    "nametag": [
+        {
+            "type": "ThresholdFilter",
+            "config": {
+                "threshold_value": 191,
+                "max_value": 255
+            }
+        },
+        {
+            "type": "ContourHoleFilter",
+            "config": {
+                "min_holes": 3,
+                "min_hole_area": 3
+            }
+        },
+        {
+            "type": "ContourShapeFilter",
+            "config": {
+                "min_area": 100,
+                "max_area": 20000,
+                "min_aspect": 0.3,
+                "max_aspect": 3.2,
+                "min_extent": 0.8
+            }
+        }
     ]
 }

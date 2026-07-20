@@ -8,7 +8,6 @@ import json
 import networkx as nx
 from math import sqrt
 import time
-import asyncio
 from map_vis import MapVisualiser
 
 class ListNode:
@@ -29,7 +28,6 @@ class Bot:
         self.wincap = DXCamCapture('Toontown Rewritten')
         self.screenshot = None
         self.black_detector_active = False
-        self.graph_lock = asyncio.Lock()
         self.path_calculated = False
         self.target = 'loopylane'
         
@@ -44,31 +42,25 @@ class Bot:
         self.locations = ['ttc', 'loopylane']
         self.idx = -1
 
-    async def monitor_black_screen(self):
-        while True:
-            await asyncio.sleep(.01)
-            screenshot = self.screenshot
-            if screenshot is None:
-                continue
+    def monitor_black_screen(self):
+        screenshot = self.screenshot
+        if screenshot is None:
+            return
 
-            percent_black = np.sum(np.all(screenshot == 0, axis=-1)) / (screenshot.shape[0] * screenshot.shape[1])
+        percent_black = np.sum(np.all(screenshot == 0, axis=-1)) / (screenshot.shape[0] * screenshot.shape[1])
 
-            if percent_black > .95: 
-                stop_bot()
+        if percent_black > .95:
+            stop_bot()
+            self.path_calculated = False
+            self.target = 'ttc-tunnel'
+            self.coord_det_count = 0
+            self.update_graph('loopylane2')
 
-                self.path_calculated = False
-                self.target = 'ttc-tunnel'
-                self.coord_det_count = 0
-                await self.update_graph('loopylane2')
-
-                return
-    
-    async def update_graph(self, location):
-        async with self.graph_lock:
-            self.G = load_graph_to_networkx('graphs.json', location)
-            self.map = MapVisualiser()
-            self.graph_img = self.map.draw_graph(self.G)
-            self.graph_img_copy = self.graph_img.copy()
+    def update_graph(self, location):
+        self.G = load_graph_to_networkx('graphs.json', location)
+        self.map = MapVisualiser()
+        self.graph_img = self.map.draw_graph(self.G)
+        self.graph_img_copy = self.graph_img.copy()
     
     def detect_cogs(self, screenshot):
         # Get binary image of predicted cog pixels
@@ -94,11 +86,8 @@ class Bot:
         
         return None, None
     
-    async def main(self):
-        asyncio.create_task(self.monitor_black_screen())
-        # asyncio.create_task(self.avoid_cogs())
-
-        await self.update_graph('seaweedstreet')
+    def main(self):
+        self.update_graph('seaweedstreet')
 
         # The bot's position
         bot_pos = None
@@ -113,9 +102,13 @@ class Bot:
             self.screenshot = self.wincap.get_screenshot()
             screenshot = self.screenshot
             cv.imshow('', screenshot)
+            key = cv.waitKey(1)
+            if key == ord('q'):
+                cv.destroyAllWindows()
+                break
 
-            await asyncio.sleep(0)
-            
+            self.monitor_black_screen()
+
             try:
                 pg.press('f1')
                 _, bot_pos = self.coords_det.apply(screenshot)
@@ -144,9 +137,9 @@ class Bot:
             # Fix the camera
             if not self.path_calculated:
                 if self.target == 'loopylane':
-                    await press_tab(5)
+                    press_tab(5)
                 elif self.target == 'mml-tunnel':
-                    await press_tab(3)
+                    press_tab(3)
                     self.coords_det = FilterApplier('coord-defaultcam-font=1.0')
                         
             if not self.path_calculated:
@@ -246,12 +239,7 @@ class Bot:
                     
                 else:
                     next_node_idx += 1
-                    next_node_pos = self.G.nodes[path[next_node_idx]]['pos']         
-            
-            key = cv.waitKey(1)
-            if key == ord('q'):
-                cv.destroyAllWindows()
-                break
+                    next_node_pos = self.G.nodes[path[next_node_idx]]['pos']
 
     def calculate_path(self, bot_pos, final_node_label=None, final_node_id=None):
         start_point = (bot_pos['x'], bot_pos['y'])
@@ -375,10 +363,10 @@ def stop_bot():
     pg.keyUp('up')
     stop_turning()
 
-async def press_tab(n):
+def press_tab(n):
     for _ in range(n):
         pg.press('tab')
-        await asyncio.sleep(.1)    
+        time.sleep(.1)
 
 def load_graph_to_networkx(file_path, graph_name):
     with open(file_path, 'r') as file:
@@ -452,4 +440,4 @@ def find_largest_blob(binary_image, n):
 if __name__ == "__main__":
     bot = Bot()
 
-    asyncio.run(bot.main())
+    bot.main()

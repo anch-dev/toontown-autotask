@@ -5,3 +5,6 @@ paddleocr
 thefuzz
 pywin32
 numpy>=2.2,<2.3
+ultralytics>=8.4.102
+onnxruntime-gpu>=1.27
+dxcam

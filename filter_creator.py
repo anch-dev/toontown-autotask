@@ -1,6 +1,6 @@
 import cv2 as cv
 from tkinter import *
-from window_capture import WindowCapture
+from dxcam_capture import DXCamCapture
 import filters
 from filters import MaskFilter
 import json, os
@@ -8,7 +8,7 @@ import numpy as np
 
 class FilterCreator:
     def __init__(self, window_name):
-        self.window_capture = WindowCapture(window_name)
+        self.window_capture = DXCamCapture(window_name)
         self.filters = []  # List of filter objects
         self.current_screenshot = None
         self.current_filtered_image = None
