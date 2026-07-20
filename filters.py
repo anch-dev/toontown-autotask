@@ -1163,43 +1163,28 @@ class MaskFilter(BaseFilter):
 class CoordDetectorOCR(CropFilter):
     def __init__(self):
         super().__init__()
-        from paddleocr import PaddleOCR
-        self.ocr = PaddleOCR(
-            use_textline_orientation=True,
-            lang='en',
-            )
+        from coordinate_detector import CoordinateDetector
+        self.detector = CoordinateDetector()
+        self.result = None
 
     def apply_filter(self, image):
-        image = super().apply_filter(image)
-        my_ocr = self.ocr.predict(image)
-        try:
-            self.info = self._extract_coords(my_ocr[0])
-        except:
-            self.info = {}
-        return image
+        roi = None
+        if self.config['crops']:
+            # Coordinate presets use one crop. Supporting the enclosing box also
+            # keeps custom presets with adjacent crop rectangles predictable.
+            x1 = min(crop['top_left'][0] for crop in self.config['crops'])
+            y1 = min(crop['top_left'][1] for crop in self.config['crops'])
+            x2 = max(crop['bottom_right'][0] for crop in self.config['crops'])
+            y2 = max(crop['bottom_right'][1] for crop in self.config['crops'])
+            roi = (x1, y1, x2, y2)
+        self.result = self.detector.detect(image, roi)
+        self.info = self.result.coordinates
+        return super().apply_filter(image)
 
-    @staticmethod
-    def _extract_coords(ocr_result):
-        if ocr_result is None:
-            return {}
-
-        nums = '-.1234567890'
-        coords = {}
-        for i, text in enumerate(ocr_result['rec_texts']):
-            try:
-                coord = float(''.join(ch for ch in text if ch in nums))
-            except ValueError:
-                continue
-            if i == 0:
-                coords['x'] = coord
-            elif i == 1:
-                coords['y'] = coord
-            elif i == 2:
-                coords['z'] = coord
-            elif i == 3:
-                coords['h'] = coord
-
-        return coords
+    def visualise(self, image):
+        if self.result is None:
+            return image
+        return self.detector.visualise(image, self.result)
     
 class paddleOCR(CropFilter):
     def __init__(self):
