@@ -9,6 +9,7 @@ import cv2 as cv
 import networkx as nx
 import numpy as np
 
+from cog_avoidance import AvoidanceState
 from coordinate_detector import DetectionResult
 from navigation import ControlCommand, Point, Route, game_heading_to_math
 
@@ -39,15 +40,17 @@ class GraphVisualizer:
         self,
         graph: nx.Graph,
         *,
-        width: int = 1120,
+        width: int = 1470,
         height: int = 620,
         margin: int = 55,
         graph_width: int = 720,
+        coordinate_width: int = 400,
     ) -> None:
         self.graph = graph
         self.width = width
         self.height = height
         self.graph_width = graph_width
+        self.coordinate_width = coordinate_width
         self.margin = margin
         self._recalculate_viewport()
         self._base = self._draw_base()
@@ -86,11 +89,62 @@ class GraphVisualizer:
         for node, data in self.graph.nodes(data=True):
             point = self.viewport.transform(tuple(data["pos"]))
             label = data.get("label")
-            cv.circle(image, point, 5 if label else 3, (185, 190, 200), -1, cv.LINE_AA)
-            if label:
+            node_type = data.get("type", "waypoint")
+            avoid = data.get("avoid", False)
+            if avoid:
+                colour = (70, 70, 235)
+            elif node_type == "tunnel":
+                colour = (235, 200, 60)
+            elif node_type == "door":
+                colour = (90, 210, 90)
+            else:
+                colour = (185, 190, 200)
+
+            if node_type == "door":
+                cv.rectangle(
+                    image,
+                    (point[0] - 5, point[1] - 5),
+                    (point[0] + 5, point[1] + 5),
+                    colour,
+                    -1,
+                    cv.LINE_AA,
+                )
+            elif node_type == "tunnel":
+                corners = np.array(
+                    [
+                        [point[0], point[1] - 7],
+                        [point[0] - 6, point[1] + 5],
+                        [point[0] + 6, point[1] + 5],
+                    ]
+                )
+                cv.fillPoly(image, [corners], colour, cv.LINE_AA)
+            else:
+                cv.circle(
+                    image, point, 5 if label else 3, colour, -1, cv.LINE_AA
+                )
+            if avoid:
+                cv.line(
+                    image,
+                    (point[0] - 7, point[1] - 7),
+                    (point[0] + 7, point[1] + 7),
+                    (70, 70, 235),
+                    2,
+                    cv.LINE_AA,
+                )
+                cv.line(
+                    image,
+                    (point[0] - 7, point[1] + 7),
+                    (point[0] + 7, point[1] - 7),
+                    (70, 70, 235),
+                    2,
+                    cv.LINE_AA,
+                )
+
+            text = label or data.get("building")
+            if text:
                 cv.putText(
                     image,
-                    str(label),
+                    str(text),
                     (point[0] + 7, point[1] - 7),
                     cv.FONT_HERSHEY_SIMPLEX,
                     0.45,
@@ -184,9 +238,10 @@ class GraphVisualizer:
                 1,
             )
 
+        panel_right = self.graph_width + self.coordinate_width
         preview_size = (min(360, crop.shape[1] * 2), crop.shape[0] * 2)
         crop_preview = cv.resize(crop, preview_size, interpolation=cv.INTER_NEAREST)
-        px = panel_x + (self.width - panel_x - preview_size[0]) // 2
+        px = panel_x + (panel_right - panel_x - preview_size[0]) // 2
         py = 72
         image[py : py + preview_size[1], px : px + preview_size[0]] = crop_preview
         cv.putText(
@@ -238,6 +293,114 @@ class GraphVisualizer:
             )
             text_y += 20
 
+    @staticmethod
+    def _threat_colour(threat: float) -> tuple[int, int, int]:
+        """Green for negligible threat, shading to red as it approaches 1."""
+        weight = min(1.0, max(0.0, threat))
+        return (0, round(220 * (1.0 - weight)), round(60 + 175 * weight))
+
+    def _draw_cog_debug(
+        self,
+        image: np.ndarray,
+        *,
+        frame: np.ndarray | None,
+        state: AvoidanceState | None,
+        inference_ms: float | None,
+        mode: str,
+    ) -> None:
+        panel_left = self.graph_width + self.coordinate_width
+        panel_x = panel_left + 14
+        cv.line(
+            image,
+            (panel_left, 38),
+            (panel_left, self.height),
+            (80, 84, 94),
+            1,
+        )
+        cv.putText(
+            image,
+            "COG DETECTOR",
+            (panel_x, 61),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (235, 238, 242),
+            1,
+            cv.LINE_AA,
+        )
+        if frame is None or state is None:
+            message = (
+                "Cog detection is off."
+                if mode == "OFF"
+                else "Waiting for detections..."
+            )
+            cv.putText(
+                image,
+                message,
+                (panel_x, 91),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (130, 140, 155),
+                1,
+                cv.LINE_AA,
+            )
+            return
+
+        available_width = self.width - panel_left - 28
+        # Leave room below the thumbnail for the four status rows.
+        available_height = self.height - 72 - 110
+        scale = min(
+            available_width / frame.shape[1], available_height / frame.shape[0]
+        )
+        thumb_width = max(1, round(frame.shape[1] * scale))
+        thumb_height = max(1, round(frame.shape[0] * scale))
+        thumb = cv.resize(
+            frame, (thumb_width, thumb_height), interpolation=cv.INTER_AREA
+        )
+        for item in state.threats:
+            x0, y0, x1, y1 = (round(value * scale) for value in item.box)
+            colour = self._threat_colour(item.threat)
+            cv.rectangle(thumb, (x0, y0), (x1, y1), colour, 1)
+            cv.putText(
+                thumb,
+                f"{item.threat:.2f}",
+                (x0, max(9, y0 - 2)),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.32,
+                colour,
+                1,
+                cv.LINE_AA,
+            )
+        py = 72
+        image[py : py + thumb_height, panel_x : panel_x + thumb_width] = thumb
+
+        text_y = py + thumb_height + 21
+        if state.blocked:
+            forward_text = "BLOCKED"
+        elif state.engaged:
+            forward_text = "biased"
+        else:
+            forward_text = "clear"
+        rows = (
+            f"mode: {mode}   yolo: "
+            + (f"{inference_ms:.1f} ms" if inference_ms is not None else "—"),
+            f"tags: {len(state.threats)}   threat: {state.total_threat:.2f}",
+            f"bias: {state.heading_bias:+.1f} deg   raw: {state.raw_bias:+.1f} deg",
+            f"forward: {forward_text}   avoiding: "
+            + ("YES" if state.engaged else "no"),
+        )
+        for row in rows:
+            cv.putText(
+                image,
+                row,
+                (panel_x, text_y),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.39,
+                (225, 228, 234),
+                1,
+                cv.LINE_AA,
+            )
+            text_y += 20
+
     def render(
         self,
         *,
@@ -252,6 +415,10 @@ class GraphVisualizer:
         smoothed_coordinate: dict[str, float] | None = None,
         key_state: dict[str, bool] | None = None,
         loop_ms: float | None = None,
+        cog_frame: np.ndarray | None = None,
+        cog_state: AvoidanceState | None = None,
+        cog_inference_ms: float | None = None,
+        cog_mode: str = "OFF",
     ) -> np.ndarray:
         image = self._base.copy()
         if route is not None:
@@ -326,5 +493,12 @@ class GraphVisualizer:
             smoothed_coordinate=smoothed_coordinate,
             key_state=key_state,
             loop_ms=loop_ms,
+        )
+        self._draw_cog_debug(
+            image,
+            frame=cog_frame,
+            state=cog_state,
+            inference_ms=cog_inference_ms,
+            mode=cog_mode,
         )
         return image

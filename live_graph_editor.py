@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from math import hypot
 from pathlib import Path
 from typing import Callable, Hashable
@@ -11,7 +10,8 @@ import cv2 as cv
 import networkx as nx
 import numpy as np
 
-from navigation import Point, distance
+from graph_io import save_graph, serialise_graph
+from navigation import NODE_TYPES, Point, distance
 from navigation_visualizer import GraphVisualizer
 
 
@@ -43,6 +43,7 @@ class LiveGraphEditor:
         self.dirty = False
         self.message = ""
         self.label_buffer: str | None = None
+        self.label_target: str = "label"
         self.current_position: Point | None = None
         self._on_change = on_change or self.visualizer.refresh
 
@@ -55,6 +56,9 @@ class LiveGraphEditor:
             "save": 72,
             "delete": 88,
             "label": 76,
+            "type": 58,
+            "avoid": 64,
+            "building": 58,
         }
         rectangles = {}
         x = 10
@@ -90,11 +94,41 @@ class LiveGraphEditor:
         elif action == "delete":
             self.delete_selected()
         elif action == "label":
-            if self.selected is None:
-                self.message = "Select a node before editing its label"
-            else:
-                current = self.graph.nodes[self.selected].get("label")
-                self.label_buffer = "" if current is None else str(current)
+            self._start_text_entry("label")
+        elif action == "type":
+            self.cycle_type()
+        elif action == "avoid":
+            self.toggle_avoid()
+        elif action == "building":
+            self._start_text_entry("building")
+
+    def _start_text_entry(self, field: str) -> None:
+        if self.selected is None:
+            self.message = f"Select a node before editing its {field}"
+            return
+        current = self.graph.nodes[self.selected].get(field)
+        self.label_target = field
+        self.label_buffer = "" if current is None else str(current)
+
+    def cycle_type(self) -> None:
+        if self.selected is None or self.selected not in self.graph:
+            self.message = "No node selected"
+            return
+        data = self.graph.nodes[self.selected]
+        current = data.get("type", "waypoint")
+        data["type"] = NODE_TYPES[
+            (NODE_TYPES.index(current) + 1) % len(NODE_TYPES)
+        ]
+        self._changed(f"Node {self.selected} type: {data['type']}")
+
+    def toggle_avoid(self) -> None:
+        if self.selected is None or self.selected not in self.graph:
+            self.message = "No node selected"
+            return
+        data = self.graph.nodes[self.selected]
+        data["avoid"] = not data.get("avoid", False)
+        state = "AVOID" if data["avoid"] else "normal"
+        self._changed(f"Node {self.selected}: {state}")
 
     def _changed(self, message: str) -> None:
         self.dirty = True
@@ -119,7 +153,14 @@ class LiveGraphEditor:
 
     def add_node(self, point: Point) -> Hashable:
         node = self._next_node_id()
-        self.graph.add_node(node, pos=(float(point[0]), float(point[1])), label=None)
+        self.graph.add_node(
+            node,
+            pos=(float(point[0]), float(point[1])),
+            label=None,
+            type="waypoint",
+            building=None,
+            avoid=False,
+        )
         if self.selected is not None and self.selected in self.graph:
             self.graph.add_edge(
                 self.selected,
@@ -203,13 +244,16 @@ class LiveGraphEditor:
             if node is not None:
                 self.toggle_edge(node)
 
-    def set_label(self, label: str | None) -> None:
+    def set_field(self, field: str, value: str | None) -> None:
         if self.selected is None or self.selected not in self.graph:
             self.message = "No node selected"
             return
-        self.graph.nodes[self.selected]["label"] = label or None
-        shown = label if label else "(none)"
-        self._changed(f"Node {self.selected} label: {shown}")
+        self.graph.nodes[self.selected][field] = value or None
+        shown = value if value else "(none)"
+        self._changed(f"Node {self.selected} {field}: {shown}")
+
+    def set_label(self, label: str | None) -> None:
+        self.set_field("label", label)
 
     def handle_key(self, key: int, current_position: Point | None) -> None:
         if key < 0:
@@ -217,14 +261,14 @@ class LiveGraphEditor:
         key8 = key & 0xFF
         if self.label_buffer is not None:
             if key8 in (10, 13):
-                label = self.label_buffer.strip()
+                value = self.label_buffer.strip()
                 self.label_buffer = None
-                self.set_label(label)
+                self.set_field(self.label_target, value)
             elif key8 in (8, 127):
                 self.label_buffer = self.label_buffer[:-1]
             elif key8 == 27:
                 self.label_buffer = None
-                self.message = "Label edit cancelled"
+                self.message = f"{self.label_target.capitalize()} edit cancelled"
             elif 32 <= key8 <= 126:
                 self.label_buffer += chr(key8)
             return
@@ -244,42 +288,21 @@ class LiveGraphEditor:
         elif key8 in (ord("s"), ord("S")):
             self.save()
         elif key8 in (ord("l"), ord("L")):
-            if self.selected is None:
-                self.message = "Select a node before editing its label"
-            else:
-                current = self.graph.nodes[self.selected].get("label")
-                self.label_buffer = "" if current is None else str(current)
+            self._start_text_entry("label")
+        elif key8 in (ord("b"), ord("B")):
+            self._start_text_entry("building")
+        elif key8 in (ord("t"), ord("T")):
+            self.cycle_type()
+        elif key8 in (ord("a"), ord("A")):
+            self.toggle_avoid()
         elif key8 in (8, 127) or key in (3014656, 65535):
             self.delete_selected()
 
     def serialise(self) -> dict[str, list[dict[str, object]]]:
-        nodes = []
-        for node, data in sorted(self.graph.nodes(data=True), key=lambda item: item[0]):
-            x, y = data["pos"]
-            nodes.append(
-                {"id": node, "x": float(x), "y": float(y), "label": data.get("label")}
-            )
-        edges = []
-        for left, right in self.graph.edges:
-            start, end = sorted((left, right))
-            start_pos = tuple(self.graph.nodes[start]["pos"])
-            end_pos = tuple(self.graph.nodes[end]["pos"])
-            edges.append(
-                {
-                    "start": start,
-                    "end": end,
-                    "distance": distance(start_pos, end_pos),
-                }
-            )
-        edges.sort(key=lambda edge: (edge["start"], edge["end"]))
-        return {"nodes": nodes, "edges": edges}
+        return serialise_graph(self.graph)
 
     def save(self) -> None:
-        all_graphs = json.loads(self.graph_path.read_text())
-        all_graphs[self.graph_name] = self.serialise()
-        temporary = self.graph_path.with_suffix(self.graph_path.suffix + ".tmp")
-        temporary.write_text(json.dumps(all_graphs, indent=4) + "\n")
-        temporary.replace(self.graph_path)
+        save_graph(self.graph_path, self.graph_name, self.graph)
         self.dirty = False
         self.message = f"Saved {self.graph_name} to {self.graph_path}"
 
@@ -314,7 +337,14 @@ class LiveGraphEditor:
         state = "EDIT GRAPH"
         if self.dirty:
             state += " | UNSAVED"
-        controls = "click select/add/drag | right-click toggles edge"
+        if self.selected is not None and self.selected in self.graph:
+            data = self.graph.nodes[self.selected]
+            state += f" | #{self.selected} {data.get('type', 'waypoint')}"
+            if data.get("building"):
+                state += f" [{data['building']}]"
+            if data.get("avoid"):
+                state += " AVOID"
+        controls = "click select/add/drag | right-click edge | T type A avoid B bldg"
         cv.putText(
             image,
             state,
@@ -326,7 +356,7 @@ class LiveGraphEditor:
             cv.LINE_AA,
         )
         prompt = (
-            f"Label: {self.label_buffer}_"
+            f"{self.label_target.capitalize()}: {self.label_buffer}_"
             if self.label_buffer is not None
             else (self.message or controls)
         )
@@ -350,6 +380,9 @@ class LiveGraphEditor:
             "save": "SAVE",
             "delete": "DELETE",
             "label": "LABEL",
+            "type": "TYPE",
+            "avoid": "AVOID",
+            "building": "BLDG",
         }
         for action, (x1, y1, x2, y2) in self._button_rectangles().items():
             enabled = self.active or action == "mode"

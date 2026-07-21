@@ -17,6 +17,7 @@ from typing import Iterator
 import cv2 as cv
 import numpy as np
 
+from cog_tracker import is_edge_indicator
 from dxcam_capture import DXCamCapture
 from nametag_classifier import TTCNametagClassifier
 
@@ -46,19 +47,6 @@ def recorded_frames(source: Path) -> Iterator[np.ndarray]:
             yield frame
     finally:
         capture.release()
-
-
-def is_edge_indicator(box: tuple[float, float, float, float], width: int, height: int) -> bool:
-    x0, _, x1, y1 = box
-    side_limit = width * 0.03
-    expected_bottom_inset = height * 0.05
-    bottom_tolerance = height * 0.008
-    bottom_inset = height - y1
-    return (
-        x0 <= side_limit
-        or x1 >= width - side_limit
-        or abs(bottom_inset - expected_bottom_inset) <= bottom_tolerance
-    )
 
 
 def draw_label(

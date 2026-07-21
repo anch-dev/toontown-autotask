@@ -13,13 +13,11 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 import time
 from collections import deque
 from math import atan2, cos, degrees, radians, sin
 from pathlib import Path
 
-import networkx as nx
 import numpy as np
 import pyautogui as pg
 import win32api
@@ -28,26 +26,9 @@ import cv2 as cv
 
 from apply_filter import FilterApplier
 from dxcam_capture import DXCamCapture
+from graph_io import load_graph
 from navigation import ControlCommand, GraphPlanner, PathFollower
 from navigation_visualizer import GraphVisualizer
-
-
-def load_graph(path: Path, name: str) -> nx.Graph:
-    data = json.loads(path.read_text())[name]
-    graph = nx.Graph()
-    for node in data["nodes"]:
-        graph.add_node(
-            node["id"],
-            pos=(float(node["x"]), float(node["y"])),
-            label=node.get("label"),
-        )
-    for edge in data["edges"]:
-        graph.add_edge(
-            edge["start"],
-            edge["end"],
-            weight=float(edge["distance"]),
-        )
-    return graph
 
 
 def circular_mean(values: list[float]) -> float:

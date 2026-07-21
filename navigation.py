@@ -11,6 +11,11 @@ import networkx as nx
 
 Point = tuple[float, float]
 
+NODE_TYPES = ("waypoint", "tunnel", "door")
+# Entrances teleport the toon when touched, so routes may only include one
+# as the final target, never as an intermediate waypoint.
+ENTRANCE_TYPES = ("tunnel", "door")
+
 
 def distance(left: Point, right: Point) -> float:
     return hypot(left[0] - right[0], left[1] - right[1])
@@ -53,8 +58,17 @@ class GraphPlanner:
     def __init__(self, graph: nx.Graph, *, maximum_start_distance: float = 45.0):
         if graph is None or graph.number_of_nodes() == 0:
             raise ValueError("A non-empty graph is required")
-        if not nx.is_connected(graph):
-            raise ValueError("Navigation graph must be connected")
+        routable = graph.subgraph(
+            node
+            for node, data in graph.nodes(data=True)
+            if not data.get("avoid")
+        )
+        if routable.number_of_nodes() == 0:
+            raise ValueError("Navigation graph has no routable (non-avoid) nodes")
+        if not nx.is_connected(routable):
+            raise ValueError(
+                "Navigation graph must be connected once avoid nodes are removed"
+            )
         self.graph = graph
         self.maximum_start_distance = maximum_start_distance
 
@@ -69,6 +83,8 @@ class GraphPlanner:
         if target_id is not None:
             if target_id not in self.graph:
                 raise ValueError(f"Unknown target node: {target_id}")
+            if self.graph.nodes[target_id].get("avoid"):
+                raise ValueError(f"Target node {target_id} is flagged avoid")
             return target_id
         matches = [
             node
@@ -79,7 +95,38 @@ class GraphPlanner:
             raise ValueError(
                 f'Expected one node labelled "{target_label}", found {len(matches)}'
             )
+        if self.graph.nodes[matches[0]].get("avoid"):
+            raise ValueError(f'Target "{target_label}" is flagged avoid')
         return matches[0]
+
+    def _planning_graph(self, target: Hashable) -> nx.Graph:
+        """Copy of the graph without hazards or entrance cut-throughs.
+
+        Entrances (tunnels, doors) teleport the toon on contact, so a route
+        may only reach one as its final target. Leaf entrances are kept: a
+        shortest path can never pass through a dead end, and the toon often
+        starts on the edge of the tunnel it just exited, which must remain
+        available for start projection. Entrances with two or more edges
+        could be routed through, so the non-target ones are removed; a graph
+        whose only connection between two areas runs through an entrance will
+        correctly fail to plan across it.
+        """
+        graph = self.graph.copy()
+        graph.remove_nodes_from(
+            [
+                node
+                for node, data in self.graph.nodes(data=True)
+                if node != target
+                and (
+                    data.get("avoid")
+                    or (
+                        data.get("type", "waypoint") in ENTRANCE_TYPES
+                        and self.graph.degree(node) >= 2
+                    )
+                )
+            ]
+        )
+        return graph
 
     def plan(
         self,
@@ -89,7 +136,7 @@ class GraphPlanner:
         target_id: Hashable | None = None,
     ) -> Route:
         target = self.resolve_target(target_label=target_label, target_id=target_id)
-        graph = self.graph.copy()
+        graph = self._planning_graph(target)
 
         closest: tuple[float, Hashable, Hashable, Point, float] | None = None
         for left, right in graph.edges:
@@ -121,14 +168,20 @@ class GraphPlanner:
         graph.add_edge(left, self.START_NODE, weight=original_weight * t)
         graph.add_edge(self.START_NODE, right, weight=original_weight * (1.0 - t))
 
-        nodes = tuple(
-            nx.shortest_path(
-                graph,
-                source=self.START_NODE,
-                target=target,
-                weight="weight",
+        try:
+            nodes = tuple(
+                nx.shortest_path(
+                    graph,
+                    source=self.START_NODE,
+                    target=target,
+                    weight="weight",
+                )
             )
-        )
+        except nx.NetworkXNoPath as error:
+            raise ValueError(
+                f"No route to {target}: every path crosses an avoided node "
+                "or a non-target entrance"
+            ) from error
         points = tuple(tuple(graph.nodes[node]["pos"]) for node in nodes)
         return Route(graph, nodes, points, start_distance, target)
 

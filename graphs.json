@@ -119,31 +119,38 @@
                 "id": 19,
                 "x": -43.32866436832808,
                 "y": 94.01400244661919,
-                "label": "punchline"
+                "label": "punchline",
+                "type": "tunnel"
             },
             {
                 "id": 20,
                 "x": -82.63537366548098,
                 "y": -88.84701067615688,
-                "label": "gagshop"
+                "label": "gagshop",
+                "type": "door",
+                "building": "Gag Shop"
             },
             {
                 "id": 21,
                 "x": 22.84216192170743,
                 "y": 20.84520462633438,
-                "label": "hq"
+                "label": "hq",
+                "type": "door",
+                "building": "Toon HQ"
             },
             {
                 "id": 22,
                 "x": 27.460798487543798,
                 "y": -147.04076290035627,
-                "label": "silly"
+                "label": "silly",
+                "type": "tunnel"
             },
             {
                 "id": 23,
                 "x": -163.27865213523185,
                 "y": -0.48953291814962085,
-                "label": "loopylane"
+                "label": "loopylane",
+                "type": "tunnel"
             }
         ],
         "edges": [
@@ -320,7 +327,8 @@
                 "id": 0,
                 "x": -51.345139488834434,
                 "y": 108.84367793626836,
-                "label": "ttc-tunnel"
+                "label": "ttc-tunnel",
+                "type": "tunnel"
             },
             {
                 "id": 1,
@@ -410,7 +418,8 @@
                 "id": 15,
                 "x": -585.1922529060173,
                 "y": -38.49915254299549,
-                "label": "mml-tunnel"
+                "label": "mml-tunnel",
+                "type": "tunnel"
             },
             {
                 "id": 16,
@@ -423,6 +432,246 @@
                 "x": -331.02293157566646,
                 "y": 15.45056019214445,
                 "label": null
+            },
+            {
+                "id": 18,
+                "x": -147.07218884414775,
+                "y": 95.64666717964934,
+                "label": null,
+                "type": "door",
+                "building": "Seltzer Bottles (and cans!)"
+            },
+            {
+                "id": 19,
+                "x": -122.44531307639079,
+                "y": 24.149285918419494,
+                "label": null,
+                "type": "door",
+                "building": "Vanishing Cream going fast!"
+            },
+            {
+                "id": 20,
+                "x": -157.3995883596587,
+                "y": 23.354870571072496,
+                "label": null,
+                "type": "door",
+                "building": "Used Firecrackers"
+            },
+            {
+                "id": 21,
+                "x": -164.1521188121082,
+                "y": 77.77232186434188,
+                "label": null,
+                "type": "door",
+                "building": "nameless0"
+            },
+            {
+                "id": 22,
+                "x": -199.10639409537612,
+                "y": 36.462723802297965,
+                "label": null,
+                "type": "door",
+                "building": "nameless1"
+            },
+            {
+                "id": 23,
+                "x": -201.8868478110906,
+                "y": -15.174273775256921,
+                "label": null,
+                "type": "door",
+                "building": "Visible Ink"
+            },
+            {
+                "id": 24,
+                "x": -260.276375841095,
+                "y": -64.82523298444431,
+                "label": null,
+                "type": "door",
+                "building": "The Kaboomery If It Explodes, We've Got Loads!"
+            },
+            {
+                "id": 25,
+                "x": -296.81948181905693,
+                "y": -11.20219703852193,
+                "label": null,
+                "type": "door",
+                "building": "Sidesplitter's Mending"
+            },
+            {
+                "id": 26,
+                "x": -336.9374568600803,
+                "y": -49.33413371117785,
+                "label": null,
+                "type": "door",
+                "building": "Crack Up Auto Repair"
+            },
+            {
+                "id": 27,
+                "x": -359.9755019331433,
+                "y": 13.027471055561517,
+                "label": null,
+                "type": "door",
+                "building": "Suction Cups and Saucers"
+            },
+            {
+                "id": 28,
+                "x": -311.11895807130287,
+                "y": 88.09972137985285,
+                "label": null,
+                "type": "door",
+                "building": "Jest for Laughs"
+            },
+            {
+                "id": 29,
+                "x": -378.2470549221242,
+                "y": 140.92834197842822,
+                "label": null,
+                "type": "door",
+                "building": "Soup and Crack Ups"
+            },
+            {
+                "id": 30,
+                "x": -383.41075467987974,
+                "y": 86.51089068515886,
+                "label": null,
+                "type": "door",
+                "building": "HQdoor1"
+            },
+            {
+                "id": 31,
+                "x": -384.6023777009002,
+                "y": 71.41699908556589,
+                "label": null,
+                "type": "door",
+                "building": "HQdoor0"
+            },
+            {
+                "id": 32,
+                "x": -379.83588561681825,
+                "y": 30.10740102352198,
+                "label": null,
+                "type": "door",
+                "building": "Bottled Cans"
+            },
+            {
+                "id": 33,
+                "x": -459.27742035151806,
+                "y": 70.22537606454539,
+                "label": null,
+                "type": "door",
+                "building": "Cast Iron Kites"
+            },
+            {
+                "id": 34,
+                "x": -447.3611901413127,
+                "y": -6.832912628113441,
+                "label": null,
+                "type": "door",
+                "building": "Now Playing Trolley Troubles"
+            },
+            {
+                "id": 35,
+                "x": -430.67846784702573,
+                "y": -56.48387183730083,
+                "label": null,
+                "type": "door",
+                "building": "Laughter Hours Cafe"
+            },
+            {
+                "id": 36,
+                "x": -371.4945244696744,
+                "y": -47.74530301648385,
+                "label": null,
+                "type": "door",
+                "building": "Shortle Cafe"
+            },
+            {
+                "id": 37,
+                "x": -408.4348381213098,
+                "y": -88.65769340485426,
+                "label": null,
+                "type": "door",
+                "building": "Toontown Postoffice"
+            },
+            {
+                "id": 38,
+                "x": -404.99886749006345,
+                "y": -203.68328169888065,
+                "label": null,
+                "type": "door",
+                "building": "nameless2"
+            },
+            {
+                "id": 39,
+                "x": -446.77591069206863,
+                "y": -202.24269400225978,
+                "label": null,
+                "type": "door",
+                "building": "nameless3"
+            },
+            {
+                "id": 40,
+                "x": -523.8473524612851,
+                "y": -69.7086259131398,
+                "label": null,
+                "type": "door",
+                "building": "Blue Glue Direct 2 You"
+            },
+            {
+                "id": 41,
+                "x": -464.0629630515191,
+                "y": -27.21128886282415,
+                "label": null,
+                "type": "door",
+                "building": "Spaghetti and Goofballs"
+            },
+            {
+                "id": 42,
+                "x": -534.6517601859416,
+                "y": 0.8801712212828021,
+                "label": null,
+                "type": "door",
+                "building": "nameless4"
+            },
+            {
+                "id": 43,
+                "x": -464.0629630515191,
+                "y": 39.055745181735844,
+                "label": null,
+                "type": "door",
+                "building": "Wiseacre's Noisemakers"
+            },
+            {
+                "id": 44,
+                "x": -539.7435498309299,
+                "y": 101.03059163788711,
+                "label": null,
+                "type": "door",
+                "building": "Now Playing Brave Little Tailor"
+            },
+            {
+                "id": 45,
+                "x": -611.1783963391172,
+                "y": 34.731583767543306,
+                "label": null,
+                "type": "door",
+                "building": "14 Karat Goldfish"
+            },
+            {
+                "id": 46,
+                "x": -560.286904382304,
+                "y": 24.926800913478367,
+                "label": null,
+                "type": "door",
+                "building": "News For The Amused"
+            },
+            {
+                "id": 47,
+                "x": -599.0391413769416,
+                "y": -7.755808600071397,
+                "label": null,
+                "type": "door",
+                "building": "nameless5"
             }
         ],
         "edges": [
@@ -434,7 +683,12 @@
             {
                 "start": 1,
                 "end": 2,
-                "distance": 46.67437165076093
+                "distance": 46.674371650760925
+            },
+            {
+                "start": 1,
+                "end": 18,
+                "distance": 54.5862178528657
             },
             {
                 "start": 2,
@@ -442,14 +696,44 @@
                 "distance": 129.54809924585845
             },
             {
+                "start": 2,
+                "end": 19,
+                "distance": 47.17667867284253
+            },
+            {
+                "start": 2,
+                "end": 20,
+                "distance": 72.7589137051165
+            },
+            {
                 "start": 3,
                 "end": 4,
                 "distance": 87.69189224856483
             },
             {
+                "start": 3,
+                "end": 21,
+                "distance": 63.45721265570532
+            },
+            {
+                "start": 3,
+                "end": 22,
+                "distance": 40.15115932154525
+            },
+            {
                 "start": 4,
                 "end": 5,
-                "distance": 103.61590931591235
+                "distance": 103.61590931591236
+            },
+            {
+                "start": 4,
+                "end": 23,
+                "distance": 21.856737627247607
+            },
+            {
+                "start": 4,
+                "end": 24,
+                "distance": 57.128972733998566
             },
             {
                 "start": 5,
@@ -462,6 +746,16 @@
                 "distance": 37.05169373991967
             },
             {
+                "start": 5,
+                "end": 25,
+                "distance": 31.199735973802575
+            },
+            {
+                "start": 5,
+                "end": 26,
+                "distance": 29.96719503434947
+            },
+            {
                 "start": 6,
                 "end": 7,
                 "distance": 93.24489229702428
@@ -472,14 +766,59 @@
                 "distance": 106.48299320308166
             },
             {
+                "start": 6,
+                "end": 29,
+                "distance": 96.89396440968315
+            },
+            {
+                "start": 6,
+                "end": 30,
+                "distance": 52.236932996556774
+            },
+            {
+                "start": 6,
+                "end": 31,
+                "distance": 44.27389564005765
+            },
+            {
+                "start": 6,
+                "end": 33,
+                "distance": 35.48093708989877
+            },
+            {
+                "start": 6,
+                "end": 43,
+                "distance": 41.64521726117284
+            },
+            {
                 "start": 7,
                 "end": 8,
                 "distance": 46.05268260628112
             },
             {
+                "start": 7,
+                "end": 34,
+                "distance": 35.93666731936231
+            },
+            {
+                "start": 7,
+                "end": 35,
+                "distance": 20.44265994379795
+            },
+            {
+                "start": 7,
+                "end": 41,
+                "distance": 38.26017564627281
+            },
+            {
                 "start": 8,
                 "end": 9,
-                "distance": 96.11223701246102
+                "distance": 96.11223701246104
+            },
+            {
+                "start": 8,
+                "end": 36,
+                "distance": 15.68126095164875
             },
             {
                 "start": 9,
@@ -487,9 +826,19 @@
                 "distance": 77.99895725319509
             },
             {
+                "start": 9,
+                "end": 38,
+                "distance": 77.11731978838937
+            },
+            {
                 "start": 10,
                 "end": 11,
                 "distance": 48.08271296805587
+            },
+            {
+                "start": 10,
+                "end": 39,
+                "distance": 77.55940119908453
             },
             {
                 "start": 11,
@@ -497,9 +846,24 @@
                 "distance": 40.770665243134
             },
             {
+                "start": 11,
+                "end": 37,
+                "distance": 51.034147962955885
+            },
+            {
                 "start": 12,
                 "end": 13,
                 "distance": 154.48645667987861
+            },
+            {
+                "start": 12,
+                "end": 40,
+                "distance": 25.38096200754634
+            },
+            {
+                "start": 12,
+                "end": 42,
+                "distance": 80.79466848059509
             },
             {
                 "start": 13,
@@ -507,14 +871,49 @@
                 "distance": 69.11222335839614
             },
             {
+                "start": 13,
+                "end": 44,
+                "distance": 34.843532310478345
+            },
+            {
                 "start": 14,
                 "end": 15,
                 "distance": 123.03272895973274
             },
             {
+                "start": 14,
+                "end": 45,
+                "distance": 59.049688744608964
+            },
+            {
+                "start": 14,
+                "end": 46,
+                "distance": 62.40490347684248
+            },
+            {
+                "start": 14,
+                "end": 47,
+                "distance": 94.25089012141196
+            },
+            {
                 "start": 16,
                 "end": 17,
                 "distance": 43.76258230347779
+            },
+            {
+                "start": 16,
+                "end": 28,
+                "distance": 31.57040820776187
+            },
+            {
+                "start": 17,
+                "end": 27,
+                "distance": 29.05378961974619
+            },
+            {
+                "start": 17,
+                "end": 32,
+                "distance": 50.96594417235819
             }
         ]
     },
@@ -524,7 +923,8 @@
                 "id": 0,
                 "x": -67.10460698177565,
                 "y": 101.85091111436964,
-                "label": "ttc-tunnel"
+                "label": "ttc-tunnel",
+                "type": "tunnel"
             },
             {
                 "id": 1,
@@ -608,7 +1008,8 @@
                 "id": 14,
                 "x": -585.1922529060173,
                 "y": -38.49915254299549,
-                "label": "mml-tunnel"
+                "label": "mml-tunnel",
+                "type": "tunnel"
             }
         ],
         "edges": [
@@ -690,7 +1091,8 @@
                 "id": 0,
                 "x": -459.9349659503712,
                 "y": 211.72138649393935,
-                "label": "ttc"
+                "label": "ttc",
+                "type": "tunnel"
             },
             {
                 "id": 1,
@@ -798,7 +1200,8 @@
                 "id": 18,
                 "x": -160.75793246969397,
                 "y": 19.578148277824937,
-                "label": "mml"
+                "label": "mml",
+                "type": "tunnel"
             }
         ],
         "edges": [
@@ -900,7 +1303,8 @@
                 "id": 0,
                 "x": -271.670272604508,
                 "y": -435.32846582902687,
-                "label": "ddg-tunnel"
+                "label": "ddg-tunnel",
+                "type": "tunnel"
             },
             {
                 "id": 1,
@@ -984,7 +1388,8 @@
                 "id": 14,
                 "x": -166.22358965476656,
                 "y": -122.46619434006551,
-                "label": "dd-tunnel"
+                "label": "dd-tunnel",
+                "type": "tunnel"
             }
         ],
         "edges": [
@@ -1057,6 +1462,911 @@
                 "start": 13,
                 "end": 14,
                 "distance": 18.962900757607834
+            }
+        ]
+    },
+    "loopylane-danger": {
+        "nodes": [
+            {
+                "id": 18,
+                "x": -147.07218884414775,
+                "y": 95.64666717964934,
+                "label": "Seltzer Bottles (and cans!)",
+                "type": "door"
+            },
+            {
+                "id": 19,
+                "x": -122.44531307639079,
+                "y": 24.149285918419494,
+                "label": "Vanishing Cream going fast!",
+                "type": "door"
+            },
+            {
+                "id": 20,
+                "x": -157.3995883596587,
+                "y": 23.354870571072496,
+                "label": "Used Firecrackers",
+                "type": "door"
+            },
+            {
+                "id": 21,
+                "x": -164.1521188121082,
+                "y": 77.77232186434188,
+                "label": "nameless0",
+                "type": "door"
+            },
+            {
+                "id": 22,
+                "x": -199.10639409537612,
+                "y": 36.462723802297965,
+                "label": "nameless1",
+                "type": "door"
+            },
+            {
+                "id": 23,
+                "x": -201.8868478110906,
+                "y": -15.174273775256921,
+                "label": "Visible Ink",
+                "type": "door"
+            },
+            {
+                "id": 24,
+                "x": -260.276375841095,
+                "y": -64.82523298444431,
+                "label": "The Kaboomery If It Explodes, We've Got Loads!",
+                "type": "door"
+            },
+            {
+                "id": 25,
+                "x": -296.81948181905693,
+                "y": -11.20219703852193,
+                "label": "Sidesplitter's Mending",
+                "type": "door"
+            },
+            {
+                "id": 26,
+                "x": -336.9374568600803,
+                "y": -49.33413371117785,
+                "label": "Crack Up Auto Repair",
+                "type": "door"
+            },
+            {
+                "id": 27,
+                "x": -359.9755019331433,
+                "y": 13.027471055561517,
+                "label": "Suction Cups and Saucers",
+                "type": "door"
+            },
+            {
+                "id": 28,
+                "x": -311.11895807130287,
+                "y": 88.09972137985285,
+                "label": "Jest for Laughs",
+                "type": "door"
+            },
+            {
+                "id": 29,
+                "x": -378.2470549221242,
+                "y": 140.92834197842822,
+                "label": "Soup and Crack Ups",
+                "type": "door"
+            },
+            {
+                "id": 30,
+                "x": -383.41075467987974,
+                "y": 86.51089068515886,
+                "label": "HQdoor1",
+                "type": "door"
+            },
+            {
+                "id": 31,
+                "x": -384.6023777009002,
+                "y": 71.41699908556589,
+                "label": "HQdoor0",
+                "type": "door"
+            },
+            {
+                "id": 32,
+                "x": -379.83588561681825,
+                "y": 30.10740102352198,
+                "label": "Bottled Cans",
+                "type": "door"
+            },
+            {
+                "id": 33,
+                "x": -459.27742035151806,
+                "y": 70.22537606454539,
+                "label": "Cast Iron Kites",
+                "type": "door"
+            },
+            {
+                "id": 34,
+                "x": -447.3611901413127,
+                "y": -6.832912628113441,
+                "label": "Now Playing Trolley Troubles",
+                "type": "door"
+            },
+            {
+                "id": 35,
+                "x": -430.67846784702573,
+                "y": -56.48387183730083,
+                "label": "Laughter Hours Cafe",
+                "type": "door"
+            },
+            {
+                "id": 36,
+                "x": -371.4945244696744,
+                "y": -47.74530301648385,
+                "label": "Shortle Cafe",
+                "type": "door"
+            },
+            {
+                "id": 37,
+                "x": -408.4348381213098,
+                "y": -88.65769340485426,
+                "label": "Toontown Postoffice",
+                "type": "door"
+            },
+            {
+                "id": 38,
+                "x": -404.99886749006345,
+                "y": -203.68328169888065,
+                "label": "nameless2",
+                "type": "door"
+            },
+            {
+                "id": 39,
+                "x": -446.77591069206863,
+                "y": -202.24269400225978,
+                "label": "nameless3",
+                "type": "door"
+            },
+            {
+                "id": 40,
+                "x": -523.8473524612851,
+                "y": -69.7086259131398,
+                "label": "Blue Glue Direct 2 You"
+            },
+            {
+                "id": 41,
+                "x": -464.0629630515191,
+                "y": -27.21128886282415,
+                "label": "Spaghetti and Goofballs",
+                "type": "door"
+            },
+            {
+                "id": 42,
+                "x": -534.6517601859416,
+                "y": 0.8801712212828021,
+                "label": "nameless4",
+                "type": "door"
+            },
+            {
+                "id": 43,
+                "x": -464.0629630515191,
+                "y": 39.055745181735844,
+                "label": "Wiseacre's Noisemakers",
+                "type": "door"
+            },
+            {
+                "id": 44,
+                "x": -539.7435498309299,
+                "y": 101.03059163788711,
+                "label": "Now Playing Brave Little Tailor",
+                "type": "door"
+            },
+            {
+                "id": 45,
+                "x": -611.1783963391172,
+                "y": 34.731583767543306,
+                "label": "14 Karat Goldfish",
+                "type": "door"
+            },
+            {
+                "id": 46,
+                "x": -560.286904382304,
+                "y": 24.926800913478367,
+                "label": "News For The Amused",
+                "type": "door"
+            },
+            {
+                "id": 47,
+                "x": -599.0391413769416,
+                "y": -7.755808600071397,
+                "label": "nameless5",
+                "type": "door"
+            },
+            {
+                "id": 48,
+                "x": -81.069,
+                "y": 93.193,
+                "label": null
+            },
+            {
+                "id": 49,
+                "x": -103.859,
+                "y": 93.701,
+                "label": null
+            },
+            {
+                "id": 50,
+                "x": -118.554,
+                "y": 68.755,
+                "label": null
+            },
+            {
+                "id": 51,
+                "x": -129.477,
+                "y": 55.132,
+                "label": null
+            },
+            {
+                "id": 52,
+                "x": -166.125,
+                "y": 53.985,
+                "label": null
+            },
+            {
+                "id": 53,
+                "x": -199.361,
+                "y": 52.143,
+                "label": null
+            },
+            {
+                "id": 54,
+                "x": -225.376,
+                "y": 51.924,
+                "label": null
+            },
+            {
+                "id": 55,
+                "x": -245.477,
+                "y": 44.953,
+                "label": null
+            },
+            {
+                "id": 56,
+                "x": -247.576,
+                "y": 20.76,
+                "label": null
+            },
+            {
+                "id": 57,
+                "x": -248.655,
+                "y": 1.401,
+                "label": null
+            },
+            {
+                "id": 58,
+                "x": -254.954,
+                "y": -14.746,
+                "label": null
+            },
+            {
+                "id": 59,
+                "x": -262.895,
+                "y": -24.046,
+                "label": null
+            },
+            {
+                "id": 60,
+                "x": -282.265,
+                "y": -30.201,
+                "label": null
+            },
+            {
+                "id": 61,
+                "x": -301.406,
+                "y": -29.897,
+                "label": null
+            },
+            {
+                "id": 62,
+                "x": -319.734,
+                "y": -24.98,
+                "label": null
+            },
+            {
+                "id": 63,
+                "x": -331.564,
+                "y": -10.558,
+                "label": null
+            },
+            {
+                "id": 64,
+                "x": -334.433,
+                "y": 4.87,
+                "label": null
+            },
+            {
+                "id": 65,
+                "x": -335.177,
+                "y": 22.297,
+                "label": null
+            },
+            {
+                "id": 66,
+                "x": -335.769,
+                "y": 36.143,
+                "label": null
+            },
+            {
+                "id": 67,
+                "x": -345.16,
+                "y": 51.758,
+                "label": null
+            },
+            {
+                "id": 68,
+                "x": -364.171,
+                "y": 52.403,
+                "label": null
+            },
+            {
+                "id": 69,
+                "x": -383.454,
+                "y": 51.83,
+                "label": null
+            },
+            {
+                "id": 70,
+                "x": -398.854,
+                "y": 49.633,
+                "label": null
+            },
+            {
+                "id": 71,
+                "x": -413.617,
+                "y": 40.602,
+                "label": null
+            },
+            {
+                "id": 72,
+                "x": -425.309,
+                "y": 28.165,
+                "label": null
+            },
+            {
+                "id": 73,
+                "x": -428.355,
+                "y": 12.868,
+                "label": null
+            },
+            {
+                "id": 74,
+                "x": -427.986,
+                "y": -4.62,
+                "label": null
+            },
+            {
+                "id": 75,
+                "x": -425.397,
+                "y": -21.838,
+                "label": null
+            },
+            {
+                "id": 76,
+                "x": -421.338,
+                "y": -35.268,
+                "label": null
+            },
+            {
+                "id": 77,
+                "x": -411.043,
+                "y": -46.867,
+                "label": null
+            },
+            {
+                "id": 78,
+                "x": -400.159,
+                "y": -64.43,
+                "label": null
+            },
+            {
+                "id": 79,
+                "x": -396.254,
+                "y": -79.64,
+                "label": null
+            },
+            {
+                "id": 80,
+                "x": -394.706,
+                "y": -96.968,
+                "label": null
+            },
+            {
+                "id": 81,
+                "x": -394.188,
+                "y": -110.909,
+                "label": null
+            },
+            {
+                "id": 82,
+                "x": -398.813,
+                "y": -125.194,
+                "label": null
+            },
+            {
+                "id": 83,
+                "x": -412.039,
+                "y": -128.316,
+                "label": null
+            },
+            {
+                "id": 84,
+                "x": -425.924,
+                "y": -128.567,
+                "label": null
+            },
+            {
+                "id": 85,
+                "x": -442.218,
+                "y": -122.226,
+                "label": null
+            },
+            {
+                "id": 86,
+                "x": -456.304,
+                "y": -112.116,
+                "label": null
+            },
+            {
+                "id": 87,
+                "x": -464.242,
+                "y": -95.163,
+                "label": null
+            },
+            {
+                "id": 88,
+                "x": -472.113,
+                "y": -81.046,
+                "label": null
+            },
+            {
+                "id": 89,
+                "x": -477.199,
+                "y": -68.195,
+                "label": null
+            },
+            {
+                "id": 90,
+                "x": -480.927,
+                "y": -51.067,
+                "label": null
+            },
+            {
+                "id": 91,
+                "x": -482.826,
+                "y": -35.868,
+                "label": null
+            },
+            {
+                "id": 92,
+                "x": -485.527,
+                "y": -20.483,
+                "label": null
+            },
+            {
+                "id": 93,
+                "x": -487.608,
+                "y": -8.631,
+                "label": null
+            },
+            {
+                "id": 94,
+                "x": -490.672,
+                "y": 8.83,
+                "label": null
+            },
+            {
+                "id": 95,
+                "x": -493.373,
+                "y": 24.216,
+                "label": null
+            },
+            {
+                "id": 96,
+                "x": -497.921,
+                "y": 35.517,
+                "label": null
+            },
+            {
+                "id": 97,
+                "x": -507.313,
+                "y": 45.722,
+                "label": null
+            },
+            {
+                "id": 98,
+                "x": -523.19,
+                "y": 56.547,
+                "label": null
+            },
+            {
+                "id": 99,
+                "x": -536.681,
+                "y": 64.578,
+                "label": null
+            },
+            {
+                "id": 100,
+                "x": -548.311,
+                "y": 68.14,
+                "label": null
+            },
+            {
+                "id": 101,
+                "x": -562.379,
+                "y": 70.799,
+                "label": null
+            },
+            {
+                "id": 102,
+                "x": -577.022,
+                "y": 62.297,
+                "label": null
+            },
+            {
+                "id": 103,
+                "x": -586.375,
+                "y": 52.123,
+                "label": null
+            },
+            {
+                "id": 104,
+                "x": -594.374,
+                "y": 42.875,
+                "label": null
+            },
+            {
+                "id": 105,
+                "x": -594.853,
+                "y": 29.902,
+                "label": null
+            },
+            {
+                "id": 106,
+                "x": -588.758,
+                "y": 15.522,
+                "label": null
+            },
+            {
+                "id": 107,
+                "x": -583.422,
+                "y": 0.753,
+                "label": null
+            },
+            {
+                "id": 108,
+                "x": -580.829,
+                "y": -14.601,
+                "label": null
+            },
+            {
+                "id": 109,
+                "x": -580.5552829145822,
+                "y": -34.12703068743878,
+                "label": "mml-tunnel",
+                "type": "tunnel"
+            },
+            {
+                "id": 110,
+                "x": -64.55436767435646,
+                "y": 93.269287640077,
+                "label": "ttc-tunnel",
+                "type": "tunnel"
+            }
+        ],
+        "edges": [
+            {
+                "start": 48,
+                "end": 49,
+                "distance": 22.795661078371904
+            },
+            {
+                "start": 48,
+                "end": 110,
+                "distance": 16.514808526144627
+            },
+            {
+                "start": 49,
+                "end": 50,
+                "distance": 28.952477286063107
+            },
+            {
+                "start": 50,
+                "end": 51,
+                "distance": 17.461330361687793
+            },
+            {
+                "start": 51,
+                "end": 52,
+                "distance": 36.66594486713795
+            },
+            {
+                "start": 52,
+                "end": 53,
+                "distance": 33.2870043710755
+            },
+            {
+                "start": 53,
+                "end": 54,
+                "distance": 26.01592177878771
+            },
+            {
+                "start": 54,
+                "end": 55,
+                "distance": 21.275456328831115
+            },
+            {
+                "start": 55,
+                "end": 56,
+                "distance": 24.28388457393092
+            },
+            {
+                "start": 56,
+                "end": 57,
+                "distance": 19.389046443804297
+            },
+            {
+                "start": 57,
+                "end": 58,
+                "distance": 17.332138067763022
+            },
+            {
+                "start": 58,
+                "end": 59,
+                "distance": 12.229042521800288
+            },
+            {
+                "start": 59,
+                "end": 60,
+                "distance": 20.32439236484083
+            },
+            {
+                "start": 60,
+                "end": 61,
+                "distance": 19.14341393273417
+            },
+            {
+                "start": 61,
+                "end": 62,
+                "distance": 18.976102682057743
+            },
+            {
+                "start": 62,
+                "end": 63,
+                "distance": 18.65322985437109
+            },
+            {
+                "start": 63,
+                "end": 64,
+                "distance": 15.692493269076136
+            },
+            {
+                "start": 64,
+                "end": 65,
+                "distance": 17.442874333090863
+            },
+            {
+                "start": 65,
+                "end": 66,
+                "distance": 13.858650006403941
+            },
+            {
+                "start": 66,
+                "end": 67,
+                "distance": 18.221391439733697
+            },
+            {
+                "start": 67,
+                "end": 68,
+                "distance": 19.021938544743506
+            },
+            {
+                "start": 68,
+                "end": 69,
+                "distance": 19.291511553012132
+            },
+            {
+                "start": 69,
+                "end": 70,
+                "distance": 15.555925205528576
+            },
+            {
+                "start": 70,
+                "end": 71,
+                "distance": 17.306216513149288
+            },
+            {
+                "start": 71,
+                "end": 72,
+                "distance": 17.06991016379407
+            },
+            {
+                "start": 72,
+                "end": 73,
+                "distance": 15.597317878404604
+            },
+            {
+                "start": 73,
+                "end": 74,
+                "distance": 17.491892550550382
+            },
+            {
+                "start": 74,
+                "end": 75,
+                "distance": 17.41156067100247
+            },
+            {
+                "start": 75,
+                "end": 76,
+                "distance": 14.02998150390797
+            },
+            {
+                "start": 76,
+                "end": 77,
+                "distance": 15.508830581317222
+            },
+            {
+                "start": 77,
+                "end": 78,
+                "distance": 20.662052777979266
+            },
+            {
+                "start": 78,
+                "end": 79,
+                "distance": 15.703283892230937
+            },
+            {
+                "start": 79,
+                "end": 80,
+                "distance": 17.397008018622056
+            },
+            {
+                "start": 80,
+                "end": 81,
+                "distance": 13.950620237107742
+            },
+            {
+                "start": 81,
+                "end": 82,
+                "distance": 15.015054112456601
+            },
+            {
+                "start": 82,
+                "end": 83,
+                "distance": 13.589479754574858
+            },
+            {
+                "start": 83,
+                "end": 84,
+                "distance": 13.887268485919027
+            },
+            {
+                "start": 84,
+                "end": 85,
+                "distance": 17.4843563507497
+            },
+            {
+                "start": 85,
+                "end": 86,
+                "distance": 17.338612862625393
+            },
+            {
+                "start": 86,
+                "end": 87,
+                "distance": 18.719403115484234
+            },
+            {
+                "start": 87,
+                "end": 88,
+                "distance": 16.162992606568853
+            },
+            {
+                "start": 88,
+                "end": 89,
+                "distance": 13.820839229221953
+            },
+            {
+                "start": 89,
+                "end": 90,
+                "distance": 17.52901503222585
+            },
+            {
+                "start": 90,
+                "end": 91,
+                "distance": 15.317173433763815
+            },
+            {
+                "start": 91,
+                "end": 92,
+                "distance": 15.620295323712668
+            },
+            {
+                "start": 92,
+                "end": 93,
+                "distance": 12.03330648658132
+            },
+            {
+                "start": 93,
+                "end": 94,
+                "distance": 17.72779222012713
+            },
+            {
+                "start": 94,
+                "end": 95,
+                "distance": 15.621280261233387
+            },
+            {
+                "start": 95,
+                "end": 96,
+                "distance": 12.181826833443335
+            },
+            {
+                "start": 96,
+                "end": 97,
+                "distance": 13.869091138210893
+            },
+            {
+                "start": 97,
+                "end": 98,
+                "distance": 19.21613264941731
+            },
+            {
+                "start": 98,
+                "end": 99,
+                "distance": 15.700447191083434
+            },
+            {
+                "start": 99,
+                "end": 100,
+                "distance": 12.16325384097528
+            },
+            {
+                "start": 100,
+                "end": 101,
+                "distance": 14.317084374969632
+            },
+            {
+                "start": 101,
+                "end": 102,
+                "distance": 16.93226071734076
+            },
+            {
+                "start": 102,
+                "end": 103,
+                "distance": 13.81987282864785
+            },
+            {
+                "start": 103,
+                "end": 104,
+                "distance": 12.227407942814386
+            },
+            {
+                "start": 104,
+                "end": 105,
+                "distance": 12.981840008257686
+            },
+            {
+                "start": 105,
+                "end": 106,
+                "distance": 15.618368192612152
+            },
+            {
+                "start": 106,
+                "end": 107,
+                "distance": 15.703383616278376
+            },
+            {
+                "start": 107,
+                "end": 108,
+                "distance": 15.571414996717557
+            },
+            {
+                "start": 108,
+                "end": 109,
+                "distance": 19.527949084572366
             }
         ]
     }

@@ -1,11 +1,15 @@
 import unittest
 from pathlib import Path
 
+from cog_avoidance import AvoidanceState
 from navigate_street import (
     DEFAULT_TARGET,
+    EmergencyStop,
     GlobalHotkeys,
     STREET_GRAPH,
+    apply_heading_bias,
     load_graph,
+    resolve_target_node,
 )
 from navigation import GraphPlanner, PathFollower, advance_simulation
 
@@ -15,24 +19,61 @@ class StreetNavigationTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.graph = load_graph(Path("graphs.json"))
 
-    def test_uses_loopy_lane_graph(self) -> None:
+    def labelled(self, label: str) -> tuple[float, float]:
+        return next(
+            tuple(data["pos"])
+            for _, data in self.graph.nodes(data=True)
+            if data.get("label") == label
+        )
+
+    def test_uses_the_finalized_loopylane_graph(self) -> None:
         self.assertEqual(self.graph.graph["name"], STREET_GRAPH)
-        self.assertEqual(self.graph.number_of_nodes(), 15)
-        self.assertEqual(self.graph.number_of_edges(), 14)
+        self.assertEqual(STREET_GRAPH, "loopylane")
+        doors = [
+            node
+            for node, data in self.graph.nodes(data=True)
+            if data["type"] == "door"
+        ]
+        self.assertGreaterEqual(len(doors), 30)
+        for door in doors:
+            self.assertEqual(self.graph.degree(door), 1)
 
     def test_both_tunnels_are_reachable(self) -> None:
         planner = GraphPlanner(self.graph)
         for start, target in (
-            ((-67.1, 101.9), "mml-tunnel"),
-            ((-585.2, -38.5), "ttc-tunnel"),
+            (self.labelled("ttc-tunnel"), "mml-tunnel"),
+            (self.labelled("mml-tunnel"), "ttc-tunnel"),
         ):
             with self.subTest(target=target):
                 route = planner.plan(start, target_label=target)
                 self.assertGreaterEqual(len(route.points), 2)
                 self.assertEqual(route.graph.nodes[route.target]["label"], target)
 
+    def test_target_resolution_by_label_building_and_unknown(self) -> None:
+        by_label = resolve_target_node(self.graph, "mml-tunnel")
+        self.assertEqual(self.graph.nodes[by_label]["label"], "mml-tunnel")
+
+        by_building = resolve_target_node(self.graph, "shortle cafe")
+        self.assertEqual(self.graph.nodes[by_building]["building"], "Shortle Cafe")
+        self.assertEqual(self.graph.nodes[by_building]["type"], "door")
+
+        with self.assertRaises(ValueError) as caught:
+            resolve_target_node(self.graph, "nowhere")
+        self.assertIn("Shortle Cafe", str(caught.exception))
+
+    def test_route_to_a_door_ends_at_the_door(self) -> None:
+        planner = GraphPlanner(self.graph)
+        door = resolve_target_node(self.graph, "Shortle Cafe")
+        route = planner.plan(self.labelled("ttc-tunnel"), target_id=door)
+        self.assertEqual(route.node_ids[-1], door)
+        interior_types = {
+            route.graph.nodes[node].get("type")
+            for node in route.node_ids[1:-1]
+        }
+        self.assertEqual(interior_types, {"waypoint"})
+
     def test_default_route_can_be_followed_without_avoidance(self) -> None:
-        position = (-67.1, 101.9)
+        position = self.labelled("ttc-tunnel")
         route = GraphPlanner(self.graph).plan(
             position,
             target_label=DEFAULT_TARGET,
@@ -62,6 +103,107 @@ class StreetNavigationTests(unittest.TestCase):
         self.assertEqual(hotkeys.poll(), [])
         states[ord("E")] = 0x8000
         self.assertEqual(hotkeys.poll(), [ord("e")])
+
+
+def avoidance_state(bias: float, *, forward_allowed: bool = True) -> AvoidanceState:
+    return AvoidanceState(
+        heading_bias=bias,
+        forward_allowed=forward_allowed,
+        engaged=bias != 0.0 or not forward_allowed,
+        blocked=not forward_allowed,
+        total_threat=abs(bias) / 35.0,
+        raw_bias=bias,
+        threats=(),
+    )
+
+
+class HeadingBiasTests(unittest.TestCase):
+    """apply_heading_bias re-derives steering with the follower's thresholds."""
+
+    def setUp(self) -> None:
+        self.follower = PathFollower(((0.0, 0.0), (100.0, 0.0)))
+        # Game heading 270 faces +X here, so the raw heading error is 0.
+        self.aligned = self.follower.update((0.0, 0.0), 270.0)
+        self.assertAlmostEqual(self.aligned.heading_error, 0.0)
+
+    def test_zero_bias_leaves_the_command_unchanged(self) -> None:
+        command = apply_heading_bias(
+            self.follower, self.aligned, avoidance_state(0.0)
+        )
+        self.assertIs(command, self.aligned)
+
+    def test_bias_beyond_the_deadband_steers(self) -> None:
+        command = apply_heading_bias(
+            self.follower, self.aligned, avoidance_state(-12.0)
+        )
+        self.assertTrue(command.right)
+        self.assertFalse(command.left)
+        self.assertTrue(command.forward)
+        self.assertAlmostEqual(command.heading_error, -12.0)
+
+    def test_bias_within_the_deadband_does_not_steer(self) -> None:
+        command = apply_heading_bias(
+            self.follower, self.aligned, avoidance_state(5.0)
+        )
+        self.assertFalse(command.left)
+        self.assertFalse(command.right)
+        self.assertTrue(command.forward)
+
+    def test_biased_error_past_stop_to_turn_stops_forward(self) -> None:
+        # Game heading 295 faces math 25 deg, so the raw error is -25.
+        command = self.follower.update((0.0, 0.0), 295.0)
+        self.assertAlmostEqual(command.heading_error, -25.0)
+        self.assertTrue(command.forward)
+        biased = apply_heading_bias(
+            self.follower, command, avoidance_state(-35.0)
+        )
+        self.assertAlmostEqual(biased.heading_error, -60.0)
+        self.assertFalse(biased.forward)  # beyond stop_to_turn_angle = 55
+        self.assertTrue(biased.right)
+
+    def test_forward_block_vetoes_forward_even_when_aligned(self) -> None:
+        command = apply_heading_bias(
+            self.follower,
+            self.aligned,
+            avoidance_state(35.0, forward_allowed=False),
+        )
+        self.assertFalse(command.forward)
+        self.assertTrue(command.left)
+        self.assertFalse(command.right)
+
+
+class EmergencyStopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pressed = False
+        self.stop = EmergencyStop(lambda: self.pressed)
+
+    def test_escape_stops_when_no_label_is_being_edited(self) -> None:
+        self.assertEqual(self.stop.poll(False), EmergencyStop.RUN)
+        self.pressed = True
+        self.assertEqual(self.stop.poll(False), EmergencyStop.STOP)
+
+    def test_escape_cancels_label_and_only_stops_after_a_release(self) -> None:
+        self.pressed = True
+        self.assertEqual(self.stop.poll(True), EmergencyStop.CANCEL_LABEL)
+        # The same held press must neither cancel again nor stop the program,
+        # even once the label buffer has cleared.
+        self.assertEqual(self.stop.poll(True), EmergencyStop.RUN)
+        self.assertEqual(self.stop.poll(False), EmergencyStop.RUN)
+        self.pressed = False
+        self.assertEqual(self.stop.poll(False), EmergencyStop.RUN)
+        self.pressed = True
+        self.assertEqual(self.stop.poll(False), EmergencyStop.STOP)
+
+    def test_consume_press_disarms_an_escape_handled_by_the_editor(self) -> None:
+        # A HighGUI Escape event cancelled the label mid-iteration; the still
+        # held key must not trigger the emergency stop at the top of the loop.
+        self.pressed = True
+        self.stop.consume_press()
+        self.assertEqual(self.stop.poll(False), EmergencyStop.RUN)
+        self.pressed = False
+        self.assertEqual(self.stop.poll(False), EmergencyStop.RUN)
+        self.pressed = True
+        self.assertEqual(self.stop.poll(False), EmergencyStop.STOP)
 
 
 if __name__ == "__main__":

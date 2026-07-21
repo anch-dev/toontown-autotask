@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graph Studio</title>
+<style>
+  :root {
+    --bg: #12141a; --panel: #1a1e28; --panel2: #202634; --line: #2c3344;
+    --text: #dde2ea; --dim: #8b94a7; --accent: #4da3ff; --warn: #ffb347;
+    --bad: #e05252; --good: #58d68d; --sel: #ff5fd0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--text); overflow: hidden;
+    font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  header {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header .brand { font-weight: 600; margin-right: 4px; }
+  #modeBadge {
+    font-size: 11px; padding: 2px 7px; border-radius: 9px;
+    background: var(--panel2); color: var(--warn); border: 1px solid var(--line);
+  }
+  select, input[type=text], input[type=number] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; padding: 4px 6px; font: inherit;
+  }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; padding: 4px 10px; font: inherit; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.toggled {
+    background: #2a5b8f; border-color: var(--sel); color: #fff;
+    box-shadow: inset 0 0 0 1px var(--sel);
+  }
+  button.primary { background: #2a5b8f; border-color: var(--accent); }
+  button.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
+  .sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
+  main { display: flex; flex: 1; min-height: 0; }
+  #canvasWrap { position: relative; flex: 1; min-width: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+  aside {
+    width: 275px; overflow-y: auto; background: var(--panel);
+    border-left: 1px solid var(--line); padding: 10px; display: flex;
+    flex-direction: column; gap: 12px;
+  }
+  aside h3 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--dim); margin-bottom: 6px;
+  }
+  #inspector .row { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
+  #inspector .row label { width: 62px; color: var(--dim); flex: none; }
+  #inspector .row input[type=text], #inspector .row select { flex: 1; min-width: 0; }
+  #inspector .meta { color: var(--dim); margin-bottom: 8px; font-family: Consolas, monospace; font-size: 12px; }
+  #warnings { list-style: none; }
+  #warnings li { color: var(--warn); padding: 2px 0; }
+  #warnings li.ok { color: var(--good); }
+  #helpTable { border-collapse: collapse; width: 100%; color: var(--dim); font-size: 12px; }
+  #helpTable td { padding: 1px 4px 1px 0; vertical-align: top; }
+  #helpTable td:first-child { color: var(--text); white-space: nowrap; font-family: Consolas, monospace; }
+  footer {
+    display: flex; align-items: center; gap: 14px; padding: 5px 10px;
+    background: var(--panel); border-top: 1px solid var(--line);
+    font-family: Consolas, monospace; font-size: 12px; white-space: nowrap; overflow: hidden;
+  }
+  footer .lockOK { color: var(--good); }
+  footer .lockSTALE { color: var(--warn); }
+  footer .lockLOST { color: var(--bad); }
+  #stMsg { color: var(--warn); overflow: hidden; text-overflow: ellipsis; }
+  #stMsg.err { color: var(--bad); }
+  .dot { color: var(--warn); font-weight: 700; }
+  label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span class="brand">Graph Studio</span>
+    <span id="modeBadge">…</span>
+    <span class="sep"></span>
+    <select id="graphSel" title="Switch graph"></select>
+    <button id="btnNew" title="Create a new empty graph">New</button>
+    <button id="btnDup" title="Duplicate the current graph under a new name">Duplicate</button>
+    <button id="btnRen" title="Rename the current graph">Rename</button>
+    <button id="btnDelGraph" class="danger" title="Delete the current graph from graphs.json">Delete</button>
+    <button id="btnSave" class="primary" title="Save to graphs.json (Ctrl+S)">Save</button>
+    <span class="sep"></span>
+    <button id="btnUndo" title="Undo (Ctrl+Z)">&#8630;</button>
+    <button id="btnRedo" title="Redo (Ctrl+Y)">&#8631;</button>
+    <button id="btnFit" title="Fit view to graph (F)">Fit</button>
+    <span class="sep"></span>
+    <label class="chk" title="Connect newly added/recorded nodes to the selection">
+      <input type="checkbox" id="chainChk" checked> chain</label>
+    <button id="btnEdge" title="Edge mode: click a node to toggle an edge with the selection (or hold E)">Edge (E)</button>
+    <span class="sep"></span>
+    <button id="btnRecord" title="Record a node at the toon's position">&#9679; Record</button>
+    <label class="chk" title="Automatically record a chained node every N walked units">
+      <input type="checkbox" id="autoChk"> auto every</label>
+    <input type="number" id="autoSpacing" min="1" step="1" value="20" style="width:58px"
+           title="Auto-record spacing in world units"> u
+  </header>
+  <main>
+    <div id="canvasWrap"><canvas id="cv"></canvas></div>
+    <aside>
+      <section id="inspector">
+        <h3>Node inspector</h3>
+        <div class="meta" id="insMeta">no selection</div>
+        <div class="row"><label for="insType">type</label>
+          <select id="insType">
+            <option value="waypoint">waypoint</option>
+            <option value="tunnel">tunnel</option>
+            <option value="door">door</option>
+          </select></div>
+        <div class="row"><label for="insLabel">label</label>
+          <input type="text" id="insLabel" placeholder="e.g. mml-tunnel"></div>
+        <div class="row"><label for="insBuilding">building</label>
+          <input type="text" id="insBuilding" placeholder="e.g. Toon HQ"></div>
+        <div class="row"><label for="insAvoid">avoid</label>
+          <input type="checkbox" id="insAvoid"></div>
+        <button id="insDelete" class="danger">Delete node (Del)</button>
+      </section>
+      <section id="edgePanel" style="display:none">
+        <h3>Edge inspector</h3>
+        <div class="meta" id="edgeMeta"></div>
+        <button id="edgeDelete" class="danger">Delete edge (Del)</button>
+      </section>
+      <section>
+        <h3>Validation</h3>
+        <ul id="warnings"></ul>
+      </section>
+      <section>
+        <h3>Controls</h3>
+        <table id="helpTable">
+          <tr><td>click node</td><td>select</td></tr>
+          <tr><td>drag node</td><td>move (weights update)</td></tr>
+          <tr><td>click empty</td><td>add node (chained if chain on)</td></tr>
+          <tr><td>click edge</td><td>select edge (Del removes it)</td></tr>
+          <tr><td>E / Edge btn</td><td>edge mode: click A then B, or drag A&#8594;B, to toggle an edge</td></tr>
+          <tr><td>drag / mid-drag</td><td>pan</td></tr>
+          <tr><td>wheel</td><td>zoom</td></tr>
+          <tr><td>Del</td><td>delete selected node or edge</td></tr>
+          <tr><td>Ctrl+Z / Y</td><td>undo / redo</td></tr>
+          <tr><td>Ctrl+S</td><td>save</td></tr>
+          <tr><td>F</td><td>fit view</td></tr>
+          <tr><td>Esc</td><td>deselect</td></tr>
+          <tr id="helpHotkey"><td>N (in game)</td><td>record node</td></tr>
+          <tr id="helpSim" style="display:none"><td>WASD / arrows</td><td>drive sim toon</td></tr>
+          <tr id="helpSimRec" style="display:none"><td>N</td><td>record node</td></tr>
+        </table>
+      </section>
+    </aside>
+  </main>
+  <footer>
+    <span id="stLock" class="lockLOST">LOCK: --</span>
+    <span id="stPos">x=--- y=--- h=---</span>
+    <span id="stWindow">window: --</span>
+    <span id="stRec">rec: idle</span>
+    <span id="stMsg"></span>
+  </footer>
+</div>
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- state
+let ws = null, hello = null, S = null;
+let nodes = new Map();          // id -> {id,x,y,label,type,building,avoid}
+let pos = null;                 // latest position message
+const trail = [];               // last ~200 [x,y] with coordinate lock
+let view = { cx: 0, cy: 0, scale: 3 };
+let fitted = false, fittedName = null;
+let drag = null;                // {kind:'node'|'pan', ...}
+let localDrag = null;           // {id,x,y} while dragging a node
+let edgeDrag = null;            // {from,sx,sy,x,y,moved} edge-mode rubber band
+let eHeld = false, edgeToggled = false;
+const simKeys = new Set();
+let msgTimer = null;
+
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+
+// ---------------------------------------------------------------- websocket
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = (event) => {
+    const m = JSON.parse(event.data);
+    if (m.type === "hello") applyHello(m);
+    else if (m.type === "state") applyState(m);
+    else if (m.type === "pos") applyPos(m);
+    else if (m.type === "info") flash(m.message, false);
+    else if (m.type === "error") flash(m.message, true);
+  };
+  ws.onclose = () => { flash("Connection lost - is graph_studio.py still running?", true); };
+}
+
+function applyHello(m) {
+  hello = m;
+  $("modeBadge").textContent = m.mode === "sim" ? "SIMULATOR" : "LIVE";
+  const sim = m.mode === "sim";
+  $("helpSim").style.display = sim ? "" : "none";
+  $("helpSimRec").style.display = sim ? "" : "none";
+  $("helpHotkey").style.display = sim ? "none" : "";
+  $("helpHotkey").firstElementChild.textContent = `${m.record_key} (in game)`;
+}
+
+function nodeDefaults(n) {
+  return { id: n.id, x: n.x, y: n.y, label: n.label ?? null,
+           type: n.type ?? "waypoint", building: n.building ?? null,
+           avoid: !!n.avoid };
+}
+
+function applyState(m) {
+  const prevName = S && S.name;
+  S = m;
+  nodes = new Map(m.nodes.map((n) => [n.id, nodeDefaults(n)]));
+  localDrag = null;
+  // graph dropdown
+  const sel = $("graphSel");
+  sel.innerHTML = "";
+  for (const name of m.names) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name + (m.disk_names.includes(name) ? "" : " (unsaved)");
+    sel.appendChild(opt);
+  }
+  sel.value = m.name;
+  $("btnSave").innerHTML = m.dirty ? 'Save <span class="dot">&#9679;</span>' : "Save";
+  document.title = (m.dirty ? "● " : "") + m.name + " - Graph Studio";
+  $("btnUndo").disabled = !m.can_undo;
+  $("btnRedo").disabled = !m.can_redo;
+  if (document.activeElement !== $("autoChk"))
+    $("autoChk").checked = m.auto_record.enabled;
+  if (document.activeElement !== $("autoSpacing"))
+    $("autoSpacing").value = m.auto_record.spacing;
+  updateInspector();
+  updateWarnings();
+  updateRecStatus();
+  if (!fitted || prevName !== m.name) { fitView(); fitted = true; }
+  draw();
+}
+
+function applyPos(m) {
+  pos = m;
+  if (m.lock === "OK") {
+    const last = trail[trail.length - 1];
+    if (!last || Math.hypot(last[0] - m.x, last[1] - m.y) > 0.05) {
+      trail.push([m.x, m.y]);
+      if (trail.length > 200) trail.shift();
+    }
+  }
+  if (m.auto_recorded !== undefined) flash(`Auto-recorded node ${m.auto_recorded}`, false);
+  updateStatus();
+  draw();
+}
+
+// ---------------------------------------------------------------- panels
+function flash(message, isError) {
+  const el = $("stMsg");
+  el.textContent = message;
+  el.classList.toggle("err", !!isError);
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => { el.textContent = ""; }, 4000);
+}
+
+function updateStatus() {
+  const lock = pos ? pos.lock : "--";
+  const lockEl = $("stLock");
+  lockEl.textContent = `LOCK: ${lock}`;
+  lockEl.className = lock === "OK" ? "lockOK" : lock === "STALE" ? "lockSTALE" : "lockLOST";
+  $("stPos").textContent = pos && pos.x !== undefined
+    ? `x=${pos.x.toFixed(1)} y=${pos.y.toFixed(1)} h=${pos.h.toFixed(0)}`
+    : "x=--- y=--- h=---";
+  let win = pos ? pos.window : "--";
+  if (pos && pos.window === "found" && !pos.foreground) win = "found (unfocused)";
+  $("stWindow").textContent = `window: ${win}`;
+}
+
+function updateRecStatus() {
+  if (!S) return;
+  const auto = S.auto_record.enabled ? `AUTO every ${S.auto_record.spacing}u` : "idle";
+  const anchor = S.selected !== null && S.selected !== undefined ? ` | chain from #${S.selected}` : "";
+  $("stRec").textContent = `rec: ${auto}${anchor}`;
+}
+
+function updateWarnings() {
+  const list = $("warnings");
+  list.innerHTML = "";
+  const warnings = S ? S.warnings : [];
+  if (!warnings.length) {
+    const li = document.createElement("li");
+    li.className = "ok";
+    li.textContent = "No warnings";
+    list.appendChild(li);
+    return;
+  }
+  for (const warning of warnings) {
+    const li = document.createElement("li");
+    li.textContent = "⚠ " + warning;
+    list.appendChild(li);
+  }
+}
+
+function selectedNode() {
+  if (!S || S.selected === null || S.selected === undefined) return null;
+  return nodes.get(S.selected) ?? null;
+}
+
+function setIfNotFocused(el, value) {
+  if (document.activeElement !== el) el.value = value;
+}
+
+function updateEdgePanel() {
+  const panel = $("edgePanel");
+  if (!S || !S.selected_edge) {
+    panel.style.display = "none";
+    return;
+  }
+  panel.style.display = "";
+  const [a, b] = S.selected_edge;
+  const edge = S.edges.find((e) => isSelectedEdge(e));
+  const length = edge ? edge.distance : 0;
+  $("edgeMeta").textContent = `#${a} – #${b}   length ${length.toFixed(2)} u`;
+}
+
+function updateInspector() {
+  updateEdgePanel();
+  const n = selectedNode();
+  const disabled = n === null;
+  for (const id of ["insType", "insLabel", "insBuilding", "insAvoid", "insDelete"])
+    $(id).disabled = disabled;
+  if (n === null) {
+    $("insMeta").textContent = "no selection";
+    setIfNotFocused($("insLabel"), "");
+    setIfNotFocused($("insBuilding"), "");
+    $("insAvoid").checked = false;
+    return;
+  }
+  $("insMeta").textContent = `#${n.id}  (${n.x.toFixed(2)}, ${n.y.toFixed(2)})  deg ${degree(n.id)}`;
+  setIfNotFocused($("insType"), n.type);
+  setIfNotFocused($("insLabel"), n.label ?? "");
+  setIfNotFocused($("insBuilding"), n.building ?? "");
+  if (document.activeElement !== $("insAvoid")) $("insAvoid").checked = n.avoid;
+}
+
+function degree(id) {
+  let count = 0;
+  for (const e of S.edges) if (e.start === id || e.end === id) count++;
+  return count;
+}
+
+// ---------------------------------------------------------------- view math
+function cssSize() { return [cv.clientWidth, cv.clientHeight]; }
+
+function w2s(x, y) {
+  const [W, H] = cssSize();
+  return [W / 2 + (x - view.cx) * view.scale, H / 2 - (y - view.cy) * view.scale];
+}
+
+function s2w(sx, sy) {
+  const [W, H] = cssSize();
+  return [(sx - W / 2) / view.scale + view.cx, view.cy - (sy - H / 2) / view.scale];
+}
+
+function fitView() {
+  const points = [...nodes.values()].map((n) => [n.x, n.y]);
+  if (pos && pos.x !== undefined) points.push([pos.x, pos.y]);
+  if (!points.length) { view = { cx: 0, cy: 0, scale: 3 }; return; }
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  const [W, H] = cssSize();
+  const spanX = Math.max(maxX - minX, 10), spanY = Math.max(maxY - minY, 10);
+  view.scale = Math.min((W - 80) / spanX, (H - 80) / spanY);
+  view.scale = Math.max(0.05, Math.min(view.scale, 40));
+  view.cx = (minX + maxX) / 2;
+  view.cy = (minY + maxY) / 2;
+}
+
+function nodeAt(sx, sy) {
+  let best = null, bestDist = 11;
+  for (const n of nodes.values()) {
+    const p = effectivePos(n.id);
+    const [px, py] = w2s(p[0], p[1]);
+    const d = Math.hypot(px - sx, py - sy);
+    if (d < bestDist) { bestDist = d; best = n; }
+  }
+  return best;
+}
+
+function effectivePos(id) {
+  if (localDrag && localDrag.id === id) return [localDrag.x, localDrag.y];
+  const n = nodes.get(id);
+  return [n.x, n.y];
+}
+
+function edgeAt(sx, sy, tolerance = 8) {
+  let best = null, bestDist = tolerance;
+  for (const e of (S ? S.edges : [])) {
+    if (!nodes.has(e.start) || !nodes.has(e.end)) continue;
+    const a = effectivePos(e.start), b = effectivePos(e.end);
+    const [ax, ay] = w2s(a[0], a[1]), [bx, by] = w2s(b[0], b[1]);
+    const dx = bx - ax, dy = by - ay;
+    const lengthSq = dx * dx + dy * dy;
+    let t = lengthSq ? ((sx - ax) * dx + (sy - ay) * dy) / lengthSq : 0;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(sx - (ax + t * dx), sy - (ay + t * dy));
+    if (d < bestDist) { bestDist = d; best = e; }
+  }
+  return best;
+}
+
+function isSelectedEdge(e) {
+  const sel = S && S.selected_edge;
+  return !!sel && ((sel[0] === e.start && sel[1] === e.end)
+                || (sel[0] === e.end && sel[1] === e.start));
+}
+
+// ---------------------------------------------------------------- drawing
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const [W, H] = cssSize();
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+
+function niceStep(minWorld) {
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
+  for (const s of steps) if (s >= minWorld) return s;
+  return 2000;
+}
+
+function draw() {
+  const [W, H] = cssSize();
+  ctx.clearRect(0, 0, W, H);
+
+  // grid
+  const step = niceStep(45 / view.scale);
+  const [wx0, wy1] = s2w(0, 0), [wx1, wy0] = s2w(W, H);
+  ctx.lineWidth = 1;
+  for (let x = Math.floor(wx0 / step) * step; x <= wx1; x += step) {
+    const [sx] = w2s(x, 0);
+    ctx.strokeStyle = x === 0 ? "#333c52" : "#1c2130";
+    ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); ctx.stroke();
+  }
+  for (let y = Math.floor(wy0 / step) * step; y <= wy1; y += step) {
+    const [, sy] = w2s(0, y);
+    ctx.strokeStyle = y === 0 ? "#333c52" : "#1c2130";
+    ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(W, sy); ctx.stroke();
+  }
+
+  const edgeMode = eHeld || edgeToggled;
+  cv.style.cursor = edgeMode ? "alias" : "crosshair";
+  if (S) {
+    // edges (selected edge highlighted)
+    for (const e of S.edges) {
+      if (!nodes.has(e.start) || !nodes.has(e.end)) continue;
+      const a = effectivePos(e.start), b = effectivePos(e.end);
+      const [ax, ay] = w2s(a[0], a[1]), [bx, by] = w2s(b[0], b[1]);
+      const selected = isSelectedEdge(e);
+      ctx.strokeStyle = selected ? "#ff5fd0" : "#5b6579";
+      ctx.lineWidth = selected ? 3 : 1.5;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    }
+    // edge-mode rubber band / preview
+    if (edgeDrag) {
+      const p = effectivePos(edgeDrag.from);
+      const [ax, ay] = w2s(p[0], p[1]);
+      ctx.save();
+      ctx.strokeStyle = "#ff5fd0"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(edgeDrag.x, edgeDrag.y); ctx.stroke();
+      ctx.restore();
+      const target = nodeAt(edgeDrag.x, edgeDrag.y);
+      if (target && target.id !== edgeDrag.from) {
+        const tp = effectivePos(target.id);
+        const [tx, ty] = w2s(tp[0], tp[1]);
+        ctx.strokeStyle = "#ff5fd0"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(tx, ty, 13, 0, Math.PI * 2); ctx.stroke();
+      }
+    } else if (edgeMode && selectedNode() && mouse) {
+      const p = effectivePos(S.selected);
+      const [ax, ay] = w2s(p[0], p[1]);
+      ctx.save();
+      ctx.strokeStyle = "#ff5fd0"; ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(mouse[0], mouse[1]); ctx.stroke();
+      ctx.restore();
+    }
+    // nodes
+    for (const n of nodes.values()) {
+      const p = effectivePos(n.id);
+      const [sx, sy] = w2s(p[0], p[1]);
+      drawNode(n, sx, sy);
+    }
+  }
+  if (edgeMode) {
+    ctx.font = "12px 'Segoe UI', sans-serif";
+    ctx.fillStyle = "#ff5fd0";
+    ctx.fillText(
+      "EDGE MODE - click node A then node B, or drag node to node, to add/remove an edge",
+      14, 20);
+  }
+
+  // breadcrumb trail
+  if (trail.length > 1) {
+    ctx.strokeStyle = "rgba(255,179,71,0.4)"; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    trail.forEach(([x, y], i) => {
+      const [sx, sy] = w2s(x, y);
+      i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
+    });
+    ctx.stroke();
+  }
+
+  // toon
+  if (pos && pos.x !== undefined) {
+    const [sx, sy] = w2s(pos.x, pos.y);
+    const a = (pos.h + 90) * Math.PI / 180;   // game heading -> math angle
+    const dx = Math.cos(a), dy = -Math.sin(a); // screen y is flipped
+    const stale = pos.lock !== "OK";
+    ctx.fillStyle = stale ? "rgba(255,179,71,0.35)" : "#ffb347";
+    ctx.beginPath();
+    ctx.moveTo(sx + dx * 12, sy + dy * 12);
+    ctx.lineTo(sx - dy * 5 - dx * 4, sy + dx * 5 - dy * 4);
+    ctx.lineTo(sx + dy * 5 - dx * 4, sy - dx * 5 - dy * 4);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = stale ? "rgba(255,179,71,0.35)" : "#ffb347";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(sx, sy, 8, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // scale bar
+  const barStep = niceStep(60 / view.scale);
+  const barPx = barStep * view.scale;
+  ctx.strokeStyle = "#8b94a7"; ctx.fillStyle = "#8b94a7"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(14, H - 16); ctx.lineTo(14 + barPx, H - 16); ctx.stroke();
+  ctx.font = "11px Consolas, monospace";
+  ctx.fillText(`${barStep} u`, 16, H - 22);
+}
+
+function drawNode(n, sx, sy) {
+  const isSelected = S.selected === n.id;
+  const fill = n.avoid ? "#e05252"
+    : n.type === "tunnel" ? "#37e0e0"
+    : n.type === "door" ? "#58d68d" : "#4da3ff";
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = "#0d0f14";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  if (n.type === "tunnel") {
+    ctx.moveTo(sx, sy - 8); ctx.lineTo(sx + 7, sy + 6); ctx.lineTo(sx - 7, sy + 6);
+    ctx.closePath();
+  } else if (n.type === "door") {
+    ctx.rect(sx - 6, sy - 6, 12, 12);
+  } else {
+    ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+  }
+  ctx.fill(); ctx.stroke();
+  if (n.avoid) {
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(sx - 4, sy - 4); ctx.lineTo(sx + 4, sy + 4);
+    ctx.moveTo(sx + 4, sy - 4); ctx.lineTo(sx - 4, sy + 4);
+    ctx.stroke();
+  }
+  if (isSelected) {
+    ctx.strokeStyle = "#ff5fd0"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sx, sy, 11, 0, Math.PI * 2); ctx.stroke();
+  }
+  const text = n.label || n.building || (isSelected ? `#${n.id}` : "");
+  if (text) {
+    ctx.font = "11px 'Segoe UI', sans-serif";
+    ctx.fillStyle = isSelected ? "#ff9fe3" : "#aab3c5";
+    ctx.fillText(text, sx + 9, sy + 4);
+  }
+}
+
+// ---------------------------------------------------------------- mouse
+let mouse = null;
+
+cv.addEventListener("mousedown", (event) => {
+  const sx = event.offsetX, sy = event.offsetY;
+  if (event.button === 1) {          // middle mouse: always pan
+    drag = { kind: "pan", sx, sy, moved: false };
+    event.preventDefault();
+    return;
+  }
+  if (event.button !== 0 || !S) return;
+  const hit = nodeAt(sx, sy);
+  const edgeMode = eHeld || edgeToggled;
+  if (edgeMode) {
+    if (hit) {
+      // Click-click or drag; resolved on mouseup so both work.
+      edgeDrag = { from: hit.id, sx, sy, x: sx, y: sy, moved: false };
+      draw();
+    } else {
+      drag = { kind: "pan", sx, sy, moved: false, canAdd: false };
+    }
+    return;
+  }
+  if (hit) {
+    if (S.selected !== hit.id) send({ cmd: "select", id: hit.id });
+    drag = { kind: "node", id: hit.id, moved: false };
+    return;
+  }
+  const edgeHit = edgeAt(sx, sy);
+  if (edgeHit) {
+    send({ cmd: "select_edge", edge: [edgeHit.start, edgeHit.end] });
+    return;
+  }
+  drag = { kind: "pan", sx, sy, moved: false, canAdd: true };
+});
+
+cv.addEventListener("mousemove", (event) => {
+  mouse = [event.offsetX, event.offsetY];
+  if (edgeDrag) {
+    edgeDrag.x = event.offsetX;
+    edgeDrag.y = event.offsetY;
+    if (Math.hypot(edgeDrag.x - edgeDrag.sx, edgeDrag.y - edgeDrag.sy) > 4)
+      edgeDrag.moved = true;
+    draw();
+    return;
+  }
+  if (!drag) { if (eHeld || edgeToggled) draw(); return; }
+  if (drag.kind === "node") {
+    const [wx, wy] = s2w(event.offsetX, event.offsetY);
+    drag.moved = true;
+    localDrag = { id: drag.id, x: wx, y: wy };
+    draw();
+  } else {
+    const dx = event.offsetX - drag.sx, dy = event.offsetY - drag.sy;
+    if (Math.hypot(dx, dy) > 3) drag.moved = true;
+    view.cx -= dx / view.scale;
+    view.cy += dy / view.scale;
+    drag.sx = event.offsetX; drag.sy = event.offsetY;
+    draw();
+  }
+});
+
+window.addEventListener("mouseup", (event) => {
+  if (edgeDrag) {
+    const current = edgeDrag;
+    edgeDrag = null;
+    const rect = cv.getBoundingClientRect();
+    const target = nodeAt(event.clientX - rect.left, event.clientY - rect.top);
+    if (current.moved) {
+      // Drag from node A released on node B: toggle the edge A-B.
+      if (target && target.id !== current.from)
+        send({ cmd: "toggle_edge", a: current.from, b: target.id });
+    } else if (S.selected !== null && S.selected !== undefined
+               && S.selected !== current.from) {
+      // Click-click: a node was already selected, this click toggles.
+      send({ cmd: "toggle_edge", a: S.selected, b: current.from });
+    } else {
+      send({ cmd: "select", id: current.from });
+    }
+    draw();
+    return;
+  }
+  if (!drag) return;
+  const current = drag;
+  drag = null;
+  if (current.kind === "node") {
+    if (current.moved && localDrag)
+      send({ cmd: "move_node", id: current.id, x: localDrag.x, y: localDrag.y });
+    return;
+  }
+  if (current.kind === "pan" && !current.moved && current.canAdd && event.target === cv) {
+    const [wx, wy] = s2w(event.offsetX, event.offsetY);
+    send({ cmd: "add_node", x: wx, y: wy, connect: $("chainChk").checked });
+  }
+});
+
+cv.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  const factor = Math.exp(-event.deltaY * 0.0012);
+  const [wx, wy] = s2w(event.offsetX, event.offsetY);
+  view.scale = Math.max(0.05, Math.min(view.scale * factor, 60));
+  const [W, H] = cssSize();
+  view.cx = wx - (event.offsetX - W / 2) / view.scale;
+  view.cy = wy + (event.offsetY - H / 2) / view.scale;
+  draw();
+}, { passive: false });
+
+cv.addEventListener("contextmenu", (event) => event.preventDefault());
+
+// ---------------------------------------------------------------- keyboard
+function typing() {
+  const el = document.activeElement;
+  return el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA");
+}
+
+const simKeyMap = {
+  w: "up", s: "down", a: "left", d: "right",
+  arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right",
+};
+
+function sendSimKeys() { send({ cmd: "keys", down: [...simKeys] }); }
+
+window.addEventListener("keydown", (event) => {
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey || event.metaKey) {
+    if (key === "z" && !event.shiftKey) { event.preventDefault(); send({ cmd: "undo" }); }
+    else if (key === "y" || (key === "z" && event.shiftKey)) { event.preventDefault(); send({ cmd: "redo" }); }
+    else if (key === "s") { event.preventDefault(); send({ cmd: "save" }); }
+    return;
+  }
+  if (typing()) return;   // never fight the inspector inputs
+  if (hello && hello.mode === "sim" && key in simKeyMap) {
+    event.preventDefault();
+    if (!simKeys.has(simKeyMap[key])) { simKeys.add(simKeyMap[key]); sendSimKeys(); }
+    return;
+  }
+  if (key === "e") { eHeld = true; draw(); return; }
+  if (key === "f") { fitView(); draw(); return; }
+  if (key === "escape") { send({ cmd: "select", id: null }); return; }
+  if (key === "delete" || key === "backspace") {
+    if (S && S.selected_edge) {
+      event.preventDefault();
+      send({ cmd: "delete_edge", a: S.selected_edge[0], b: S.selected_edge[1] });
+    } else if (S && S.selected !== null && S.selected !== undefined) {
+      event.preventDefault();
+      send({ cmd: "delete_node", id: S.selected });
+    }
+    return;
+  }
+  if (hello && hello.mode === "sim" && key === hello.record_key.toLowerCase()) {
+    send({ cmd: "record" });
+  }
+});
+
+window.addEventListener("keyup", (event) => {
+  const key = event.key.toLowerCase();
+  if (key === "e") { eHeld = false; draw(); }
+  if (hello && hello.mode === "sim" && key in simKeyMap) {
+    if (simKeys.delete(simKeyMap[key])) sendSimKeys();
+  }
+});
+
+window.addEventListener("blur", () => {
+  if (simKeys.size) { simKeys.clear(); sendSimKeys(); }
+  eHeld = false;
+});
+
+window.addEventListener("beforeunload", (event) => {
+  if (S && S.dirty) event.preventDefault();
+});
+
+// ---------------------------------------------------------------- toolbar
+$("btnSave").onclick = () => send({ cmd: "save" });
+$("btnUndo").onclick = () => send({ cmd: "undo" });
+$("btnRedo").onclick = () => send({ cmd: "redo" });
+$("btnFit").onclick = () => { fitView(); draw(); };
+$("btnRecord").onclick = () => send({ cmd: "record" });
+$("btnEdge").onclick = () => {
+  edgeToggled = !edgeToggled;
+  $("btnEdge").classList.toggle("toggled", edgeToggled);
+  $("btnEdge").blur();
+  draw();
+};
+
+$("edgeDelete").onclick = () => {
+  if (S && S.selected_edge)
+    send({ cmd: "delete_edge", a: S.selected_edge[0], b: S.selected_edge[1] });
+};
+
+$("graphSel").onchange = () => {
+  // Blur so a focused <select> never swallows E/Del/F canvas hotkeys.
+  $("graphSel").blur();
+  const target = $("graphSel").value;
+  if (target === S.name) return;
+  if (!S.disk_names.includes(target)) { $("graphSel").value = S.name; return; }
+  if (S.dirty && !confirm(`Discard unsaved changes to "${S.name}"?`)) {
+    $("graphSel").value = S.name;
+    return;
+  }
+  send({ cmd: "switch", name: target });
+};
+
+$("btnNew").onclick = () => {
+  if (S.dirty && !confirm(`Discard unsaved changes to "${S.name}"?`)) return;
+  const name = prompt("New graph name:");
+  if (name) send({ cmd: "new", name });
+};
+
+$("btnDup").onclick = () => {
+  const name = prompt("Duplicate current graph as:", `${S.name}-danger`);
+  if (name) send({ cmd: "duplicate", name });
+};
+
+$("btnRen").onclick = () => {
+  const name = prompt("Rename graph to:", S.name);
+  if (name && name !== S.name) send({ cmd: "rename", name });
+};
+
+$("btnDelGraph").onclick = () => {
+  if (confirm(`Delete graph "${S.name}" from graphs.json? This cannot be undone.`))
+    send({ cmd: "delete_graph", name: S.name });
+};
+
+$("autoChk").onchange = () =>
+  send({ cmd: "auto_record", enabled: $("autoChk").checked });
+$("autoSpacing").onchange = () => {
+  const spacing = parseFloat($("autoSpacing").value);
+  if (spacing > 0) send({ cmd: "auto_record", spacing });
+};
+
+// ---------------------------------------------------------------- inspector
+function sendField(field, value) {
+  if (S && S.selected !== null && S.selected !== undefined)
+    send({ cmd: "set_field", id: S.selected, field, value });
+}
+
+$("insType").onchange = () => {
+  sendField("type", $("insType").value);
+  $("insType").blur();   // keep canvas hotkeys alive after using the dropdown
+};
+$("insAvoid").onchange = () => sendField("avoid", $("insAvoid").checked);
+$("insDelete").onclick = () => {
+  if (S && S.selected !== null && S.selected !== undefined)
+    send({ cmd: "delete_node", id: S.selected });
+};
+
+function debouncedText(el, field) {
+  let timer = null;
+  const flush = () => { clearTimeout(timer); sendField(field, el.value); };
+  el.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(flush, 300);
+  });
+  el.addEventListener("blur", flush);
+  el.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { flush(); el.blur(); }
+    // Typing must never trigger canvas hotkeys, but keep Ctrl+S/Z working.
+    if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
+  });
+}
+debouncedText($("insLabel"), "label");
+debouncedText($("insBuilding"), "building");
+
+// ---------------------------------------------------------------- boot
+new ResizeObserver(resizeCanvas).observe($("canvasWrap"));
+resizeCanvas();
+connect();
+</script>
+</body>
+</html>
