@@ -43,8 +43,15 @@ failure-mode catalogue is empty or has mitigations; avoidance looks smooth.
 
 ## M2 — Orchestrator state machine
 
-- [ ] FSM tying it together: NAVIGATE, TRANSITION (black screen),
-      ARRIVED-verification, anomaly states from M1 recovery.
+Partially landed ahead of schedule: `navigate_mission.py` + `street_runtime.py`
+(2026-07-21) provide the multi-leg MissionRunner FSM — ACQUIRING / DRIVING /
+ENTERING_TUNNEL / TRANSITION with black-screen transition detection,
+post-transition reacquire grace, and honest timeout fail-stops.
+
+- [x] FSM core: NAVIGATE, TRANSITION (black screen), arrival handling,
+      drive-through tunnel entry, leg cycling (MissionRunner).
+- [ ] Anomaly states from M1 recovery (BATTLE_ENTERED, COORDS_LOST,
+      UNKNOWN_LOCATION) folded into the FSM.
 - [ ] Retire legacy `main.py` loop.
 
 ## M3 — Task acquisition
@@ -52,20 +59,49 @@ failure-mode catalogue is empty or has mitigations; avoidance looks smooth.
 Task icons are fixed, so this needs no user intervention — capture the task
 panel ourselves and pick a solid OCR approach for the text.
 
+Scaffolding note (2026-07-21): TTR was down, so UI reference screenshots come
+from Toontown Realms first. Realms is a different client — use its screenshots
+to design the framework (regions, fields, parse structure, API), but every
+exact ROI/threshold is a TTR-calibration TODO until verified on TTR captures
+at the bot's game resolution.
+
 - [ ] End-key / Shticker task page OCR → structured task.
 - [ ] Task → destination resolution (NPC building lookup / cog street choice).
-- [ ] "No task" → nearest Toon HQ behavior.
+- [ ] "No task" → nearest Toon HQ behavior (task pickup itself needs M4
+      indoor NPC interaction).
 
-## M4 — Combat module, TTC level
+## M4 — Indoor navigation + NPC interaction
+
+Once through a door, the toon must reach the NPC and click through dialogue.
+Gates BOTH task turn-in (visit-NPC tasks) and task pickup at Toon HQ, so it
+sits between task acquisition and combat.
+
+- [ ] Verify the F1 coordinate panel works inside interiors (screenshot).
+- [ ] Interior navigation: interiors are small standardized rooms — per-type
+      micro-graph or fixed walk-to-NPC script; NPC nametags as a beacon if
+      needed.
+- [ ] Dialogue detection + click-through (speech panel region, next/exit
+      buttons, task-choice selection at HQ).
+- [ ] Exit the building reliably (door back onto the street/playground).
+
+## M5 — Combat module, TTC level
 
 Battle UI is a fixed layout — split the screen into regions so each button and
-gag is directly clickable. No user intervention expected.
+gag is directly clickable. No user intervention expected beyond reference
+screenshots. Same Realms-vs-TTR calibration caveat as M3.
 
-- [ ] Battle UI detection (entry/exit, gag menu state).
-- [ ] Screen-region map for buttons/gags + simple gag selection and clicking.
+- [x] Battle UI detection (entry/exit, gag menu state) — combat_vision.py,
+      BattleState from red-panel anchoring + Impress BT template reading.
+- [x] Screen-region map for buttons/gags: combat_actions.py (fraction-based
+      clicks) + the CombatPolicy plug-in contract in combat_policy.py.
+- [x] Simple TTC-level strategy on top of the API (SimpleTTCPolicy) +
+      combat_controller.py turn loop. See COMBAT.md TODOs — top gap: the
+      target-selection UI has no reference capture; click_cog_target is an
+      unverified stub until one exists.
 - [ ] Laff/gag restock triggers.
+- [ ] TTR re-verification of all Realms-calibrated regions (COMBAT.md list).
 
-## M5 — Cog nametag classification improvement (may need user help)
+## M6 — Cog nametag classification improvement (may need user help)
 
 The YOLO detector is reliable; classification of which cog is not. Needed for
 find-and-defeat tasks.
@@ -74,7 +110,7 @@ find-and-defeat tasks.
 - [ ] Improve (better templates, a trained classifier head, or both);
       ask the user for targeted captures if needed.
 
-## M6 — Full loop
+## M7 — Full loop
 
 - [ ] Wire everything into the autonomous loop.
 - [ ] Long-run stability: multi-task sessions with recovery.
