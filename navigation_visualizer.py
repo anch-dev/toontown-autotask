@@ -40,8 +40,8 @@ class GraphVisualizer:
         self,
         graph: nx.Graph,
         *,
-        width: int = 1470,
-        height: int = 620,
+        width: int = 1840,
+        height: int = 720,
         margin: int = 55,
         graph_width: int = 720,
         coordinate_width: int = 400,
@@ -299,6 +299,25 @@ class GraphVisualizer:
         weight = min(1.0, max(0.0, threat))
         return (0, round(220 * (1.0 - weight)), round(60 + 175 * weight))
 
+    @staticmethod
+    def _dashed_rectangle(
+        image: np.ndarray,
+        top_left: tuple[int, int],
+        bottom_right: tuple[int, int],
+        colour: tuple[int, int, int],
+        thickness: int = 2,
+        dash: int = 6,
+    ) -> None:
+        """Dashed box for ghost threats (retained memory, not a detection)."""
+        x0, y0 = top_left
+        x1, y1 = bottom_right
+        for x in range(x0, x1, dash * 2):
+            cv.line(image, (x, y0), (min(x + dash, x1), y0), colour, thickness)
+            cv.line(image, (x, y1), (min(x + dash, x1), y1), colour, thickness)
+        for y in range(y0, y1, dash * 2):
+            cv.line(image, (x0, y), (x0, min(y + dash, y1)), colour, thickness)
+            cv.line(image, (x1, y), (x1, min(y + dash, y1)), colour, thickness)
+
     def _draw_cog_debug(
         self,
         image: np.ndarray,
@@ -358,15 +377,66 @@ class GraphVisualizer:
         )
         for item in state.threats:
             x0, y0, x1, y1 = (round(value * scale) for value in item.box)
-            colour = self._threat_colour(item.threat)
-            cv.rectangle(thumb, (x0, y0), (x1, y1), colour, 1)
+            if item.blocking:
+                colour = (0, 0, 255)
+                label = f"DANGER {item.threat:.2f}"
+            else:
+                colour = self._threat_colour(item.threat)
+                label = f"{item.threat:.2f}"
+            if getattr(item, "ghost", False):
+                # Ghost threats (retained memory of a vanished detection):
+                # dimmed, dashed, and labelled so they read as assumptions.
+                colour = tuple(channel // 2 for channel in colour)
+                label = f"GHOST {label}"
+                self._dashed_rectangle(thumb, (x0, y0), (x1, y1), colour, 2)
+            else:
+                cv.rectangle(thumb, (x0, y0), (x1, y1), colour, 3)
             cv.putText(
                 thumb,
-                f"{item.threat:.2f}",
-                (x0, max(9, y0 - 2)),
+                label,
+                (x0, max(11, y0 - 3)),
                 cv.FONT_HERSHEY_SIMPLEX,
-                0.32,
+                0.42,
                 colour,
+                1,
+                cv.LINE_AA,
+            )
+
+        if state.blocked:
+            cv.putText(
+                thumb,
+                "FORWARD BLOCKED",
+                (thumb_width // 2 - 105, 26),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 0, 255),
+                2,
+                cv.LINE_AA,
+            )
+        if state.engaged and state.heading_bias != 0.0:
+            # Positive bias steers left; arrow shows the commanded escape
+            # direction, length proportional to the clamped bias.
+            arrow_y = thumb_height - 22
+            center_x = thumb_width // 2
+            extent = round((thumb_width // 3) * min(1.0, abs(state.heading_bias) / 35.0))
+            tip_x = center_x - extent if state.heading_bias > 0 else center_x + extent
+            cv.arrowedLine(
+                thumb,
+                (center_x, arrow_y),
+                (tip_x, arrow_y),
+                (0, 165, 255),
+                3,
+                cv.LINE_AA,
+                tipLength=0.3,
+            )
+            side = "LEFT" if state.heading_bias > 0 else "RIGHT"
+            cv.putText(
+                thumb,
+                f"steer {side} {abs(state.heading_bias):.0f} deg",
+                (center_x - 70, arrow_y - 10),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 165, 255),
                 1,
                 cv.LINE_AA,
             )

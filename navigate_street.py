@@ -31,6 +31,7 @@ import cv2 as cv
 import networkx as nx
 import pyautogui as pg
 
+from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph
 from live_graph_editor import LiveGraphEditor
@@ -48,9 +49,15 @@ from street_runtime import (  # noqa: F401
     HeadingCache,
     KeyController,
     Perception,
+    add_record_arguments,
     apply_heading_bias,
+    bias_and_guard,
+    build_recorder,
+    door_guard_record,
+    export_annotated_after_run,
     circular_mean,
     escape_pressed,
+    keep_window_on_top,
     resolve_target_node,
 )
 
@@ -120,6 +127,7 @@ def main() -> None:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
+    add_record_arguments(parser)
     args = parser.parse_args()
     if args.cog_every < 1:
         parser.error("--cog-every must be at least 1")
@@ -158,13 +166,24 @@ def main() -> None:
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
     )
+    recorder = build_recorder(
+        args,
+        entry_point="navigate_street",
+        graphs=[args.street],
+        panel_roi=perception.reader.roi,
+    )
     controller = KeyController(enabled=not args.dry_run)
+    # World-space keep-out around every non-target shop door (recording
+    # 20260722-110407: a doormat auto-opened and pulled the toon inside).
+    door_guard = DoorGuard()
     follower: PathFollower | None = None
     route = None
     last_report = 0.0
     position = None
     heading = None
     command = None
+    unbiased_command = None
+    view_status = None
     smoothed_coordinate = None
     avoidance: AvoidanceState | None = None
     cog_view_frame = None
@@ -202,6 +221,7 @@ def main() -> None:
 
     def reconcile_editor_mode(was_editing: bool) -> None:
         nonlocal command, follower, planner, route, avoidance
+        nonlocal unbiased_command
         if editor is None or editor.active == was_editing:
             return
 
@@ -209,8 +229,10 @@ def main() -> None:
         follower = None
         route = None
         command = None
+        unbiased_command = None
         avoidance = None
         cog.reset()
+        door_guard.reset()
         if not editor.active:
             try:
                 planner = GraphPlanner(graph)
@@ -230,9 +252,12 @@ def main() -> None:
     print("Escape is the emergency stop.")
     if visualizer is not None:
         cv.namedWindow(window_title, cv.WINDOW_NORMAL)
+        cv.resizeWindow(window_title, visualizer.width, visualizer.height)
         cv.setMouseCallback(window_title, editor_mouse_callback)
         show_editor()
         cv.waitKey(1)
+        if not keep_window_on_top(window_title):
+            print("Warning: could not pin the dashboard window on top.")
     for remaining in range(args.countdown, 0, -1):
         print(f"Starting in {remaining}...")
         time.sleep(1)
@@ -241,6 +266,29 @@ def main() -> None:
     frame_period = 1.0 / max(args.fps, 1.0)
     capture.start_stream(target_fps=round(max(args.fps, 1.0)))
     emergency_stop = EmergencyStop()
+
+    def record_this_tick() -> None:
+        """Additive --record hook: snapshot the tick that just ran."""
+        if recorder is None:
+            return
+        recorder.record_tick(
+            frame=tick_frame,
+            status=view_status,
+            fix=tick_fix,
+            position=position,
+            heading=heading,
+            route_node_ids=route.node_ids if route is not None else None,
+            command=command,
+            command_unbiased=unbiased_command,
+            avoidance=avoidance,
+            keys=controller.state,
+            cog_inference_ms=cog.inference_ms,
+            loop_ms=(time.perf_counter() - started) * 1000.0,
+            door_guard=door_guard_record(
+                tick_door, shaped=tick_door_shaped, masked=tick_door_masked
+            ),
+        )
+
     try:
         while True:
             stop_action = emergency_stop.poll(
@@ -252,6 +300,10 @@ def main() -> None:
                 apply_editor_key(27)
             started = time.perf_counter()
             label_started_this_loop = False
+            tick_frame = None
+            tick_fix = None
+            tick_door = None
+            tick_door_shaped = tick_door_masked = False
             if editor is not None:
                 global_keys = editor_hotkeys.poll()
                 # Label characters belong to the focused graph window. Polling
@@ -278,6 +330,8 @@ def main() -> None:
             if not editing_label:
                 perceived = perception.read()
                 frame = perceived.frame
+                tick_frame = frame
+                tick_fix = perceived.fix
                 coordinate_frame = perceived.coordinate_frame
                 coordinate_result = perceived.coordinate_result
                 raw_coordinate = perceived.fix.raw
@@ -285,6 +339,14 @@ def main() -> None:
                 view_status = perceived.fix.status
                 if perceived.fix.lost:
                     controller.stop()
+
+                # Cog perception needs only the frame; keep it alive even
+                # when planning fails so detection can be evaluated anywhere.
+                if perceived.fix.ready and cog.active and (
+                    editor is None or not editor.active
+                ):
+                    avoidance = cog.update(frame)
+                    cog_view_frame = frame
 
                 if perceived.fix.ready:
                     position = perceived.fix.position
@@ -296,21 +358,41 @@ def main() -> None:
                         view_status = "EDITING GRAPH | DRIVING PAUSED"
                     else:
                         if follower is None:
-                            route = planner.plan(
-                                position,
-                                target_id=route_target_id(),
-                            )
-                            follower = PathFollower(route.points)
-                            print(
-                                f"Route {route.node_ids}; start snap "
-                                f"{route.start_distance:.1f} units"
-                            )
+                            try:
+                                route = planner.plan(
+                                    position,
+                                    target_id=route_target_id(),
+                                )
+                            except ValueError as error:
+                                controller.stop()
+                                command = None
+                                view_status = f"CANNOT PLAN: {error}"
+                                now = time.monotonic()
+                                if now - last_report >= 2.0:
+                                    print(f"Cannot plan: {error}")
+                                    last_report = now
+                            else:
+                                follower = PathFollower(route.points)
+                                print(
+                                    f"Route {route.node_ids}; start snap "
+                                    f"{route.start_distance:.1f} units"
+                                )
 
+                    if (
+                        follower is not None
+                        and (editor is None or not editor.active)
+                    ):
                         command = follower.update(position, heading)
-                        if cog.active:
-                            avoidance = cog.update(frame)
-                            cog_view_frame = frame
-                            command = cog.bias(follower, command, avoidance)
+                        unbiased_command = command
+                        tick_door = door_guard.assess(
+                            graph, position, heading, target=route.target
+                        )
+                        steering = bias_and_guard(
+                            cog, follower, command, avoidance, tick_door
+                        )
+                        command = steering.command
+                        tick_door_shaped = steering.shaped
+                        tick_door_masked = steering.masked
                         controller.apply(command)
                         view_status = "DRY RUN" if args.dry_run else "DRIVING"
                         if (
@@ -319,6 +401,8 @@ def main() -> None:
                             and not args.no_cog_avoidance
                         ):
                             view_status += " | AVOIDING"
+                        if steering.intervened:
+                            view_status += " | DOOR GUARD"
                         if used_cached_heading:
                             view_status += " | HEADING CACHED"
                         now = time.monotonic()
@@ -342,6 +426,7 @@ def main() -> None:
                         if command.arrived:
                             controller.stop()
                             print("Target reached.")
+                            record_this_tick()
                             return
 
             if visualizer is not None:
@@ -428,6 +513,7 @@ def main() -> None:
                             # press from firing the emergency stop as well.
                             emergency_stop.consume_press()
                         apply_editor_key(key)
+            record_this_tick()
             elapsed = time.perf_counter() - started
             if elapsed < frame_period:
                 time.sleep(frame_period - elapsed)
@@ -436,8 +522,11 @@ def main() -> None:
     finally:
         controller.stop()
         capture.stop_stream()
+        if recorder is not None:
+            recorder.close()
         if visualizer is not None:
             cv.destroyWindow(window_title)
+        export_annotated_after_run(args, recorder)
     print("Stopped.")
 
 

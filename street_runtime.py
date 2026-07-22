@@ -17,10 +17,17 @@ Contents:
 
 from __future__ import annotations
 
+import json
+import queue
+import subprocess
+import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, replace
-from math import atan2, cos, degrees, radians, sin
+from datetime import datetime, timezone
+from math import atan2, cos, degrees, hypot, radians, sin
+from pathlib import Path
 
 import cv2 as cv
 import networkx as nx
@@ -33,6 +40,11 @@ from apply_filter import FilterApplier
 from cog_avoidance import AvoidanceState, CogAvoider
 from cog_tracker import CogTracker, CogTrackerError
 from coordinate_detector import DetectionResult
+from door_avoidance import (
+    DoorGuardState,
+    apply_door_guard,
+    shape_away_direction,
+)
 from graph_io import find_building
 from navigation import ControlCommand, PathFollower, Point
 
@@ -101,19 +113,102 @@ def apply_heading_bias(
     Adds the bias to the heading error and re-derives forward/left/right with
     the follower's own deadband and stop-to-turn thresholds, so avoidance
     inherits PathFollower's semantics instead of duplicating them.
+
+    The additive superposition alone is NOT trusted with the turn direction:
+    as the toon turns away from a cog its route heading error grows, and in
+    recordings 20260722-034922 / 20260722-025914 that growing error
+    overpowered the clamped bias and steered the toon back INTO the cog (a
+    positive feedback loop ending in a collision). So when avoidance commits
+    to an escape side (``away_direction``), the merged command may never
+    turn toward the threat; the route error can weaken or zero the
+    away-turn only while the bias itself sits inside the steering deadband
+    (a mild threat); and while the turn is mandatory (``hold_turn``:
+    forward blocked, or arcing past the blocker) the away-turn key is
+    emitted outright — a blocked tick never releases every key.
     """
     if command.arrived or (
-        avoidance.heading_bias == 0.0 and avoidance.forward_allowed
+        avoidance.heading_bias == 0.0
+        and avoidance.forward_allowed
+        and not avoidance.hold_turn
     ):
         return command
     error = command.heading_error + avoidance.heading_bias
+    forward = avoidance.forward_allowed and abs(error) <= follower.stop_to_turn_angle
+    left = error > follower.steering_deadband
+    right = error < -follower.steering_deadband
+    away = avoidance.away_direction
+    if away != 0.0:
+        # Priority steering: never turn toward the threatened side.
+        if away > 0.0:
+            right = False
+        else:
+            left = False
+        if abs(avoidance.heading_bias) > follower.steering_deadband:
+            # The avoidance component alone demands a turn: hold the
+            # away-turn even when the route error cancels the summed error
+            # (the route may weaken the turn only while the threat is mild).
+            left = left or away > 0.0
+            right = right or away < 0.0
+        if avoidance.hold_turn:
+            # Blocked or escaping: hold the away-turn key. While blocked
+            # forward stays vetoed; while escaping the toon arcs forward
+            # past the cog regardless of the (biased) route error.
+            left = away > 0.0
+            right = away < 0.0
+            forward = avoidance.forward_allowed
     return replace(
         command,
-        forward=avoidance.forward_allowed
-        and abs(error) <= follower.stop_to_turn_angle,
-        left=error > follower.steering_deadband,
-        right=error < -follower.steering_deadband,
+        forward=forward,
+        left=left,
+        right=right,
         heading_error=error,
+    )
+
+
+@dataclass(frozen=True)
+class GuardedSteering:
+    """One tick of merged steering: cog bias plus the door keep-out.
+
+    ``shaped`` is True when the cog escape side was flipped away from a
+    door; ``masked`` when the door guard changed the final keys. Either
+    one means the guard intervened (surfaced as "DOOR GUARD" in status
+    strings and recorded in telemetry).
+    """
+
+    command: ControlCommand
+    shaped: bool
+    masked: bool
+
+    @property
+    def intervened(self) -> bool:
+        return self.shaped or self.masked
+
+
+def bias_and_guard(
+    cog: "CogPipeline",
+    follower: PathFollower,
+    command: ControlCommand,
+    avoidance: AvoidanceState | None,
+    doors: DoorGuardState | None,
+) -> GuardedSteering:
+    """Merge cog avoidance and the door guard into a follower command.
+
+    Ordering is load-bearing: the door guard first shapes which side a
+    committed cog escape turns toward (:func:`shape_away_direction`, so
+    the arc never aims at a shopfront), the cog bias is folded in with
+    ``apply_heading_bias`` semantics via ``cog.bias``, and the door
+    keep-out then masks the RESULT (:func:`apply_door_guard`) — doors are
+    irreversible, so their veto is applied last and always wins.
+    """
+    shaped_avoidance = avoidance
+    if cog.steer and avoidance is not None:
+        shaped_avoidance = shape_away_direction(avoidance, doors)
+    command = cog.bias(follower, command, shaped_avoidance)
+    guarded = apply_door_guard(command, doors)
+    return GuardedSteering(
+        command=guarded,
+        shaped=shaped_avoidance is not avoidance,
+        masked=guarded is not command,
     )
 
 
@@ -169,6 +264,30 @@ class HeadingCache:
 
 def escape_pressed() -> bool:
     return bool(win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000)
+
+
+def keep_window_on_top(window_title: str) -> bool:
+    """Pin a HighGUI window above the game without stealing focus.
+
+    The game holds focus during runs, which buries the dashboard the moment
+    the user clicks into Toontown. Marking it TOPMOST (with SWP_NOACTIVATE so
+    keyboard focus stays on the game) keeps the bot's brain visible.
+    """
+    import win32gui
+
+    handle = win32gui.FindWindow(None, window_title)
+    if not handle:
+        return False
+    win32gui.SetWindowPos(
+        handle,
+        win32con.HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+    )
+    return True
 
 
 class EmergencyStop:
@@ -252,43 +371,74 @@ class CoordinateSmoother:
     heading cache); a gap longer than LOST_AFTER seconds clears the sample
     window and reports the coordinates as lost so the caller can release the
     movement keys.
+
+    A sample that implies an impossible speed relative to the last accepted
+    sample is rejected as an OCR misread (recording 20260722-042637: a
+    squished info bubble produced a consistent ~440-unit position jump for
+    several ticks, which a median cannot absorb). Rejected samples flow
+    through the normal degraded/lost machinery, and the reference clears
+    whenever the sample window does, so a genuine relocation re-locks after
+    LOST_AFTER instead of deadlocking.
     """
 
     LOST_AFTER = 0.25
+    # Well above any legitimate toon speed (sprinting included); only
+    # catches teleport-scale misreads.
+    MAX_SPEED_UNITS_S = 100.0
 
     def __init__(self, sample_count: int = 5) -> None:
         self.samples: deque[dict[str, float]] = deque(maxlen=sample_count)
         self.heading_cache = HeadingCache()
         self.lost_since: float | None = None
+        self._last_accepted: tuple[float, float, float] | None = None
 
     def reset(self) -> None:
         """Forget samples, cached heading, and loss state (zone transition)."""
         self.samples.clear()
         self.heading_cache = HeadingCache()
         self.lost_since = None
+        self._last_accepted = None
+
+    def _plausible(self, coordinate: dict[str, float], now: float) -> bool:
+        if self._last_accepted is None:
+            return True
+        last_time, last_x, last_y = self._last_accepted
+        elapsed = now - last_time
+        if elapsed <= 0:
+            # Time has not advanced; speed is unjudgeable.
+            return True
+        distance = hypot(coordinate["x"] - last_x, coordinate["y"] - last_y)
+        return distance / elapsed <= self.MAX_SPEED_UNITS_S
 
     def update(self, raw_coordinate: dict[str, float], now: float) -> CoordinateFix:
         coordinate, used_cached_heading = self.heading_cache.resolve(
             raw_coordinate
         )
         lost = False
-        if all(key in coordinate for key in ("x", "y", "h")):
+        complete = all(key in coordinate for key in ("x", "y", "h"))
+        if complete and self._plausible(coordinate, now):
             self.samples.append(coordinate)
             self.lost_since = None
+            self._last_accepted = (now, coordinate["x"], coordinate["y"])
             status = (
                 "HEADING CACHED"
                 if used_cached_heading
                 else "ACQUIRING COORDINATES"
             )
         else:
+            if complete:
+                status_if_degraded = "COORDINATE OUTLIER"
+            else:
+                status_if_degraded = "COORDINATES DEGRADED"
             if self.lost_since is None:
                 self.lost_since = now
             if now - self.lost_since >= self.LOST_AFTER:
                 self.samples.clear()
+                self._last_accepted = None
                 status = "COORDINATES LOST"
                 lost = True
             else:
-                status = "COORDINATES DEGRADED"
+                status = status_if_degraded
 
         position = heading = smoothed = None
         ready = len(self.samples) == self.samples.maxlen
@@ -417,3 +567,463 @@ class CogPipeline:
         if not self.steer or avoidance is None:
             return command
         return apply_heading_bias(follower, command, avoidance)
+
+
+# --------------------------------------------------------------------------
+# Run recording (--record): frames + per-tick telemetry for offline replay.
+# Consumed by replay_recording.py; see RECORDING.md.
+# --------------------------------------------------------------------------
+
+
+def _json_default(value):
+    """Serialize numpy scalars (float32 boxes, bool_ flags) transparently."""
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return item()
+        except (ValueError, TypeError):
+            pass
+    return str(value)
+
+
+def command_record(command: ControlCommand | None) -> dict | None:
+    """JSON-friendly view of a follower command (None-safe)."""
+    if command is None:
+        return None
+    return {
+        "forward": bool(command.forward),
+        "left": bool(command.left),
+        "right": bool(command.right),
+        "arrived": bool(command.arrived),
+        "heading_error": float(command.heading_error),
+        "distance_to_target": float(command.distance_to_target),
+        "segment_index": int(command.segment_index),
+    }
+
+
+def fix_record(fix: CoordinateFix | None) -> dict | None:
+    """JSON-friendly view of a CoordinateFix (None-safe)."""
+    if fix is None:
+        return None
+    return {
+        "raw": dict(fix.raw),
+        "smoothed": dict(fix.smoothed) if fix.smoothed is not None else None,
+        "ready": bool(fix.ready),
+        "lost": bool(fix.lost),
+        "used_cached_heading": bool(fix.used_cached_heading),
+        "status": fix.status,
+    }
+
+
+def avoidance_records(
+    state: AvoidanceState | None,
+) -> tuple[list | None, list | None, dict | None]:
+    """(detections, per-detection threats, summary) for one telemetry tick.
+
+    Detections are ``[x0, y0, x1, y1, confidence]`` rows; all three values
+    are None when the avoidance pipeline did not run this tick.
+    """
+    if state is None:
+        return None, None, None
+    detections = [
+        [*(float(value) for value in item.box), float(item.confidence)]
+        for item in state.threats
+    ]
+    threats = [
+        {
+            "box": [float(value) for value in item.box],
+            "confidence": float(item.confidence),
+            "height_fraction": float(item.height_fraction),
+            "offset": float(item.offset),
+            "proximity": float(item.proximity),
+            "centrality": float(item.centrality),
+            "threat": float(item.threat),
+            "blocking": bool(item.blocking),
+            "ghost": bool(getattr(item, "ghost", False)),
+        }
+        for item in state.threats
+    ]
+    summary = {
+        "heading_bias": float(state.heading_bias),
+        "raw_bias": float(state.raw_bias),
+        "engaged": bool(state.engaged),
+        "blocked": bool(state.blocked),
+        "forward_allowed": bool(state.forward_allowed),
+        "total_threat": float(state.total_threat),
+        "away_direction": int(getattr(state, "away_direction", 0)),
+        "hold_turn": bool(getattr(state, "hold_turn", False)),
+        "escaping": bool(getattr(state, "escaping", False)),
+    }
+    return detections, threats, summary
+
+
+def door_guard_record(
+    state: DoorGuardState | None,
+    *,
+    shaped: bool = False,
+    masked: bool = False,
+) -> dict | None:
+    """JSON-friendly view of one door-guard tick (None-safe).
+
+    ``shaped``/``masked`` come from the :class:`GuardedSteering` outcome —
+    the state alone says what the guard WOULD do, the flags say whether it
+    actually changed this tick's steering.
+    """
+    if state is None:
+        return None
+    return {
+        "engaged": bool(state.engaged),
+        "shaped": bool(shaped),
+        "masked": bool(masked),
+        "veto_left": bool(state.veto_left),
+        "veto_right": bool(state.veto_right),
+        "block_forward": bool(state.block_forward),
+        "away_direction": float(state.away_direction),
+        "door_on_left": bool(state.door_on_left),
+        "door_on_right": bool(state.door_on_right),
+        "reference_from_track": bool(state.reference_from_track),
+        "threats": [
+            {
+                "node": threat.node,
+                "building": threat.building,
+                "distance": float(threat.distance),
+                "bearing": float(threat.bearing),
+            }
+            for threat in state.threats
+        ],
+    }
+
+
+def git_revision() -> str | None:
+    try:
+        return (
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                cwd=Path(__file__).resolve().parent,
+                check=True,
+            ).stdout.strip()
+            or None
+        )
+    except Exception:  # noqa: BLE001 - recording must never fail on metadata
+        return None
+
+
+def default_recording_directory(base: str | Path = "recordings") -> Path:
+    return Path(base) / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+class RunRecorder:
+    """Record one live run: lossless frames plus per-tick JSONL telemetry.
+
+    Telemetry (``telemetry.jsonl``) gets one JSON object on EVERY loop tick;
+    frames are throttled to ``frame_fps`` and handed to a background writer
+    thread through a bounded queue so the live loop never blocks on disk
+    I/O. When the queue is full the frame is dropped and counted (reported
+    in ``manifest.json``). Frames are the RAW captured frames — exactly what
+    the cog detector consumes — saved as ``rec_<monotonic_ms>.png``.
+
+    Every telemetry field is optional; missing pieces are recorded as null.
+    The recorder must never raise out of ``record_tick``.
+    """
+
+    def __init__(
+        self,
+        directory: str | Path,
+        *,
+        entry_point: str,
+        argv: list[str] | None = None,
+        frame_fps: float = 15.0,
+        graphs: list[str] | tuple[str, ...] = (),
+        mission: str | None = None,
+        panel_roi: tuple[int, int, int, int] | None = None,
+        coordinate_frame_size: tuple[int, int] = COORDINATE_FRAME_SIZE,
+        queue_size: int = 32,
+        frame_writer=None,
+        clock=time.monotonic,
+    ) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.entry_point = entry_point
+        self.argv = list(sys.argv if argv is None else argv)
+        self.frame_fps = max(float(frame_fps), 0.001)
+        self.graphs = list(graphs)
+        self.mission = mission
+        self.panel_roi = tuple(panel_roi) if panel_roi is not None else None
+        self.coordinate_frame_size = tuple(coordinate_frame_size)
+        self.clock = clock
+        self.frame_size: tuple[int, int] | None = None
+        self.ticks = 0
+        self.frames_written = 0
+        self.frames_dropped = 0
+        self.telemetry_errors = 0
+        self.started_wall = time.time()
+        self._overhead_ms = 0.0
+        self._last_frame_ms: float | None = None
+        self._closed = False
+        self._frame_writer = frame_writer or self._write_png
+        self._queue: queue.Queue = queue.Queue(maxsize=max(1, queue_size))
+        self._telemetry = open(
+            self.directory / "telemetry.jsonl", "w", encoding="utf-8"
+        )
+        self._thread = threading.Thread(
+            target=self._drain, name="run-recorder-writer", daemon=True
+        )
+        self._thread.start()
+
+    @staticmethod
+    def _write_png(path: Path, frame) -> None:
+        # Compression level 1: lossless, and fast enough that the writer
+        # thread keeps up with the bounded queue at the default 15 fps.
+        cv.imwrite(str(path), frame, [cv.IMWRITE_PNG_COMPRESSION, 1])
+
+    def _drain(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                return
+            name, frame = item
+            try:
+                self._frame_writer(self.directory / name, frame)
+            except Exception:  # noqa: BLE001 - a bad frame must not kill the writer
+                self.frames_dropped += 1
+                self.frames_written -= 1
+            finally:
+                self._queue.task_done()
+
+    def record_tick(
+        self,
+        *,
+        frame=None,
+        status: str | None = None,
+        mission_state: str | None = None,
+        leg_index: int | None = None,
+        leg: str | None = None,
+        fix: CoordinateFix | None = None,
+        position=None,
+        heading: float | None = None,
+        route_node_ids=None,
+        command: ControlCommand | None = None,
+        command_unbiased: ControlCommand | None = None,
+        avoidance: AvoidanceState | None = None,
+        keys: dict[str, bool] | None = None,
+        cog_inference_ms: float | None = None,
+        loop_ms: float | None = None,
+        battle: bool | None = None,
+        door_guard: dict | None = None,
+    ) -> None:
+        """Record one loop tick; every argument is optional and None-safe."""
+        if self._closed:
+            return
+        started = time.perf_counter()
+        now_ms = self.clock() * 1000.0
+
+        frame_name = None
+        frame_dropped = False
+        if frame is not None and getattr(frame, "size", 0):
+            if self.frame_size is None:
+                self.frame_size = (int(frame.shape[1]), int(frame.shape[0]))
+            due = (
+                self._last_frame_ms is None
+                or now_ms - self._last_frame_ms >= 1000.0 / self.frame_fps - 0.5
+            )
+            if due:
+                name = f"rec_{round(now_ms)}.png"
+                try:
+                    # Copy: capture backends may reuse the frame buffer
+                    # before the writer thread gets to it.
+                    self._queue.put_nowait((name, frame.copy()))
+                except queue.Full:
+                    self.frames_dropped += 1
+                    frame_dropped = True
+                else:
+                    frame_name = name
+                    self.frames_written += 1
+                    self._last_frame_ms = now_ms
+
+        detections, threats, avoidance_summary = avoidance_records(avoidance)
+        record = {
+            "t_ms": now_ms,
+            "wall_time": time.time(),
+            "frame": frame_name,
+            "frame_dropped": frame_dropped,
+            "status": status,
+            "mission_state": mission_state,
+            "leg_index": leg_index,
+            "leg": leg,
+            "fix": fix_record(fix),
+            "position": (
+                [float(position[0]), float(position[1])]
+                if position is not None
+                else None
+            ),
+            "heading": float(heading) if heading is not None else None,
+            "route_node_ids": (
+                list(route_node_ids) if route_node_ids is not None else None
+            ),
+            "command": command_record(command),
+            "command_unbiased": command_record(command_unbiased),
+            "detections": detections,
+            "threats": threats,
+            "avoidance": avoidance_summary,
+            "keys": dict(keys) if keys is not None else None,
+            "battle": bool(battle) if battle is not None else None,
+            "door_guard": dict(door_guard) if door_guard is not None else None,
+            "cog_inference_ms": (
+                float(cog_inference_ms) if cog_inference_ms is not None else None
+            ),
+            "loop_ms": float(loop_ms) if loop_ms is not None else None,
+        }
+        try:
+            self._telemetry.write(
+                json.dumps(record, default=_json_default) + "\n"
+            )
+            if self.ticks % 50 == 0:
+                self._telemetry.flush()
+        except Exception:  # noqa: BLE001 - never crash the live loop
+            self.telemetry_errors += 1
+        self.ticks += 1
+        self._overhead_ms += (time.perf_counter() - started) * 1000.0
+
+    @property
+    def mean_overhead_ms(self) -> float:
+        return self._overhead_ms / self.ticks if self.ticks else 0.0
+
+    def manifest(self) -> dict:
+        return {
+            "entry_point": self.entry_point,
+            "argv": self.argv,
+            "graphs": self.graphs,
+            "mission": self.mission,
+            "frame_size": list(self.frame_size) if self.frame_size else None,
+            "coordinate_frame_size": list(self.coordinate_frame_size),
+            "panel_roi": list(self.panel_roi) if self.panel_roi else None,
+            "record_fps": self.frame_fps,
+            "started_wall": self.started_wall,
+            "ended_wall": time.time(),
+            "ticks": self.ticks,
+            "frames_written": self.frames_written,
+            "frames_dropped": self.frames_dropped,
+            "telemetry_errors": self.telemetry_errors,
+            "mean_overhead_ms": round(self.mean_overhead_ms, 3),
+            "git_rev": git_revision(),
+        }
+
+    def close(self) -> None:
+        """Flush queue and telemetry, write the manifest, report overhead."""
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.put(None)
+        self._thread.join(timeout=60.0)
+        try:
+            self._telemetry.flush()
+        finally:
+            self._telemetry.close()
+        manifest = self.manifest()
+        (self.directory / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, default=_json_default),
+            encoding="utf-8",
+        )
+        print(
+            f"Recording saved to {self.directory}: {self.ticks} ticks, "
+            f"{self.frames_written} frames written, "
+            f"{self.frames_dropped} dropped; "
+            f"recording overhead {self.mean_overhead_ms:.2f} ms/tick."
+        )
+
+
+def add_record_arguments(parser) -> None:
+    """Attach the shared --record / --record-fps flags to a navigator CLI."""
+    parser.add_argument(
+        "--record",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DIR",
+        help=(
+            "record frames + telemetry for offline replay "
+            "(default DIR: recordings/<UTC timestamp>/)"
+        ),
+    )
+    parser.add_argument(
+        "--record-fps",
+        type=float,
+        default=15.0,
+        help=(
+            "maximum saved-frame rate; telemetry records every tick "
+            "regardless (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--annotate",
+        action="store_true",
+        help=(
+            "after the run ends, export --view-style annotated copies of "
+            "the recorded frames to <recording>/annotated/ (requires "
+            "--record; raw frames stay untouched)"
+        ),
+    )
+
+
+def export_annotated_after_run(args, recorder: "RunRecorder | None") -> None:
+    """Run replay_recording --export-annotated on a finished recording.
+
+    Call after ``recorder.close()``. Runs in a subprocess so the navigator
+    process never imports the replay machinery.
+    """
+    if not getattr(args, "annotate", False):
+        return
+    if recorder is None:
+        print("--annotate ignored: nothing was recorded (use --record).")
+        return
+    import subprocess
+
+    print(f"Annotating {recorder.directory} ...")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("replay_recording.py")),
+            str(recorder.directory),
+            "--export-annotated",
+        ]
+    )
+    if result.returncode != 0:
+        print(
+            "Annotated export failed "
+            f"(exit {result.returncode}); rerun manually with: "
+            f"python replay_recording.py {recorder.directory} "
+            "--export-annotated"
+        )
+
+
+def build_recorder(
+    args,
+    *,
+    entry_point: str,
+    graphs: list[str] | tuple[str, ...],
+    mission: str | None = None,
+    panel_roi: tuple[int, int, int, int] | None = None,
+) -> RunRecorder | None:
+    """Construct a RunRecorder from parsed args, or None without --record."""
+    if getattr(args, "record", None) is None:
+        return None
+    directory = (
+        Path(args.record) if args.record else default_recording_directory()
+    )
+    recorder = RunRecorder(
+        directory,
+        entry_point=entry_point,
+        frame_fps=args.record_fps,
+        graphs=graphs,
+        mission=mission,
+        panel_roi=panel_roi,
+    )
+    print(
+        f"Recording to {recorder.directory} "
+        f"(frames at <= {recorder.frame_fps:g} fps, telemetry every tick)."
+    )
+    return recorder

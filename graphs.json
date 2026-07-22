@@ -1471,210 +1471,241 @@
                 "id": 18,
                 "x": -147.07218884414775,
                 "y": 95.64666717964934,
-                "label": "Seltzer Bottles (and cans!)",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Seltzer Bottles (and cans!)"
             },
             {
                 "id": 19,
                 "x": -122.44531307639079,
                 "y": 24.149285918419494,
-                "label": "Vanishing Cream going fast!",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Vanishing Cream going fast!"
             },
             {
                 "id": 20,
                 "x": -157.3995883596587,
                 "y": 23.354870571072496,
-                "label": "Used Firecrackers",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Used Firecrackers"
             },
             {
                 "id": 21,
                 "x": -164.1521188121082,
                 "y": 77.77232186434188,
-                "label": "nameless0",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless0"
             },
             {
                 "id": 22,
                 "x": -199.10639409537612,
                 "y": 36.462723802297965,
-                "label": "nameless1",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless1"
             },
             {
                 "id": 23,
                 "x": -201.8868478110906,
                 "y": -15.174273775256921,
-                "label": "Visible Ink",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Visible Ink"
             },
             {
                 "id": 24,
                 "x": -260.276375841095,
                 "y": -64.82523298444431,
-                "label": "The Kaboomery If It Explodes, We've Got Loads!",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "The Kaboomery If It Explodes, We've Got Loads!"
             },
             {
                 "id": 25,
                 "x": -296.81948181905693,
                 "y": -11.20219703852193,
-                "label": "Sidesplitter's Mending",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Sidesplitter's Mending"
             },
             {
                 "id": 26,
                 "x": -336.9374568600803,
                 "y": -49.33413371117785,
-                "label": "Crack Up Auto Repair",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Crack Up Auto Repair"
             },
             {
                 "id": 27,
                 "x": -359.9755019331433,
                 "y": 13.027471055561517,
-                "label": "Suction Cups and Saucers",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Suction Cups and Saucers"
             },
             {
                 "id": 28,
                 "x": -311.11895807130287,
                 "y": 88.09972137985285,
-                "label": "Jest for Laughs",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Jest for Laughs"
             },
             {
                 "id": 29,
                 "x": -378.2470549221242,
                 "y": 140.92834197842822,
-                "label": "Soup and Crack Ups",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Soup and Crack Ups"
             },
             {
                 "id": 30,
                 "x": -383.41075467987974,
                 "y": 86.51089068515886,
-                "label": "HQdoor1",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "HQdoor1"
             },
             {
                 "id": 31,
                 "x": -384.6023777009002,
                 "y": 71.41699908556589,
-                "label": "HQdoor0",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "HQdoor0"
             },
             {
                 "id": 32,
                 "x": -379.83588561681825,
                 "y": 30.10740102352198,
-                "label": "Bottled Cans",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Bottled Cans"
             },
             {
                 "id": 33,
                 "x": -459.27742035151806,
                 "y": 70.22537606454539,
-                "label": "Cast Iron Kites",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Cast Iron Kites"
             },
             {
                 "id": 34,
                 "x": -447.3611901413127,
                 "y": -6.832912628113441,
-                "label": "Now Playing Trolley Troubles",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Now Playing Trolley Troubles"
             },
             {
                 "id": 35,
                 "x": -430.67846784702573,
                 "y": -56.48387183730083,
-                "label": "Laughter Hours Cafe",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Laughter Hours Cafe"
             },
             {
                 "id": 36,
                 "x": -371.4945244696744,
                 "y": -47.74530301648385,
-                "label": "Shortle Cafe",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Shortle Cafe"
             },
             {
                 "id": 37,
                 "x": -408.4348381213098,
                 "y": -88.65769340485426,
-                "label": "Toontown Postoffice",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Toontown Postoffice"
             },
             {
                 "id": 38,
                 "x": -404.99886749006345,
                 "y": -203.68328169888065,
-                "label": "nameless2",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless2"
             },
             {
                 "id": 39,
                 "x": -446.77591069206863,
                 "y": -202.24269400225978,
-                "label": "nameless3",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless3"
             },
             {
                 "id": 40,
                 "x": -523.8473524612851,
                 "y": -69.7086259131398,
-                "label": "Blue Glue Direct 2 You"
+                "label": null,
+                "type": "door",
+                "building": "Blue Glue Direct 2 You"
             },
             {
                 "id": 41,
                 "x": -464.0629630515191,
                 "y": -27.21128886282415,
-                "label": "Spaghetti and Goofballs",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Spaghetti and Goofballs"
             },
             {
                 "id": 42,
                 "x": -534.6517601859416,
                 "y": 0.8801712212828021,
-                "label": "nameless4",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless4"
             },
             {
                 "id": 43,
                 "x": -464.0629630515191,
                 "y": 39.055745181735844,
-                "label": "Wiseacre's Noisemakers",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Wiseacre's Noisemakers"
             },
             {
                 "id": 44,
                 "x": -539.7435498309299,
                 "y": 101.03059163788711,
-                "label": "Now Playing Brave Little Tailor",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "Now Playing Brave Little Tailor"
             },
             {
                 "id": 45,
                 "x": -611.1783963391172,
                 "y": 34.731583767543306,
-                "label": "14 Karat Goldfish",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "14 Karat Goldfish"
             },
             {
                 "id": 46,
                 "x": -560.286904382304,
                 "y": 24.926800913478367,
-                "label": "News For The Amused",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "News For The Amused"
             },
             {
                 "id": 47,
                 "x": -599.0391413769416,
                 "y": -7.755808600071397,
-                "label": "nameless5",
-                "type": "door"
+                "label": null,
+                "type": "door",
+                "building": "nameless5"
             },
             {
                 "id": 48,
@@ -2058,6 +2089,156 @@
             }
         ],
         "edges": [
+            {
+                "start": 18,
+                "end": 50,
+                "distance": 39.19756189677494
+            },
+            {
+                "start": 19,
+                "end": 51,
+                "distance": 31.770634127329338
+            },
+            {
+                "start": 20,
+                "end": 52,
+                "distance": 31.848667744919158
+            },
+            {
+                "start": 21,
+                "end": 52,
+                "distance": 23.868995405323084
+            },
+            {
+                "start": 22,
+                "end": 53,
+                "distance": 15.6823431222152
+            },
+            {
+                "start": 23,
+                "end": 57,
+                "distance": 49.618542500659075
+            },
+            {
+                "start": 24,
+                "end": 59,
+                "distance": 40.86322350580277
+            },
+            {
+                "start": 25,
+                "end": 61,
+                "distance": 19.249202757325055
+            },
+            {
+                "start": 26,
+                "end": 62,
+                "distance": 29.817490785754835
+            },
+            {
+                "start": 27,
+                "end": 65,
+                "distance": 26.474324636898533
+            },
+            {
+                "start": 28,
+                "end": 67,
+                "distance": 49.79471104888722
+            },
+            {
+                "start": 29,
+                "end": 69,
+                "distance": 89.250360337362
+            },
+            {
+                "start": 30,
+                "end": 69,
+                "distance": 34.680917647514036
+            },
+            {
+                "start": 31,
+                "end": 69,
+                "distance": 19.620634661546603
+            },
+            {
+                "start": 32,
+                "end": 69,
+                "distance": 22.02185409956824
+            },
+            {
+                "start": 33,
+                "end": 96,
+                "distance": 51.94225271478388
+            },
+            {
+                "start": 34,
+                "end": 74,
+                "distance": 19.50115317902214
+            },
+            {
+                "start": 35,
+                "end": 77,
+                "distance": 21.864030312516743
+            },
+            {
+                "start": 36,
+                "end": 78,
+                "distance": 33.166719326161704
+            },
+            {
+                "start": 37,
+                "end": 79,
+                "distance": 15.155580215930536
+            },
+            {
+                "start": 38,
+                "end": 83,
+                "distance": 75.695380416746
+            },
+            {
+                "start": 39,
+                "end": 84,
+                "distance": 76.56964193611346
+            },
+            {
+                "start": 40,
+                "end": 89,
+                "distance": 46.672902746210404
+            },
+            {
+                "start": 41,
+                "end": 91,
+                "distance": 20.66374126925144
+            },
+            {
+                "start": 42,
+                "end": 94,
+                "distance": 44.692494712466576
+            },
+            {
+                "start": 43,
+                "end": 95,
+                "distance": 32.85264529653841
+            },
+            {
+                "start": 44,
+                "end": 100,
+                "distance": 33.98811881657692
+            },
+            {
+                "start": 45,
+                "end": 105,
+                "distance": 17.02478913223244
+            },
+            {
+                "start": 46,
+                "end": 106,
+                "distance": 29.98422194912109
+            },
+            {
+                "start": 47,
+                "end": 107,
+                "distance": 17.784682414370824
+            },
             {
                 "start": 48,
                 "end": 49,

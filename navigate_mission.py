@@ -33,6 +33,11 @@ import networkx as nx
 import numpy as np
 import pyautogui as pg
 
+# combat_vision imports only cv2/numpy/PIL (no paddle), so it is safe to
+# load alongside the torch-based cog detector. find_panel is its cheapest
+# reliable battle signal: one HSV threshold + connected components.
+from combat_vision import find_panel
+from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph
 from navigation import (
@@ -51,6 +56,12 @@ from street_runtime import (
     EmergencyStop,
     KeyController,
     Perception,
+    add_record_arguments,
+    bias_and_guard,
+    build_recorder,
+    door_guard_record,
+    export_annotated_after_run,
+    keep_window_on_top,
     resolve_target_node,
 )
 
@@ -59,6 +70,28 @@ BLACK_SCREEN_THRESHOLD = 0.95
 REACQUIRE_TIMEOUT_S = 15.0
 STUCK_TIMEOUT_S = 20.0
 TRANSITION_GRACE_S = 2.0
+# Coordinate-loss wiggle: after a zone entry the camera sits close to the
+# toon, the F1 info bubble renders large and off-ROI, and OCR fails until the
+# camera settles — which it only does once the toon MOVES (FM-3, recording
+# 20260722-033228). Pulsing the forward key un-sticks it.
+WIGGLE_AFTER_S = 1.5
+WIGGLE_ON_S = 0.4
+WIGGLE_OFF_S = 0.8
+# Battle: walking into a cog starts a battle that hides the coordinate
+# panel; without a battle concept the runner wiggles into the cog's face
+# until a timeout (recording 20260722-034922). The red gag panel is the
+# battle marker; it must hold for BATTLE_CONFIRM_TICKS consecutive ticks
+# to avoid one-frame false positives. Battles can take minutes, so the
+# BATTLE state gets its own generous timeout instead of the stuck timers.
+BATTLE_TIMEOUT_S = 300.0
+BATTLE_CONFIRM_TICKS = 2
+# While coordinates are lost the runner cannot measure progress, so the
+# stuck clock must not run against a stale baseline (recording
+# 20260722-042637: a battle taunt/attack phase kept the gag panel hidden
+# for 9 s and the stuck timer killed the mission before the panel could
+# appear). Blindness gets its own generous bound instead — long enough
+# for a joined-mid-round battle to reach a detectable gag-choose phase.
+DRIVING_COORD_LOSS_TIMEOUT_S = 45.0
 
 
 def black_screen_fraction(frame: np.ndarray) -> float:
@@ -74,6 +107,22 @@ def is_black_screen(
 ) -> bool:
     """A tunnel or door teleport blanks the screen while the zone loads."""
     return black_screen_fraction(frame) > threshold
+
+
+def is_battle_frame(frame: np.ndarray) -> bool:
+    """Battle UI on screen: the red gag panel, combat_vision's cheapest
+    reliable signal.
+
+    Verified against recording 20260722-034922: every gag-panel frame of
+    the Bottom Feeder battle detects (bbox aspect 2.22 sits inside
+    find_panel's 1.9..2.9 gate) and no street, wiggle-into-cog, battle
+    camera-pan, or loading frame does. Only called when coordinates are
+    lost and the screen is not a loading blackout, so the full BattleState
+    extraction never runs in the live loop.
+    """
+    if frame is None or frame.size == 0:
+        return False
+    return find_panel(frame) is not None
 
 
 def adjacent_waypoint(graph: nx.Graph, entrance_label: str):
@@ -209,6 +258,9 @@ class Observation:
     arrived: bool = False
     distance_to_target: float | None = None
     black_screen: bool = False
+    # Raw per-tick battle signal (red gag panel on screen); the runner
+    # debounces it over BATTLE_CONFIRM_TICKS consecutive ticks.
+    battle: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,6 +283,9 @@ class Directive:
     graph_changed: bool
     needs_replan: bool
     failure: str | None
+    # Recovery pulse: press forward briefly to make the post-zone-entry
+    # camera settle so the oversized info bubble returns to the OCR ROI.
+    wiggle_forward: bool = False
 
 
 class MissionRunner:
@@ -254,6 +309,16 @@ class MissionRunner:
                        coordinate loss is expected during transition_grace.
                        -> DRIVING on coordinate lock in the new zone
                        -> FAILED after reacquire_timeout without a lock
+      BATTLE           a cog battle is running: all keys released, no
+                       wiggling, and none of the stuck/reacquire timers
+                       apply (a battle is not "stuck"). Entered from
+                       ACQUIRING, DRIVING, or TRANSITION when the battle
+                       signal holds for battle_confirm_ticks consecutive
+                       ticks while coordinates are lost.
+                       -> ACQUIRING when the battle signal disappears AND
+                          coordinates re-lock (replan from wherever the
+                          toon ends up)
+                       -> FAILED after battle_timeout
       DONE             past the final leg of a non-cycling mission.
       FAILED           all keys released; ``failure`` explains why.
     """
@@ -262,6 +327,7 @@ class MissionRunner:
     DRIVING = "DRIVING"
     ENTERING_TUNNEL = "ENTERING TUNNEL"
     TRANSITION = "TRANSITION"
+    BATTLE = "BATTLE"
     DONE = "DONE"
     FAILED = "FAILED"
 
@@ -270,6 +336,7 @@ class MissionRunner:
         DRIVING: "DRIVING",
         ENTERING_TUNNEL: "ENTERING TUNNEL",
         TRANSITION: "TRANSITION - WAITING FOR COORDINATES",
+        BATTLE: "IN BATTLE",
         DONE: "MISSION COMPLETE",
         FAILED: "FAILED",
     }
@@ -282,18 +349,32 @@ class MissionRunner:
         stuck_timeout: float = STUCK_TIMEOUT_S,
         transition_grace: float = TRANSITION_GRACE_S,
         progress_epsilon: float = 1.0,
+        wiggle_after: float = WIGGLE_AFTER_S,
+        wiggle_on: float = WIGGLE_ON_S,
+        wiggle_off: float = WIGGLE_OFF_S,
+        battle_timeout: float = BATTLE_TIMEOUT_S,
+        battle_confirm_ticks: int = BATTLE_CONFIRM_TICKS,
+        coord_loss_timeout: float = DRIVING_COORD_LOSS_TIMEOUT_S,
     ) -> None:
         self.mission = mission
         self.reacquire_timeout = reacquire_timeout
         self.stuck_timeout = stuck_timeout
         self.transition_grace = transition_grace
         self.progress_epsilon = progress_epsilon
+        self.wiggle_after = wiggle_after
+        self.wiggle_on = wiggle_on
+        self.wiggle_off = wiggle_off
+        self.battle_timeout = battle_timeout
+        self.battle_confirm_ticks = battle_confirm_ticks
+        self.coord_loss_timeout = coord_loss_timeout
         self.state = self.ACQUIRING
         self.leg_index = 0
         self.failure: str | None = None
         self.state_entered: float | None = None
         self._best_distance: float | None = None
         self._last_progress: float | None = None
+        self._coords_lost_since: float | None = None
+        self._battle_ticks = 0
         self._pending: set[str] = set()
 
     @property
@@ -355,9 +436,46 @@ class MissionRunner:
         if self.state_entered is None:
             self.state_entered = now
             self._last_progress = now
+        if observation.coordinates_ready:
+            self._coords_lost_since = None
+        elif self._coords_lost_since is None:
+            self._coords_lost_since = now
+        # A real battle hides the coordinate panel, so the battle signal
+        # only counts while coordinates are lost and the screen is not a
+        # loading blackout; it must hold for battle_confirm_ticks
+        # consecutive ticks before the runner believes it.
+        if (
+            observation.battle
+            and not observation.coordinates_ready
+            and not observation.black_screen
+        ):
+            self._battle_ticks += 1
+        else:
+            self._battle_ticks = 0
 
         release_keys = False
-        if self.state in (self.ACQUIRING, self.TRANSITION):
+        if (
+            self.state in (self.ACQUIRING, self.DRIVING, self.TRANSITION)
+            and self._battle_ticks >= self.battle_confirm_ticks
+        ):
+            # Battle entry preempts the wiggle-state handlers so neither
+            # the reacquire nor the stuck timeout can fire on this tick.
+            release_keys = True
+            self._enter(self.BATTLE, now)
+        elif self.state == self.BATTLE:
+            if not observation.battle and observation.coordinates_ready:
+                # Battle over and coordinates re-locked: replan from
+                # wherever the toon ended up.
+                self._pending.add("replan")
+                self._enter(self.ACQUIRING, now)
+            elif now - self.state_entered >= self.battle_timeout:
+                release_keys = True
+                self._fail(
+                    f"battle did not end within {self.battle_timeout:.0f}s "
+                    f"on {self._describe_leg()}",
+                    now,
+                )
+        elif self.state in (self.ACQUIRING, self.TRANSITION):
             if observation.coordinates_ready:
                 self._enter(self.DRIVING, now)
             elif now - self.state_entered >= self.reacquire_timeout:
@@ -384,6 +502,24 @@ class MissionRunner:
                     self._enter(self.ENTERING_TUNNEL, now)
                 else:
                     self._advance(now, via_transition=False)
+            elif not observation.coordinates_ready:
+                # Coordinate-blind: progress cannot be measured, so the
+                # stuck clock pauses. Blindness is bounded separately,
+                # leaving the battle check (which preempts this state
+                # every tick) room to fire once the gag panel appears.
+                self._last_progress = now
+                if (
+                    self._coords_lost_since is not None
+                    and now - self._coords_lost_since
+                    >= self.coord_loss_timeout
+                ):
+                    release_keys = True
+                    self._fail(
+                        "coordinates lost for "
+                        f"{self.coord_loss_timeout:.0f}s while driving "
+                        f"{self._describe_leg()}",
+                        now,
+                    )
             else:
                 self._note_progress(observation)
                 if now - self._last_progress >= self.stuck_timeout:
@@ -409,6 +545,31 @@ class MissionRunner:
             release_keys = True
         return self._directive(observation, release_keys=release_keys)
 
+    def _wiggle_forward(self, observation: Observation) -> bool:
+        """Pulse forward to settle the post-zone-entry camera (FM-3).
+
+        Active while coordinates stay lost (and the screen is not a loading
+        blackout) in ACQUIRING, DRIVING, or TRANSITION, starting
+        ``wiggle_after`` seconds after the loss (or after entering the
+        state, whichever is later), in an on/off duty cycle.
+        """
+        if self.state not in (self.ACQUIRING, self.DRIVING, self.TRANSITION):
+            return False
+        if observation.coordinates_ready or observation.black_screen:
+            return False
+        if observation.battle:
+            # A battle is starting (signal not yet confirmed): do not
+            # pulse forward into the cog's face while it confirms.
+            return False
+        if self._coords_lost_since is None or self.state_entered is None:
+            return False
+        reference = max(self._coords_lost_since, self.state_entered)
+        elapsed = observation.now - reference - self.wiggle_after
+        if elapsed < 0:
+            return False
+        phase = elapsed % (self.wiggle_on + self.wiggle_off)
+        return phase < self.wiggle_on
+
     def _directive(
         self, observation: Observation, *, release_keys: bool
     ) -> Directive:
@@ -417,26 +578,31 @@ class MissionRunner:
             and self.state_entered is not None
             and observation.now - self.state_entered <= self.transition_grace
         )
+        wiggle = not release_keys and self._wiggle_forward(observation)
+        status = self.STATUS[self.state]
+        if wiggle:
+            status += " | WIGGLING FORWARD"
         directive = Directive(
             state=self.state,
             leg_index=self.leg_index,
             leg=self.leg,
-            status=self.STATUS[self.state],
+            status=status,
             release_keys=release_keys,
             hold_forward=self.state == self.ENTERING_TUNNEL,
             suppress_coordinate_loss=(
-                self.state == self.ENTERING_TUNNEL or in_grace
+                self.state == self.ENTERING_TUNNEL or in_grace or wiggle
             ),
             reset_coordinates="reset" in self._pending,
             graph_changed="graph" in self._pending,
             needs_replan="replan" in self._pending,
             failure=self.failure,
+            wiggle_forward=wiggle,
         )
         self._pending.clear()
         return directive
 
 
-def loopylane_loop() -> Mission:
+def loopylane_loop(street_graph: str = "loopylane") -> Mission:
     """TTC playground -> Loopy Lane, then shuttle the street until Escape."""
     return Mission(
         name="loopylane-loop",
@@ -449,14 +615,22 @@ def loopylane_loop() -> Mission:
                 drive_through=True,
                 avoidance=False,
             ),
-            Leg("loopylane", AdjacentTarget("mml-tunnel")),
-            Leg("loopylane", AdjacentTarget("ttc-tunnel")),
+            Leg(street_graph, AdjacentTarget("mml-tunnel")),
+            Leg(street_graph, AdjacentTarget("ttc-tunnel")),
         ),
         cycle_from=1,
     )
 
 
-MISSIONS = {"loopylane-loop": loopylane_loop}
+def loopylane_danger_loop() -> Mission:
+    """The same loop on the stress-test graph routed through cog-heavy areas."""
+    return loopylane_loop("loopylane-danger")
+
+
+MISSIONS = {
+    "loopylane-loop": loopylane_loop,
+    "loopylane-danger-loop": loopylane_danger_loop,
+}
 
 
 def main() -> None:
@@ -466,7 +640,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--mission",
-        default="loopylane-loop",
+        # Stress-testing phase: the danger graph is the default for now.
+        default="loopylane-danger-loop",
         choices=sorted(MISSIONS),
         help="mission name from the registry (default: %(default)s)",
     )
@@ -507,6 +682,7 @@ def main() -> None:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
+    add_record_arguments(parser)
     args = parser.parse_args()
     if args.cog_every < 1:
         parser.error("--cog-every must be at least 1")
@@ -533,6 +709,9 @@ def main() -> None:
     ]
 
     runner = MissionRunner(mission)
+    # World-space keep-out around every non-target shop door (recording
+    # 20260722-110407: a doormat auto-opened and pulled the toon inside).
+    door_guard = DoorGuard()
     visualizer = (
         None
         if args.no_visualization
@@ -543,6 +722,13 @@ def main() -> None:
         capture,
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
+    )
+    recorder = build_recorder(
+        args,
+        entry_point="navigate_mission",
+        graphs=sorted(graphs),
+        mission=mission.name,
+        panel_roi=perception.reader.roi,
     )
     controller = KeyController(enabled=not args.dry_run)
 
@@ -567,11 +753,14 @@ def main() -> None:
     follower: PathFollower | None = None
     route = None
     command: ControlCommand | None = None
+    unbiased_command: ControlCommand | None = None
     position = None
     heading = None
     smoothed_coordinate = None
     avoidance = None
     cog_view_frame = None
+    door_state = None
+    door_shaped = door_masked = False
     last_report = 0.0
     printed_leg = -1
     stop_reason = "Stopped."
@@ -579,8 +768,11 @@ def main() -> None:
 
     if visualizer is not None:
         cv.namedWindow(window_title, cv.WINDOW_NORMAL)
+        cv.resizeWindow(window_title, visualizer.width, visualizer.height)
         cv.imshow(window_title, visualizer.render(status=view_status))
         cv.waitKey(1)
+        if not keep_window_on_top(window_title):
+            print("Warning: could not pin the dashboard window on top.")
     for remaining in range(args.countdown, 0, -1):
         print(f"Starting in {remaining}...")
         time.sleep(1)
@@ -589,14 +781,52 @@ def main() -> None:
     frame_period = 1.0 / max(args.fps, 1.0)
     capture.start_stream(target_fps=round(max(args.fps, 1.0)))
     emergency_stop = EmergencyStop()
+
+    def record_this_tick(perceived, directive, started, status) -> None:
+        """Additive --record hook: snapshot the tick that just ran."""
+        if recorder is None:
+            return
+        recorder.record_tick(
+            frame=perceived.frame,
+            status=status,
+            mission_state=directive.state,
+            leg_index=directive.leg_index,
+            leg=directive.leg.description,
+            fix=perceived.fix,
+            position=position,
+            heading=heading,
+            route_node_ids=route.node_ids if route is not None else None,
+            command=command,
+            command_unbiased=unbiased_command,
+            avoidance=avoidance,
+            keys=controller.state,
+            cog_inference_ms=cog.inference_ms,
+            loop_ms=(time.perf_counter() - started) * 1000.0,
+            battle=battle,
+            door_guard=door_guard_record(
+                door_state, shaped=door_shaped, masked=door_masked
+            ),
+        )
+
     try:
         while True:
             if emergency_stop.poll(False) == EmergencyStop.STOP:
                 stop_reason = "Emergency stop."
                 break
             started = time.perf_counter()
+            door_state = None
+            door_shaped = door_masked = False
             perceived = perception.read()
             now = time.monotonic()
+            black = is_black_screen(perceived.frame)
+            # The battle check (red gag panel) only runs when coordinates
+            # are lost and the screen is not a loading blackout — the one
+            # situation where a battle explains the loss.
+            battle = (
+                not perceived.fix.ready
+                and not black
+                and is_battle_frame(perceived.frame)
+            )
             directive = runner.update(
                 Observation(
                     now=now,
@@ -607,7 +837,8 @@ def main() -> None:
                         if command is not None
                         else None
                     ),
-                    black_screen=is_black_screen(perceived.frame),
+                    black_screen=black,
+                    battle=battle,
                 )
             )
             if directive.release_keys:
@@ -615,6 +846,7 @@ def main() -> None:
             if directive.reset_coordinates:
                 perception.reset()
                 cog.reset()
+                door_guard.reset()
                 position = heading = None
                 smoothed_coordinate = None
                 avoidance = None
@@ -623,6 +855,7 @@ def main() -> None:
                 follower = None
                 route = None
                 command = None
+                unbiased_command = None
             if directive.graph_changed and visualizer is not None:
                 visualizer.graph = graphs[directive.leg.graph_name]
                 visualizer.refresh(recalculate_viewport=True)
@@ -631,9 +864,11 @@ def main() -> None:
                     "MISSION FAILED (candidate for FAILURE_MODES.md): "
                     f"{directive.failure}"
                 )
+                record_this_tick(perceived, directive, started, stop_reason)
                 break
             if directive.state == MissionRunner.DONE:
                 stop_reason = "Mission complete."
+                record_this_tick(perceived, directive, started, stop_reason)
                 break
 
             leg = directive.leg
@@ -646,6 +881,22 @@ def main() -> None:
 
             if perceived.fix.lost and not directive.suppress_coordinate_loss:
                 controller.stop()
+            if directive.wiggle_forward:
+                # FM-3 recovery: pulse forward so the post-zone-entry camera
+                # settles and the oversized info bubble shrinks back into the
+                # OCR ROI. Off-phases release keys via the loss path above.
+                controller.apply(
+                    ControlCommand(
+                        forward=True,
+                        left=False,
+                        right=False,
+                        arrived=False,
+                        heading_error=0.0,
+                        lookahead_point=(0.0, 0.0),
+                        distance_to_target=0.0,
+                        segment_index=0,
+                    )
+                )
             if perceived.fix.ready:
                 position = perceived.fix.position
                 heading = perceived.fix.heading
@@ -674,12 +925,24 @@ def main() -> None:
                             f"{route.start_distance:.1f} units"
                         )
                     command = follower.update(position, heading)
+                    unbiased_command = command
                     if leg.avoidance and cog.active:
                         avoidance = cog.update(perceived.frame)
                         cog_view_frame = perceived.frame
-                        command = cog.bias(follower, command, avoidance)
                     else:
                         avoidance = None
+                    door_state = door_guard.assess(
+                        graphs[leg.graph_name],
+                        position,
+                        heading,
+                        target=targets[directive.leg_index],
+                    )
+                    steering = bias_and_guard(
+                        cog, follower, command, avoidance, door_state
+                    )
+                    command = steering.command
+                    door_shaped = steering.shaped
+                    door_masked = steering.masked
                     controller.apply(command)
                     base_status = "DRY RUN" if args.dry_run else "DRIVING"
                     if (
@@ -688,10 +951,14 @@ def main() -> None:
                         and cog.steer
                     ):
                         base_status += " | AVOIDING"
+                    if steering.intervened:
+                        base_status += " | DOOR GUARD"
                     if perceived.fix.used_cached_heading:
                         base_status += " | HEADING CACHED"
                 else:
                     base_status = perceived.fix.status
+                    if directive.wiggle_forward:
+                        base_status += " | WIGGLING FORWARD"
             elif directive.state == MissionRunner.ENTERING_TUNNEL:
                 # Hold forward into the tunnel mouth, steering toward the
                 # tunnel node, until the loading screen goes black. On
@@ -761,6 +1028,7 @@ def main() -> None:
                 cv.imshow(window_title, image)
                 cv.waitKey(1)
 
+            record_this_tick(perceived, directive, started, view_status)
             elapsed = time.perf_counter() - started
             if elapsed < frame_period:
                 time.sleep(frame_period - elapsed)
@@ -769,9 +1037,19 @@ def main() -> None:
     finally:
         controller.stop()
         capture.stop_stream()
+        if recorder is not None:
+            recorder.close()
+        print(stop_reason)
         if visualizer is not None:
+            # Keep the last dashboard visible so a failed run can be
+            # inspected; any key (or 15 s) dismisses it.
+            cv.imshow(
+                window_title,
+                visualizer.render(status=stop_reason.upper()),
+            )
+            cv.waitKey(15000)
             cv.destroyWindow(window_title)
-    print(stop_reason)
+        export_annotated_after_run(args, recorder)
 
 
 if __name__ == "__main__":

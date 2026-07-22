@@ -73,7 +73,7 @@ class TTCNavigationTests(unittest.TestCase):
             command=command,
             status="TEST",
         )
-        self.assertEqual(image.shape, (620, 1470, 3))
+        self.assertEqual(image.shape, (720, 1840, 3))
         self.assertGreater(int(image.max()), int(image.min()))
 
     def test_dashboard_renders_coordinate_diagnostics(self) -> None:
@@ -87,7 +87,7 @@ class TTCNavigationTests(unittest.TestCase):
             key_state={"up": True, "left": False, "right": False},
             loop_ms=12.5,
         )
-        self.assertEqual(image.shape, (620, 1470, 3))
+        self.assertEqual(image.shape, (720, 1840, 3))
         # The binary preview contains both foreground and background pixels.
         debug_panel = image[:, 720:1120]
         self.assertTrue((debug_panel == 0).any())

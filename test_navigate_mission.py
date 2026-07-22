@@ -1,10 +1,14 @@
 import unittest
 from pathlib import Path
 
+import cv2 as cv
 import networkx as nx
 import numpy as np
 
+from cog_avoidance import AvoidanceState
+from door_avoidance import DoorGuard
 from graph_io import load_graph
+from navigation import ControlCommand, PathFollower
 from navigate_mission import (
     AdjacentTarget,
     LabelTarget,
@@ -16,10 +20,16 @@ from navigate_mission import (
     adjacent_waypoint,
     black_screen_fraction,
     drive_toward_command,
+    is_battle_frame,
     is_black_screen,
     loopylane_loop,
 )
-from street_runtime import CoordinateSmoother
+from street_runtime import (
+    CogPipeline,
+    CoordinateSmoother,
+    bias_and_guard,
+    door_guard_record,
+)
 
 
 def observation(
@@ -29,6 +39,7 @@ def observation(
     arrived: bool = False,
     distance: float | None = None,
     black: bool = False,
+    battle: bool = False,
 ) -> Observation:
     return Observation(
         now=now,
@@ -36,6 +47,7 @@ def observation(
         arrived=arrived,
         distance_to_target=distance,
         black_screen=black,
+        battle=battle,
     )
 
 
@@ -452,6 +464,488 @@ class CoordinateSmootherTests(unittest.TestCase):
         self.assertFalse(fix.used_cached_heading)
         self.assertFalse(fix.ready)
         self.assertEqual(len(smoother.samples), 0)
+
+
+class WiggleRecoveryTests(unittest.TestCase):
+    """FM-3: pulse forward while coordinates stay lost so the camera settles."""
+
+    def driving_runner(self) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def test_no_wiggle_before_the_delay(self) -> None:
+        runner = self.driving_runner()
+        directive = runner.update(observation(1.0))
+        self.assertFalse(directive.wiggle_forward)
+        directive = runner.update(observation(2.4))
+        self.assertFalse(directive.wiggle_forward)
+
+    def test_wiggle_pulses_with_the_duty_cycle(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))  # loss starts at t=1.0
+        # wiggle_after=1.5 -> pulses start at t=2.5: on 0.4s, off 0.8s.
+        on_tick = runner.update(observation(2.6))
+        self.assertTrue(on_tick.wiggle_forward)
+        self.assertTrue(on_tick.suppress_coordinate_loss)
+        self.assertIn("WIGGLING FORWARD", on_tick.status)
+        off_tick = runner.update(observation(3.2))
+        self.assertFalse(off_tick.wiggle_forward)
+        self.assertFalse(off_tick.suppress_coordinate_loss)
+        next_on = runner.update(observation(3.8))
+        self.assertTrue(next_on.wiggle_forward)
+
+    def test_no_wiggle_during_a_black_screen(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        # A black screen on a non-drive-through leg fails the mission, so use
+        # the drive-through first leg semantics: black screen while lost must
+        # simply not wiggle on the tick it happens.
+        directive = runner.update(observation(2.6, black=True))
+        self.assertFalse(directive.wiggle_forward)
+
+    def test_lock_recovery_stops_wiggling(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        self.assertTrue(runner.update(observation(2.6)).wiggle_forward)
+        recovered = runner.update(observation(3.0, ready=True))
+        self.assertFalse(recovered.wiggle_forward)
+        # A fresh loss restarts the delay from the new loss time.
+        directive = runner.update(observation(3.5))
+        self.assertFalse(directive.wiggle_forward)
+
+    def test_transition_wiggles_after_its_own_delay(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        runner.update(observation(1.0, arrived=True))  # ENTERING_TUNNEL
+        runner.update(observation(2.0, black=True))  # TRANSITION
+        self.assertEqual(runner.state, MissionRunner.TRANSITION)
+        early = runner.update(observation(3.0))
+        self.assertFalse(early.wiggle_forward)
+        late = runner.update(observation(3.8))
+        self.assertTrue(late.wiggle_forward)
+
+    def test_failed_state_never_wiggles(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        # Blind driving no longer trips the stuck timeout (the progress
+        # clock pauses); the coordinate-loss timeout fails it instead.
+        directive = runner.update(observation(47.0))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        self.assertFalse(directive.wiggle_forward)
+        self.assertTrue(directive.release_keys)
+
+
+class CoordinateLossTimerTests(unittest.TestCase):
+    """The stuck clock must not run while coordinate-blind (recording
+    20260722-042637: a battle taunt/attack phase kept the gag panel hidden
+    and the no-progress timer killed the mission before the panel could
+    appear)."""
+
+    def driving_runner(self) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def test_stuck_clock_pauses_while_blind(self) -> None:
+        runner = self.driving_runner()
+        # 10 s of visible non-progress, then 30 s blind: old code failed at
+        # t=20 ("no progress"); now the blind stretch must not count.
+        runner.update(observation(5.0, ready=True, distance=50.0))
+        runner.update(observation(10.0, ready=True, distance=50.0))
+        for t in (11.0, 20.0, 30.0, 40.0):
+            runner.update(observation(t))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
+    def test_blind_driving_fails_after_coord_loss_timeout(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(10.0))  # loss starts
+        runner.update(observation(54.0))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        runner.update(observation(55.5))  # 45 s blind
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        self.assertIn("coordinates lost", runner.failure)
+
+    def test_battle_preempts_late_in_a_long_blindness(self) -> None:
+        # Joined mid-round: the gag panel can appear tens of seconds after
+        # the coordinates vanish. The battle check must still win.
+        runner = self.driving_runner()
+        runner.update(observation(10.0))
+        runner.update(observation(40.0))
+        runner.update(observation(41.0, battle=True))
+        runner.update(observation(41.1, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+
+    def test_visible_no_progress_still_fails(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0, ready=True, distance=50.0))
+        runner.update(observation(19.0, ready=True, distance=50.0))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        runner.update(observation(21.5, ready=True, distance=50.0))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        self.assertIn("no progress", runner.failure)
+
+    def test_progress_resets_after_blindness_recovers(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(5.0, ready=True, distance=50.0))
+        for t in (10.0, 15.0, 20.0):
+            runner.update(observation(t))  # blind
+        # Recovery gets a fresh stuck window from the end of the blindness.
+        runner.update(observation(21.0, ready=True, distance=50.0))
+        runner.update(observation(39.0, ready=True, distance=50.0))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        runner.update(observation(41.5, ready=True, distance=50.0))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+
+
+class SpeedGateTests(unittest.TestCase):
+    """Teleport-scale OCR misreads must not enter the sample window
+    (recording 20260722-042637: a failed x row shifted every remaining row
+    up one slot, reading x=-33.9 while the toon stood at x=-456.9)."""
+
+    @staticmethod
+    def sample(x: float, y: float, h: float = 10.0) -> dict[str, float]:
+        return {"x": x, "y": y, "h": h}
+
+    def locked_smoother(self) -> CoordinateSmoother:
+        smoother = CoordinateSmoother()
+        for index in range(5):
+            smoother.update(
+                self.sample(-456.0 - 0.5 * index, -119.0), 0.033 * index
+            )
+        return smoother
+
+    def test_normal_walking_speed_is_accepted(self) -> None:
+        smoother = self.locked_smoother()
+        fix = smoother.update(self.sample(-459.0, -119.5), 0.2)
+        self.assertTrue(fix.ready)
+        self.assertIn(fix.status, ("ACQUIRING COORDINATES", "HEADING CACHED"))
+
+    def test_teleport_read_is_rejected(self) -> None:
+        smoother = self.locked_smoother()
+        before = smoother.update(self.sample(-458.5, -119.0), 0.166).position
+        fix = smoother.update(self.sample(-33.9, -0.4), 0.2)
+        self.assertEqual(fix.status, "COORDINATE OUTLIER")
+        self.assertFalse(fix.lost)  # a short burst only degrades
+        after = smoother.update(self.sample(-458.6, -119.1), 0.233)
+        self.assertAlmostEqual(after.position[0], before[0], delta=1.0)
+
+    def test_sustained_relocation_relocks_after_loss(self) -> None:
+        smoother = self.locked_smoother()
+        # Rejections longer than LOST_AFTER clear the window AND the speed
+        # reference, so a genuine relocation re-locks instead of deadlocking.
+        for index in range(15):
+            fix = smoother.update(
+                self.sample(100.0 + 0.2 * index, 50.0), 0.3 + 0.033 * index
+            )
+        self.assertTrue(fix.ready)
+        self.assertAlmostEqual(fix.position[1], 50.0)
+
+    def test_reset_clears_the_speed_reference(self) -> None:
+        smoother = self.locked_smoother()
+        smoother.reset()
+        fix = smoother.update(self.sample(100.0, 50.0), 1.0)
+        self.assertNotEqual(fix.status, "COORDINATE OUTLIER")
+
+
+class BattleStateTests(unittest.TestCase):
+    """Walking into a cog: lost coordinates + battle UI must idle, not
+    wiggle (recording 20260722-034922)."""
+
+    def driving_runner(self) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def battling_runner(self) -> MissionRunner:
+        """A runner two confirmed battle ticks past a coordinate loss."""
+        runner = self.driving_runner()
+        runner.update(observation(1.0))  # coordinates lost
+        runner.update(observation(2.6, battle=True))
+        runner.update(observation(2.7, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        return runner
+
+    def test_battle_signal_enters_battle_and_releases_keys(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))  # coordinates lost
+        # First battle tick: not confirmed yet, but wiggling must already
+        # hold off (t=2.6 is inside the wiggle-on phase without a battle).
+        first = runner.update(observation(2.6, battle=True))
+        self.assertEqual(first.state, MissionRunner.DRIVING)
+        self.assertFalse(first.wiggle_forward)
+        # Second consecutive tick confirms the battle.
+        confirmed = runner.update(observation(2.7, battle=True))
+        self.assertEqual(confirmed.state, MissionRunner.BATTLE)
+        self.assertEqual(confirmed.status, "IN BATTLE")
+        self.assertTrue(confirmed.release_keys)
+        self.assertFalse(confirmed.wiggle_forward)
+        self.assertIsNone(confirmed.failure)
+
+    def test_one_tick_battle_blip_does_not_enter_battle(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        runner.update(observation(1.2, battle=True))  # single-tick blip
+        directive = runner.update(observation(1.3))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        directive = runner.update(observation(1.4, battle=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+
+    def test_battle_signal_with_coordinates_ready_is_ignored(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0, ready=True, battle=True))
+        directive = runner.update(observation(1.1, ready=True, battle=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+
+    def test_wiggle_still_works_without_a_battle_signal(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))  # loss starts, no battle anywhere
+        directive = runner.update(observation(2.6))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertTrue(directive.wiggle_forward)
+
+    def test_battle_idles_without_wiggling_or_key_holds(self) -> None:
+        runner = self.battling_runner()
+        directive = runner.update(observation(60.0, battle=True))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+        self.assertEqual(directive.status, "IN BATTLE")
+        self.assertFalse(directive.wiggle_forward)
+        self.assertFalse(directive.hold_forward)
+
+    def test_battle_end_and_relock_resume_the_mission(self) -> None:
+        runner = self.battling_runner()
+        # Panel gone but coordinates still lost (battle movie): stay put.
+        directive = runner.update(observation(50.0))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+        # Coordinates re-lock without the battle signal: back to acquiring
+        # with a replan, then driving continues the same leg.
+        directive = runner.update(observation(60.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.ACQUIRING)
+        self.assertTrue(directive.needs_replan)
+        self.assertEqual(directive.leg_index, 0)
+        directive = runner.update(observation(60.1, ready=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertEqual(directive.leg_index, 0)
+        self.assertIsNone(directive.failure)
+
+    def test_relock_alone_does_not_exit_while_the_panel_shows(self) -> None:
+        runner = self.battling_runner()
+        directive = runner.update(observation(60.0, ready=True, battle=True))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+
+    def test_battle_timeout_fails_with_a_battle_reason(self) -> None:
+        runner = self.battling_runner()  # battle entered at t=2.7
+        directive = runner.update(observation(302.6, battle=True))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+        directive = runner.update(observation(302.8, battle=True))
+        self.assertEqual(directive.state, MissionRunner.FAILED)
+        self.assertTrue(directive.release_keys)
+        self.assertIn("battle did not end", directive.failure)
+
+    def test_stuck_timeout_does_not_fire_during_battle(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(0.1, ready=True, distance=50.0))
+        runner.update(observation(1.0, battle=True))
+        runner.update(observation(1.1, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        # Far past both the 20 s stuck and 15 s reacquire timeouts.
+        directive = runner.update(observation(120.0, battle=True))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+        self.assertIsNone(directive.failure)
+        # And the stuck timer restarts fresh once driving resumes.
+        runner.update(observation(121.0, ready=True))
+        runner.update(observation(121.1, ready=True, distance=50.0))
+        directive = runner.update(observation(140.0, ready=True, distance=50.0))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+
+    def test_battle_preempts_the_reacquire_timeout(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0))  # ACQUIRING, never locked
+        runner.update(observation(14.9, battle=True))
+        # The reacquire timeout would fire at t=15.0; battle wins.
+        directive = runner.update(observation(15.0, battle=True))
+        self.assertEqual(directive.state, MissionRunner.BATTLE)
+        self.assertIsNone(directive.failure)
+
+
+class DoorGuardIntegrationTests(unittest.TestCase):
+    """The live loops' steering seam: shape the cog escape side, fold the
+    cog bias, then mask with the door keep-out (recording 20260722-110407:
+    a doormat auto-opened and pulled the toon inside -> FAILED)."""
+
+    FACING_PLUS_X = 270.0  # game heading 270 faces math 0 (+X)
+
+    @staticmethod
+    def door_graph() -> nx.Graph:
+        graph = nx.Graph(name="seam-street")
+        graph.add_node(0, pos=(0.0, 0.0), label="start", type="waypoint")
+        graph.add_node(1, pos=(100.0, 0.0), label="end", type="waypoint")
+        graph.add_node(
+            2, pos=(30.0, 10.0), label=None, type="door", building="North Shop"
+        )
+        graph.add_edge(0, 1, weight=100.0)
+        graph.add_edge(2, 1, weight=71.4)
+        return graph
+
+    @staticmethod
+    def cog_escape(away_direction: float) -> AvoidanceState:
+        """A cog forward-block committed to an escape side."""
+        return AvoidanceState(
+            heading_bias=35.0 * away_direction,
+            forward_allowed=False,
+            engaged=True,
+            blocked=True,
+            total_threat=1.0,
+            raw_bias=35.0 * away_direction,
+            threats=(),
+            away_direction=away_direction,
+            hold_turn=True,
+            escaping=False,
+        )
+
+    def setUp(self) -> None:
+        self.cog = CogPipeline(enabled=False, every=1, steer=True)
+        self.follower = PathFollower(((0.0, 0.0), (100.0, 0.0)))
+
+    def test_door_block_masks_the_follower_command(self) -> None:
+        # 7.2 units from the door with it ahead-left: the seam must veto
+        # forward and turn away even with no cogs in sight.
+        guard = DoorGuard()
+        doors = guard.assess(
+            self.door_graph(), (24.0, 6.0), self.FACING_PLUS_X, target=None
+        )
+        command = self.follower.update((24.0, 6.0), self.FACING_PLUS_X)
+        self.assertTrue(command.forward)
+        outcome = bias_and_guard(self.cog, self.follower, command, None, doors)
+        self.assertFalse(outcome.command.forward)
+        self.assertTrue(outcome.command.right)  # away from the door
+        self.assertFalse(outcome.command.left)
+        self.assertTrue(outcome.masked)
+        self.assertFalse(outcome.shaped)
+        self.assertTrue(outcome.intervened)
+        record = door_guard_record(
+            doors, shaped=outcome.shaped, masked=outcome.masked
+        )
+        self.assertTrue(record["masked"])
+        self.assertTrue(record["block_forward"])
+        self.assertEqual(record["threats"][0]["node"], 2)
+
+    def test_cog_escape_is_shaped_away_from_the_doored_side(self) -> None:
+        # Door abeam on the LEFT while a cog block commits to escaping
+        # left: the seam flips the escape to the door-free right side.
+        guard = DoorGuard()
+        doors = guard.assess(
+            self.door_graph(), (30.0, 0.0), self.FACING_PLUS_X, target=None
+        )
+        self.assertTrue(doors.door_on_left)
+        self.assertFalse(doors.engaged)  # abeam: no veto of its own
+        command = self.follower.update((30.0, 0.0), self.FACING_PLUS_X)
+        outcome = bias_and_guard(
+            self.cog, self.follower, command, self.cog_escape(1.0), doors
+        )
+        self.assertTrue(outcome.shaped)
+        self.assertFalse(outcome.command.forward)  # cog block still holds
+        self.assertTrue(outcome.command.right)  # flipped away-turn
+        self.assertFalse(outcome.command.left)
+        record = door_guard_record(
+            doors, shaped=outcome.shaped, masked=outcome.masked
+        )
+        self.assertTrue(record["shaped"])
+
+    def test_guard_is_inactive_while_coordinates_are_not_ready(self) -> None:
+        # The loops pass doors=None whenever the fix is not ready: the
+        # seam must be a pure pass-through and record nothing.
+        command = self.follower.update((10.0, 0.0), self.FACING_PLUS_X)
+        outcome = bias_and_guard(self.cog, self.follower, command, None, None)
+        self.assertIs(outcome.command, command)
+        self.assertFalse(outcome.intervened)
+        self.assertIsNone(door_guard_record(None))
+
+    def test_fatal_recording_geometry_triggers_the_guard(self) -> None:
+        # Recorded track samples from 20260722-110407, t~33.3-33.6 s: the
+        # OCR heading is frozen at 172.1 while the toon drives straight at
+        # door 25 ("Sidesplitter's Mending"). The exempted leg target is
+        # the real one (waypoint beside mml-tunnel).
+        graph = load_graph(Path("graphs.json"), "loopylane-danger")
+        target = adjacent_waypoint(graph, "mml-tunnel")
+        guard = DoorGuard()
+        state = None
+        for position in (
+            (-281.9, -18.2),
+            (-282.8, -18.3),
+            (-283.7, -18.3),
+            (-284.5, -18.3),
+            (-286.2, -18.3),
+        ):
+            state = guard.assess(graph, position, 172.1, target=target)
+        # Approach veto: the rightward arc toward the door is suppressed
+        # while still ~12.7 units out.
+        self.assertTrue(state.reference_from_track)
+        self.assertTrue(state.veto_right)
+        self.assertFalse(state.block_forward)
+        for position in (
+            (-287.3, -18.1),
+            (-289.0, -17.8),
+            (-290.9, -17.2),
+        ):
+            state = guard.assess(graph, position, 172.1, target=target)
+        # Inner block at ~8.4 units, well before the ~4-unit doormat
+        # capture: forward vetoed, mandatory turn away (left).
+        self.assertTrue(state.block_forward)
+        self.assertEqual(state.away_direction, 1.0)
+        self.assertEqual(
+            state.nearest.building, "Sidesplitter's Mending"
+        )
+        masked = bias_and_guard(
+            self.cog,
+            self.follower,
+            self.follower.update((0.0, 0.0), self.FACING_PLUS_X),
+            None,
+            state,
+        )
+        self.assertFalse(masked.command.forward)
+        self.assertTrue(masked.command.left)
+
+
+RECORDING = Path("recordings") / "20260722-034922"
+# Final frames of the run: the Bottom Feeder battle's gag panel on screen.
+BATTLE_FRAMES = ("rec_18914093.png", "rec_18915000.png", "rec_18915703.png")
+# Mid-run frames without battle UI: wiggling into the cog's face, street
+# driving near the playground, and the battle-intro camera pan (no panel).
+NO_BATTLE_FRAMES = (
+    "rec_18907609.png",
+    "rec_18910390.png",
+    "rec_18912687.png",
+)
+
+
+@unittest.skipUnless(RECORDING.exists(), "recording 20260722-034922 missing")
+class BattleFrameFixtureTests(unittest.TestCase):
+    """The detector against real frames from recording 20260722-034922."""
+
+    def load(self, name: str) -> np.ndarray:
+        frame = cv.imread(str(RECORDING / name))
+        self.assertIsNotNone(frame, f"could not read {name}")
+        return frame
+
+    def test_battle_frames_detect_the_battle_ui(self) -> None:
+        for name in BATTLE_FRAMES:
+            with self.subTest(frame=name):
+                frame = self.load(name)
+                self.assertTrue(is_battle_frame(frame))
+                # The battle screen must not read as a loading blackout.
+                self.assertFalse(is_black_screen(frame))
+
+    def test_street_frames_do_not_detect_a_battle(self) -> None:
+        for name in NO_BATTLE_FRAMES:
+            with self.subTest(frame=name):
+                self.assertFalse(is_battle_frame(self.load(name)))
+
+    def test_empty_frame_is_not_a_battle(self) -> None:
+        self.assertFalse(is_battle_frame(np.zeros((60, 80, 3), np.uint8)))
 
 
 if __name__ == "__main__":
