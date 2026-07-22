@@ -6,10 +6,38 @@ crops into the ten Toontown Central cog types.
 
 ## Included models
 
-- `models/nametag_yolo26n_ttc.onnx` — default demo model; CUDA ONNX Runtime
-- `models/nametag_yolo26n_ttc.pt` — PyTorch checkpoint for validation or export
+- `models/nametag_yolo26n_ttc_occl.onnx` / `.pt` — DEFAULT since
+  2026-07-22: occlusion + scale augmented retrain (run
+  `yolo26n_800_occl2`). Trained on the same labeled set plus
+  `augment_bubble_occlusion.py` output: real info-bubble patches
+  (harvested from `recordings/*`) composited over labeled tags, plus
+  zoom-crop scale variants (tag widths up to ~230 px, half
+  bubble-composited).
+- `models/nametag_yolo26n_ttc.onnx` / `.pt` — the original model, kept
+  for comparisons (`eval_occlusion_model.py` runs old-vs-new).
 
 The ONNX model is used by default because it has lower single-frame overhead.
+
+### Why the retrain exists (FM-2 findings, 2026-07-22)
+
+The original labels all came from fixed-scale template matching (~105×50
+px), which produced two blind spots confirmed by paste experiments and the
+fatal-window evals: (1) partial occlusion by the info bubble was never
+labeled, and (2) the detector was SIZE-LOCKED — fully visible tags at
+≥~120 px width (exactly what close cogs render) were hard-missed at any
+confidence. Occluded-val recall: old 0.445 → v2 0.891 mAP50 split.
+Fatal-window frame rates (old → v2): 22%→39%, 40%→60%, 33%→57%; the
+functional metric is gap length vs the 0.9 s ghost lifetime — v2's worst
+detection gap across all three fatal windows is 0.55 s (old: 0.87 s).
+Control-set FPs: 2.0% → 4.6% of quiet frames, mostly sub-0.4 confidence.
+Latency unchanged (~9.6 ms mean). Some window frames are only reachable by
+fixing the edge-indicator filter (tags in the edge band get eaten — see
+FM-7's stationarity follow-up).
+
+Reproduce: `augment_bubble_occlusion.py harvest` then `build
+--zoom-variants 2`, `prepare_nametag_yolo.py`, `train_nametag_yolo.py`,
+then export best.pt with ultralytics (`format='onnx', imgsz=800,
+opset=20`). Evaluate with `eval_occlusion_model.py`.
 
 ## Demo
 

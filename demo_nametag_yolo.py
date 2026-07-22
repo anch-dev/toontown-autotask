@@ -22,7 +22,7 @@ from dxcam_capture import DXCamCapture
 from nametag_classifier import TTCNametagClassifier
 
 
-DEFAULT_WEIGHTS = Path("models/nametag_yolo26n_ttc.onnx")
+DEFAULT_WEIGHTS = Path("models/nametag_yolo26n_ttc_occl.onnx")
 
 
 def recorded_frames(source: Path) -> Iterator[np.ndarray]:

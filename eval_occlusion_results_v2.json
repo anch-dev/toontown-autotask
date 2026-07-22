@@ -1,0 +1,1382 @@
+{
+  "old_weights": "models\\nametag_yolo26n_ttc.onnx",
+  "new_weights": "models\\nametag_yolo26n_ttc_occl.onnx",
+  "windows": [
+    {
+      "window": "042637 Short Change",
+      "frames": 36,
+      "note": "tag half-hidden behind the bubble's right edge; collision",
+      "old": {
+        "hits": 8,
+        "rate": 0.222,
+        "mean_conf": 0.751
+      },
+      "new": {
+        "hits": 14,
+        "rate": 0.389,
+        "mean_conf": 0.94
+      },
+      "per_frame": [
+        {
+          "model": "old",
+          "t_ms": 21186000.0,
+          "frame": "rec_21186000.png",
+          "hit": true,
+          "conf": 0.7425854802131653
+        },
+        {
+          "model": "old",
+          "t_ms": 21186093.0,
+          "frame": "rec_21186093.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186203.0,
+          "frame": "rec_21186203.png",
+          "hit": true,
+          "conf": 0.8921341300010681
+        },
+        {
+          "model": "old",
+          "t_ms": 21186281.0,
+          "frame": "rec_21186281.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186375.0,
+          "frame": "rec_21186375.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186468.0,
+          "frame": "rec_21186468.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186546.0,
+          "frame": "rec_21186546.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186640.0,
+          "frame": "rec_21186640.png",
+          "hit": true,
+          "conf": 0.7122732996940613
+        },
+        {
+          "model": "old",
+          "t_ms": 21186718.0,
+          "frame": "rec_21186718.png",
+          "hit": true,
+          "conf": 0.27337878942489624
+        },
+        {
+          "model": "old",
+          "t_ms": 21186812.0,
+          "frame": "rec_21186812.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186890.0,
+          "frame": "rec_21186890.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21186984.0,
+          "frame": "rec_21186984.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187062.0,
+          "frame": "rec_21187062.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187156.0,
+          "frame": "rec_21187156.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187234.0,
+          "frame": "rec_21187234.png",
+          "hit": true,
+          "conf": 0.8333342671394348
+        },
+        {
+          "model": "old",
+          "t_ms": 21187328.0,
+          "frame": "rec_21187328.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187406.0,
+          "frame": "rec_21187406.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187500.0,
+          "frame": "rec_21187500.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187593.0,
+          "frame": "rec_21187593.png",
+          "hit": true,
+          "conf": 0.9074995517730713
+        },
+        {
+          "model": "old",
+          "t_ms": 21187671.0,
+          "frame": "rec_21187671.png",
+          "hit": true,
+          "conf": 0.7943695783615112
+        },
+        {
+          "model": "old",
+          "t_ms": 21187765.0,
+          "frame": "rec_21187765.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187843.0,
+          "frame": "rec_21187843.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21187937.0,
+          "frame": "rec_21187937.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188015.0,
+          "frame": "rec_21188015.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188109.0,
+          "frame": "rec_21188109.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188187.0,
+          "frame": "rec_21188187.png",
+          "hit": true,
+          "conf": 0.8533452153205872
+        },
+        {
+          "model": "old",
+          "t_ms": 21188281.0,
+          "frame": "rec_21188281.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188359.0,
+          "frame": "rec_21188359.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188453.0,
+          "frame": "rec_21188453.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188562.0,
+          "frame": "rec_21188562.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188656.0,
+          "frame": "rec_21188656.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188734.0,
+          "frame": "rec_21188734.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188828.0,
+          "frame": "rec_21188828.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21188906.0,
+          "frame": "rec_21188906.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21189000.0,
+          "frame": "rec_21189000.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 21189078.0,
+          "frame": "rec_21189078.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186000.0,
+          "frame": "rec_21186000.png",
+          "hit": true,
+          "conf": 0.9693966507911682
+        },
+        {
+          "model": "new",
+          "t_ms": 21186093.0,
+          "frame": "rec_21186093.png",
+          "hit": true,
+          "conf": 0.9696566462516785
+        },
+        {
+          "model": "new",
+          "t_ms": 21186203.0,
+          "frame": "rec_21186203.png",
+          "hit": true,
+          "conf": 0.9689680337905884
+        },
+        {
+          "model": "new",
+          "t_ms": 21186281.0,
+          "frame": "rec_21186281.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186375.0,
+          "frame": "rec_21186375.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186468.0,
+          "frame": "rec_21186468.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186546.0,
+          "frame": "rec_21186546.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186640.0,
+          "frame": "rec_21186640.png",
+          "hit": true,
+          "conf": 0.9600120186805725
+        },
+        {
+          "model": "new",
+          "t_ms": 21186718.0,
+          "frame": "rec_21186718.png",
+          "hit": true,
+          "conf": 0.9720654487609863
+        },
+        {
+          "model": "new",
+          "t_ms": 21186812.0,
+          "frame": "rec_21186812.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186890.0,
+          "frame": "rec_21186890.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21186984.0,
+          "frame": "rec_21186984.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187062.0,
+          "frame": "rec_21187062.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187156.0,
+          "frame": "rec_21187156.png",
+          "hit": true,
+          "conf": 0.9652338624000549
+        },
+        {
+          "model": "new",
+          "t_ms": 21187234.0,
+          "frame": "rec_21187234.png",
+          "hit": true,
+          "conf": 0.9654093384742737
+        },
+        {
+          "model": "new",
+          "t_ms": 21187328.0,
+          "frame": "rec_21187328.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187406.0,
+          "frame": "rec_21187406.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187500.0,
+          "frame": "rec_21187500.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187593.0,
+          "frame": "rec_21187593.png",
+          "hit": true,
+          "conf": 0.9574507474899292
+        },
+        {
+          "model": "new",
+          "t_ms": 21187671.0,
+          "frame": "rec_21187671.png",
+          "hit": true,
+          "conf": 0.9711714386940002
+        },
+        {
+          "model": "new",
+          "t_ms": 21187765.0,
+          "frame": "rec_21187765.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187843.0,
+          "frame": "rec_21187843.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21187937.0,
+          "frame": "rec_21187937.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188015.0,
+          "frame": "rec_21188015.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188109.0,
+          "frame": "rec_21188109.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188187.0,
+          "frame": "rec_21188187.png",
+          "hit": true,
+          "conf": 0.9559264183044434
+        },
+        {
+          "model": "new",
+          "t_ms": 21188281.0,
+          "frame": "rec_21188281.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188359.0,
+          "frame": "rec_21188359.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188453.0,
+          "frame": "rec_21188453.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188562.0,
+          "frame": "rec_21188562.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188656.0,
+          "frame": "rec_21188656.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188734.0,
+          "frame": "rec_21188734.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 21188828.0,
+          "frame": "rec_21188828.png",
+          "hit": true,
+          "conf": 0.9235317707061768
+        },
+        {
+          "model": "new",
+          "t_ms": 21188906.0,
+          "frame": "rec_21188906.png",
+          "hit": true,
+          "conf": 0.7932043671607971
+        },
+        {
+          "model": "new",
+          "t_ms": 21189000.0,
+          "frame": "rec_21189000.png",
+          "hit": true,
+          "conf": 0.874896764755249
+        },
+        {
+          "model": "new",
+          "t_ms": 21189078.0,
+          "frame": "rec_21189078.png",
+          "hit": true,
+          "conf": 0.9078116416931152
+        }
+      ]
+    },
+    {
+      "window": "025914 Penny Pincher",
+      "frames": 10,
+      "note": "tag rises into the bubble zone; detection dies ~1 s pre-collision",
+      "old": {
+        "hits": 4,
+        "rate": 0.4,
+        "mean_conf": 0.741
+      },
+      "new": {
+        "hits": 6,
+        "rate": 0.6,
+        "mean_conf": 0.854
+      },
+      "per_frame": [
+        {
+          "model": "old",
+          "t_ms": 15924140.0,
+          "frame": "rec_15924140.png",
+          "hit": true,
+          "conf": 0.8124157786369324
+        },
+        {
+          "model": "old",
+          "t_ms": 15924234.0,
+          "frame": "rec_15924234.png",
+          "hit": true,
+          "conf": 0.8494061827659607
+        },
+        {
+          "model": "old",
+          "t_ms": 15924312.0,
+          "frame": "rec_15924312.png",
+          "hit": true,
+          "conf": 0.456905722618103
+        },
+        {
+          "model": "old",
+          "t_ms": 15924406.0,
+          "frame": "rec_15924406.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 15924515.0,
+          "frame": "rec_15924515.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 15924593.0,
+          "frame": "rec_15924593.png",
+          "hit": true,
+          "conf": 0.8465136289596558
+        },
+        {
+          "model": "old",
+          "t_ms": 15924687.0,
+          "frame": "rec_15924687.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 15924765.0,
+          "frame": "rec_15924765.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 15924859.0,
+          "frame": "rec_15924859.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 15924937.0,
+          "frame": "rec_15924937.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 15924140.0,
+          "frame": "rec_15924140.png",
+          "hit": true,
+          "conf": 0.9217199087142944
+        },
+        {
+          "model": "new",
+          "t_ms": 15924234.0,
+          "frame": "rec_15924234.png",
+          "hit": true,
+          "conf": 0.9433507919311523
+        },
+        {
+          "model": "new",
+          "t_ms": 15924312.0,
+          "frame": "rec_15924312.png",
+          "hit": true,
+          "conf": 0.7117913961410522
+        },
+        {
+          "model": "new",
+          "t_ms": 15924406.0,
+          "frame": "rec_15924406.png",
+          "hit": true,
+          "conf": 0.9621168971061707
+        },
+        {
+          "model": "new",
+          "t_ms": 15924515.0,
+          "frame": "rec_15924515.png",
+          "hit": true,
+          "conf": 0.67424076795578
+        },
+        {
+          "model": "new",
+          "t_ms": 15924593.0,
+          "frame": "rec_15924593.png",
+          "hit": true,
+          "conf": 0.9126660227775574
+        },
+        {
+          "model": "new",
+          "t_ms": 15924687.0,
+          "frame": "rec_15924687.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 15924765.0,
+          "frame": "rec_15924765.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 15924859.0,
+          "frame": "rec_15924859.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 15924937.0,
+          "frame": "rec_15924937.png",
+          "hit": false,
+          "conf": null
+        }
+      ]
+    },
+    {
+      "window": "034922 Bottom Feeder",
+      "frames": 21,
+      "note": "closing cog + enlarged squished-camera bubble; collision",
+      "old": {
+        "hits": 7,
+        "rate": 0.333,
+        "mean_conf": 0.811
+      },
+      "new": {
+        "hits": 12,
+        "rate": 0.571,
+        "mean_conf": 0.922
+      },
+      "per_frame": [
+        {
+          "model": "old",
+          "t_ms": 18904859.0,
+          "frame": "rec_18904859.png",
+          "hit": true,
+          "conf": 0.6557138562202454
+        },
+        {
+          "model": "old",
+          "t_ms": 18904968.0,
+          "frame": "rec_18904968.png",
+          "hit": true,
+          "conf": 0.9119287133216858
+        },
+        {
+          "model": "old",
+          "t_ms": 18905078.0,
+          "frame": "rec_18905078.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905171.0,
+          "frame": "rec_18905171.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905250.0,
+          "frame": "rec_18905250.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905359.0,
+          "frame": "rec_18905359.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905437.0,
+          "frame": "rec_18905437.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905531.0,
+          "frame": "rec_18905531.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18905609.0,
+          "frame": "rec_18905609.png",
+          "hit": true,
+          "conf": 0.9083470702171326
+        },
+        {
+          "model": "old",
+          "t_ms": 18905703.0,
+          "frame": "rec_18905703.png",
+          "hit": true,
+          "conf": 0.8193008899688721
+        },
+        {
+          "model": "old",
+          "t_ms": 18905781.0,
+          "frame": "rec_18905781.png",
+          "hit": true,
+          "conf": 0.6213968992233276
+        },
+        {
+          "model": "old",
+          "t_ms": 18905890.0,
+          "frame": "rec_18905890.png",
+          "hit": true,
+          "conf": 0.9274155497550964
+        },
+        {
+          "model": "old",
+          "t_ms": 18905968.0,
+          "frame": "rec_18905968.png",
+          "hit": true,
+          "conf": 0.8357090950012207
+        },
+        {
+          "model": "old",
+          "t_ms": 18906062.0,
+          "frame": "rec_18906062.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906140.0,
+          "frame": "rec_18906140.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906250.0,
+          "frame": "rec_18906250.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906343.0,
+          "frame": "rec_18906343.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906421.0,
+          "frame": "rec_18906421.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906500.0,
+          "frame": "rec_18906500.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906593.0,
+          "frame": "rec_18906593.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "old",
+          "t_ms": 18906671.0,
+          "frame": "rec_18906671.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18904859.0,
+          "frame": "rec_18904859.png",
+          "hit": true,
+          "conf": 0.9579448103904724
+        },
+        {
+          "model": "new",
+          "t_ms": 18904968.0,
+          "frame": "rec_18904968.png",
+          "hit": true,
+          "conf": 0.4869195222854614
+        },
+        {
+          "model": "new",
+          "t_ms": 18905078.0,
+          "frame": "rec_18905078.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905171.0,
+          "frame": "rec_18905171.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905250.0,
+          "frame": "rec_18905250.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905359.0,
+          "frame": "rec_18905359.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905437.0,
+          "frame": "rec_18905437.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905531.0,
+          "frame": "rec_18905531.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905609.0,
+          "frame": "rec_18905609.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18905703.0,
+          "frame": "rec_18905703.png",
+          "hit": true,
+          "conf": 0.9601520895957947
+        },
+        {
+          "model": "new",
+          "t_ms": 18905781.0,
+          "frame": "rec_18905781.png",
+          "hit": true,
+          "conf": 0.9574297666549683
+        },
+        {
+          "model": "new",
+          "t_ms": 18905890.0,
+          "frame": "rec_18905890.png",
+          "hit": true,
+          "conf": 0.9700531959533691
+        },
+        {
+          "model": "new",
+          "t_ms": 18905968.0,
+          "frame": "rec_18905968.png",
+          "hit": true,
+          "conf": 0.9714326858520508
+        },
+        {
+          "model": "new",
+          "t_ms": 18906062.0,
+          "frame": "rec_18906062.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18906140.0,
+          "frame": "rec_18906140.png",
+          "hit": false,
+          "conf": null
+        },
+        {
+          "model": "new",
+          "t_ms": 18906250.0,
+          "frame": "rec_18906250.png",
+          "hit": true,
+          "conf": 0.9645782113075256
+        },
+        {
+          "model": "new",
+          "t_ms": 18906343.0,
+          "frame": "rec_18906343.png",
+          "hit": true,
+          "conf": 0.9556242227554321
+        },
+        {
+          "model": "new",
+          "t_ms": 18906421.0,
+          "frame": "rec_18906421.png",
+          "hit": true,
+          "conf": 0.9687418341636658
+        },
+        {
+          "model": "new",
+          "t_ms": 18906500.0,
+          "frame": "rec_18906500.png",
+          "hit": true,
+          "conf": 0.9575324654579163
+        },
+        {
+          "model": "new",
+          "t_ms": 18906593.0,
+          "frame": "rec_18906593.png",
+          "hit": true,
+          "conf": 0.9562064409255981
+        },
+        {
+          "model": "new",
+          "t_ms": 18906671.0,
+          "frame": "rec_18906671.png",
+          "hit": true,
+          "conf": 0.9559008479118347
+        }
+      ]
+    }
+  ],
+  "control": {
+    "frames": 393,
+    "old": {
+      "fp_frames": 8,
+      "fp_detections": 9,
+      "fp_frame_rate": 0.0204,
+      "mean_conf": 0.474,
+      "max_conf": 0.615,
+      "examples": [
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160000.png",
+          "boxes": [
+            [
+              364.40692138671875,
+              21.621612548828125,
+              432.17120361328125,
+              51.187225341796875,
+              0.5159470438957214
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160406.png",
+          "boxes": [
+            [
+              362.321044921875,
+              40.93479919433594,
+              436.9794616699219,
+              71.46351623535156,
+              0.35181450843811035
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160765.png",
+          "boxes": [
+            [
+              361.6925048828125,
+              58.7640380859375,
+              437.1535949707031,
+              92.98550415039062,
+              0.28513532876968384
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14161171.png",
+          "boxes": [
+            [
+              362.15380859375,
+              80.60980224609375,
+              438.4054870605469,
+              112.30072021484375,
+              0.5391522645950317
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14161546.png",
+          "boxes": [
+            [
+              362.1347351074219,
+              80.55754089355469,
+              438.4745788574219,
+              112.33332824707031,
+              0.5356689691543579
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21197640.png",
+          "boxes": [
+            [
+              63.67263412475586,
+              145.62710571289062,
+              130.19725036621094,
+              175.24734497070312,
+              0.6154939532279968
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21198015.png",
+          "boxes": [
+            [
+              113.54146575927734,
+              146.13388061523438,
+              180.68399047851562,
+              175.71914672851562,
+              0.6015942096710205
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21198375.png",
+          "boxes": [
+            [
+              161.46295166015625,
+              146.3001708984375,
+              227.5996551513672,
+              175.40838623046875,
+              0.5113865733146667
+            ],
+            [
+              45.07074737548828,
+              164.55868530273438,
+              71.46656799316406,
+              180.61297607421875,
+              0.30644840002059937
+            ]
+          ]
+        }
+      ]
+    },
+    "new": {
+      "fp_frames": 18,
+      "fp_detections": 19,
+      "fp_frame_rate": 0.0458,
+      "mean_conf": 0.896,
+      "max_conf": 0.964,
+      "examples": [
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14159296.png",
+          "boxes": [
+            [
+              364.5072021484375,
+              0.0,
+              429.17626953125,
+              22.936141967773438,
+              0.8693084120750427
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14159656.png",
+          "boxes": [
+            [
+              364.05804443359375,
+              7.49737548828125,
+              430.910888671875,
+              36.871490478515625,
+              0.9457852244377136
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160000.png",
+          "boxes": [
+            [
+              363.14923095703125,
+              20.380897521972656,
+              432.189697265625,
+              51.3857421875,
+              0.9355491399765015
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160406.png",
+          "boxes": [
+            [
+              362.7320861816406,
+              40.11314392089844,
+              435.2383117675781,
+              71.79212951660156,
+              0.9636379480361938
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14160765.png",
+          "boxes": [
+            [
+              361.95263671875,
+              59.479156494140625,
+              436.66864013671875,
+              92.057373046875,
+              0.9626516103744507
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14161171.png",
+          "boxes": [
+            [
+              361.7432861328125,
+              79.80641174316406,
+              438.69891357421875,
+              113.67633056640625,
+              0.9585344791412354
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-022934",
+          "frame": "rec_14161546.png",
+          "boxes": [
+            [
+              361.6993103027344,
+              79.80096435546875,
+              438.7745666503906,
+              113.7020263671875,
+              0.9593542814254761
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15929406.png",
+          "boxes": [
+            [
+              407.54949951171875,
+              179.65213012695312,
+              470.75726318359375,
+              204.55740356445312,
+              0.6965543031692505
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15929750.png",
+          "boxes": [
+            [
+              408.7545471191406,
+              180.00845336914062,
+              470.41693115234375,
+              204.36578369140625,
+              0.9356600642204285
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15930156.png",
+          "boxes": [
+            [
+              408.3326110839844,
+              179.8748779296875,
+              471.1042785644531,
+              204.5965576171875,
+              0.9380558133125305
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15930546.png",
+          "boxes": [
+            [
+              408.1932678222656,
+              179.88189697265625,
+              471.0456237792969,
+              204.56082153320312,
+              0.9393959045410156
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15930921.png",
+          "boxes": [
+            [
+              408.45318603515625,
+              179.8515625,
+              470.93023681640625,
+              204.50070190429688,
+              0.9337185621261597
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15931328.png",
+          "boxes": [
+            [
+              420.64349365234375,
+              179.980712890625,
+              464.4587097167969,
+              204.513427734375,
+              0.6826932430267334
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15931703.png",
+          "boxes": [
+            [
+              407.7945556640625,
+              179.78665161132812,
+              471.90753173828125,
+              204.6142578125,
+              0.9415478110313416
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-025914",
+          "frame": "rec_15932109.png",
+          "boxes": [
+            [
+              407.95880126953125,
+              179.81637573242188,
+              471.60430908203125,
+              204.65252685546875,
+              0.9403091669082642
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21197640.png",
+          "boxes": [
+            [
+              63.30259323120117,
+              146.06382751464844,
+              130.42034912109375,
+              177.09814453125,
+              0.9536240100860596
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21198015.png",
+          "boxes": [
+            [
+              114.16407775878906,
+              146.1361541748047,
+              181.48008728027344,
+              176.93853759765625,
+              0.9509685635566711
+            ]
+          ]
+        },
+        {
+          "recording": "20260722-042637",
+          "frame": "rec_21198375.png",
+          "boxes": [
+            [
+              161.3035888671875,
+              146.39126586914062,
+              228.6944122314453,
+              176.61325073242188,
+              0.9538692831993103
+            ],
+            [
+              44.13679504394531,
+              161.88494873046875,
+              73.52278137207031,
+              181.64666748046875,
+              0.5621175765991211
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "latency": {
+    "old": {
+      "frames": 100,
+      "mean_ms": 9.83,
+      "p50_ms": 9.72,
+      "p90_ms": 11.67
+    },
+    "new": {
+      "frames": 100,
+      "mean_ms": 9.6,
+      "p50_ms": 9.61,
+      "p90_ms": 11.15
+    }
+  }
+}
