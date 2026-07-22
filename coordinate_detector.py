@@ -35,6 +35,9 @@ class GlyphMatch:
     character: str
     score: float
     bbox: tuple[int, int, int, int]
+    # Best score minus the best score of any OTHER character: how decisively
+    # this glyph beat the runner-up (6 vs 8 flips have tiny margins).
+    margin: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -58,12 +61,14 @@ class CoordinateDetector:
         *,
         dark_threshold: int = 120,
         minimum_score: float = 0.28,
+        minimum_margin: float = 0.015,
     ) -> None:
         self.font_path = Path(font_path)
         if not self.font_path.is_file():
             raise FileNotFoundError(f"Impress BT font not found: {self.font_path}")
         self.dark_threshold = dark_threshold
         self.minimum_score = minimum_score
+        self.minimum_margin = minimum_margin
         self._templates = self._make_templates()
         self._digit_bank_cache: dict[int, tuple[np.ndarray, ...]] = {}
 
@@ -131,7 +136,6 @@ class CoordinateDetector:
         if not contours or hierarchy is None:
             return 0
         return sum(1 for item in hierarchy[0] if item[3] >= 0)
-        return templates
 
     @staticmethod
     def _as_gray(image: np.ndarray) -> np.ndarray:
@@ -276,13 +280,27 @@ class CoordinateDetector:
                 + 0.08 * fill_score
                 + 0.15 * topology_score
             )
-            winners = scores.argmax(axis=1)
+            # The bank holds up to two size variants per character, so the
+            # runner-up must be the best OTHER character, not the same
+            # character's second variant.
+            unique_characters = sorted(set(characters))
+            per_character = np.stack(
+                [
+                    scores[:, characters == character].max(axis=1)
+                    for character in unique_characters
+                ],
+                axis=1,
+            )
+            winners = per_character.argmax(axis=1)
+            sorted_scores = np.sort(per_character, axis=1)
+            margins = sorted_scores[:, -1] - sorted_scores[:, -2]
             for row, index in enumerate(indices):
                 winner = int(winners[row])
                 results[index] = GlyphMatch(
-                    str(characters[winner]),
-                    float(scores[row, winner]),
+                    str(unique_characters[winner]),
+                    float(per_character[row, winner]),
                     glyphs[index][1],
+                    float(margins[row]),
                 )
         return [result for result in results if result is not None]
 
@@ -517,6 +535,7 @@ class CoordinateDetector:
                     match.bbox[2],
                     match.bbox[3],
                 ),
+                match.margin,
             )
             for match in local_matches
         ]
@@ -525,21 +544,27 @@ class CoordinateDetector:
         for indices, minus, left_count in zip(
             row_indices, row_signs, row_left_counts
         ):
-            characters = [
-                local_matches[index].character
-                if local_matches[index].score >= self.minimum_score
-                else ""
-                for index in indices
-            ]
-            if not characters or len(characters) - left_count != 3:
+            row_matches = [local_matches[index] for index in indices]
+            # One weak or ambiguous glyph invalidates the WHOLE row: an
+            # empty slot silently turns -433.9 into -33.9, and a hair-thin
+            # 6-vs-8 win emits a plausible-looking wrong coordinate
+            # (recording 20260722-042637). A rejected row is a degraded
+            # tick the smoother absorbs; a wrong number poisons the
+            # follower.
+            usable = all(
+                match.score >= self.minimum_score
+                and match.margin >= self.minimum_margin
+                for match in row_matches
+            )
+            if not usable or len(row_matches) - left_count != 3:
                 lines.append("")
                 values.append(None)
                 continue
             line = (
                 ("-" if minus else "")
-                + "".join(characters[:left_count])
+                + "".join(match.character for match in row_matches[:left_count])
                 + "."
-                + "".join(characters[left_count:])
+                + "".join(match.character for match in row_matches[left_count:])
             )
             lines.append(line)
             values.append(self._number_from_line(line))
