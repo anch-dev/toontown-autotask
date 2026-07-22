@@ -10,3 +10,5 @@ notes.md
 venv/
 datasets/
 runs/
+# Raw run recordings (frames + telemetry): gigabytes, regenerated per run.
+recordings/
