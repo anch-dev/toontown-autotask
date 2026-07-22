@@ -22,7 +22,10 @@ from pathlib import Path
 import numpy as np
 
 
-DEFAULT_WEIGHTS = Path("models/nametag_yolo26n_ttc.onnx")
+# v2 retrain (occlusion + scale augmented, 2026-07-22): fixes the
+# size-locked misses on close cogs and bubble-occlusion flicker (FM-2).
+# The original models/nametag_yolo26n_ttc.onnx is kept for comparisons.
+DEFAULT_WEIGHTS = Path("models/nametag_yolo26n_ttc_occl.onnx")
 
 Box = tuple[float, float, float, float]
 
@@ -34,14 +37,46 @@ class CogTrackerError(RuntimeError):
     """
 
 
-def is_edge_indicator(box: Box, width: int, height: int) -> bool:
+def is_edge_indicator(
+    box: Box,
+    width: int,
+    height: int,
+    *,
+    side_band_fraction: float = 0.05,
+    max_indicator_height_fraction: float = 0.10,
+) -> bool:
     """True when a detection matches TTR's off-screen-cog indicator geometry.
 
     Indicators hug the left/right frame edge or sit at a fixed inset above the
     bottom edge; a real nametag never renders pinned there.
+
+    ``side_band_fraction`` is the width of the left/right indicator band as a
+    fraction of the frame width. Side indicators are NOT pinned at the exact
+    margin: recording 20260722-025914 (800x600) shows them near-stationary
+    for long stretches at x0 = 31..33 (left) and x1 = 762..772 (right) —
+    inset ~3.5-4% of the frame width, past the old 3% band. The default 5%
+    band (40 px at 800) catches every observed indicator box. The tradeoff
+    is quantified on that recording: 11 genuine (moving-track) detections of
+    528 fall inside the band, all hugging the edge with |offset| >= 0.4, so
+    their threat tops out at 0.12 (mean 0.065) — negligible steering input,
+    and far outside the forward-block lane (|offset| <= 0.18) — while the
+    indicator boxes the old band leaked contributed persistent phantom
+    threat during the fatal collision approach.
+
+    ``max_indicator_height_fraction`` is a size guard: the indicator graphic
+    is fixed-size screen-space UI (every observed indicator box across the
+    recordings is 50-51 px tall at 600, height fraction ~0.085), while a
+    real tag grows as the cog closes. A box at or above this height
+    fraction (0.10 = 60 px at 600 — 20% above the indicator graphic) can
+    only be a very close real cog and is NEVER classified as an indicator,
+    no matter where it sits — a point-blank cog drifting into the side
+    band or across the bottom-inset line must not have its tag eaten by
+    the filter at exactly the moment it matters most.
     """
-    x0, _, x1, y1 = box
-    side_limit = width * 0.03
+    x0, y0, x1, y1 = box
+    if y1 - y0 >= height * max_indicator_height_fraction:
+        return False  # close-cog scale: never an indicator
+    side_limit = width * side_band_fraction
     expected_bottom_inset = height * 0.05
     bottom_tolerance = height * 0.008
     bottom_inset = height - y1
@@ -75,6 +110,8 @@ class CogTracker:
         imgsz: int = 800,
         confidence: float = 0.25,
         filter_edge_indicators: bool = True,
+        side_band_fraction: float = 0.05,
+        max_indicator_height_fraction: float = 0.10,
         every: int = 1,
     ) -> None:
         if every < 1:
@@ -82,6 +119,8 @@ class CogTracker:
         self.imgsz = imgsz
         self.confidence = confidence
         self.filter_edge_indicators = filter_edge_indicators
+        self.side_band_fraction = side_band_fraction
+        self.max_indicator_height_fraction = max_indicator_height_fraction
         self.every = every
         self.inference_ms: float | None = None
         self._frame_index = 0
@@ -141,7 +180,15 @@ class CogTracker:
         detections: list[CogDetection] = []
         for raw_box, confidence in zip(boxes, confidences):
             box = tuple(float(value) for value in raw_box)
-            if self.filter_edge_indicators and is_edge_indicator(box, width, height):
+            if self.filter_edge_indicators and is_edge_indicator(
+                box,
+                width,
+                height,
+                side_band_fraction=self.side_band_fraction,
+                max_indicator_height_fraction=(
+                    self.max_indicator_height_fraction
+                ),
+            ):
                 continue
             detections.append(CogDetection(box, float(confidence)))
         self._last = detections
