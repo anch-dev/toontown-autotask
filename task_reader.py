@@ -1,0 +1,1576 @@
+"""Task-panel reader: crop -> line-find -> read -> structured ToonTasks.
+
+The End-key task view lays 1-4 task cards over the 3D scene.  Each card is
+either a blank parchment scroll (owned but empty slot) or a task card:
+
+    WANTED / RECOVER / DEFEAT / VISIT / COMPLETE          (slab-font header)
+    icon(s) with caption(s), "from:" / "Return to:"       (icon band)
+    target and location lines, centered                   (body)
+    "N of M defeated" over a green progress bar           (bar, if started)
+
+Pipeline
+  1. Slot ROIs anchored on the red circled slot digits (calibrated on the
+     two 800x600 Toontown Realms fixtures; see TASK_READER.md for the
+     TTR re-verification list).
+  2. Card normalization: parchment-extent crop, projection-profile deskew
+     (the reference goldens include rotated cards), resize to a canonical
+     width so all thresholds are resolution-independent.
+  3. Generic line finder: dark ink over parchment, row-profile banding,
+     column-gap splitting.  Icon portraits and the red slot digit are
+     masked out first; the progress-bar text is found like any other line.
+  4. Header classification against the five slab-font header templates in
+     task_header_templates/ (harvested from the reference images with
+     --harvest-headers; the slab font ships only as a Panda3D .bam model,
+     so it cannot be rendered with Pillow like the body font can).
+  5. Text reading through a TextReader backend:
+       PaddleOcrReader     (PRIMARY)  - true OCR of every body line; the
+           import is lazy so the rest of the module works without
+           PaddleOCR installed.  Closed fields (cog names, locations,
+           progress) are then fuzzy-snapped onto task_vocab; NPC names,
+           item names and unknown buildings keep the RAW OCR text and are
+           listed in Task.raw_fields (non-actionable until snapped).
+       RenderedLineReader  (secondary, optional) - candidate strings
+           rendered in the game's GUI font (fonts/impress-bt.ttf) and
+           TM_CCOEFF_NORMED matched at swept scales, with per-digit
+           templates for counts.  Only consulted when OCR+snap leaves a
+           closed field unsure (and in the bake-off).
+  6. Parse into Task dataclasses (kind, target, progress, location,
+     per-field confidence).
+
+Reading is deterministic; multi-frame agreement is the caller's job.
+
+CLI:
+  python task_reader.py <image> [--debug-output out.png] [--backend auto]
+  python task_reader.py --harvest-headers
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2 as cv
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import task_vocab as vocab
+
+BASE_DIR = Path(__file__).resolve().parent
+FONT_PATH = BASE_DIR / 'fonts' / 'impress-bt.ttf'
+HEADER_DIR = BASE_DIR / 'task_header_templates'
+
+# ---------------------------------------------------------------------------
+# Slot geometry, calibrated on the two 800x600 Realms fixtures.  The red
+# circled slot digits sit at fixed positions and are the most distinctive
+# anchor in the view (13x13 px saturated red disks).  Cards hang off each
+# marker at a fixed offset.  All numbers scale with frame size.
+# ---------------------------------------------------------------------------
+REF_FRAME = (800, 600)
+MARKER_COLS = (169.0, 444.0)          # marker-centre x per column
+MARKER_ROWS = (173.0, 353.0)          # marker-centre y per row
+MARKER_GRID_TOL = 14.0                # max distance to a grid point
+CARD_OFFSET = (-27.0, -40.0)          # marker centre -> card crop origin
+CARD_SIZE = (240.0, 186.0)            # card crop w, h (slightly padded)
+
+CANON_W = 464                          # normalized card width (2x native)
+
+# Line finder (units relative to the canonical width where not absolute).
+INK_ROW_MIN = 4                        # ink pixels for a row to count
+BAND_H_MIN, BAND_H_MAX = 6, 60
+BAND_GAP = 2                           # blank rows tolerated inside a band
+SEG_GAP_FRAC = 1.5                     # column gap (in band heights) that
+SEG_GAP_MIN = 18                       # splits a band into segments
+LINE_MIN_INK = 30                      # total ink px for a real line
+
+GREEN_CARD_FRAC = 0.25                 # green fraction -> COMPLETE card
+
+# Matching thresholds.
+WHOLE_LINE_ASPECT = (0.75, 1.35)       # template/strip ink width ratio gate
+ACCEPT = 0.55                          # a reading below this is "unsure"
+DIGIT_THRESH = 0.55
+LOC_ACCEPT = 0.55                      # location vocab score for a body
+                                       # line to count as a location line
+
+HEADER_WORDS = vocab.HEADERS
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+@dataclass
+class TextLine:
+    """One found text line, in normalized-card pixels."""
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    strip: np.ndarray                  # gray crop, small pad
+    role: str = ''
+
+    @property
+    def h(self) -> int:
+        return self.y1 - self.y0
+
+    @property
+    def cx(self) -> float:
+        return (self.x0 + self.x1) / 2
+
+    @property
+    def cy(self) -> float:
+        return (self.y0 + self.y1) / 2
+
+
+@dataclass
+class LineReading:
+    text: str
+    confidence: float
+    source: str                        # 'render' | 'ocr' | 'ocr+snap' | 'none'
+
+
+@dataclass
+class Location:
+    building: str | None = None
+    street: str | None = None
+    playground: str | None = None      # playground name or a cog HQ
+    anywhere: bool = False
+    any_street: bool = False
+    any_neighborhood: bool = False
+    toon_hq: bool = False
+
+
+@dataclass
+class Task:
+    kind: str                          # VISIT | DEFEAT_COG | RECOVER |
+                                       # DEFEAT_BUILDING | COMPLETE
+    npc: str | None = None
+    cog: str | None = None             # canonical cog name, or generic
+                                       # 'Cogs'/'Skelecogs'/dept name
+    item: str | None = None
+    summary: str | None = None         # COMPLETE card task caption
+    count: int | None = None           # required M
+    min_level: int | None = None       # "Level K+" targets
+    stories: int | None = None         # building targets ("Five+ Story")
+    dept: str | None = None            # building/generic target department
+    progress: tuple[int, int] | None = None
+    location: Location = field(default_factory=Location)
+    slot: int | None = None
+    supported: bool = True
+    confidence: float = 0.0
+    field_confidence: dict[str, float] = field(default_factory=dict)
+    raw_lines: list[str] = field(default_factory=list)
+    # Fields whose value is raw OCR text that snapped onto no vocabulary
+    # (npc / item / summary / building).  Non-actionable until the
+    # corresponding vocabulary grows to cover them.
+    raw_fields: set[str] = field(default_factory=set)
+
+
+@dataclass
+class SlotReading:
+    slot: int
+    occupied: bool
+    task: Task | None
+    roi: tuple[int, int, int, int] | None = None   # frame-space x0,y0,x1,y1
+
+
+@dataclass
+class Card:
+    """A normalized (deskewed, canonical-width) card image + masks."""
+    bgr: np.ndarray
+    gray: np.ndarray
+    ink: np.ndarray                    # uint8 0/255 usable text ink
+    icon_boxes: list[tuple[int, int, int, int]]
+    bar_box: tuple[int, int, int, int] | None
+    green_frac: float
+    ink_frac: float
+
+
+# ---------------------------------------------------------------------------
+# Card normalization
+# ---------------------------------------------------------------------------
+
+def _parchment_mask(bgr: np.ndarray) -> np.ndarray:
+    hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV)
+    h, s, v = cv.split(hsv)
+    parch = (h > 8) & (h < 42) & (s < 120) & (v > 140)
+    # the COMPLETE card body is pale green
+    green = (h >= 35) & (h < 85) & (s > 25) & (s < 140) & (v > 140)
+    return ((parch | green).astype(np.uint8)) * 255
+
+
+def _red_marker_mask(bgr: np.ndarray) -> np.ndarray:
+    hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV)
+    h, s, v = cv.split(hsv)
+    return (((h < 8) | (h > 172)) & (s > 130) & (v > 70)).astype(np.uint8) * 255
+
+
+def _ink_threshold(gray: np.ndarray) -> int:
+    bright = gray[gray >= 140]
+    ref = float(np.median(bright)) if bright.size else 200.0
+    return int(np.clip(0.62 * ref, 70, 140))
+
+
+def _fill_holes(mask: np.ndarray) -> np.ndarray:
+    """Fill enclosed holes (text, icons) of a binary region mask."""
+    h, w = mask.shape
+    inv = cv.bitwise_not(mask)
+    padded = cv.copyMakeBorder(inv, 1, 1, 1, 1, cv.BORDER_CONSTANT, value=255)
+    ff_mask = np.zeros((h + 4, w + 4), np.uint8)
+    cv.floodFill(padded, ff_mask, (0, 0), 0)
+    holes = padded[1:-1, 1:-1]
+    return cv.bitwise_or(mask, holes)
+
+
+def _card_region(bgr: np.ndarray) -> np.ndarray:
+    """Solid mask of the scroll/card area (parchment or pale green).
+
+    The close kernel is large enough to bridge the dark shading band under
+    the scroll's top roll, which would otherwise cut the region in two and
+    leave the header sitting on a region edge."""
+    mask = _parchment_mask(bgr)
+    k = max(9, round(0.055 * bgr.shape[1])) | 1
+    mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    return _fill_holes(mask)
+
+
+def estimate_skew(ink: np.ndarray, max_angle: float = 12.0) -> float:
+    """Projection-profile deskew: the rotation that makes text rows sharpest.
+
+    Returns degrees; positive rotates the image clockwise to fix it.
+    """
+    ys, xs = np.where(ink > 0)
+    if len(xs) < 50:
+        return 0.0
+    h, w = ink.shape
+    scale = 300.0 / max(w, 1)
+    small = cv.resize(ink, (max(1, round(w * scale)), max(1, round(h * scale))),
+                      interpolation=cv.INTER_AREA)
+    best_angle, best_var = 0.0, -1.0
+    centre = (small.shape[1] / 2, small.shape[0] / 2)
+    for tenth in range(-int(max_angle * 2), int(max_angle * 2) + 1):
+        angle = tenth / 2.0
+        rot = cv.getRotationMatrix2D(centre, angle, 1.0)
+        turned = cv.warpAffine(small, rot, (small.shape[1], small.shape[0]))
+        profile = turned.sum(axis=1).astype(np.float64)
+        var = float(((profile[1:] - profile[:-1]) ** 2).sum())
+        if var > best_var:
+            best_var, best_angle = var, angle
+    return best_angle
+
+
+def extract_cards(bgr: np.ndarray) -> list[np.ndarray]:
+    """Find parchment card regions in an arbitrary image -> list of crops."""
+    mask = _parchment_mask(bgr)
+    frac = float(np.count_nonzero(mask)) / mask.size
+    if frac > 0.60:
+        return [bgr]
+    mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    mask = cv.morphologyEx(mask, cv.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    n, _, stats, _ = cv.connectedComponentsWithStats(mask)
+    crops = []
+    min_area = 0.04 * mask.size
+    boxes = []
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if area >= min_area and w > 60 and h > 40:
+            boxes.append((x, y, w, h))
+    boxes.sort(key=lambda b: (b[1] // max(1, bgr.shape[0] // 3), b[0]))
+    for x, y, w, h in boxes:
+        pad = round(0.02 * w)
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(bgr.shape[1], x + w + pad), min(bgr.shape[0], y + h + pad)
+        crops.append(bgr[y0:y1, x0:x1])
+    return crops or [bgr]
+
+
+BORDER_ERODE = 16      # px shaved off the card region: scroll curls and the
+                       # card's own border stroke hug the region boundary
+
+
+def normalize_card(bgr: np.ndarray) -> Card:
+    """Deskew, crop to parchment extent, resize to CANON_W, build masks."""
+    gray = cv.cvtColor(bgr, cv.COLOR_BGR2GRAY)
+    region = _card_region(bgr)
+
+    # deskew from the ink INSIDE the card (background must not vote)
+    thr = _ink_threshold(gray)
+    k = max(3, round(0.03 * bgr.shape[1])) | 1
+    inner = cv.erode(region, np.ones((k, k), np.uint8))
+    ink = cv.bitwise_and(((gray < thr).astype(np.uint8)) * 255, inner)
+    angle = estimate_skew(ink)     # the rotation TO APPLY (same convention
+    if abs(angle) >= 1.0:          # as getRotationMatrix2D inside the search)
+        centre = (bgr.shape[1] / 2, bgr.shape[0] / 2)
+        rot = cv.getRotationMatrix2D(centre, angle, 1.0)
+        border = tuple(int(c) for c in np.median(bgr.reshape(-1, 3), axis=0))
+        bgr = cv.warpAffine(bgr, rot, (bgr.shape[1], bgr.shape[0]),
+                            flags=cv.INTER_LINEAR, borderValue=border)
+        gray = cv.cvtColor(bgr, cv.COLOR_BGR2GRAY)
+        region = _card_region(bgr)
+
+    # tighten to the card extent (drops background around the scroll)
+    frac = float(np.count_nonzero(region)) / region.size
+    if 0.05 < frac < 0.98:
+        cols = np.where(region.mean(axis=0) / 255.0 > 0.35)[0]
+        rows = np.where(region.mean(axis=1) / 255.0 > 0.35)[0]
+        if len(cols) > 20 and len(rows) > 20:
+            bgr = bgr[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+            gray = gray[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+
+    scale = CANON_W / bgr.shape[1]
+    size = (CANON_W, max(1, round(bgr.shape[0] * scale)))
+    interp = cv.INTER_AREA if scale < 1 else cv.INTER_CUBIC
+    bgr = cv.resize(bgr, size, interpolation=interp)
+    gray = cv.cvtColor(bgr, cv.COLOR_BGR2GRAY)
+    region = _card_region(bgr)
+    inner = cv.erode(region,
+                     np.ones((BORDER_ERODE, BORDER_ERODE), np.uint8))
+
+    hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV)
+    hch, sch, vch = cv.split(hsv)
+    region_area = max(1, int(np.count_nonzero(region)))
+    green = (hch >= 35) & (hch < 90) & (sch > 40) & (vch > 110) \
+        & (region > 0)
+    green_frac = float(np.count_nonzero(green)) / region_area
+
+    # saturated square regions = icon portraits (open first: JPEG chroma
+    # noise around text must not bridge into the icon component)
+    sat = ((sch >= 90) & (vch > 60)).astype(np.uint8) * 255
+    sat = cv.bitwise_and(sat, region)
+    sat = cv.morphologyEx(sat, cv.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    sat = cv.morphologyEx(sat, cv.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    n, _, stats, _ = cv.connectedComponentsWithStats(sat)
+    icon_boxes: list[tuple[int, int, int, int]] = []
+    ch = bgr.shape[0]
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if h == 0 or w == 0:
+            continue
+        if (0.10 * CANON_W <= w <= 0.45 * CANON_W
+                and 0.6 <= w / h <= 1.6 and area > 0.45 * w * h):
+            icon_boxes.append((x, y, x + w, y + h))
+
+    # a wide low-saturation green strip in the lower half = progress bar
+    bar_box = None
+    if green_frac < GREEN_CARD_FRAC:
+        bar = ((hch >= 35) & (hch < 95) & (sch >= 35) & (vch >= 120)) \
+            .astype(np.uint8) * 255
+        bar = cv.bitwise_and(bar, region)
+        bar = cv.morphologyEx(bar, cv.MORPH_CLOSE, np.ones((5, 15), np.uint8))
+        n2, _, stats2, _ = cv.connectedComponentsWithStats(bar)
+        for i in range(1, n2):
+            x, y, w, h, area = (int(v) for v in stats2[i])
+            if (h >= 10 and w > 0.15 * CANON_W and w / h > 2.5
+                    and 0.45 * ch < y and y + h <= ch - BORDER_ERODE
+                    and x >= BORDER_ERODE):
+                bar_box = (x, y, x + w, y + h)
+
+    # text ink: dark pixels inside the card region ...
+    thr = _ink_threshold(gray[region > 0])
+    ink0 = ((gray < thr) & (region > 0)).astype(np.uint8) * 255
+    # ... minus stroke-like components (scroll-curl and roll shading render
+    # as long thin strokes; removing them first also disconnects header
+    # glyphs that touch the top-roll shadow) ...
+    ncomp, labels, cstats, _ = cv.connectedComponentsWithStats(ink0)
+    bad = np.zeros(ncomp, bool)
+    for i in range(1, ncomp):
+        x, y, w, h, area = (int(v) for v in cstats[i])
+        stroke = (w / max(h, 1) > 4 and h < 16) \
+            or (h / max(w, 1) > 4 and w < 16)
+        if stroke and (w > 0.2 * CANON_W or h > 0.1 * CANON_W):
+            bad[i] = True
+    ink0 = np.where(bad[labels], 0, ink0).astype(np.uint8)
+    # ... minus components living mostly outside the eroded region
+    # (curl/border shading hugs the scroll edge; text does not -- but a
+    # header printed on the top roll may graze the boundary, so only a
+    # substantial outside fraction disqualifies)
+    ncomp, labels, cstats, _ = cv.connectedComponentsWithStats(ink0)
+    outside_px = np.bincount(labels[inner == 0].ravel(), minlength=ncomp)
+    total_px = np.bincount(labels.ravel(), minlength=ncomp)
+    bad = outside_px > 0.35 * np.maximum(total_px, 1)
+    bad[0] = False
+    usable = np.where(bad[labels], 0, ink0).astype(np.uint8)
+    # never treat icon interiors or the red slot digit as text ink
+    excl = np.zeros_like(usable)
+    for x0, y0, x1, y1 in icon_boxes:
+        pad = 4
+        # small bottom pad: captions sit only a few px under their icon
+        excl[max(0, y0 - pad):y1 + 1, max(0, x0 - pad):x1 + pad] = 255
+    red = _red_marker_mask(bgr)
+    excl |= cv.dilate(red, np.ones((9, 9), np.uint8))
+    usable = cv.bitwise_and(usable, cv.bitwise_not(excl))
+
+    if bar_box is not None:
+        bx0, by0, bx1, by1 = bar_box
+        if np.count_nonzero(usable[by0:by1, bx0:bx1]) < 25:
+            bar_box = None       # a bar carries "N of M ..." text ink;
+                                 # colour alone can be scenery at the edge
+    ink_frac = float(np.count_nonzero(usable)) / region_area
+    return Card(bgr, gray, usable, icon_boxes, bar_box, green_frac, ink_frac)
+
+
+# ---------------------------------------------------------------------------
+# Line finder
+# ---------------------------------------------------------------------------
+
+def _split_band(rows: np.ndarray, y0: int, y1: int,
+                out: list[tuple[int, int]]) -> None:
+    """Recursively split a row band at weak internal valleys (lines merged
+    by descender antialiasing bridge only a few pixels)."""
+    height = y1 - y0
+    if height <= BAND_H_MIN:
+        return
+    profile = rows[y0:y1].astype(np.float64)
+    peak = profile.max()
+    lo = round(0.25 * height)
+    hi = height - lo
+    if hi > lo and height > 2 * BAND_H_MIN:
+        mid = profile[lo:hi]
+        cut = int(np.argmin(mid)) + lo
+        if mid.min() <= 0.18 * peak:
+            _split_band(rows, y0, y0 + cut, out)
+            _split_band(rows, y0 + cut + 1, y1, out)
+            return
+    if BAND_H_MIN <= height <= BAND_H_MAX:
+        out.append((y0, y1))
+
+
+def find_lines(card: Card) -> list[TextLine]:
+    """Cluster text ink into line segments (position-agnostic)."""
+    ink = card.ink
+    h, w = ink.shape
+    rows = (ink > 0).sum(axis=1)
+    active = rows >= INK_ROW_MIN
+
+    bands: list[tuple[int, int]] = []
+    y = 0
+    while y < h:
+        if active[y]:
+            y0 = y
+            gap = 0
+            y1 = y
+            while y < h and gap <= BAND_GAP:
+                if active[y]:
+                    y1 = y
+                    gap = 0
+                else:
+                    gap += 1
+                y += 1
+            _split_band(rows, y0, y1 + 1, bands)
+        else:
+            y += 1
+
+    lines: list[TextLine] = []
+    for y0, y1 in bands:
+        band = ink[y0:y1]
+        cols = (band > 0).sum(axis=0)
+        band_h = y1 - y0
+        gap_px = max(SEG_GAP_MIN, round(SEG_GAP_FRAC * band_h))
+        xs = np.where(cols > 0)[0]
+        if len(xs) == 0:
+            continue
+        segments = []
+        seg_start = xs[0]
+        prev = xs[0]
+        for x in xs[1:]:
+            if x - prev > gap_px:
+                segments.append((seg_start, prev + 1))
+                seg_start = x
+            prev = x
+        segments.append((seg_start, prev + 1))
+        for sx0, sx1 in segments:
+            seg = band[:, sx0:sx1]
+            if np.count_nonzero(seg) < LINE_MIN_INK:
+                continue
+            if sx1 - sx0 > 0.90 * w:       # full-width = scroll shading
+                continue
+            # a text line is a row of letter-sized components; leftover
+            # curl blobs and shading patches are one big component
+            seg_h0 = int((seg > 0).any(axis=1).sum())
+            ncomp, _, cstats, _ = cv.connectedComponentsWithStats(seg)
+            tall = [tuple(int(v) for v in cstats[i])
+                    for i in range(1, ncomp)
+                    if cstats[i][3] >= max(4, 0.35 * seg_h0)]
+            if len(tall) < 2:
+                continue
+            tx0 = min(c[0] for c in tall)
+            tx1 = max(c[0] + c[2] for c in tall)
+            ty0 = min(c[1] for c in tall)
+            ty1 = max(c[1] + c[3] for c in tall)
+            sy0, sy1 = y0 + ty0, y0 + ty1
+            if not (BAND_H_MIN <= sy1 - sy0 <= BAND_H_MAX):
+                continue
+            if tx1 - tx0 < 12:
+                continue
+            # thin lines hugging the card edge are residual curl shading
+            if (sy1 - sy0 <= 10
+                    and (sx0 + tx0 <= BORDER_ERODE
+                         or sx0 + tx1 >= w - BORDER_ERODE)):
+                continue
+            pad = 3
+            gx0, gy0 = max(0, sx0 + tx0 - pad), max(0, sy0 - pad)
+            gx1, gy1 = min(w, sx0 + tx1 + pad), min(h, sy1 + pad)
+            strip = card.gray[gy0:gy1, gx0:gx1]
+            lines.append(TextLine(sx0 + tx0, sy0, sx0 + tx1, sy1, strip))
+    lines.sort(key=lambda l: (l.y0, l.x0))
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Rendered-line matching backend
+# ---------------------------------------------------------------------------
+
+class _Renderer:
+    """Render candidate strings in the game GUI font; cached masters."""
+
+    def __init__(self, font_path: Path = FONT_PATH, size: int = 64):
+        self._font = ImageFont.truetype(str(font_path), size)
+        self._cache: dict[str, np.ndarray] = {}
+
+    def master(self, text: str) -> np.ndarray:
+        if text not in self._cache:
+            img = Image.new('L', (16 + int(self._font.getlength(text)), 110),
+                            255)
+            ImageDraw.Draw(img).text((8, 8), text, font=self._font, fill=0)
+            arr = np.array(img)
+            ys, xs = np.where(arr < 200)
+            if len(xs) == 0:
+                arr = np.full((8, 8), 255, np.uint8)
+            else:
+                arr = arr[max(0, ys.min() - 2):ys.max() + 3,
+                          max(0, xs.min() - 2):xs.max() + 3]
+            self._cache[text] = arr
+        return self._cache[text]
+
+    def template(self, text: str, height: int) -> np.ndarray:
+        master = self.master(text)
+        s = height / master.shape[0]
+        return cv.resize(master, (max(1, round(master.shape[1] * s)), height),
+                         interpolation=cv.INTER_AREA if s < 1
+                         else cv.INTER_LINEAR)
+
+
+_HEIGHT_FACTORS = (0.85, 0.93, 1.0, 1.08, 1.16)
+
+
+def _pad_strip(strip: np.ndarray, px: int, py: int = 4) -> np.ndarray:
+    if strip.size == 0:
+        return np.full((2 * py + 2, 2 * px + 2), 255, np.uint8)
+    fill = int(np.median(strip))
+    return cv.copyMakeBorder(strip, py, py, px, px, cv.BORDER_CONSTANT,
+                             value=fill)
+
+
+class RenderedLineReader:
+    """PRIMARY backend: whole-line / pattern matching of rendered vocab."""
+
+    name = 'render'
+
+    def __init__(self):
+        self.renderer = _Renderer()
+
+    # -- scoring primitives -------------------------------------------------
+    def whole_line_score(self, strip: np.ndarray, text: str) -> float:
+        """Best TM score of `text` rendered to the strip's scale; wrong-width
+        candidates are gated out (a short template inside a longer line can
+        score deceptively high)."""
+        sh, sw = strip.shape
+        base_h = max(6, sh - 6)             # strip carries a 3px pad all round
+        ink_w = max(1, sw - 6)
+        padded = _pad_strip(strip, max(6, round(0.10 * sw)))
+        best = 0.0
+        for f in _HEIGHT_FACTORS:
+            th = max(6, round(base_h * f))
+            tpl = self.renderer.template(text, th)
+            ratio = tpl.shape[1] / ink_w
+            if not (WHOLE_LINE_ASPECT[0] <= ratio <= WHOLE_LINE_ASPECT[1]):
+                continue
+            if tpl.shape[0] >= padded.shape[0] or tpl.shape[1] >= padded.shape[1]:
+                continue
+            score = float(cv.matchTemplate(padded, tpl,
+                                           cv.TM_CCOEFF_NORMED).max())
+            # penalise uncovered strip ink, or a shorter candidate that is
+            # a substring of the line wins on its perfect sub-window
+            score *= min(1.0, tpl.shape[1] / ink_w) ** 0.5
+            best = max(best, score)
+        return best
+
+    def best_whole_line(self, strip: np.ndarray,
+                        candidates: list[str]) -> tuple[str, float]:
+        best_text, best = '', 0.0
+        for cand in candidates:
+            s = self.whole_line_score(strip, cand)
+            if s > best:
+                best_text, best = cand, s
+        return best_text, best
+
+    def _locate(self, strip: np.ndarray, text: str,
+                right_anchored: bool = False) -> tuple[float, int, int]:
+        """Best (score, x0, x1) of `text` anywhere inside the strip."""
+        sh, sw = strip.shape
+        if sh < 4 or sw < 4:
+            return (0.0, 0, 0)
+        base_h = max(6, sh - 6)
+        padded = _pad_strip(strip, 6)
+        best = (0.0, 0, 0)
+        for f in _HEIGHT_FACTORS:
+            th = max(6, round(base_h * f))
+            tpl = self.renderer.template(text, th)
+            if tpl.shape[0] >= padded.shape[0] or tpl.shape[1] >= padded.shape[1]:
+                continue
+            res = cv.matchTemplate(padded, tpl, cv.TM_CCOEFF_NORMED)
+            _, mx, _, (x, _y) = cv.minMaxLoc(res)
+            x0 = x - 6                       # undo pad
+            x1 = x0 + tpl.shape[1]
+            if right_anchored and x1 < sw - max(8, round(0.06 * sw)):
+                continue
+            if mx > best[0]:
+                best = (float(mx), max(0, x0), min(sw, x1))
+        return best
+
+    def read_number(self, strip: np.ndarray) -> tuple[int | None, float]:
+        """Per-digit template sweep -> integer.  Whole-line scores cannot
+        separate single-digit differences, digits can."""
+        ys, xs = np.where(strip < _ink_threshold(strip))
+        if len(xs) < 8:
+            return None, 0.0
+        tight = strip[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        digit_h = tight.shape[0]
+        if digit_h < 6:
+            return None, 0.0
+        padded = _pad_strip(tight, 5, 5)
+        hits: list[tuple[float, int, str, int]] = []
+        for ch in '0123456789':
+            for f in (0.9, 1.0, 1.1):
+                th = max(6, round(digit_h * f))
+                tpl = self.renderer.template(ch, th)
+                if tpl.shape[0] >= padded.shape[0] \
+                        or tpl.shape[1] >= padded.shape[1]:
+                    continue
+                res = cv.matchTemplate(padded, tpl, cv.TM_CCOEFF_NORMED)
+                ys2, xs2 = np.where(res >= DIGIT_THRESH)
+                for y, x in zip(ys2.tolist(), xs2.tolist()):
+                    hits.append((float(res[y, x]), x, ch, tpl.shape[1]))
+        if not hits:
+            return None, 0.0
+        hits.sort(reverse=True)
+        kept: list[tuple[float, int, str, int]] = []
+        for s, x, ch, w in hits:
+            centre = x + w / 2
+            if all(abs(centre - (kx + kw / 2)) > 0.55 * max(w, kw)
+                   for _, kx, _, kw in kept):
+                kept.append((s, x, ch, w))
+        kept.sort(key=lambda t: t[1])
+        digits = ''.join(ch for _, _, ch, _ in kept)
+        if len(digits) > 3:      # task counts are 1-3 digits; more means the
+            return None, 0.0     # sweep is reading letters as digits
+        conf = float(np.mean([s for s, _, _, _ in kept]))
+        try:
+            return int(digits), conf
+        except ValueError:
+            return None, 0.0
+
+    # -- pattern reads ------------------------------------------------------
+    def read_counted(self, strip: np.ndarray,
+                     suffixes: list[str]) -> tuple[str, float]:
+        """Read '<N> <suffix>' lines ('6 Bloodsuckers', '140 Level 10+ Cogs').
+
+        Also accepts a plain whole-line match (no count) so caption-style
+        lines can use the same candidate lists.
+        """
+        sw = strip.shape[1]
+        # suffix + digits variant: the suffix must both score well AND end
+        # at the line's right edge; digits are read from the remainder only
+        ranked = []
+        for cand in suffixes:
+            s, x0, x1 = self._locate(strip, cand, right_anchored=True)
+            if s >= 0.45 and x0 > 0.04 * sw:
+                ranked.append((s * ((x1 - x0) / sw) ** 0.5, s, cand, x0))
+        ranked.sort(reverse=True)
+        counted = ('', 0.0)
+        for _, s, cand, x0 in ranked[:4]:
+            left = strip[:, :max(0, x0 - 2)]
+            if left.shape[1] < 6:
+                continue
+            num, dconf = self.read_number(left)
+            if num is None:
+                continue
+            combined = min(s, dconf)
+            if combined > counted[1]:
+                counted = (f'{num} {cand}', combined)
+        # a successful count+suffix parse beats a bare-suffix whole-line
+        # match, which is exactly the submatch artifact ("Corporate
+        # Raiders" scoring high inside "40 Corporate Raiders")
+        if counted[1] >= ACCEPT:
+            return counted
+        text, score = self.best_whole_line(strip, suffixes)
+        best = (text, score) if score > 0 else ('', 0.0)
+        return counted if counted[1] > best[1] else best
+
+    def read_progress(self, strip: np.ndarray) -> tuple[str, float]:
+        """Read '<N> of <M> <verb>' on the progress bar."""
+        best = ('', 0.0)
+        for verb in vocab.PROGRESS_VERBS:
+            sv, vx0, _vx1 = self._locate(strip, verb, right_anchored=True)
+            if sv < 0.42:
+                continue
+            of_region = strip[:, :max(0, vx0)]
+            so, ox0, ox1 = self._locate(of_region, 'of')
+            if so < 0.42:
+                continue
+            left = strip[:, :max(0, ox0 - 2)]
+            mid = strip[:, ox1 + 2:max(ox1 + 2, vx0 - 2)]
+            n, cn = self.read_number(left)
+            m, cm = self.read_number(mid)
+            if n is None or m is None:
+                continue
+            conf = min(sv, so, cn, cm)
+            if conf > best[1]:
+                best = (f'{n} of {m} {verb}', conf)
+        return best
+
+    # -- TextReader interface -----------------------------------------------
+    def read_line(self, line: TextLine, ctx: 'LineContext') -> LineReading:
+        strip = line.strip
+        if ctx.progress:
+            text, conf = self.read_progress(strip)
+        elif ctx.counted:
+            text, conf = self.read_counted(strip, ctx.candidates)
+        else:
+            text, conf = self.best_whole_line(strip, ctx.candidates)
+        if not text:
+            return LineReading('', 0.0, 'none')
+        return LineReading(text, conf, self.name)
+
+
+# ---------------------------------------------------------------------------
+# PaddleOCR fallback backend (lazy import; optional dependency)
+# ---------------------------------------------------------------------------
+
+def _snap(text: str, candidates: list[str],
+          cutoff: float = 72.0) -> tuple[str | None, float]:
+    """Fuzzy-snap free text onto a vocabulary."""
+    if not text or not candidates:
+        return None, 0.0
+    try:
+        from rapidfuzz import fuzz, process
+        got = process.extractOne(text, candidates, scorer=fuzz.ratio,
+                                 score_cutoff=cutoff)
+        if got is None:
+            return None, 0.0
+        return got[0], got[1] / 100.0
+    except ImportError:
+        import difflib
+        got = difflib.get_close_matches(text, candidates, n=1,
+                                        cutoff=cutoff / 100.0)
+        if not got:
+            return None, 0.0
+        ratio = difflib.SequenceMatcher(None, text, got[0]).ratio()
+        return got[0], ratio
+
+
+class PaddleOcrReader:
+    """PRIMARY backend: PaddleOCR free text + closed-field fuzzy snapping.
+
+    The import is lazy so everything else works without PaddleOCR
+    installed -- construct only after available() says True.
+    """
+
+    name = 'ocr'
+    _engine = None
+
+    @staticmethod
+    def _import_paddle_first() -> None:
+        """paddle and torch bundle INCOMPATIBLE cuDNN builds in this venv;
+        whichever imports second dies with WinError 127.  paddleocr's
+        paddlex dependency imports torch at package-import time, poisoning
+        paddle.  So: load paddle's cuDNN first, then block torch (paddle
+        inference never needs it) before paddleocr pulls it in."""
+        import sys
+        import paddle  # noqa: F401  (must come before paddleocr/torch)
+        if 'torch' not in sys.modules:
+            sys.modules['torch'] = None   # 'import torch' -> ImportError
+
+    @classmethod
+    def available(cls) -> bool:
+        try:
+            cls._import_paddle_first()
+            import paddleocr  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _get_engine(cls):
+        if cls._engine is None:
+            cls._import_paddle_first()
+            from paddleocr import PaddleOCR
+            cls._engine = PaddleOCR(
+                use_textline_orientation=False,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                lang='en',
+            )
+        return cls._engine
+
+    def raw_text(self, strip: np.ndarray) -> tuple[str, float]:
+        """OCR one gray line strip -> (text, mean rec confidence)."""
+        target_h = 48
+        s = target_h / max(1, strip.shape[0])
+        img = cv.resize(strip, (max(8, round(strip.shape[1] * s)), target_h),
+                        interpolation=cv.INTER_LANCZOS4)
+        img = cv.copyMakeBorder(img, 16, 16, 24, 24, cv.BORDER_CONSTANT,
+                                value=int(np.median(img)))
+        bgr = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
+        engine = self._get_engine()
+        try:
+            results = engine.predict(bgr)
+        except Exception:
+            return '', 0.0
+        pieces: list[tuple[float, str, float]] = []
+        for res in results:
+            texts = res.get('rec_texts') or []
+            scores = res.get('rec_scores') or []
+            boxes = res.get('rec_boxes')
+            for i, text in enumerate(texts):
+                x = float(boxes[i][0]) if boxes is not None and len(boxes) > i \
+                    else float(i)
+                score = float(scores[i]) if i < len(scores) else 0.0
+                pieces.append((x, text, score))
+        if not pieces:
+            return '', 0.0
+        pieces.sort()
+        text = ' '.join(p[1] for p in pieces).strip()
+        conf = float(np.mean([p[2] for p in pieces]))
+        return text, conf
+
+    def read_line(self, line: TextLine, ctx: 'LineContext') -> LineReading:
+        text, conf = self.raw_text(line.strip)
+        if not text:
+            return LineReading('', 0.0, 'none')
+        cleaned = re.sub(r'\s+', ' ', text).strip()
+        if ctx.progress:
+            m = re.search(r'(\d+)\s*of\s*(\d+)\s*([A-Za-z]+)', cleaned)
+            if m:
+                verb, ratio = _snap(m.group(3), vocab.PROGRESS_VERBS)
+                if verb:
+                    return LineReading(
+                        f'{int(m.group(1))} of {int(m.group(2))} {verb}',
+                        conf * ratio, 'ocr+snap')
+            return LineReading(cleaned, 0.3 * conf, self.name)
+        if ctx.counted:
+            m = re.match(r'(\d+)\s+(.+)', cleaned)
+            if m and ctx.candidates:
+                snapped, ratio = _snap(m.group(2), ctx.candidates)
+                if snapped:
+                    return LineReading(f'{int(m.group(1))} {snapped}',
+                                       conf * ratio, 'ocr+snap')
+        if ctx.candidates:
+            # free-text fields snap only on a decisive match (a partial
+            # vocabulary must not swallow genuinely new names)
+            cutoff = 85.0 if ctx.free_text else 72.0
+            snapped, ratio = _snap(cleaned, ctx.candidates, cutoff)
+            if snapped:
+                return LineReading(snapped, conf * ratio, 'ocr+snap')
+        if ctx.free_text:
+            return LineReading(cleaned, conf, self.name)
+        return LineReading(cleaned, 0.4 * conf, self.name)
+
+
+# ---------------------------------------------------------------------------
+# Reader composition
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LineContext:
+    role: str
+    candidates: list[str] = field(default_factory=list)
+    counted: bool = False              # '<N> <suffix>' pattern allowed
+    progress: bool = False             # '<N> of <M> <verb>' pattern
+    free_text: bool = False            # OCR may keep raw text
+
+
+class CompositeReader:
+    """Primary backend, with an optional secondary for CLOSED fields the
+    primary leaves unsure.  Free-text fields never fall through -- raw OCR
+    text is the wanted answer there."""
+
+    def __init__(self, primary, fallback=None):
+        self.primary = primary
+        self.fallback = fallback
+
+    @property
+    def name(self) -> str:
+        return f'{self.primary.name}+{self.fallback.name}' if self.fallback \
+            else self.primary.name
+
+    def read_line(self, line: TextLine, ctx: LineContext) -> LineReading:
+        got = self.primary.read_line(line, ctx)
+        closed = (ctx.candidates or ctx.progress) and not ctx.free_text
+        if got.confidence >= ACCEPT or self.fallback is None or not closed:
+            return got
+        alt = self.fallback.read_line(line, ctx)
+        return alt if alt.confidence > got.confidence else got
+
+
+def default_reader(backend: str = 'auto'):
+    """'auto' = PaddleOCR primary (+ dormant rendered-line secondary for
+    closed fields); falls back to rendered-line matching alone when
+    PaddleOCR is not installed."""
+    if backend == 'render':
+        return CompositeReader(RenderedLineReader())
+    if backend == 'ocr':
+        if not PaddleOcrReader.available():
+            raise RuntimeError('PaddleOCR is not installed')
+        return CompositeReader(PaddleOcrReader())
+    if PaddleOcrReader.available():
+        return CompositeReader(PaddleOcrReader(), RenderedLineReader())
+    return CompositeReader(RenderedLineReader())
+
+
+# ---------------------------------------------------------------------------
+# Header classification
+# ---------------------------------------------------------------------------
+
+class HeaderClassifier:
+    """Match the header strip against the five slab-font templates."""
+
+    def __init__(self, directory: Path = HEADER_DIR):
+        self.templates: dict[str, np.ndarray] = {}
+        for word in HEADER_WORDS:
+            path = directory / f'{word.lower()}.png'
+            if path.is_file():
+                tpl = cv.imread(str(path), cv.IMREAD_GRAYSCALE)
+                if tpl is not None:
+                    self.templates[word] = tpl
+
+    def classify(self, strip: np.ndarray) -> tuple[str, float]:
+        if not self.templates:
+            return '', 0.0
+        sh, sw = strip.shape
+        base_h = max(8, sh - 6)
+        padded = _pad_strip(strip, max(8, round(0.12 * sw)))
+        best = ('', 0.0)
+        for word, master in self.templates.items():
+            for f in _HEIGHT_FACTORS:
+                th = max(8, round(base_h * f))
+                s = th / master.shape[0]
+                tpl = cv.resize(master,
+                                (max(1, round(master.shape[1] * s)), th),
+                                interpolation=cv.INTER_AREA if s < 1
+                                else cv.INTER_LINEAR)
+                # the strip may carry merged junk to one side, so the
+                # template may be much narrower than the strip -- but
+                # never wider
+                if tpl.shape[1] > 1.30 * sw:
+                    continue
+                if tpl.shape[0] >= padded.shape[0] \
+                        or tpl.shape[1] >= padded.shape[1]:
+                    continue
+                score = float(cv.matchTemplate(padded, tpl,
+                                               cv.TM_CCOEFF_NORMED).max())
+                if score > best[1]:
+                    best = (word, score)
+        return best
+
+
+# ---------------------------------------------------------------------------
+# Card parsing
+# ---------------------------------------------------------------------------
+
+def _inside(line: TextLine, box: tuple[int, int, int, int]) -> bool:
+    x0, y0, x1, y1 = box
+    return (x0 - 6 <= line.cx <= x1 + 6) and (y0 - 6 <= line.cy <= y1 + 6)
+
+
+def _caption_of(line: TextLine,
+                icon: tuple[int, int, int, int]) -> bool:
+    ix0, iy0, ix1, iy1 = icon
+    ih = iy1 - iy0
+    if not (iy1 - 4 <= line.y0 <= iy1 + 0.6 * ih):
+        return False
+    overlap = min(line.x1, ix1 + 40) - max(line.x0, ix0 - 40)
+    return overlap > 0.3 * (line.x1 - line.x0)
+
+
+def _apply_location(loc: Location, text: str) -> bool:
+    """Fold one location line into `loc`; True if recognised."""
+    if text == vocab.ANYWHERE:
+        loc.anywhere = True
+    elif text == vocab.ANY_STREET:
+        loc.any_street = True
+    elif text == vocab.ANY_NEIGHBORHOOD:
+        loc.any_neighborhood = True
+    elif text == vocab.TOON_HQ:
+        loc.toon_hq = True
+    elif text in vocab.IN_PLAYGROUND:
+        loc.playground = vocab.IN_PLAYGROUND[text]
+    elif text in vocab.PLAYGROUNDS:
+        loc.playground = text
+    elif text in vocab.COG_HQS:
+        loc.playground = text
+    elif text in vocab.ALL_STREETS:
+        loc.street = text
+    else:
+        return False
+    return True
+
+
+_TARGET_RE = re.compile(r'^(?:(\d+)\s+)?(.*)$')
+_LEVEL_RE = re.compile(r'Level (\d+)\+ (.+)$')
+_STORY_RE = re.compile(r'(\w+)\+ Story (?:(\w+) )?Buildings?$')
+_STORY_NUM = {w: i + 1 for i, w in enumerate(vocab.STORY_WORDS)}
+
+
+def _parse_target(text: str, task: Task) -> None:
+    """Fill target fields of `task` from a read target string."""
+    m = _TARGET_RE.match(text)
+    if not m:
+        return
+    if m.group(1):
+        task.count = int(m.group(1))
+    body = m.group(2).strip()
+    sm = _STORY_RE.search(body)
+    if sm:
+        task.kind = 'DEFEAT_BUILDING'
+        task.supported = False
+        task.stories = _STORY_NUM.get(sm.group(1))
+        task.dept = sm.group(2)
+        return
+    lm = _LEVEL_RE.search(body)
+    if lm:
+        task.min_level = int(lm.group(1))
+        body = lm.group(2)
+    if body in vocab.COG_PLURALS:
+        task.cog = vocab.COG_PLURALS[body]
+    elif body in vocab.COG_NAMES:
+        task.cog = body
+    elif body in vocab.DEPT_PLURALS:
+        task.cog = vocab.DEPT_PLURALS[body]
+    elif body in vocab.GENERIC_COG_WORDS:
+        task.cog = body
+    else:
+        task.cog = body or None
+
+
+def _location_candidates() -> list[str]:
+    return vocab.location_line_candidates()
+
+
+def parse_card(card_bgr: np.ndarray, reader=None,
+               slot: int | None = None) -> Task | None:
+    """Read one card crop (any resolution) into a Task."""
+    reader = reader or default_reader()
+    card = card_bgr if isinstance(card_bgr, Card) else normalize_card(card_bgr)
+    lines = find_lines(card)
+    if not lines:
+        return None
+    ch = card.bgr.shape[0]
+
+    task = Task(kind='')
+    fc = task.field_confidence
+    readings: list[tuple[TextLine, LineReading]] = []
+
+    def record(line: TextLine, reading: LineReading) -> LineReading:
+        readings.append((line, reading))
+        return reading
+
+    # ---- header ----
+    header_line = None
+    for line in lines:
+        if line.cy < 0.22 * ch and line.h >= 0.6 * max(l.h for l in lines):
+            header_line = line
+            break
+    # The header is a closed 5-word field that must be right; the slab-font
+    # templates are the reliable reader for it regardless of backend.
+    classifier = _get_header_classifier()
+    header_word, header_conf = ('', 0.0)
+    if header_line is not None:
+        header_word, header_conf = classifier.classify(header_line.strip)
+        header_line.role = 'header'
+        record(header_line, LineReading(header_word, header_conf, 'header'))
+    fc['header'] = header_conf
+
+    body_lines = [l for l in lines if l is not header_line]
+
+    # ---- structural grouping ----
+    bar_line = None
+    if card.bar_box:
+        for line in body_lines:
+            if _inside(line, card.bar_box):
+                bar_line = line
+                break
+    # a line vertically inside the icon band (not under it) is the card's
+    # "from:" / "Return to:" label sitting between the two portraits
+    mid_label = None
+    if card.icon_boxes:
+        iy0 = min(b[1] for b in card.icon_boxes)
+        iy1 = max(b[3] for b in card.icon_boxes)
+        ih = iy1 - iy0
+        for line in body_lines:
+            if line is bar_line:
+                continue
+            if iy0 - 8 <= line.cy <= iy1 - 0.15 * ih:
+                mid_label = line
+                break
+
+    # ---- kind (needed BEFORE caption grouping: only RECOVER / VISIT /
+    # COMPLETE cards have icon captions; on WANTED cards the target line
+    # sits under the icon exactly where a caption would) ----
+    mid_reading = None
+    if mid_label is not None:
+        mid_reading = record(mid_label, reader.read_line(
+            mid_label, LineContext(
+                'label', [vocab.FROM_LABEL, vocab.RETURN_TO_LABEL])))
+        mid_label.role = 'label'
+    kind = header_word
+    if card.green_frac >= GREEN_CARD_FRAC:
+        kind = 'COMPLETE'
+    elif mid_reading and mid_reading.confidence >= ACCEPT:
+        if mid_reading.text == vocab.FROM_LABEL:
+            kind = 'RECOVER'
+        elif mid_reading.text == vocab.RETURN_TO_LABEL:
+            kind = 'COMPLETE'
+    if not kind:
+        kind = 'WANTED'
+
+    captions: list[TextLine] = []
+    if kind in ('RECOVER', 'VISIT', 'COMPLETE'):
+        for icon in sorted(card.icon_boxes, key=lambda b: b[0]):
+            for line in body_lines:
+                if line is bar_line or line is mid_label \
+                        or line in captions:
+                    continue
+                if _caption_of(line, icon):
+                    captions.append(line)
+                    break
+
+    plain = [l for l in body_lines
+             if l is not bar_line and l is not mid_label
+             and l not in captions]
+    # everything below the icon band (or below the header) is body text
+    icon_bottom = max((b[3] for b in card.icon_boxes), default=0)
+    caption_bottom = max((c.y1 for c in captions), default=icon_bottom)
+    plain = [l for l in plain if l.y0 >= caption_bottom - 6]
+
+    # ---- progress ("N of M defeated"): over the green bar when one is
+    # detected; otherwise probe the bottom-most body line (an unstarted
+    # task renders the bar unfilled, which the colour detector misses) ----
+    if bar_line is None and kind in ('WANTED', 'DEFEAT', 'RECOVER') \
+            and plain:
+        probe = max(plain, key=lambda l: l.y0)
+        got = reader.read_line(probe, LineContext('progress', progress=True))
+        if got.confidence >= ACCEPT and re.match(r'\d+ of \d+', got.text):
+            bar_line = probe
+            plain.remove(probe)
+    if bar_line is not None:
+        bar_line.role = 'progress'
+        got = record(bar_line, reader.read_line(
+            bar_line, LineContext('progress', progress=True)))
+        m = re.match(r'(\d+) of (\d+)', got.text)
+        if m:
+            task.progress = (int(m.group(1)), int(m.group(2)))
+            fc['progress'] = got.confidence
+
+    # ---- location block: read plain lines bottom-up ----
+    loc_cands = _location_candidates()
+    location_readings: list[tuple[TextLine, LineReading]] = []
+    leftover: list[TextLine] = []
+    for line in sorted(plain, key=lambda l: -l.y0):
+        got = reader.read_line(line, LineContext('location', loc_cands))
+        if got.confidence >= LOC_ACCEPT and not leftover:
+            line.role = 'location'
+            location_readings.append((line, got))
+        else:
+            leftover.append(line)
+    leftover.reverse()
+
+    # ---- kind-specific fields ----
+    def read_open(line: TextLine, role: str, fld: str,
+                  candidates: list[str] | None = None) -> LineReading:
+        """Open-vocabulary field: raw OCR text, snapped only when a partial
+        vocabulary decisively covers it; raw results are flagged."""
+        line.role = role
+        got = record(line, reader.read_line(line, LineContext(
+            role, candidates or [], free_text=True)))
+        if got.text and got.source != 'ocr+snap':
+            task.raw_fields.add(fld)
+        return got
+
+    if kind == 'COMPLETE':
+        task.kind = 'COMPLETE'
+        caps = sorted(captions, key=lambda l: l.x0)
+        if caps:
+            got = read_open(caps[0], 'summary', 'summary')
+            task.summary = got.text or None
+            fc['summary'] = got.confidence
+        if len(caps) > 1:
+            got = read_open(caps[1], 'npc', 'npc')
+            task.npc = got.text or None
+            fc['npc'] = got.confidence
+    elif kind == 'RECOVER':
+        task.kind = 'RECOVER'
+        caps = sorted(captions, key=lambda l: l.x0)
+        if caps:
+            got = read_open(caps[0], 'item', 'item')
+            task.item = got.text or None
+            fc['item'] = got.confidence
+        if len(caps) > 1:
+            caps[1].role = 'cog'
+            got = record(caps[1], reader.read_line(caps[1], LineContext(
+                'cog', list(vocab.COG_PLURALS) + list(vocab.COG_NAMES))))
+            if got.text in vocab.COG_PLURALS:
+                task.cog = vocab.COG_PLURALS[got.text]
+            else:
+                task.cog = got.text or None
+            fc['cog'] = got.confidence
+    elif kind == 'VISIT':
+        task.kind = 'VISIT'
+        caps = sorted(captions, key=lambda l: l.x0)
+        if caps:
+            got = read_open(caps[0], 'npc', 'npc')
+            task.npc = got.text or None
+            fc['npc'] = got.confidence
+        # leftover body lines above the recognised locations = building name
+        if leftover:
+            parts, confs = [], []
+            for line in leftover:
+                got = read_open(line, 'building', 'building',
+                                vocab.building_names())
+                if got.text:
+                    parts.append(got.text)
+                    confs.append(got.confidence)
+            if parts:
+                task.location.building = ' '.join(parts)
+                fc['building'] = float(min(confs))
+            leftover = []
+    else:                                   # WANTED / DEFEAT
+        task.kind = 'DEFEAT_COG'
+        target_lines = leftover or plain[:1]
+        target_cands = vocab.cog_target_candidates() \
+            + vocab.building_target_candidates()
+        if len(target_lines) == 1:
+            got = record(target_lines[0], reader.read_line(
+                target_lines[0],
+                LineContext('target', target_cands, counted=True)))
+            target_lines[0].role = 'target'
+            _parse_target(got.text, task)
+            fc['target'] = got.confidence
+        elif len(target_lines) >= 2:
+            text, conf = _read_wrapped_target(
+                reader, target_lines[:2], target_cands)
+            for line in target_lines[:2]:
+                line.role = 'target'
+            record(target_lines[0], LineReading(text, conf, 'wrapped'))
+            _parse_target(text, task)
+            fc['target'] = conf
+        leftover = []
+
+    # ---- fold locations ----
+    for line, got in location_readings:
+        record(line, got)
+        if _apply_location(task.location, got.text):
+            fc.setdefault('location', 1.0)
+            fc['location'] = min(fc['location'], got.confidence)
+    for line in leftover:                   # unclaimed lines: keep raw
+        got = record(line, reader.read_line(
+            line, LineContext('unknown', loc_cands, free_text=True)))
+        if got.text and _apply_location(task.location, got.text):
+            fc.setdefault('location', got.confidence)
+
+    if task.progress and task.count is None:
+        task.count = task.progress[1]
+    task.slot = slot
+    readings.sort(key=lambda pair: (pair[0].y0, pair[0].x0))
+    task.raw_lines = [r.text for _, r in readings]
+    essentials = [v for v in fc.values() if v > 0] or [0.0]
+    task.confidence = float(min(essentials))
+    task._lines = readings              # for debug overlays
+    return task
+
+
+def _read_wrapped_target(reader, lines: list[TextLine],
+                         candidates: list[str]) -> tuple[str, float]:
+    """A DEFEAT target can wrap ('7 Five+ Story Lawbot / Buildings')."""
+    primary = reader.primary if isinstance(reader, CompositeReader) else reader
+    if isinstance(primary, PaddleOcrReader):
+        # OCR both fragments raw, join, then snap the joined suffix.
+        t1, c1 = primary.raw_text(lines[0].strip)
+        t2, c2 = primary.raw_text(lines[1].strip)
+        joined = re.sub(r'\s+', ' ', f'{t1} {t2}').strip()
+        conf = min(c1, c2) if t1 and t2 else 0.0
+        m = re.match(r'(\d+)\s+(.+)', joined)
+        if m:
+            snapped, ratio = _snap(m.group(2), candidates)
+            if snapped:
+                return f'{int(m.group(1))} {snapped}', conf * ratio
+        snapped, ratio = _snap(joined, candidates)
+        if snapped:
+            return snapped, conf * ratio
+        return joined, 0.4 * conf
+    # rendered-line matching: try every 2-line split of every candidate
+    best = ('', 0.0)
+    for cand in candidates:
+        words = cand.split(' ')
+        for cut in range(1, len(words)):
+            head, tail = ' '.join(words[:cut]), ' '.join(words[cut:])
+            t1, c1 = primary.read_counted(lines[0].strip, [head])
+            if c1 < 0.4:
+                continue
+            c2 = primary.whole_line_score(lines[1].strip, tail)
+            conf = min(c1, c2)
+            if conf > best[1]:
+                best = (f'{t1} {tail}', conf)
+    return best
+
+
+_header_classifier: HeaderClassifier | None = None
+
+
+def _get_header_classifier() -> HeaderClassifier:
+    global _header_classifier
+    if _header_classifier is None:
+        _header_classifier = HeaderClassifier()
+    return _header_classifier
+
+
+# ---------------------------------------------------------------------------
+# Full-frame panel reading
+# ---------------------------------------------------------------------------
+
+def detect_slot_markers(frame: np.ndarray) -> dict[int, tuple[float, float]]:
+    """Find the red circled slot digits -> {slot: (cx, cy)} in frame px."""
+    sx = frame.shape[1] / REF_FRAME[0]
+    sy = frame.shape[0] / REF_FRAME[1]
+    mask = _red_marker_mask(frame)
+    mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, _, stats, cent = cv.connectedComponentsWithStats(mask)
+    found: dict[int, tuple[float, float, float]] = {}
+    ref_d = 13.0 * (sx + sy) / 2
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if not (0.5 * ref_d <= w <= 1.8 * ref_d
+                and 0.5 * ref_d <= h <= 1.8 * ref_d):
+            continue
+        if h == 0 or not (0.65 <= w / h <= 1.5):
+            continue
+        if area < 0.35 * w * h:
+            continue
+        cx, cy = float(cent[i][0]), float(cent[i][1])
+        col = min(range(2), key=lambda c: abs(cx - MARKER_COLS[c] * sx))
+        row = min(range(2), key=lambda r: abs(cy - MARKER_ROWS[r] * sy))
+        dist = max(abs(cx - MARKER_COLS[col] * sx),
+                   abs(cy - MARKER_ROWS[row] * sy))
+        if dist > MARKER_GRID_TOL * max(sx, sy):
+            continue
+        slot = 1 + col * 2 + row       # column-major: 1 TL, 2 BL, 3 TR, 4 BR
+        if slot not in found or dist < found[slot][2]:
+            found[slot] = (cx, cy, dist)
+    return {slot: (cx, cy) for slot, (cx, cy, _) in found.items()}
+
+
+def slot_roi(marker: tuple[float, float],
+             frame_shape) -> tuple[int, int, int, int]:
+    sx = frame_shape[1] / REF_FRAME[0]
+    sy = frame_shape[0] / REF_FRAME[1]
+    cx, cy = marker
+    x0 = round(cx + CARD_OFFSET[0] * sx)
+    y0 = round(cy + CARD_OFFSET[1] * sy)
+    x1 = round(x0 + CARD_SIZE[0] * sx)
+    y1 = round(y0 + CARD_SIZE[1] * sy)
+    return (max(0, x0), max(0, y0),
+            min(frame_shape[1], x1), min(frame_shape[0], y1))
+
+
+def read_task_panel(frame: np.ndarray, reader=None) -> list[SlotReading]:
+    """Read the End-key task view -> one SlotReading per visible slot."""
+    reader = reader or default_reader()
+    markers = detect_slot_markers(frame)
+    out: list[SlotReading] = []
+    for slot in sorted(markers):
+        roi = slot_roi(markers[slot], frame.shape)
+        crop = frame[roi[1]:roi[3], roi[0]:roi[2]]
+        card = normalize_card(crop)
+        # blank scrolls have no icon, no green body, no bar: their only
+        # "ink" is roll/curl shading, which fools any raw ink-fraction test
+        occupied = (bool(card.icon_boxes)
+                    or card.green_frac >= GREEN_CARD_FRAC
+                    or card.bar_box is not None)
+        task = parse_card(card, reader, slot=slot) if occupied else None
+        if task is not None and not task.raw_lines:
+            occupied, task = False, None
+        out.append(SlotReading(slot, occupied, task, roi))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Header harvesting (dev tool)
+# ---------------------------------------------------------------------------
+
+_HARVEST_SPEC = [
+    # (word, image, crop x0,y0,x1,y1 or None, strip x-fraction sub-range)
+    ('WANTED', 'reference_ui/tasks/6_bloodsuckers.jpg', None, None),
+    ('RECOVER', 'reference_ui/tasks/key_from_legal_eagle.webp', None, None),
+    ('DEFEAT', 'reference_ui/tasks/25-10-11_toonnewshascompetition.webp',
+     (0, 0, 560, 330), None),
+    ('VISIT', 'reference_ui/tasks/25-10-11_toonnewshascompetition.webp',
+     (150, 300, 720, 716), (0.6, 1.0)),   # a corner of the DEFEAT card
+                                          # merges into the header strip
+    ('COMPLETE',
+     'reference_ui/tasks/ttrealms-screenshot-2026-07-22-00-10-48-75326.png',
+     (143, 133, 390, 318), None),
+]
+
+
+def harvest_headers(out_dir: Path = HEADER_DIR) -> None:
+    """Cut the five header words out of the reference images -> templates."""
+    out_dir.mkdir(exist_ok=True)
+    for word, rel, crop, sub in _HARVEST_SPEC:
+        img = cv.imread(str(BASE_DIR / rel))
+        if img is None:
+            raise SystemExit(f'missing reference image {rel}')
+        if crop:
+            img = img[crop[1]:crop[3], crop[0]:crop[2]]
+        card = normalize_card(img)
+        lines = find_lines(card)
+        header = next((l for l in lines
+                       if l.cy < 0.25 * card.bgr.shape[0]), None)
+        if header is None:
+            raise SystemExit(f'no header line found for {word}')
+        strip = header.strip
+        if sub:
+            strip = strip[:, round(sub[0] * strip.shape[1]):
+                          round(sub[1] * strip.shape[1])]
+        cv.imwrite(str(out_dir / f'{word.lower()}.png'), strip)
+        print(f'{word}: {header.strip.shape[1]}x{header.strip.shape[0]} '
+              f'-> {out_dir / (word.lower() + ".png")}')
+
+
+# ---------------------------------------------------------------------------
+# Debug overlay + CLI
+# ---------------------------------------------------------------------------
+
+_ROLE_COLORS = {
+    'header': (200, 0, 200), 'target': (0, 160, 255),
+    'location': (0, 200, 0), 'progress': (0, 128, 255),
+    'npc': (255, 128, 0), 'item': (255, 0, 128), 'cog': (128, 0, 255),
+    'summary': (255, 200, 0), 'label': (128, 128, 128),
+    'building': (0, 220, 180), '': (180, 180, 180),
+}
+
+
+def annotate_card(card: Card, task: Task | None) -> np.ndarray:
+    out = card.bgr.copy()
+    for x0, y0, x1, y1 in card.icon_boxes:
+        cv.rectangle(out, (x0, y0), (x1, y1), (255, 200, 100), 1)
+    if card.bar_box:
+        b = card.bar_box
+        cv.rectangle(out, (b[0], b[1]), (b[2], b[3]), (80, 200, 80), 1)
+    if task is not None:
+        for line, reading in getattr(task, '_lines', []):
+            color = _ROLE_COLORS.get(line.role, (180, 180, 180))
+            cv.rectangle(out, (line.x0, line.y0), (line.x1, line.y1),
+                         color, 1)
+            label = f'{reading.text} ({reading.confidence:.2f})'
+            ty = line.y0 - 3 if line.y0 > 12 else line.y1 + 12
+            cv.putText(out, label, (line.x0, ty), cv.FONT_HERSHEY_SIMPLEX,
+                       0.35, (0, 0, 0), 2, cv.LINE_AA)
+            cv.putText(out, label, (line.x0, ty), cv.FONT_HERSHEY_SIMPLEX,
+                       0.35, color, 1, cv.LINE_AA)
+    return out
+
+
+def _print_task(task: Task | None, prefix: str = '') -> None:
+    if task is None:
+        print(f'{prefix}(empty)')
+        return
+    bits = [task.kind]
+    if task.count is not None:
+        bits.append(f'count={task.count}')
+    if task.min_level is not None:
+        bits.append(f'min_level={task.min_level}')
+    if task.stories is not None:
+        bits.append(f'stories={task.stories}+')
+    if task.dept:
+        bits.append(f'dept={task.dept}')
+    for name in ('cog', 'npc', 'item', 'summary'):
+        value = getattr(task, name)
+        if value:
+            bits.append(f'{name}={value!r}')
+    if task.progress:
+        bits.append(f'progress={task.progress[0]}/{task.progress[1]}')
+    loc = task.location
+    loc_bits = [f'{k}={getattr(loc, k)!r}' for k in
+                ('building', 'street', 'playground') if getattr(loc, k)]
+    loc_bits += [k for k in ('anywhere', 'any_street', 'any_neighborhood',
+                             'toon_hq') if getattr(loc, k)]
+    if loc_bits:
+        bits.append('loc[' + ' '.join(loc_bits) + ']')
+    if not task.supported:
+        bits.append('UNSUPPORTED')
+    bits.append(f'conf={task.confidence:.2f}')
+    print(prefix + ' '.join(bits))
+    print(prefix + '  lines: ' + ' | '.join(task.raw_lines))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('image', nargs='?')
+    ap.add_argument('--debug-output')
+    ap.add_argument('--backend', choices=('auto', 'render', 'ocr'),
+                    default='auto')
+    ap.add_argument('--harvest-headers', action='store_true')
+    args = ap.parse_args()
+
+    if args.harvest_headers:
+        harvest_headers()
+        return
+    if not args.image:
+        raise SystemExit('image path required (or --harvest-headers)')
+    frame = cv.imread(args.image)
+    if frame is None:
+        raise SystemExit(f'could not read {args.image}')
+    reader = default_reader(args.backend)
+
+    markers = detect_slot_markers(frame)
+    debug = None
+    if markers:
+        print(f'panel mode: slots {sorted(markers)}')
+        readings = read_task_panel(frame, reader)
+        debug = frame.copy()
+        for sr in readings:
+            state = 'occupied' if sr.occupied else 'empty'
+            print(f'slot {sr.slot}: {state}')
+            _print_task(sr.task, '  ')
+            if sr.roi:
+                color = (0, 200, 0) if sr.occupied else (160, 160, 160)
+                cv.rectangle(debug, (sr.roi[0], sr.roi[1]),
+                             (sr.roi[2], sr.roi[3]), color, 2)
+                cv.putText(debug, f'{sr.slot}: '
+                           + (sr.task.kind if sr.task else state),
+                           (sr.roi[0] + 4, sr.roi[1] - 6),
+                           cv.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    else:
+        print('card mode')
+        panels = []
+        for i, crop in enumerate(extract_cards(frame)):
+            card = normalize_card(crop)
+            task = parse_card(card, reader)
+            print(f'card {i}:')
+            _print_task(task, '  ')
+            panels.append(annotate_card(card, task))
+        if panels:
+            width = max(p.shape[1] for p in panels)
+            padded = [cv.copyMakeBorder(p, 0, 8, 0, width - p.shape[1],
+                                        cv.BORDER_CONSTANT,
+                                        value=(40, 40, 40))
+                      for p in panels]
+            debug = np.vstack(padded)
+    if args.debug_output and debug is not None:
+        cv.imwrite(args.debug_output, debug)
+        print(f'debug overlay -> {args.debug_output}')
+
+
+if __name__ == '__main__':
+    main()
