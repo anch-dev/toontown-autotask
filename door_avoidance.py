@@ -24,10 +24,12 @@ target node is exempt) against the toon's smoothed pose:
   door is mandatory — the same never-steer-toward-the-hazard priority the
   cog layer uses. The block latches onto that door and releases with
   distance/cone hysteresis so it cannot flicker at the thresholds.
-* **Escape-direction shaping** — :func:`shape_away_direction` lets the
-  integration seam flip a cog escape's committed side when that side has a
-  nearby door in its half-plane and the other side is door-free (cog
-  geometry wins only when both sides are door-free, or both are doored).
+
+The gap planner additionally paints these door positions as blocked
+bearing-wedges (via the SteeringContext built from this guard's threats),
+so avoidance maneuvers are door-aware before this module's key-level veto
+ever fires; the veto remains the last irreversible word because it is
+track-referenced and survives a frozen OCR facing.
 
 Reference direction: track, not facing
 --------------------------------------
@@ -73,7 +75,6 @@ from typing import Hashable
 
 import networkx as nx
 
-from cog_avoidance import AvoidanceState
 from navigation import (
     ControlCommand,
     Point,
@@ -415,32 +416,3 @@ def apply_door_guard(
     if (forward, left, right) == (command.forward, command.left, command.right):
         return command
     return replace(command, forward=forward, left=left, right=right)
-
-
-def shape_away_direction(
-    avoidance: AvoidanceState | None, guard: DoorGuardState | None
-) -> AvoidanceState | None:
-    """Prefer the door-free escape side when the cog layer commits to one.
-
-    Called at the integration seam BEFORE ``apply_heading_bias`` (the cog
-    module itself is untouched): when avoidance has committed to an escape
-    side (``away_direction``) that has a nearby door in its half-plane and
-    the OTHER side is door-free, the commitment (and its heading bias) is
-    flipped. Cog geometry wins whenever both sides are door-free — and
-    also when both sides are doored, where flipping buys nothing.
-    """
-    if avoidance is None or guard is None or avoidance.away_direction == 0.0:
-        return avoidance
-    toward_left = avoidance.away_direction > 0.0
-    chosen_doored = guard.door_on_left if toward_left else guard.door_on_right
-    other_doored = guard.door_on_right if toward_left else guard.door_on_left
-    if not chosen_doored or other_doored:
-        return avoidance
-    bias = avoidance.heading_bias
-    if bias * avoidance.away_direction > 0.0:
-        bias = -bias
-    return replace(
-        avoidance,
-        away_direction=-avoidance.away_direction,
-        heading_bias=bias,
-    )

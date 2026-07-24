@@ -16,6 +16,12 @@ NODE_TYPES = ("waypoint", "tunnel", "door")
 # as the final target, never as an intermediate waypoint.
 ENTRANCE_TYPES = ("tunnel", "door")
 
+# Corridor dimensions are world-coordinate units. Graph authors can override
+# either value per edge/node; absent values deliberately use fixed defaults so
+# navigation geometry is entirely user-authored and never inferred from doors.
+DEFAULT_CORRIDOR_WIDTH = 40.0
+DEFAULT_NODE_AREA_SIZE = 40.0
+
 
 def distance(left: Point, right: Point) -> float:
     return hypot(left[0] - right[0], left[1] - right[1])
@@ -29,6 +35,62 @@ def project_to_segment(point: Point, start: Point, end: Point) -> tuple[Point, f
     t = ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_squared
     t = max(0.0, min(1.0, t))
     return (start[0] + t * dx, start[1] + t * dy), t
+
+
+def _segment_measurement(point: Point, start: Point, end: Point) -> tuple[float, float, float]:
+    """Return unclamped along-distance, signed lateral offset, and length."""
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = hypot(dx, dy)
+    if length <= 0.0:
+        return 0.0, 0.0, 0.0
+    ux, uy = dx / length, dy / length
+    px, py = point[0] - start[0], point[1] - start[1]
+    return px * ux + py * uy, ux * py - uy * px, length
+
+
+@dataclass(frozen=True)
+class CorridorArea:
+    """One oriented, possibly asymmetric, walkable edge rectangle."""
+
+    start: Point
+    end: Point
+    left_width: float
+    right_width: float
+
+    @property
+    def length(self) -> float:
+        return distance(self.start, self.end)
+
+    def measure(self, point: Point) -> tuple[float, float]:
+        along, lateral, _ = _segment_measurement(point, self.start, self.end)
+        return along, lateral
+
+    def contains(self, point: Point, *, longitudinal_inset: float = 0.0) -> bool:
+        along, lateral = self.measure(point)
+        inset = min(max(0.0, longitudinal_inset), self.length / 2.0)
+        return (
+            inset <= along <= self.length
+            and -self.right_width <= lateral <= self.left_width
+        )
+
+    def boundary_margin(self, point: Point) -> float:
+        """Lateral room to the nearest side; negative means outside."""
+        _, lateral = self.measure(point)
+        return min(self.left_width - lateral, lateral + self.right_width)
+
+
+@dataclass(frozen=True)
+class NodeArea:
+    """Square junction around a route node, in world coordinates."""
+
+    center: Point
+    half_size: float
+
+    def contains(self, point: Point) -> bool:
+        return (
+            abs(point[0] - self.center[0]) <= self.half_size
+            and abs(point[1] - self.center[1]) <= self.half_size
+        )
 
 
 def game_heading_to_math(heading: float) -> float:
@@ -46,8 +108,54 @@ class Route:
     graph: nx.Graph
     node_ids: tuple[Hashable, ...]
     points: tuple[Point, ...]
+    corridors: tuple[CorridorArea, ...]
+    node_areas: tuple[NodeArea, ...]
     start_distance: float
     target: Hashable
+
+
+def corridor_area(start: Point, end: Point, edge_data: dict) -> CorridorArea:
+    width = edge_data.get("width")
+    width = DEFAULT_CORRIDOR_WIDTH if width is None else float(width)
+    half_width = width / 2.0
+    return CorridorArea(start, end, half_width, half_width)
+
+
+def route_geometry(
+    graph: nx.Graph, nodes: Iterable[Hashable]
+) -> tuple[tuple[Point, ...], tuple[CorridorArea, ...], tuple[NodeArea, ...]]:
+    """Points, corridors, and node areas for a node sequence in ``graph``.
+
+    Shared by live planning and offline replay reconstruction, so recorded
+    ``route_node_ids`` rebuild exactly the geometry the run drove with.
+    """
+    nodes = tuple(nodes)
+    points = tuple(tuple(graph.nodes[node]["pos"]) for node in nodes)
+    corridors = tuple(
+        corridor_area(
+            points[index],
+            points[index + 1],
+            dict(graph.edges[nodes[index], nodes[index + 1]]),
+        )
+        for index in range(len(points) - 1)
+    )
+    node_areas = tuple(
+        NodeArea(
+            point,
+            (
+                float(graph.nodes[nodes[index]]["area_size"])
+                if graph.nodes[nodes[index]].get("area_size") is not None
+                else (
+                    0.0
+                    if graph.nodes[nodes[index]].get("type") == "door"
+                    else DEFAULT_NODE_AREA_SIZE
+                )
+            )
+            / 2.0,
+        )
+        for index, point in enumerate(points)
+    )
+    return points, corridors, node_areas
 
 
 class GraphPlanner:
@@ -58,16 +166,22 @@ class GraphPlanner:
     def __init__(self, graph: nx.Graph, *, maximum_start_distance: float = 45.0):
         if graph is None or graph.number_of_nodes() == 0:
             raise ValueError("A non-empty graph is required")
+        # Doors may sit geometrically on corridor boundaries without persisted
+        # edges. They are not part of the street backbone and therefore must
+        # not make an otherwise valid graph look disconnected. Targeting an
+        # isolated door is intentionally deferred; see MILESTONE.md.
         routable = graph.subgraph(
             node
             for node, data in graph.nodes(data=True)
             if not data.get("avoid")
+            and data.get("type", "waypoint") != "door"
         )
         if routable.number_of_nodes() == 0:
-            raise ValueError("Navigation graph has no routable (non-avoid) nodes")
+            raise ValueError("Navigation graph has no routable street-backbone nodes")
         if not nx.is_connected(routable):
             raise ValueError(
-                "Navigation graph must be connected once avoid nodes are removed"
+                "Navigation street backbone must be connected once avoid and door "
+                "nodes are removed"
             )
         self.graph = graph
         self.maximum_start_distance = maximum_start_distance
@@ -165,8 +279,16 @@ class GraphPlanner:
             )
         )
         graph.remove_edge(left, right)
-        graph.add_edge(left, self.START_NODE, weight=original_weight * t)
-        graph.add_edge(self.START_NODE, right, weight=original_weight * (1.0 - t))
+        split_data = {key: value for key, value in edge_data.items() if key != "weight"}
+        graph.add_edge(
+            left, self.START_NODE, weight=original_weight * t, **split_data
+        )
+        graph.add_edge(
+            self.START_NODE,
+            right,
+            weight=original_weight * (1.0 - t),
+            **split_data,
+        )
 
         try:
             nodes = tuple(
@@ -182,8 +304,10 @@ class GraphPlanner:
                 f"No route to {target}: every path crosses an avoided node "
                 "or a non-target entrance"
             ) from error
-        points = tuple(tuple(graph.nodes[node]["pos"]) for node in nodes)
-        return Route(graph, nodes, points, start_distance, target)
+        points, corridors, node_areas = route_geometry(graph, nodes)
+        return Route(
+            graph, nodes, points, corridors, node_areas, start_distance, target
+        )
 
 
 @dataclass(frozen=True)
@@ -199,47 +323,126 @@ class ControlCommand:
 
 
 class PathFollower:
-    """Monotonic look-ahead follower for a planned world-coordinate polyline."""
+    """Monotonic area-progressing follower for a route corridor.
+
+    On a clear straight the raw pursuit error hovers near the steering
+    deadband, so tiny lateral offsets used to produce bang-bang left/right
+    chatter (turn key held ~half the cruise ticks). A geometry-derived
+    progress gate suppresses those cosmetic corrections: when a turn key
+    would be emitted, the follower first checks that the current facing still
+    walks the toon down the corridor with room to spare, and if so keeps
+    going straight. The gate passes only when the facing is within
+    ``cruise_alignment_degrees`` of the corridor axis, a probe extrapolated
+    ``cruise_probe_distance`` ahead stays inside the walkable set with at
+    least ``cruise_wall_margin`` lateral clearance, and the target is farther
+    than ``cruise_hold_off_distance`` (precise aim is restored on final
+    approach). The wall margin is the only hysteresis: once a correction
+    starts it keeps correcting until the probe clears the wall WITH margin,
+    so there is no tuned angle band. Avoidance is untouched — suppression
+    happens before any bias merge and ``street_runtime.apply_heading_bias``
+    always re-derives the keys.
+    """
 
     def __init__(
         self,
         points: Iterable[Point],
         *,
+        corridors: Iterable[CorridorArea] | None = None,
+        node_areas: Iterable[NodeArea] | None = None,
         lookahead_distance: float = 18.0,
         arrival_radius: float = 7.0,
+        corridor_transition_depth: float = 2.0,
+        boundary_soft_zone: float = 6.0,
         steering_deadband: float = 7.0,
         stop_to_turn_angle: float = 55.0,
+        cruise_alignment_degrees: float = 30.0,
+        cruise_probe_distance: float = 12.0,
+        cruise_wall_margin: float = 2.0,
+        cruise_hold_off_distance: float | None = None,
     ) -> None:
+        """Build a follower over ``points`` (with optional corridor/node areas).
+
+        Steering parameters:
+          ``lookahead_distance`` — pure-pursuit look-ahead along the route.
+          ``arrival_radius`` — contact radius when the final node area is
+            zero-sized.
+          ``corridor_transition_depth`` — longitudinal inset before progress
+            advances into the next corridor.
+          ``boundary_soft_zone`` — lateral band over which centreline pull
+            fades back in near a wall.
+          ``steering_deadband`` — |error| below which no turn key is emitted.
+          ``stop_to_turn_angle`` — |error| above which forward is vetoed to
+            pivot in place.
+
+        Cruise progress gate (suppresses near-aligned turn chatter):
+          ``cruise_alignment_degrees`` — max angle between facing and the
+            current corridor axis for the gate to engage (default 30).
+          ``cruise_probe_distance`` — how far ahead the facing is
+            extrapolated to test walkability (default 12).
+          ``cruise_wall_margin`` — lateral clearance the probe endpoint must
+            keep inside its corridor; the sole hysteresis (default 2).
+          ``cruise_hold_off_distance`` — inside this range to the target the
+            gate is disabled so precise aim can hit the arrival area
+            (default ``1.5 * lookahead_distance``).
+        Setting either ``cruise_probe_distance`` or
+        ``cruise_alignment_degrees`` to ``0.0`` (or below) disables the gate
+        entirely.
+        """
         self.points = tuple(points)
         if len(self.points) < 2:
             raise ValueError("A route needs at least two points")
+        if corridors is None:
+            half_width = DEFAULT_CORRIDOR_WIDTH / 2.0
+            self.corridors = tuple(
+                CorridorArea(start, end, half_width, half_width)
+                for start, end in zip(self.points, self.points[1:])
+            )
+        else:
+            self.corridors = tuple(corridors)
+            if len(self.corridors) != len(self.points) - 1:
+                raise ValueError("Corridor count must equal point count minus one")
+        if node_areas is None:
+            self.node_areas = tuple(
+                NodeArea(point, arrival_radius) for point in self.points
+            )
+        else:
+            self.node_areas = tuple(node_areas)
+            if len(self.node_areas) != len(self.points):
+                raise ValueError("Node-area count must equal point count")
         self.lookahead_distance = lookahead_distance
         self.arrival_radius = arrival_radius
+        self.corridor_transition_depth = corridor_transition_depth
+        self.boundary_soft_zone = boundary_soft_zone
         self.steering_deadband = steering_deadband
         self.stop_to_turn_angle = stop_to_turn_angle
+        self.cruise_alignment_degrees = cruise_alignment_degrees
+        self.cruise_probe_distance = cruise_probe_distance
+        self.cruise_wall_margin = cruise_wall_margin
+        self.cruise_hold_off_distance = (
+            1.5 * lookahead_distance
+            if cruise_hold_off_distance is None
+            else cruise_hold_off_distance
+        )
         self.segment_index = 0
 
     def _progress_projection(self, position: Point) -> tuple[Point, int]:
         final_segment = len(self.points) - 2
-        candidates = []
-        for index in range(
-            self.segment_index,
-            min(final_segment, self.segment_index + 2) + 1,
-        ):
-            projected, t = project_to_segment(
-                position, self.points[index], self.points[index + 1]
-            )
-            candidates.append((distance(position, projected), index, projected, t))
-        _, index, projected, t = min(candidates, key=lambda item: item[0])
-        if t >= 0.96 and index < final_segment:
-            index += 1
-            projected, _ = project_to_segment(
-                position, self.points[index], self.points[index + 1]
-            )
-        self.segment_index = max(self.segment_index, index)
+        # Progress is based on entering the next edge rectangle, not reaching
+        # the shared node coordinate. A small longitudinal inset prevents GPS
+        # noise at the node boundary from advancing early. Progress is
+        # monotonic, so later avoidance never sends the follower backwards.
+        while self.segment_index < final_segment and self.corridors[
+            self.segment_index + 1
+        ].contains(position, longitudinal_inset=self.corridor_transition_depth):
+            self.segment_index += 1
+        projected, _ = project_to_segment(
+            position,
+            self.points[self.segment_index],
+            self.points[self.segment_index + 1],
+        )
         return projected, self.segment_index
 
-    def _lookahead(self, projected: Point, segment_index: int) -> Point:
+    def _lookahead(self, projected: Point, segment_index: int) -> tuple[Point, int]:
         remaining = self.lookahead_distance
         cursor = projected
         for index in range(segment_index, len(self.points) - 1):
@@ -248,16 +451,134 @@ class PathFollower:
             if segment_length >= remaining and segment_length > 0:
                 ratio = remaining / segment_length
                 return (
-                    cursor[0] + ratio * (end[0] - cursor[0]),
-                    cursor[1] + ratio * (end[1] - cursor[1]),
+                    (
+                        cursor[0] + ratio * (end[0] - cursor[0]),
+                        cursor[1] + ratio * (end[1] - cursor[1]),
+                    ),
+                    index,
                 )
             remaining -= segment_length
             cursor = end
-        return self.points[-1]
+        return self.points[-1], len(self.points) - 2
+
+    def _soften_centerline_pull(
+        self,
+        position: Point,
+        lookahead: Point,
+        segment_index: int,
+        lookahead_segment: int,
+    ) -> Point:
+        """Preserve lateral freedom in open corridor space.
+
+        On a straight portion the target inherits the toon's lateral offset,
+        so avoidance can use the street width without immediately fighting a
+        centreline spring. Inside ``boundary_soft_zone`` that freedom fades
+        continuously to zero, restoring the ordinary centreline correction.
+        Turn lookahead remains centred so corners are still anticipated.
+        """
+        if lookahead_segment != segment_index:
+            return lookahead
+        area = self.corridors[segment_index]
+        _, lateral = area.measure(position)
+        if self.boundary_soft_zone <= 0.0:
+            freedom = 0.0
+        else:
+            freedom = min(
+                1.0,
+                max(0.0, area.boundary_margin(position) / self.boundary_soft_zone),
+            )
+        length = area.length
+        if length <= 0.0:
+            return lookahead
+        dx = area.end[0] - area.start[0]
+        dy = area.end[1] - area.start[1]
+        normal = (-dy / length, dx / length)
+        return (
+            lookahead[0] + normal[0] * lateral * freedom,
+            lookahead[1] + normal[1] * lateral * freedom,
+        )
+
+    def _cruise_walkable(self, segment_index: int) -> tuple[
+        tuple[CorridorArea, ...], tuple[NodeArea, ...]
+    ]:
+        """Walkable areas for the progress gate.
+
+        Mirrors ``street_runtime.build_steering_context``: the active
+        corridor plus the next one, and the node squares around them that
+        actually have area (``half_size > 0``).
+        """
+        corridors = self.corridors[segment_index : segment_index + 2]
+        nodes = tuple(
+            area
+            for area in self.node_areas[segment_index : segment_index + 3]
+            if area.half_size > 0.0
+        )
+        return corridors, nodes
+
+    def _cruise_gate_passes(
+        self,
+        position: Point,
+        current_angle: float,
+        segment_index: int,
+        target_distance: float,
+    ) -> bool:
+        """Whether a near-aligned turn may be suppressed this tick.
+
+        Passes only when the facing still progresses down the corridor with
+        margin (see the class docstring). Positive-margin hysteresis lives
+        entirely in ``cruise_wall_margin``; there is no tuned angle band.
+        """
+        if self.cruise_probe_distance <= 0.0 or self.cruise_alignment_degrees <= 0.0:
+            return False
+        # c. Not on final approach: precise aim is needed to hit the arrival
+        # area, so the gate is off inside the hold-off range.
+        if target_distance <= self.cruise_hold_off_distance:
+            return False
+        # a. Alignment against the CURRENT corridor axis (start -> end).
+        axis = self.corridors[segment_index]
+        axis_angle = degrees(
+            atan2(axis.end[1] - axis.start[1], axis.end[0] - axis.start[0])
+        )
+        if abs(signed_angle_error(axis_angle, current_angle)) > self.cruise_alignment_degrees:
+            return False
+        # b. Probe stays walkable with margin: extrapolate the facing.
+        facing = radians(current_angle)
+        dx, dy = cos(facing), sin(facing)
+        corridors, nodes = self._cruise_walkable(segment_index)
+        midpoint = (
+            position[0] + 0.5 * self.cruise_probe_distance * dx,
+            position[1] + 0.5 * self.cruise_probe_distance * dy,
+        )
+        endpoint = (
+            position[0] + self.cruise_probe_distance * dx,
+            position[1] + self.cruise_probe_distance * dy,
+        )
+
+        def walkable(point: Point) -> bool:
+            return any(area.contains(point) for area in corridors) or any(
+                area.contains(point) for area in nodes
+            )
+
+        if not walkable(midpoint) or not walkable(endpoint):
+            return False
+        containing = [area for area in corridors if area.contains(endpoint)]
+        if containing:
+            # In a corridor: require lateral clearance. (A point contained
+            # only in a NodeArea has no wall to clear, so margin is satisfied.)
+            if max(area.boundary_margin(endpoint) for area in containing) < self.cruise_wall_margin:
+                return False
+        return True
 
     def update(self, position: Point, game_heading: float) -> ControlCommand:
         target_distance = distance(position, self.points[-1])
-        if target_distance <= self.arrival_radius:
+        final_area = self.node_areas[-1]
+        if (
+            final_area.half_size <= 0.0
+            and target_distance <= self.arrival_radius
+        ) or (
+            final_area.half_size > 0.0
+            and final_area.contains(position)
+        ):
             return ControlCommand(
                 False,
                 False,
@@ -270,7 +591,10 @@ class PathFollower:
             )
 
         projected, segment_index = self._progress_projection(position)
-        lookahead = self._lookahead(projected, segment_index)
+        lookahead, lookahead_segment = self._lookahead(projected, segment_index)
+        lookahead = self._soften_centerline_pull(
+            position, lookahead, segment_index, lookahead_segment
+        )
         target_angle = degrees(
             atan2(lookahead[1] - position[1], lookahead[0] - position[0])
         )
@@ -279,6 +603,17 @@ class PathFollower:
         left = error > self.steering_deadband
         right = error < -self.steering_deadband
         forward = abs(error) <= self.stop_to_turn_angle
+        # Progress gate: if a turn would fire but the current facing still
+        # walks us down the corridor with margin, suppress the turn and keep
+        # cruising. Only when ``forward`` is derived on — suppressing a turn
+        # while forward is vetoed (a sharp corner where the toon is aligned
+        # with the current axis but the lookahead points around the bend)
+        # would freeze the toon: no turn, no motion. Avoidance is never
+        # affected (this is the raw command, re-derived after any bias merge).
+        if (left or right) and forward and self._cruise_gate_passes(
+            position, current_angle, segment_index, target_distance
+        ):
+            left = right = False
         return ControlCommand(
             forward,
             left,

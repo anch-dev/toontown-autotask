@@ -3,6 +3,19 @@
 Observed failure modes from stress runs, with status. Add entries as runs
 surface them; close them with a mitigation and how it was verified.
 
+> **2026-07-24 — VFH gap-planner rework.** The scalar-bias steering in
+> `cog_avoidance.py` (signed threat sum + smoothing + engage/release +
+> block/escape state machine) was replaced by a bearing-space gap planner
+> (`gap_planner.py`): cog threats, corridor walls, and shop doors paint
+> blocked wedges into a ±100° histogram; the planner steers at the free gap
+> closest to the route pull, with commit hysteresis and a sweep-through
+> penalty. The FM-4 invariants (never turn toward the threat, never a
+> key-free blocked tick) and FM-8's door awareness are now structural
+> properties of the formulation rather than bolted-on overrides; the FM-2
+> ghost/blind-spot memory layer survives unchanged and feeds the histogram.
+> Per-FM notes below. Validation: full unit suite + `--rerun` counters on
+> the recorded fatals; live re-validation pending.
+
 ## FM-8: doormat capture — doors are sticky traps — MITIGATED
 
 **Seen:** 2026-07-22, recording 20260722-110407 (post-FM-7 live run,
@@ -29,6 +42,12 @@ forward blocked at 8.4 (~0.45 s before the real capture); healthy driving
 across both recordings: one 5-tick intervention that was itself arguably
 a save (closing to 7.7 units of a doormat), zero forward blocks, zero
 shaping flips. Suite: 391 tests OK. Pending live confirmation.
+**Gap-planner update (2026-07-24):** escape-side shaping
+(`shape_away_direction`) is deleted — nearby door positions now paint
+hard wedges in the planner (via SteeringContext), so the gap CHOICE avoids
+shopfronts, and corridor-wall wedges keep avoidance arcs on the street
+(the original off-route drift mechanism). The track-referenced key-level
+`apply_door_guard` veto is unchanged and still applied last.
 
 ## FM-7: threat scorer underestimates close-but-off-center cogs — MITIGATED
 
@@ -50,6 +69,11 @@ height is never an indicator). Rerun of 042637: unengaged toward-turns at
 close cogs 14→1 on frame ticks; t≈22.8 s engages same tick (threat 0.58);
 the fatal 66–69 s window holds a continuous block + away-turn from 65.5 s.
 FM-4 invariants still hold on both older recordings.
+**Gap-planner update (2026-07-24):** the widened-threat scoring survives in
+`_assess` (it sets wedge cost/hardness and ghost thresholds), the widened
+blocking lane survives as the forward-veto criterion, and the "cogs are
+wide" insight is now also geometric: wedge half-width grows with proximity
+(8° -> 30° point-blank, `cog_wedge_base/widen_degrees`).
 **Open follow-up:** the right edge band genuinely ate six Short Change
 tags in the fatal window (42–48 px — smaller than the 50–51 px indicator
 graphic, so no size threshold separates them). Needs a stationarity
@@ -112,6 +136,14 @@ impossible. Retune: bias_gain 45→60, smoothing 0.6→0.5. Rerun invariants:
 key-free blocked tick); both fatal windows now command RIGHT (away)
 throughout, including the 8-tick frozen stretch in 025914. Pending live
 confirmation on a fresh danger-loop run.
+**Gap-planner update (2026-07-24):** the priority-steering override layer
+(`away_direction` suppression in `apply_heading_bias`) is gone — the same
+guarantees are now structural: the bias is defined as
+`chosen_target_bearing - route_error`, so the merged error IS the planner's
+target and the route pull cannot tug it; blocked wedges are never candidate
+bearings; gaps requiring a facing-sweep through a hard wedge pay a scoring
+penalty (`crossing_penalty`); no-gap ticks hold a definite rotation key.
+Pinned by GapSteeringMergeTests + the `--rerun` violation counter.
 
 ## FM-5: mission runner is battle-blind — FIX IN PROGRESS
 
@@ -185,6 +217,11 @@ Analyzer FM-2 headline vs the full bubble zone: 42% of dropouts adjacent
 (11/26). Status: MITIGATED in logic — pending live confirmation on a fresh
 danger-loop run. Detector retrain with bubble-composited synthetic occlusion
 remains the durable fix (open).
+**Gap-planner update (2026-07-24):** the ghost/blind-spot tracking layer is
+kept verbatim; ghosts now paint decaying wedges and a blocking ghost paints
+a hard veto wedge (forward stays blocked through flicker exactly as the
+latch did). The old escape-margin release is replaced by geometry: rotation
+carries the facing out of the wedge and forward returns.
 **Retrain addendum (2026-07-22):** the occlusion-augmented retrain (v1,
 models/nametag_yolo26n_ttc_occl.*) fixed occlusion itself (occluded val
 recall 0.445 → 0.818) but exposed a second, previously invisible root
@@ -196,6 +233,13 @@ fatal windows. v2 retrain adds zoom-crop scale augmentation (tags 1.25–2.1×,
 half bubble-composited). Also confirmed: some window frames are unwinnable
 under the current edge filter (genuine tags at x1 ≥ 760 swallowed as
 indicators — same finding as FM-7's stationarity follow-up).
+**Ghost memory now opt-in (2026-07-24):** per user preference, the
+ghost-threat/blind-spot flicker mitigation above is now OFF by default
+(`CogAvoider(ghost_memory=False)`; enable with `--ghost-danger` on
+`navigate_street.py`/`navigate_mission.py`, or `replay_recording.py
+--rerun --ghost-danger`) because the decaying "still there" assumption was
+causing more unwanted steering than the flicker it fixed. The FM-2 flicker
+mitigation described above is therefore inactive by default.
 
 ## FM-1: heading frozen for long stretches in dry-run logs — CLOSED, not a bug
 

@@ -70,6 +70,11 @@ position feed shows STALE and auto-record pauses.
      (e.g. `ttc-tunnel`, `mml-tunnel`);
    - each enterable shop: type `door` + exact in-game `building` name;
    - cog building doors and other hazards: tick `avoid`.
+   Set a node's **square** side length and each selected edge's corridor
+   **width** where the fixed defaults (14 and 40 world units respectively)
+   do not match the map. Ordinary nodes default to a 40-unit square; doors
+   default to a zero-size target area. Leaving either field blank restores
+   its default.
 7. Watch the **Validation** panel — it flags disconnected graphs (via the
    real `GraphPlanner`), unlabeled tunnels, doors without building names,
    isolated non-avoid nodes, and zero-length edges. Warnings never block
@@ -92,10 +97,10 @@ Canvas:
 
 | Input | Action |
 |-------|--------|
-| Click node | Select (shows in inspector) |
+| Click node | Select; the inspector edits its type, labels, and square size |
 | Drag node | Move it; incident edge weights update to euclidean distance |
 | Click empty space | Add a node there (chained to selection when "chain" is on) |
-| Click an edge | Select the edge (~8 px tolerance); it highlights, and the Edge inspector shows its length with a **Delete edge** button |
+| Click an edge | Select the edge (~8 px tolerance); the Edge inspector edits its rectangle width or deletes it |
 | **Edge** toolbar button, or hold **E** | Edge mode: click node A then node B, *or* drag from one node to another (rubber-band line), to toggle the edge between them — adds it if missing, removes it if present |
 | Drag empty space / middle-drag | Pan |
 | Mouse wheel | Zoom, centered on the cursor |
@@ -124,9 +129,11 @@ Typing in the inspector's text fields never triggers canvas hotkeys, and
 the live-mode global record hotkey only fires while the game window has
 focus, so it cannot fire while you type in the browser.
 
-Rendering: waypoints are blue circles, tunnels cyan triangles, doors green
-squares, avoid nodes red with an X. The toon is the orange arrow with a
-breadcrumb trail of its last ~200 positions.
+Rendering: navigation node squares are translucent blue and edge rectangles
+translucent green; the selected area turns pink. Waypoints are blue circles,
+tunnels cyan triangles, doors green markers, and avoid nodes red with an X.
+The toon is the orange arrow with a breadcrumb trail of its last ~200
+positions.
 
 ## Graph management
 

@@ -2,14 +2,8 @@ import unittest
 
 import networkx as nx
 
-from cog_avoidance import AvoidanceState
-from door_avoidance import (
-    DoorGuard,
-    DoorGuardState,
-    apply_door_guard,
-    shape_away_direction,
-)
-from navigation import ControlCommand
+from door_avoidance import DoorGuard, DoorGuardState, apply_door_guard
+from navigation import ControlCommand, PathFollower
 
 
 # Game heading 270 faces math 0 degrees (+X); see game_heading_to_math.
@@ -44,16 +38,6 @@ def head_on_graph() -> nx.Graph:
     return graph
 
 
-def two_door_graph() -> nx.Graph:
-    """Doors flanking the street on both sides at the same x."""
-    graph = street_graph()
-    graph.add_node(
-        4, pos=(30.0, -10.0), label=None, type="door", building="South Shop"
-    )
-    graph.add_edge(4, 1, weight=31.6)
-    return graph
-
-
 def command(
     *,
     forward: bool = True,
@@ -71,22 +55,6 @@ def command(
         lookahead_point=(0.0, 0.0),
         distance_to_target=50.0,
         segment_index=0,
-    )
-
-
-def hold_turn_avoidance(away_direction: float) -> AvoidanceState:
-    """A cog forward-block committed to an escape side (hold_turn)."""
-    return AvoidanceState(
-        heading_bias=35.0 * away_direction,
-        forward_allowed=False,
-        engaged=True,
-        blocked=True,
-        total_threat=1.0,
-        raw_bias=35.0 * away_direction,
-        threats=(),
-        away_direction=away_direction,
-        hold_turn=True,
-        escaping=False,
     )
 
 
@@ -280,55 +248,40 @@ class TrackReferenceTests(unittest.TestCase):
         self.assertFalse(state.block_forward)
 
 
-class EscapeShapingTests(unittest.TestCase):
-    """A cog escape must prefer the door-free side at the integration seam."""
+class DoorWedgeSeamTests(unittest.TestCase):
+    """Door awareness now lives in the gap planner's SteeringContext.
 
-    def guard_state(self, graph: nx.Graph) -> DoorGuardState:
-        # Driving +X with the graph's doors abeam.
-        return DoorGuard().assess(graph, (30.0, 0.0), FACING_PLUS_X, target=None)
+    Escape-side shaping (the old shape_away_direction) is gone: the
+    integration seam feeds the guard's assessed door positions into
+    build_steering_context, the planner paints them as blocked wedges,
+    and gap choices avoid shopfronts before the key-level veto fires.
+    """
 
-    def test_escape_toward_a_doored_side_is_flipped(self) -> None:
-        state = self.guard_state(street_graph())
-        self.assertTrue(state.door_on_left)
-        self.assertFalse(state.door_on_right)
-        avoidance = hold_turn_avoidance(1.0)  # cog says: escape LEFT
-        shaped = shape_away_direction(avoidance, state)
-        self.assertEqual(shaped.away_direction, -1.0)
-        self.assertEqual(shaped.heading_bias, -avoidance.heading_bias)
-        # The other hold_turn semantics survive the flip.
-        self.assertTrue(shaped.hold_turn)
-        self.assertFalse(shaped.forward_allowed)
+    def test_steering_context_carries_the_guarded_door_positions(self) -> None:
+        from street_runtime import build_steering_context
 
-    def test_escape_toward_the_door_free_side_is_kept(self) -> None:
-        state = self.guard_state(street_graph())
-        avoidance = hold_turn_avoidance(-1.0)  # already escaping RIGHT
-        self.assertIs(shape_away_direction(avoidance, state), avoidance)
-
-    def test_cog_geometry_wins_when_both_sides_are_doored(self) -> None:
-        state = self.guard_state(two_door_graph())
-        self.assertTrue(state.door_on_left)
-        self.assertTrue(state.door_on_right)
-        avoidance = hold_turn_avoidance(1.0)
-        self.assertIs(shape_away_direction(avoidance, state), avoidance)
-
-    def test_no_commitment_passes_through(self) -> None:
-        state = self.guard_state(street_graph())
-        uncommitted = AvoidanceState(
-            heading_bias=4.0,
-            forward_allowed=True,
-            engaged=True,
-            blocked=False,
-            total_threat=0.2,
-            raw_bias=4.0,
-            threats=(),
-            away_direction=0.0,
+        graph = street_graph()
+        position = (30.0, 0.0)
+        state = DoorGuard().assess(graph, position, FACING_PLUS_X, target=None)
+        self.assertEqual([threat.node for threat in state.threats], [2])
+        follower = PathFollower(((0.0, 0.0), (60.0, 0.0)))
+        base = follower.update(position, FACING_PLUS_X)
+        context = build_steering_context(
+            follower, base, position, FACING_PLUS_X, state
         )
-        self.assertIs(shape_away_direction(uncommitted, state), uncommitted)
-        self.assertIsNone(shape_away_direction(None, state))
+        self.assertEqual(context.door_positions, ((30.0, 10.0),))
+        self.assertEqual(context.position, position)
+        self.assertEqual(context.route_heading_error, base.heading_error)
 
-    def test_missing_guard_state_passes_through(self) -> None:
-        avoidance = hold_turn_avoidance(1.0)
-        self.assertIs(shape_away_direction(avoidance, None), avoidance)
+    def test_missing_guard_state_yields_no_door_wedges(self) -> None:
+        from street_runtime import build_steering_context
+
+        follower = PathFollower(((0.0, 0.0), (60.0, 0.0)))
+        base = follower.update((30.0, 0.0), FACING_PLUS_X)
+        context = build_steering_context(
+            follower, base, (30.0, 0.0), FACING_PLUS_X, None
+        )
+        self.assertEqual(context.door_positions, ())
 
 
 class ApplyDoorGuardTests(unittest.TestCase):

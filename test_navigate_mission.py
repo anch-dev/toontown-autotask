@@ -17,12 +17,14 @@ from navigate_mission import (
     Mission,
     MissionRunner,
     Observation,
+    STREET_GRAPH_MISSIONS,
     adjacent_waypoint,
     black_screen_fraction,
     drive_toward_command,
     is_battle_frame,
     is_black_screen,
     loopylane_loop,
+    loopylane_shuttle,
 )
 from street_runtime import (
     CogPipeline,
@@ -172,6 +174,59 @@ class MissionDefinitionTests(unittest.TestCase):
                 # Street legs must never target the tunnel itself: touching
                 # it would teleport the toon out of the street.
                 self.assertEqual(node_type, "waypoint")
+
+    def test_registry_contains_the_shuttle_mission(self) -> None:
+        self.assertIn("loopylane-shuttle", MISSIONS)
+        self.assertEqual(MISSIONS["loopylane-shuttle"], loopylane_shuttle)
+
+    def test_loopylane_shuttle_structure(self) -> None:
+        mission = loopylane_shuttle()
+        self.assertEqual(mission.name, "loopylane-shuttle")
+        self.assertEqual(len(mission.legs), 2)
+        # No Toontown Central leg: the whole mission cycles from the start.
+        self.assertEqual(mission.cycle_from, 0)
+
+        for leg, entrance in zip(mission.legs, ("mml-tunnel", "ttc-tunnel")):
+            self.assertEqual(leg.graph_name, "loopylane")
+            self.assertEqual(leg.target, AdjacentTarget(entrance))
+            self.assertFalse(leg.drive_through)
+            self.assertTrue(leg.avoidance)
+
+    def test_loopylane_shuttle_matches_the_loop_mission_street_legs(
+        self,
+    ) -> None:
+        # Same waypoints as the street portion of loopylane-loop: no
+        # separately-drifting leg definitions.
+        self.assertEqual(loopylane_shuttle().legs, loopylane_loop().legs[1:])
+
+    def test_loopylane_shuttle_honours_a_custom_street_graph(self) -> None:
+        mission = loopylane_shuttle("loopylane-danger")
+        for leg in mission.legs:
+            self.assertEqual(leg.graph_name, "loopylane-danger")
+
+    def test_loopylane_shuttle_targets_resolve_against_real_graphs(self) -> None:
+        mission = loopylane_shuttle()
+        graph = load_graph(Path("graphs.json"), "loopylane")
+        for leg in mission.legs:
+            node = leg.target.resolve(graph)
+            # Street legs must never target the tunnel itself: touching it
+            # would teleport the toon out of the street.
+            self.assertEqual(
+                graph.nodes[node].get("type", "waypoint"), "waypoint"
+            )
+
+    def test_street_graph_missions_registry(self) -> None:
+        # Every mission accepting --street-graph is reachable and produces a
+        # mission on the requested graph.
+        for name, factory in STREET_GRAPH_MISSIONS.items():
+            with self.subTest(mission=name):
+                mission = factory("loopylane-danger")
+                self.assertTrue(
+                    any(
+                        leg.graph_name == "loopylane-danger"
+                        for leg in mission.legs
+                    )
+                )
 
     def test_mission_validation(self) -> None:
         leg = Leg("loopylane", LabelTarget("mml-tunnel"))
@@ -353,6 +408,30 @@ class MissionRunnerTests(unittest.TestCase):
 
         directive = runner.update(observation(8.0, ready=True, arrived=True))
         self.assertEqual(directive.leg_index, 2)
+
+    def test_loopylane_shuttle_cycles_between_both_legs_from_the_start(
+        self,
+    ) -> None:
+        # No ttc leg: leg 0 begins in ACQUIRING as usual (the toon is
+        # assumed to already be on the street) and arrival immediately
+        # cycles back and forth between the two tunnels' waypoints.
+        runner = self.make_runner(loopylane_shuttle())
+        directive = runner.update(observation(0.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertEqual(directive.leg_index, 0)
+
+        directive = runner.update(observation(1.0, ready=True, arrived=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertEqual(directive.leg_index, 1)
+        self.assertTrue(directive.needs_replan)
+        self.assertFalse(directive.graph_changed)
+        self.assertFalse(directive.reset_coordinates)
+
+        directive = runner.update(observation(2.0, ready=True, arrived=True))
+        self.assertEqual(directive.leg_index, 0)  # cycled back
+
+        directive = runner.update(observation(3.0, ready=True, arrived=True))
+        self.assertEqual(directive.leg_index, 1)
 
     def test_unexpected_black_screen_on_a_street_leg_fails(self) -> None:
         runner = self.make_runner(two_leg_street_mission())
@@ -772,9 +851,10 @@ class BattleStateTests(unittest.TestCase):
 
 
 class DoorGuardIntegrationTests(unittest.TestCase):
-    """The live loops' steering seam: shape the cog escape side, fold the
-    cog bias, then mask with the door keep-out (recording 20260722-110407:
-    a doormat auto-opened and pulled the toon inside -> FAILED)."""
+    """The live loops' steering seam: the gap planner sees doors as blocked
+    wedges via the SteeringContext, the cog bias is folded in, and the door
+    keep-out masks the result (recording 20260722-110407: a doormat
+    auto-opened and pulled the toon inside -> FAILED)."""
 
     FACING_PLUS_X = 270.0  # game heading 270 faces math 0 (+X)
 
@@ -833,9 +913,38 @@ class DoorGuardIntegrationTests(unittest.TestCase):
         self.assertTrue(record["block_forward"])
         self.assertEqual(record["threats"][0]["node"], 2)
 
-    def test_cog_escape_is_shaped_away_from_the_doored_side(self) -> None:
-        # Door abeam on the LEFT while a cog block commits to escaping
-        # left: the seam flips the escape to the door-free right side.
+    def test_gap_choice_avoids_the_doored_side(self) -> None:
+        # A blocking cog dead ahead with a door ahead-LEFT: the planner's
+        # door wedge removes the left gap, so the escape goes right — the
+        # behavior escape-side shaping used to bolt on at the seam.
+        from cog_avoidance import CogAvoider
+        from street_runtime import build_steering_context
+
+        graph = self.door_graph()
+        graph.nodes[2]["pos"] = (38.0, 6.0)  # door ahead-left of the toon
+        position = (30.0, 0.0)
+        doors = DoorGuard().assess(
+            graph, position, self.FACING_PLUS_X, target=None
+        )
+        self.assertEqual([threat.node for threat in doors.threats], [2])
+        command = self.follower.update(position, self.FACING_PLUS_X)
+        context = build_steering_context(
+            self.follower, command, position, self.FACING_PLUS_X, doors
+        )
+        # A close, central cog tag: dead ahead is veto-painted.
+        state = CogAvoider().update(
+            [((360.0, 200.0, 440.0, 254.0), 0.9)], (800, 600), context=context
+        )
+        self.assertTrue(state.blocked)
+        outcome = bias_and_guard(self.cog, self.follower, command, state, doors)
+        self.assertFalse(outcome.command.forward)  # cog veto still holds
+        self.assertTrue(outcome.command.right)  # door-free side
+        self.assertFalse(outcome.command.left)
+        self.assertFalse(outcome.shaped)  # shaping no longer exists
+
+    def test_cog_escape_state_passes_the_door_mask_unchanged(self) -> None:
+        # A committed escape with the door abeam (outside its approach
+        # cone): the guard has nothing to veto and the keys flow through.
         guard = DoorGuard()
         doors = guard.assess(
             self.door_graph(), (30.0, 0.0), self.FACING_PLUS_X, target=None
@@ -844,16 +953,12 @@ class DoorGuardIntegrationTests(unittest.TestCase):
         self.assertFalse(doors.engaged)  # abeam: no veto of its own
         command = self.follower.update((30.0, 0.0), self.FACING_PLUS_X)
         outcome = bias_and_guard(
-            self.cog, self.follower, command, self.cog_escape(1.0), doors
+            self.cog, self.follower, command, self.cog_escape(-1.0), doors
         )
-        self.assertTrue(outcome.shaped)
-        self.assertFalse(outcome.command.forward)  # cog block still holds
-        self.assertTrue(outcome.command.right)  # flipped away-turn
+        self.assertFalse(outcome.command.forward)
+        self.assertTrue(outcome.command.right)
         self.assertFalse(outcome.command.left)
-        record = door_guard_record(
-            doors, shaped=outcome.shaped, masked=outcome.masked
-        )
-        self.assertTrue(record["shaped"])
+        self.assertFalse(outcome.intervened)
 
     def test_guard_is_inactive_while_coordinates_are_not_ready(self) -> None:
         # The loops pass doors=None whenever the fix is not ready: the

@@ -99,6 +99,32 @@ class GraphIOTests(unittest.TestCase):
         self.assertFalse(graph.nodes[0]["avoid"])
         self.assertIsNone(graph.nodes[0]["building"])
 
+    def test_explicit_corridor_width_round_trips(self) -> None:
+        graph = street_fixture()
+        graph.edges[1, 2]["width"] = 32.0
+        graph.nodes[1]["area_size"] = 28.0
+
+        save_graph(self.path, "street", graph)
+        loaded = load_graph(self.path, "street")
+
+        self.assertEqual(loaded.edges[1, 2]["width"], 32.0)
+        self.assertIsNone(loaded.edges[2, 3]["width"])
+        self.assertEqual(loaded.nodes[1]["area_size"], 28.0)
+        self.assertIsNone(loaded.nodes[2]["area_size"])
+
+    def test_planner_uses_explicit_corridor_width(self) -> None:
+        graph = street_fixture()
+        graph.edges[1, 2]["width"] = 32.0
+        route = GraphPlanner(graph).plan((11.0, 0.0), target_label="mml-tunnel")
+
+        explicit = next(
+            area
+            for area in route.corridors
+            if area.start == (11.0, 0.0) and area.end == (20.0, 0.0)
+        )
+        self.assertEqual(explicit.left_width, 16.0)
+        self.assertEqual(explicit.right_width, 16.0)
+
     def test_helpers_find_hazards_and_buildings(self) -> None:
         graph = street_fixture()
         self.assertEqual(hazard_nodes(graph), [6])
@@ -109,6 +135,25 @@ class GraphIOTests(unittest.TestCase):
 class SchemaAwarePlannerTests(unittest.TestCase):
     def test_isolated_avoid_node_does_not_break_connectivity(self) -> None:
         GraphPlanner(street_fixture())
+
+    def test_isolated_non_avoid_door_does_not_break_connectivity(self) -> None:
+        graph = street_fixture()
+        graph.remove_edge(2, 5)
+        GraphPlanner(graph)
+
+    def test_disconnected_waypoint_still_breaks_connectivity(self) -> None:
+        graph = street_fixture()
+        graph.add_node(
+            7,
+            pos=(100.0, 100.0),
+            label=None,
+            type="waypoint",
+            building=None,
+            avoid=False,
+            area_size=None,
+        )
+        with self.assertRaises(ValueError):
+            GraphPlanner(graph)
 
     def test_avoid_node_cannot_be_a_target(self) -> None:
         planner = GraphPlanner(street_fixture())

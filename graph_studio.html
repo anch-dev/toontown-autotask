@@ -55,9 +55,9 @@
     font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
     color: var(--dim); margin-bottom: 6px;
   }
-  #inspector .row { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
-  #inspector .row label { width: 62px; color: var(--dim); flex: none; }
-  #inspector .row input[type=text], #inspector .row select { flex: 1; min-width: 0; }
+  aside .row { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
+  aside .row label { width: 62px; color: var(--dim); flex: none; }
+  aside .row input, aside .row select { flex: 1; min-width: 0; }
   #inspector .meta { color: var(--dim); margin-bottom: 8px; font-family: Consolas, monospace; font-size: 12px; }
   #warnings { list-style: none; }
   #warnings li { color: var(--warn); padding: 2px 0; }
@@ -124,11 +124,17 @@
           <input type="text" id="insBuilding" placeholder="e.g. Toon HQ"></div>
         <div class="row"><label for="insAvoid">avoid</label>
           <input type="checkbox" id="insAvoid"></div>
+        <div class="row"><label for="insAreaSize">square</label>
+          <input type="number" id="insAreaSize" min="0" step="1"
+                 placeholder="default 40 (doors 0)" title="Full side length in world units; doors default to 0"></div>
         <button id="insDelete" class="danger">Delete node (Del)</button>
       </section>
       <section id="edgePanel" style="display:none">
         <h3>Edge inspector</h3>
         <div class="meta" id="edgeMeta"></div>
+        <div class="row"><label for="edgeWidth">width</label>
+          <input type="number" id="edgeWidth" min="0.1" step="1"
+                 placeholder="default 40" title="Full corridor width in world units"></div>
         <button id="edgeDelete" class="danger">Delete edge (Del)</button>
       </section>
       <section>
@@ -214,7 +220,8 @@ function applyHello(m) {
 function nodeDefaults(n) {
   return { id: n.id, x: n.x, y: n.y, label: n.label ?? null,
            type: n.type ?? "waypoint", building: n.building ?? null,
-           avoid: !!n.avoid };
+           avoid: !!n.avoid, area_size: n.area_size ?? null,
+           effective_area_size: n.effective_area_size ?? (n.type === "door" ? 0 : 40) };
 }
 
 function applyState(m) {
@@ -330,16 +337,27 @@ function updateEdgePanel() {
   $("edgeMeta").textContent = `#${a} – #${b}   length ${length.toFixed(2)} u`;
 }
 
+function updateEdgeWidthInspector() {
+  if (!S || !S.selected_edge) return;
+  const edge = S.edges.find((e) => isSelectedEdge(e));
+  setIfNotFocused(
+    $("edgeWidth"),
+    edge ? (edge.width !== undefined ? edge.width : edge.effective_width) : 40
+  );
+}
+
 function updateInspector() {
   updateEdgePanel();
+  updateEdgeWidthInspector();
   const n = selectedNode();
   const disabled = n === null;
-  for (const id of ["insType", "insLabel", "insBuilding", "insAvoid", "insDelete"])
+  for (const id of ["insType", "insLabel", "insBuilding", "insAvoid", "insAreaSize", "insDelete"])
     $(id).disabled = disabled;
   if (n === null) {
     $("insMeta").textContent = "no selection";
     setIfNotFocused($("insLabel"), "");
     setIfNotFocused($("insBuilding"), "");
+    setIfNotFocused($("insAreaSize"), "");
     $("insAvoid").checked = false;
     return;
   }
@@ -347,6 +365,7 @@ function updateInspector() {
   setIfNotFocused($("insType"), n.type);
   setIfNotFocused($("insLabel"), n.label ?? "");
   setIfNotFocused($("insBuilding"), n.building ?? "");
+  setIfNotFocused($("insAreaSize"), n.area_size ?? n.effective_area_size);
   if (document.activeElement !== $("insAvoid")) $("insAvoid").checked = n.avoid;
 }
 
@@ -425,6 +444,48 @@ function isSelectedEdge(e) {
                 || (sel[0] === e.end && sel[1] === e.start));
 }
 
+function drawNavigationAreas() {
+  // Effective values come from the server: blank inspector fields render the
+  // fixed defaults, while explicit graph values render at their saved size.
+  for (const n of nodes.values()) {
+    const [x, y] = effectivePos(n.id);
+    const half = n.effective_area_size / 2;
+    const [left, top] = w2s(x - half, y + half);
+    const [right, bottom] = w2s(x + half, y - half);
+    const selected = S.selected === n.id;
+    ctx.fillStyle = selected ? "rgba(255,95,208,0.14)" : "rgba(77,163,255,0.08)";
+    ctx.strokeStyle = selected ? "rgba(255,95,208,0.75)" : "rgba(77,163,255,0.28)";
+    ctx.lineWidth = selected ? 2 : 1;
+    ctx.fillRect(left, top, right - left, bottom - top);
+    ctx.strokeRect(left, top, right - left, bottom - top);
+  }
+  for (const e of S.edges) {
+    if (!nodes.has(e.start) || !nodes.has(e.end)) continue;
+    const a = effectivePos(e.start), b = effectivePos(e.end);
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const length = Math.hypot(dx, dy);
+    if (!length) continue;
+    const half = e.effective_width / 2;
+    const nx = -dy / length * half, ny = dx / length * half;
+    const corners = [
+      [a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny],
+      [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny],
+    ];
+    const selected = isSelectedEdge(e);
+    ctx.beginPath();
+    corners.forEach(([x, y], index) => {
+      const [sx, sy] = w2s(x, y);
+      index ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
+    });
+    ctx.closePath();
+    ctx.fillStyle = selected ? "rgba(255,95,208,0.16)" : "rgba(88,214,141,0.09)";
+    ctx.strokeStyle = selected ? "rgba(255,95,208,0.85)" : "rgba(88,214,141,0.34)";
+    ctx.lineWidth = selected ? 2 : 1;
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
 // ---------------------------------------------------------------- drawing
 function resizeCanvas() {
   const dpr = window.devicePixelRatio || 1;
@@ -463,6 +524,7 @@ function draw() {
   const edgeMode = eHeld || edgeToggled;
   cv.style.cursor = edgeMode ? "alias" : "crosshair";
   if (S) {
+    drawNavigationAreas();
     // edges (selected edge highlighted)
     for (const e of S.edges) {
       if (!nodes.has(e.start) || !nodes.has(e.end)) continue;
@@ -774,6 +836,12 @@ $("edgeDelete").onclick = () => {
   if (S && S.selected_edge)
     send({ cmd: "delete_edge", a: S.selected_edge[0], b: S.selected_edge[1] });
 };
+$("edgeWidth").onchange = () => {
+  if (!S || !S.selected_edge) return;
+  const value = $("edgeWidth").value.trim();
+  send({ cmd: "set_edge_width", a: S.selected_edge[0], b: S.selected_edge[1],
+         value: value === "" ? null : parseFloat(value) });
+};
 
 $("graphSel").onchange = () => {
   // Blur so a focused <select> never swallows E/Del/F canvas hotkeys.
@@ -827,6 +895,10 @@ $("insType").onchange = () => {
   $("insType").blur();   // keep canvas hotkeys alive after using the dropdown
 };
 $("insAvoid").onchange = () => sendField("avoid", $("insAvoid").checked);
+$("insAreaSize").onchange = () => {
+  const value = $("insAreaSize").value.trim();
+  sendField("area_size", value === "" ? null : parseFloat(value));
+};
 $("insDelete").onclick = () => {
   if (S && S.selected !== null && S.selected !== undefined)
     send({ cmd: "delete_node", id: S.selected });

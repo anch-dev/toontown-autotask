@@ -396,6 +396,8 @@ class Studio:
             state.toggle_edge(data["a"], data["b"])
         elif cmd == "set_field":
             state.set_field(data["id"], data["field"], data.get("value"))
+        elif cmd == "set_edge_width":
+            state.set_edge_width(data["a"], data["b"], data.get("value"))
         elif cmd == "undo":
             state.undo()
         elif cmd == "redo":

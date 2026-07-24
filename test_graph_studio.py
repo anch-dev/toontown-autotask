@@ -175,6 +175,27 @@ class EdgeSelectionTests(StudioStateBase):
         self.state.select(2)
         self.assertIsNone(self.state.view()["selected_edge"])
 
+    def test_edge_corridor_width_is_editable_and_undoable(self) -> None:
+        self.state.set_edge_width(0, 1, 34.0)
+        self.assertEqual(self.state.graph.edges[0, 1]["width"], 34.0)
+        self.assertTrue(self.state.undo())
+        self.assertIsNone(self.state.graph.edges[0, 1].get("width"))
+
+    def test_blank_edge_width_restores_default(self) -> None:
+        self.state.set_edge_width(0, 1, 34.0)
+        self.state.set_edge_width(0, 1, None)
+        edge = next(
+            edge
+            for edge in self.state.view()["edges"]
+            if {edge["start"], edge["end"]} == {0, 1}
+        )
+        self.assertNotIn("width", edge)
+        self.assertEqual(edge["effective_width"], 40.0)
+
+    def test_edge_width_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.set_edge_width(0, 1, 0)
+
     def test_load_clears_edge_selection(self) -> None:
         self.state.select_edge((0, 1))
         self.state.load("alley")
@@ -425,6 +446,25 @@ class ViewTests(StudioStateBase):
         by_id = {node["id"]: node for node in view["nodes"]}
         self.assertTrue(by_id[1]["avoid"])
         self.assertNotIn("avoid", by_id[2])  # defaults omitted, like on disk
+
+    def test_node_square_size_is_editable_and_exposed_effectively(self) -> None:
+        self.state.set_field(1, "area_size", 26.0)
+        view = self.state.view()
+        by_id = {node["id"]: node for node in view["nodes"]}
+        self.assertEqual(by_id[1]["area_size"], 26.0)
+        self.assertEqual(by_id[1]["effective_area_size"], 26.0)
+        self.assertNotIn("area_size", by_id[2])
+        self.assertEqual(by_id[2]["effective_area_size"], 40.0)
+
+    def test_node_square_size_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.set_field(1, "area_size", -1)
+
+    def test_door_default_square_is_zero(self) -> None:
+        self.state.set_field(1, "type", "door")
+        view = self.state.view()
+        node = next(node for node in view["nodes"] if node["id"] == 1)
+        self.assertEqual(node["effective_area_size"], 0.0)
 
 
 if __name__ == "__main__":

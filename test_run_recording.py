@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import cv2 as cv
 
 from cog_avoidance import AvoidanceState, DetectionThreat
 from navigation import ControlCommand
@@ -189,6 +190,7 @@ class RunRecorderTests(unittest.TestCase):
         self.assertEqual(manifest["frame_size"], [80, 60])
         self.assertEqual(manifest["panel_roi"], [411, 78, 537, 175])
         self.assertEqual(manifest["graphs"], ["loopylane"])
+        self.assertEqual(manifest["graph_snapshots"], {})
         self.assertIn("git_rev", manifest)
         self.assertIn("mean_overhead_ms", manifest)
 
@@ -732,6 +734,28 @@ class HudTests(unittest.TestCase):
         self.assertTrue((frame == 120).all())
         self.assertFalse((image == 120).all())
 
+    def test_render_tick_draws_the_gap_strip_from_recorded_keys(self) -> None:
+        frame = np.full((600, 800, 3), 120, np.uint8)
+        gap_tick = tick(0.0, detections=[])
+        gap_tick["avoidance"] = avoidance(heading_bias=37.0, engaged=True)
+        gap_tick["avoidance"]["gaps"] = [[-101.25, -31.25], [31.25, 101.25]]
+        gap_tick["avoidance"]["target_bearing"] = 37.25
+        image = render_tick(frame, gap_tick, panel_roi_in_frame(MANIFEST))
+        # The strip's exact palette: free-gap green and blocked red both
+        # present along the bottom band.
+        band = image[-18:, :]
+        self.assertTrue(np.all(band == (72, 168, 72), axis=2).any())
+        self.assertTrue(np.all(band == (48, 48, 168), axis=2).any())
+
+    def test_render_tick_skips_the_strip_on_pre_planner_recordings(self) -> None:
+        frame = np.full((600, 800, 3), 120, np.uint8)
+        legacy = tick(0.0, detections=[])
+        legacy["avoidance"] = avoidance(heading_bias=-12.0, engaged=True)
+        image = render_tick(frame, legacy, panel_roi_in_frame(MANIFEST))
+        band = image[-18:, :]
+        self.assertFalse(np.all(band == (72, 168, 72), axis=2).any())
+        self.assertFalse(np.all(band == (48, 48, 168), axis=2).any())
+
     def test_render_tick_draws_ghost_threats_dashed(self) -> None:
         frame = np.full((600, 800, 3), 120, np.uint8)
         ghost_tick = tick(0.0, detections=[])
@@ -828,6 +852,27 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), raw_bytes[path.name])
         for path in annotated.glob("rec_*.png"):
             self.assertNotEqual(path.read_bytes(), raw_bytes[path.name])
+
+    def test_export_appends_recorded_graph_without_top_hud(self) -> None:
+        graph = {
+            "nodes": [
+                {"id": 1, "x": 0.0, "y": 0.0, "label": None},
+                {"id": 2, "x": 40.0, "y": 0.0, "label": None},
+            ],
+            "edges": [{"start": 1, "end": 2, "distance": 40.0, "width": 20.0}],
+        }
+        manifest = dict(self.manifest)
+        manifest["graph_snapshots"] = {"street": graph}
+        ticks = [dict(self.ticks[0], graph_name="street", route_node_ids=[1, 2])]
+
+        result = run_export(self.directory, manifest, ticks)
+
+        self.assertEqual(result, 0)
+        image = cv.imread(str(self.directory / "annotated" / ticks[0]["frame"]))
+        self.assertEqual(image.shape[0], 120)
+        self.assertGreater(image.shape[1], 160)
+        # No HUD darkening across the top of the game-frame portion.
+        self.assertTrue((image[0, :160] == 90).all())
 
     def test_export_window_selection(self) -> None:
         t_values = [t["t_ms"] for t in self.ticks]

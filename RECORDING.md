@@ -47,10 +47,18 @@ Each telemetry tick records: monotonic + wall timestamps, saved frame name
 fix (raw + smoothed OCR, ready/lost/cached-heading flags), position/heading,
 route node ids, the applied command AND the pre-bias (unbiased) command,
 detections `[x0,y0,x1,y1,conf]`, per-detection threat breakdowns
-(proximity/centrality/offset/height_fraction/blocking), the avoidance
-summary (heading_bias, raw_bias, engaged, blocked, total_threat), the actual
-key state, cog inference ms, and loop ms. Any piece that does not exist on a
-given tick is `null`.
+(proximity/centrality/offset/height_fraction/blocking/ghost), the avoidance
+summary (heading_bias, raw_bias, engaged, blocked, forward_allowed,
+total_threat, away_direction, hold_turn, escaping, plus the gap-planner
+keys `gaps` — free bearing intervals in degrees — and `context_used`), the
+actual key state, cog inference ms, and loop ms. Any piece that does not
+exist on a given tick is `null`. Since the VFH gap-planner rework,
+`heading_bias` means `chosen_target_bearing - route_heading_error` (adding
+it to the unbiased command's error reproduces the planner's chosen bearing)
+and `escaping` is always false (kept for schema compatibility; gap
+commitment replaced the escape arc). Both navigators embed
+`graph_snapshots` in the manifest so `--rerun` can rebuild corridor
+geometry.
 
 Frames are saved by a background writer thread through a bounded queue: the
 live loop never waits on disk. If the disk cannot keep up, frames are
@@ -129,11 +137,15 @@ Writes the `--view` overlay onto COPIES of every saved frame, to
 `<recording>/annotated/<same filename>`. Each image is self-contained:
 threat boxes in the dashboard colors with per-box threat values, the F1
 panel ROI outline, the bias arrow + steer text, the FORWARD BLOCKED banner,
-and a semi-transparent HUD strip with the tick's status, mission state/leg,
-position/heading, smoothed coordinates, fix flags (READY/LOST/CACHED-H),
-command heading error + distance, key state (UP/L/R), detector state and
-inference ms, total threat, and smoothed + raw bias. Ticks where the
-detector did not run say `detector: idle` (distinct from "saw zero cogs").
+the gap-planner histogram strip along the bottom edge (free gaps green,
+blocked bearings red, white dead-ahead tick, amber chosen-target marker —
+drawn from the recorded `gaps`/`target_bearing` keys, so pre-planner
+recordings simply omit it), and, for new mission recordings, a right-side
+graph panel showing corridor and node areas, the planned route, current
+position, and heading. The old
+multi-line debug HUD is intentionally omitted from batch exports; interactive
+`--view` retains it. Older recordings without stored graph snapshots export
+the game overlay alone.
 Reviewable in any image viewer or directly by an AI assistant — no
 interactive window needed.
 
@@ -151,11 +163,16 @@ window by telemetry `t_ms`; `--limit N` caps the number of files.
 
 Re-runs the CURRENT `CogTracker` + `CogAvoider` over the saved frames,
 writes `rerun.jsonl` (same detection/threat/avoidance schema), and prints a
-recorded-vs-rerun comparison (detection count deltas, heading-bias deltas).
-Change avoidance constants in `cog_avoidance.py`, or drop retrained weights
-into `models/`, then `--rerun` and compare — no live session required.
-Needs the YOLO runtime + CUDA; without them it prints a clear message and
-exits instead of crashing.
+recorded-vs-rerun comparison (detection count deltas, heading-bias deltas)
+plus the gap-planner counters: ticks with reconstructed SteeringContext,
+forward-blocked ticks, no-gap rotation ticks, and target-outside-gap
+violations (a structural invariant — must be 0). Context is rebuilt per
+tick from the manifest's `graph_snapshots` + recorded pose and unbiased
+heading error; recordings without snapshots degrade to cogs-only planning.
+Change avoidance constants in `cog_avoidance.py` / `gap_planner.py`, or
+drop retrained weights into `models/`, then `--rerun` and compare — no
+live session required. Needs the YOLO runtime + CUDA; without them it
+prints a clear message and exits instead of crashing.
 
 ## Tests
 

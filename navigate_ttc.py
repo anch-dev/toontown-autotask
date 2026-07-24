@@ -194,7 +194,11 @@ def main() -> None:
                         target_label=None if args.node is not None else args.target,
                         target_id=args.node,
                     )
-                    follower = PathFollower(route.points)
+                    follower = PathFollower(
+                        route.points,
+                        corridors=route.corridors,
+                        node_areas=route.node_areas,
+                    )
                     print(
                         f"Route {route.node_ids}; start snap "
                         f"{route.start_distance:.1f} units"

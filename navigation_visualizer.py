@@ -14,6 +14,68 @@ from coordinate_detector import DetectionResult
 from navigation import ControlCommand, Point, Route, game_heading_to_math
 
 
+def draw_gap_strip(
+    image: np.ndarray,
+    *,
+    gaps,
+    target_bearing: float,
+    hold_turn: bool,
+    x: int,
+    y: int,
+    width: int,
+) -> int:
+    """The gap planner's bearing histogram as a horizontal strip.
+
+    Bearings run left-to-right from +span (steer left) to -span (steer
+    right), matching the game frame's screen space: a cog on the right half
+    of the frame blocks the right half of the strip. Free gaps are green,
+    blocked bearings red, the white tick is dead ahead, and the amber marker
+    is the planner's chosen target bearing. Shared by the live dashboard's
+    cog panel and the replay overlays (which pass the recorded summary
+    values). Returns the vertical space consumed (0 for legacy states with
+    no gap data).
+    """
+    gaps = tuple(tuple(gap) for gap in (gaps or ()))
+    if not gaps and not hold_turn:
+        return 0  # pre-gap-planner state (old recordings, fixtures)
+    height = 12
+    span = 100.0
+    target = float(target_bearing or 0.0)
+    for low, high in gaps:
+        span = max(span, abs(low), abs(high))
+    span = max(span, abs(target))
+
+    def to_x(bearing: float) -> int:
+        fraction = (span - bearing) / (2.0 * span)
+        return x + round(fraction * (width - 1))
+
+    cv.rectangle(image, (x, y), (x + width - 1, y + height), (48, 48, 168), -1)
+    for low, high in gaps:
+        cv.rectangle(
+            image,
+            (to_x(high), y),
+            (to_x(low), y + height),
+            (72, 168, 72),
+            -1,
+        )
+    center_x = to_x(0.0)
+    cv.line(image, (center_x, y - 2), (center_x, y + height + 2), (235, 238, 242), 1)
+    target_x = to_x(target)
+    cv.line(image, (target_x, y - 2), (target_x, y + height + 2), (0, 165, 255), 2)
+    for label, label_x in (("L", x + 2), ("R", x + width - 12)):
+        cv.putText(
+            image,
+            label,
+            (label_x, y + height - 2),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (210, 214, 220),
+            1,
+            cv.LINE_AA,
+        )
+    return height + 10
+
+
 @dataclass(frozen=True)
 class Viewport:
     minimum_x: float
@@ -153,6 +215,68 @@ class GraphVisualizer:
                     cv.LINE_AA,
                 )
         return image
+
+    def _draw_route_areas(
+        self,
+        image: np.ndarray,
+        route: Route,
+        active_segment: int | None,
+    ) -> None:
+        """Shade edge rectangles and outline square junction areas."""
+        overlay = image.copy()
+        for index, area in enumerate(route.corridors):
+            length = area.length
+            if length <= 0.0:
+                continue
+            dx = (area.end[0] - area.start[0]) / length
+            dy = (area.end[1] - area.start[1]) / length
+            nx_, ny = -dy, dx
+            polygon = np.array(
+                [
+                    self.viewport.transform(
+                        (
+                            area.start[0] + nx_ * area.left_width,
+                            area.start[1] + ny * area.left_width,
+                        )
+                    ),
+                    self.viewport.transform(
+                        (
+                            area.end[0] + nx_ * area.left_width,
+                            area.end[1] + ny * area.left_width,
+                        )
+                    ),
+                    self.viewport.transform(
+                        (
+                            area.end[0] - nx_ * area.right_width,
+                            area.end[1] - ny * area.right_width,
+                        )
+                    ),
+                    self.viewport.transform(
+                        (
+                            area.start[0] - nx_ * area.right_width,
+                            area.start[1] - ny * area.right_width,
+                        )
+                    ),
+                ],
+                dtype=np.int32,
+            )
+            colour = (45, 115, 130) if index == active_segment else (45, 85, 55)
+            cv.fillPoly(overlay, [polygon], colour, cv.LINE_AA)
+        cv.addWeighted(overlay, 0.28, image, 0.72, 0.0, dst=image)
+
+        for node_area in route.node_areas:
+            cx, cy = node_area.center
+            half = node_area.half_size
+            top_left = self.viewport.transform((cx - half, cy + half))
+            bottom_right = self.viewport.transform((cx + half, cy - half))
+            cv.rectangle(
+                image,
+                top_left,
+                bottom_right,
+                (75, 115, 85),
+                1,
+                cv.LINE_AA,
+            )
 
     @staticmethod
     def _format_coordinate(coordinate: dict[str, float] | None) -> str:
@@ -318,6 +442,24 @@ class GraphVisualizer:
             cv.line(image, (x0, y), (x0, min(y + dash, y1)), colour, thickness)
             cv.line(image, (x1, y), (x1, min(y + dash, y1)), colour, thickness)
 
+    def _draw_gap_strip(
+        self,
+        image: np.ndarray,
+        state: AvoidanceState,
+        x: int,
+        y: int,
+        width: int,
+    ) -> int:
+        return draw_gap_strip(
+            image,
+            gaps=getattr(state, "gaps", ()),
+            target_bearing=getattr(state, "target_bearing", 0.0),
+            hold_turn=getattr(state, "hold_turn", False),
+            x=x,
+            y=y,
+            width=width,
+        )
+
     def _draw_cog_debug(
         self,
         image: np.ndarray,
@@ -365,8 +507,8 @@ class GraphVisualizer:
             return
 
         available_width = self.width - panel_left - 28
-        # Leave room below the thumbnail for the four status rows.
-        available_height = self.height - 72 - 110
+        # Leave room below the thumbnail for the gap strip + four status rows.
+        available_height = self.height - 72 - 132
         scale = min(
             available_width / frame.shape[1], available_height / frame.shape[0]
         )
@@ -415,10 +557,11 @@ class GraphVisualizer:
             )
         if state.engaged and state.heading_bias != 0.0:
             # Positive bias steers left; arrow shows the commanded escape
-            # direction, length proportional to the clamped bias.
+            # direction, length saturating at a 45-degree bias (the gap
+            # planner's bias is unclamped, so cap the display only).
             arrow_y = thumb_height - 22
             center_x = thumb_width // 2
-            extent = round((thumb_width // 3) * min(1.0, abs(state.heading_bias) / 35.0))
+            extent = round((thumb_width // 3) * min(1.0, abs(state.heading_bias) / 45.0))
             tip_x = center_x - extent if state.heading_bias > 0 else center_x + extent
             cv.arrowedLine(
                 thumb,
@@ -443,7 +586,10 @@ class GraphVisualizer:
         py = 72
         image[py : py + thumb_height, panel_x : panel_x + thumb_width] = thumb
 
-        text_y = py + thumb_height + 21
+        strip_height = self._draw_gap_strip(
+            image, state, panel_x, py + thumb_height + 6, thumb_width
+        )
+        text_y = py + thumb_height + strip_height + 21
         if state.blocked:
             forward_text = "BLOCKED"
         elif state.engaged:
@@ -492,6 +638,11 @@ class GraphVisualizer:
     ) -> np.ndarray:
         image = self._base.copy()
         if route is not None:
+            self._draw_route_areas(
+                image,
+                route,
+                command.segment_index if command is not None else None,
+            )
             transformed = [self.viewport.transform(point) for point in route.points]
             for index, (start, end) in enumerate(zip(transformed, transformed[1:])):
                 active = command is not None and index == command.segment_index

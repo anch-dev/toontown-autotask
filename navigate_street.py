@@ -8,7 +8,8 @@ The YOLO nametag detector runs while driving and biases steering away from
 cogs on the fixed planned route (no replanning). ``--no-cog-avoidance`` keeps
 detection and visualization but removes the steering effect;
 ``--no-cog-detection`` disables the detector entirely; ``--cog-every N`` runs
-inference only every Nth loop iteration.
+inference only every Nth loop iteration. ``--ghost-danger`` opts into
+decaying ghost-threat memory for vanished detections (off by default).
 
 ``--street`` selects any graph from graphs.json (default: ``loopylane``).
 ``--target`` accepts a node label (``mml-tunnel``) or a door's building name
@@ -34,6 +35,7 @@ import pyautogui as pg
 from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph
+from graph_io import serialise_graph
 from live_graph_editor import LiveGraphEditor
 from navigation import GraphPlanner, PathFollower
 from navigation_visualizer import GraphVisualizer
@@ -53,6 +55,7 @@ from street_runtime import (  # noqa: F401
     apply_heading_bias,
     bias_and_guard,
     build_recorder,
+    build_steering_context,
     door_guard_record,
     export_annotated_after_run,
     circular_mean,
@@ -125,6 +128,14 @@ def main() -> None:
         default=1,
         help="run cog inference every N loop iterations (default: %(default)s)",
     )
+    parser.add_argument(
+        "--ghost-danger",
+        action="store_true",
+        help="keep a decaying memory of vanished cog detections (including "
+        "blind-spot pessimism for a closing cog that vanishes into the F1 "
+        "info bubble) and let it continue to steer/block; off by default "
+        "since it can cause unwanted steering",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
     add_record_arguments(parser)
@@ -141,6 +152,7 @@ def main() -> None:
         enabled=not args.no_cog_detection,
         every=args.cog_every,
         steer=not args.no_cog_avoidance,
+        ghost_memory=args.ghost_danger,
     )
     graph = load_graph(args.graph, args.street)
     planner = GraphPlanner(graph)
@@ -170,6 +182,9 @@ def main() -> None:
         args,
         entry_point="navigate_street",
         graphs=[args.street],
+        # Snapshot the driven graph so replay --rerun can rebuild corridor
+        # geometry for the gap planner's SteeringContext.
+        graph_snapshots={args.street: serialise_graph(graph)},
         panel_roi=perception.reader.roi,
     )
     controller = KeyController(enabled=not args.dry_run)
@@ -339,14 +354,7 @@ def main() -> None:
                 view_status = perceived.fix.status
                 if perceived.fix.lost:
                     controller.stop()
-
-                # Cog perception needs only the frame; keep it alive even
-                # when planning fails so detection can be evaluated anywhere.
-                if perceived.fix.ready and cog.active and (
-                    editor is None or not editor.active
-                ):
-                    avoidance = cog.update(frame)
-                    cog_view_frame = frame
+                cog_updated = False
 
                 if perceived.fix.ready:
                     position = perceived.fix.position
@@ -372,7 +380,11 @@ def main() -> None:
                                     print(f"Cannot plan: {error}")
                                     last_report = now
                             else:
-                                follower = PathFollower(route.points)
+                                follower = PathFollower(
+                                    route.points,
+                                    corridors=route.corridors,
+                                    node_areas=route.node_areas,
+                                )
                                 print(
                                     f"Route {route.node_ids}; start snap "
                                     f"{route.start_distance:.1f} units"
@@ -387,6 +399,18 @@ def main() -> None:
                         tick_door = door_guard.assess(
                             graph, position, heading, target=route.target
                         )
+                        if cog.active:
+                            # The gap planner sees the toon's pose, the
+                            # route pull, corridor walls, and nearby doors.
+                            avoidance = cog.update(
+                                frame,
+                                build_steering_context(
+                                    follower, command, position, heading,
+                                    tick_door,
+                                ),
+                            )
+                            cog_view_frame = frame
+                            cog_updated = True
                         steering = bias_and_guard(
                             cog, follower, command, avoidance, tick_door
                         )
@@ -428,6 +452,18 @@ def main() -> None:
                             print("Target reached.")
                             record_this_tick()
                             return
+
+                # Cog perception needs only the frame; keep it alive even
+                # when planning fails (or while not driving) so detection
+                # can be evaluated anywhere — context-less: cogs-only.
+                if (
+                    perceived.fix.ready
+                    and cog.active
+                    and not cog_updated
+                    and (editor is None or not editor.active)
+                ):
+                    avoidance = cog.update(frame)
+                    cog_view_frame = frame
 
             if visualizer is not None:
                 if not editing_label:

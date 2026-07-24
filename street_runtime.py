@@ -40,11 +40,8 @@ from apply_filter import FilterApplier
 from cog_avoidance import AvoidanceState, CogAvoider
 from cog_tracker import CogTracker, CogTrackerError
 from coordinate_detector import DetectionResult
-from door_avoidance import (
-    DoorGuardState,
-    apply_door_guard,
-    shape_away_direction,
-)
+from door_avoidance import DoorGuardState, apply_door_guard
+from gap_planner import SteeringContext
 from graph_io import find_building
 from navigation import ControlCommand, PathFollower, Point
 
@@ -110,21 +107,17 @@ def apply_heading_bias(
 ) -> ControlCommand:
     """Fold the avoidance bias into a follower command.
 
-    Adds the bias to the heading error and re-derives forward/left/right with
-    the follower's own deadband and stop-to-turn thresholds, so avoidance
-    inherits PathFollower's semantics instead of duplicating them.
-
-    The additive superposition alone is NOT trusted with the turn direction:
-    as the toon turns away from a cog its route heading error grows, and in
-    recordings 20260722-034922 / 20260722-025914 that growing error
-    overpowered the clamped bias and steered the toon back INTO the cog (a
-    positive feedback loop ending in a collision). So when avoidance commits
-    to an escape side (``away_direction``), the merged command may never
-    turn toward the threat; the route error can weaken or zero the
-    away-turn only while the bias itself sits inside the steering deadband
-    (a mild threat); and while the turn is mandatory (``hold_turn``:
-    forward blocked, or arcing past the blocker) the away-turn key is
-    emitted outright — a blocked tick never releases every key.
+    The gap planner defines ``heading_bias`` as ``chosen_target_bearing -
+    route_heading_error``, so adding it to the follower's error reproduces
+    the planner's chosen bearing exactly; keys are then re-derived with the
+    follower's own deadband and stop-to-turn thresholds. The old FM-4
+    priority-steering overrides are structural now — a blocked wedge is
+    never a candidate bearing and sweep-through gaps are penalized — so no
+    toward-turn suppression is needed here. Two guarantees remain at the
+    key level: ``forward_allowed`` vetoes the forward key (dead-ahead veto
+    wedge, or no gap at all), and ``hold_turn`` (no admissible gap) holds
+    the commanded rotation key outright — a blocked tick never releases
+    every key.
     """
     if command.arrived or (
         avoidance.heading_bias == 0.0
@@ -136,26 +129,11 @@ def apply_heading_bias(
     forward = avoidance.forward_allowed and abs(error) <= follower.stop_to_turn_angle
     left = error > follower.steering_deadband
     right = error < -follower.steering_deadband
-    away = avoidance.away_direction
-    if away != 0.0:
-        # Priority steering: never turn toward the threatened side.
-        if away > 0.0:
-            right = False
-        else:
-            left = False
-        if abs(avoidance.heading_bias) > follower.steering_deadband:
-            # The avoidance component alone demands a turn: hold the
-            # away-turn even when the route error cancels the summed error
-            # (the route may weaken the turn only while the threat is mild).
-            left = left or away > 0.0
-            right = right or away < 0.0
-        if avoidance.hold_turn:
-            # Blocked or escaping: hold the away-turn key. While blocked
-            # forward stays vetoed; while escaping the toon arcs forward
-            # past the cog regardless of the (biased) route error.
-            left = away > 0.0
-            right = away < 0.0
-            forward = avoidance.forward_allowed
+    if avoidance.hold_turn:
+        # No admissible gap: pure rotation toward the planner's chosen side.
+        left = avoidance.away_direction > 0.0
+        right = avoidance.away_direction < 0.0
+        forward = False
     return replace(
         command,
         forward=forward,
@@ -165,14 +143,52 @@ def apply_heading_bias(
     )
 
 
+def build_steering_context(
+    follower: PathFollower,
+    command: ControlCommand,
+    position: Point,
+    heading: float,
+    doors: DoorGuardState | None,
+) -> SteeringContext:
+    """World-space context for the gap planner, one per driving tick.
+
+    The walkable set is the active corridor plus the next one and the node
+    areas around them, so an avoidance arc may use the junction square it
+    is entering but never leave the street. ``route_heading_error`` MUST be
+    the same (unbiased) command the merge later adds the bias to — the
+    bias-is-target-minus-route identity depends on it. Door positions come
+    from the DoorGuard's already-assessed threats (non-target doors within
+    its radius).
+    """
+    segment = min(command.segment_index, len(follower.corridors) - 1)
+    walkable = tuple(follower.corridors[segment : segment + 2]) + tuple(
+        area
+        for area in follower.node_areas[segment : segment + 3]
+        if area.half_size > 0.0
+    )
+    return SteeringContext(
+        position=position,
+        heading=heading,
+        route_heading_error=command.heading_error,
+        walkable=walkable,
+        door_positions=(
+            ()
+            if doors is None
+            else tuple(threat.position for threat in doors.threats)
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class GuardedSteering:
     """One tick of merged steering: cog bias plus the door keep-out.
 
-    ``shaped`` is True when the cog escape side was flipped away from a
-    door; ``masked`` when the door guard changed the final keys. Either
-    one means the guard intervened (surfaced as "DOOR GUARD" in status
-    strings and recorded in telemetry).
+    ``shaped`` is retained for recording-schema compatibility and is always
+    False: door wedges inside the gap planner replaced escape-side shaping,
+    so gap choices are door-aware before any veto. ``masked`` is True when
+    the door guard changed the final keys; it alone means the guard
+    intervened (surfaced as "DOOR GUARD" in status strings and recorded in
+    telemetry).
     """
 
     command: ControlCommand
@@ -193,21 +209,18 @@ def bias_and_guard(
 ) -> GuardedSteering:
     """Merge cog avoidance and the door guard into a follower command.
 
-    Ordering is load-bearing: the door guard first shapes which side a
-    committed cog escape turns toward (:func:`shape_away_direction`, so
-    the arc never aims at a shopfront), the cog bias is folded in with
-    ``apply_heading_bias`` semantics via ``cog.bias``, and the door
-    keep-out then masks the RESULT (:func:`apply_door_guard`) — doors are
-    irreversible, so their veto is applied last and always wins.
+    The gap planner already saw nearby doors as blocked wedges (via the
+    SteeringContext built from ``doors``), so its choice avoids shopfronts;
+    the track-referenced door keep-out then masks the RESULT
+    (:func:`apply_door_guard`) — doors are irreversible, so their key-level
+    veto is applied last and always wins, including when the OCR facing is
+    frozen and the wedge bearings are wrong.
     """
-    shaped_avoidance = avoidance
-    if cog.steer and avoidance is not None:
-        shaped_avoidance = shape_away_direction(avoidance, doors)
-    command = cog.bias(follower, command, shaped_avoidance)
+    command = cog.bias(follower, command, avoidance)
     guarded = apply_door_guard(command, doors)
     return GuardedSteering(
         command=guarded,
-        shaped=shaped_avoidance is not avoidance,
+        shaped=False,
         masked=guarded is not command,
     )
 
@@ -512,11 +525,16 @@ class CogPipeline:
 
     ``enabled`` gates detector construction entirely; ``steer`` keeps
     detection and visualization but removes the steering effect (the old
-    --no-cog-avoidance behavior). Construction failures degrade to OFF with
-    a warning, exactly as navigate_street always did.
+    --no-cog-avoidance behavior). ``ghost_memory`` opts into decaying
+    ghost-threats and the blind-spot escalation (off by default; see
+    ``cog_avoidance.CogAvoider`` and the --ghost-danger flag). Construction
+    failures degrade to OFF with a warning, exactly as navigate_street
+    always did.
     """
 
-    def __init__(self, *, enabled: bool, every: int, steer: bool) -> None:
+    def __init__(
+        self, *, enabled: bool, every: int, steer: bool, ghost_memory: bool = False
+    ) -> None:
         self.steer = steer
         self.tracker = None
         self.avoider = None
@@ -529,7 +547,7 @@ class CogPipeline:
                     f"it: {error}"
                 )
             else:
-                self.avoider = CogAvoider()
+                self.avoider = CogAvoider(ghost_memory=ghost_memory)
 
     @property
     def active(self) -> bool:
@@ -549,13 +567,18 @@ class CogPipeline:
         if self.avoider is not None:
             self.avoider.reset()
 
-    def update(self, frame: np.ndarray) -> AvoidanceState | None:
+    def update(
+        self,
+        frame: np.ndarray,
+        context: SteeringContext | None = None,
+    ) -> AvoidanceState | None:
         if self.tracker is None or self.avoider is None:
             return None
         detections = self.tracker.detect(frame)
         return self.avoider.update(
             [(detection.box, detection.confidence) for detection in detections],
             (frame.shape[1], frame.shape[0]),
+            context=context,
         )
 
     def bias(
@@ -653,6 +676,13 @@ def avoidance_records(
         "away_direction": int(getattr(state, "away_direction", 0)),
         "hold_turn": bool(getattr(state, "hold_turn", False)),
         "escaping": bool(getattr(state, "escaping", False)),
+        # Gap-planner telemetry (additive keys; absent in old recordings).
+        "gaps": [
+            [float(low), float(high)]
+            for low, high in getattr(state, "gaps", ())
+        ],
+        "target_bearing": float(getattr(state, "target_bearing", 0.0)),
+        "context_used": bool(getattr(state, "context_used", False)),
     }
     return detections, threats, summary
 
@@ -737,6 +767,7 @@ class RunRecorder:
         argv: list[str] | None = None,
         frame_fps: float = 15.0,
         graphs: list[str] | tuple[str, ...] = (),
+        graph_snapshots: dict[str, dict] | None = None,
         mission: str | None = None,
         panel_roi: tuple[int, int, int, int] | None = None,
         coordinate_frame_size: tuple[int, int] = COORDINATE_FRAME_SIZE,
@@ -750,6 +781,7 @@ class RunRecorder:
         self.argv = list(sys.argv if argv is None else argv)
         self.frame_fps = max(float(frame_fps), 0.001)
         self.graphs = list(graphs)
+        self.graph_snapshots = dict(graph_snapshots or {})
         self.mission = mission
         self.panel_roi = tuple(panel_roi) if panel_roi is not None else None
         self.coordinate_frame_size = tuple(coordinate_frame_size)
@@ -806,6 +838,7 @@ class RunRecorder:
         position=None,
         heading: float | None = None,
         route_node_ids=None,
+        graph_name: str | None = None,
         command: ControlCommand | None = None,
         command_unbiased: ControlCommand | None = None,
         avoidance: AvoidanceState | None = None,
@@ -864,6 +897,7 @@ class RunRecorder:
             "route_node_ids": (
                 list(route_node_ids) if route_node_ids is not None else None
             ),
+            "graph_name": graph_name,
             "command": command_record(command),
             "command_unbiased": command_record(command_unbiased),
             "detections": detections,
@@ -897,6 +931,7 @@ class RunRecorder:
             "entry_point": self.entry_point,
             "argv": self.argv,
             "graphs": self.graphs,
+            "graph_snapshots": self.graph_snapshots,
             "mission": self.mission,
             "frame_size": list(self.frame_size) if self.frame_size else None,
             "coordinate_frame_size": list(self.coordinate_frame_size),
@@ -1005,6 +1040,7 @@ def build_recorder(
     *,
     entry_point: str,
     graphs: list[str] | tuple[str, ...],
+    graph_snapshots: dict[str, dict] | None = None,
     mission: str | None = None,
     panel_roi: tuple[int, int, int, int] | None = None,
 ) -> RunRecorder | None:
@@ -1019,6 +1055,7 @@ def build_recorder(
         entry_point=entry_point,
         frame_fps=args.record_fps,
         graphs=graphs,
+        graph_snapshots=graph_snapshots,
         mission=mission,
         panel_roi=panel_roi,
     )

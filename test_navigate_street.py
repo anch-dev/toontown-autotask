@@ -87,7 +87,7 @@ class StreetNavigationTests(unittest.TestCase):
             position, heading = advance_simulation(position, heading, command)
 
         self.assertTrue(command.arrived)
-        self.assertLess(command.distance_to_target, 7.0)
+        self.assertTrue(follower.node_areas[-1].contains(position))
 
     def test_global_editor_hotkeys_are_edge_triggered(self) -> None:
         states = {}

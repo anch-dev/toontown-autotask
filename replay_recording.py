@@ -772,7 +772,144 @@ def hud_lines(tick: dict) -> list[str]:
     return lines
 
 
-def render_tick(frame, tick: dict, panel_roi: Box) -> "object":
+def render_graph_panel(
+    height: int,
+    graph: dict,
+    tick: dict,
+    *,
+    graph_name: str | None = None,
+    width: int = 560,
+) -> "object":
+    """Render the recorded graph, corridor areas, route, and toon position."""
+    import cv2 as cv
+    import numpy as np
+
+    panel = np.full((height, width, 3), (30, 32, 38), dtype=np.uint8)
+    nodes = {node["id"]: node for node in graph.get("nodes", [])}
+    if not nodes:
+        return panel
+
+    margin = 38
+    xs = [float(node["x"]) for node in nodes.values()]
+    ys = [float(node["y"]) for node in nodes.values()]
+    area_extents = [
+        float(node.get("area_size", 0.0 if node.get("type") == "door" else 40.0))
+        / 2.0
+        for node in nodes.values()
+    ] + [
+        float(edge.get("width", 40.0)) / 2.0 for edge in graph.get("edges", [])
+    ]
+    extent = max(area_extents, default=0.0)
+    xs = [min(xs) - extent, max(xs) + extent]
+    ys = [min(ys) - extent, max(ys) + extent]
+    span_x = max(max(xs) - min(xs), 1.0)
+    span_y = max(max(ys) - min(ys), 1.0)
+    scale = min((width - 2 * margin) / span_x, (height - 2 * margin) / span_y)
+    center_x = (min(xs) + max(xs)) / 2.0
+    center_y = (min(ys) + max(ys)) / 2.0
+
+    def transform(point) -> tuple[int, int]:
+        return (
+            round(width / 2 + (float(point[0]) - center_x) * scale),
+            round(height / 2 - (float(point[1]) - center_y) * scale),
+        )
+
+    route_ids = tick.get("route_node_ids") or []
+    route_edges = {
+        frozenset((left, right))
+        for left, right in zip(route_ids, route_ids[1:])
+        if left in nodes and right in nodes
+    }
+
+    # Corridor rectangles: line caps are covered by node squares below.
+    overlay = panel.copy()
+    for edge in graph.get("edges", []):
+        left, right = edge.get("start"), edge.get("end")
+        if left not in nodes or right not in nodes:
+            continue
+        start = transform((nodes[left]["x"], nodes[left]["y"]))
+        end = transform((nodes[right]["x"], nodes[right]["y"]))
+        corridor_width = float(edge.get("width", 40.0))
+        selected = frozenset((left, right)) in route_edges
+        colour = (35, 135, 175) if selected else (55, 90, 62)
+        cv.line(
+            overlay,
+            start,
+            end,
+            colour,
+            max(1, round(corridor_width * scale)),
+            cv.LINE_AA,
+        )
+
+    for node_id, node in nodes.items():
+        default_size = 0.0 if node.get("type") == "door" else 40.0
+        area_size = float(node.get("area_size", default_size))
+        if area_size <= 0.0:
+            continue
+        cx, cy = transform((node["x"], node["y"]))
+        half = max(1, round(area_size * scale / 2.0))
+        colour = (50, 125, 170) if node_id in route_ids else (65, 80, 105)
+        cv.rectangle(overlay, (cx - half, cy - half), (cx + half, cy + half), colour, -1)
+    cv.addWeighted(overlay, 0.38, panel, 0.62, 0.0, dst=panel)
+
+    for edge in graph.get("edges", []):
+        left, right = edge.get("start"), edge.get("end")
+        if left not in nodes or right not in nodes:
+            continue
+        selected = frozenset((left, right)) in route_edges
+        cv.line(
+            panel,
+            transform((nodes[left]["x"], nodes[left]["y"])),
+            transform((nodes[right]["x"], nodes[right]["y"])),
+            (20, 220, 255) if selected else (100, 105, 115),
+            4 if selected else 1,
+            cv.LINE_AA,
+        )
+
+    for node_id, node in nodes.items():
+        point = transform((node["x"], node["y"]))
+        node_type = node.get("type", "waypoint")
+        colour = (
+            (90, 210, 90)
+            if node_type == "door"
+            else (235, 200, 60)
+            if node_type == "tunnel"
+            else (190, 195, 205)
+        )
+        cv.circle(panel, point, 4 if node_id in route_ids else 2, colour, -1, cv.LINE_AA)
+
+    position = tick.get("position")
+    if position is not None:
+        point = transform(position)
+        cv.circle(panel, point, 7, (255, 110, 50), -1, cv.LINE_AA)
+        heading = tick.get("heading")
+        if heading is not None:
+            from math import cos, radians, sin
+
+            angle = radians((float(heading) + 90.0) % 360.0)
+            tip = (
+                round(point[0] + 22 * cos(angle)),
+                round(point[1] - 22 * sin(angle)),
+            )
+            cv.arrowedLine(panel, point, tip, (255, 210, 80), 2, cv.LINE_AA)
+
+    title = graph_name or "GRAPH"
+    cv.putText(panel, title, (12, 22), cv.FONT_HERSHEY_SIMPLEX, 0.55, (235, 238, 242), 1, cv.LINE_AA)
+    status = tick.get("mission_state") or tick.get("status") or ""
+    if status:
+        cv.putText(panel, str(status), (12, 42), cv.FONT_HERSHEY_SIMPLEX, 0.42, (160, 175, 195), 1, cv.LINE_AA)
+    return panel
+
+
+def render_tick(
+    frame,
+    tick: dict,
+    panel_roi: Box,
+    *,
+    graph_snapshot: dict | None = None,
+    graph_name: str | None = None,
+    show_hud: bool = True,
+) -> "object":
     """Full --view/--export overlay for one saved frame (copies the frame).
 
     Recorded threat boxes in the dashboard colour language, panel ROI
@@ -785,9 +922,10 @@ def render_tick(frame, tick: dict, panel_roi: Box) -> "object":
     # HUD strip: semi-transparent dark bar at the top so the text stays
     # legible at 800x600. Darkened first so overlays drawn on top of it
     # (panel ROI, boxes) keep their full colour.
-    rows = hud_lines(tick)
-    bar_height = min(image.shape[0], 10 + 17 * len(rows))
-    image[:bar_height, :, :] = image[:bar_height, :, :] // 3
+    rows = hud_lines(tick) if show_hud else []
+    if rows:
+        bar_height = min(image.shape[0], 10 + 17 * len(rows))
+        image[:bar_height, :, :] = image[:bar_height, :, :] // 3
 
     x0, y0, x1, y1 = (round(value) for value in panel_roi)
     cv.rectangle(image, (x0, y0), (x1, y1), (255, 220, 40), 1)
@@ -854,11 +992,24 @@ def render_tick(frame, tick: dict, panel_roi: Box) -> "object":
             2,
             cv.LINE_AA,
         )
+    # Gap-planner histogram strip along the bottom edge (recorded additive
+    # keys; absent on pre-planner recordings, where nothing is drawn).
+    from navigation_visualizer import draw_gap_strip
+
+    strip_height = draw_gap_strip(
+        image,
+        gaps=avoidance.get("gaps"),
+        target_bearing=avoidance.get("target_bearing", 0.0),
+        hold_turn=bool(avoidance.get("hold_turn")),
+        x=0,
+        y=image.shape[0] - 16,
+        width=image.shape[1],
+    )
     if avoidance.get("engaged") and bias != 0.0:
-        arrow_y = image.shape[0] - 22
+        arrow_y = image.shape[0] - 22 - strip_height
         center_x = image.shape[1] // 2
         extent = round(
-            (image.shape[1] // 3) * min(1.0, abs(bias) / 35.0)
+            (image.shape[1] // 3) * min(1.0, abs(bias) / 45.0)
         )
         tip_x = center_x - extent if bias > 0 else center_x + extent
         cv.arrowedLine(
@@ -893,6 +1044,13 @@ def render_tick(frame, tick: dict, panel_roi: Box) -> "object":
             1,
             cv.LINE_AA,
         )
+    if graph_snapshot is not None:
+        import numpy as np
+
+        graph_panel = render_graph_panel(
+            image.shape[0], graph_snapshot, tick, graph_name=graph_name
+        )
+        image = np.concatenate((image, graph_panel), axis=1)
     return image
 
 
@@ -1021,7 +1179,17 @@ def run_export(
         frame = cv.imread(str(directory / tick["frame"]))
         if frame is None:
             continue
-        image = render_tick(frame, tick, panel_roi)
+        graph_name = tick.get("graph_name")
+        snapshots = manifest.get("graph_snapshots") or {}
+        graph_snapshot = snapshots.get(graph_name)
+        image = render_tick(
+            frame,
+            tick,
+            panel_roi,
+            graph_snapshot=graph_snapshot,
+            graph_name=graph_name,
+            show_hud=False,
+        )
         if cv.imwrite(str(output_directory / tick["frame"]), image):
             written += 1
     print(f"Exported {written} annotated frame(s) to {output_directory}")
@@ -1033,6 +1201,94 @@ def run_export(
 # --------------------------------------------------------------------------
 
 
+def _rerun_context_builder(manifest: dict):
+    """Per-tick SteeringContext reconstruction from the manifest snapshots.
+
+    Returns ``build(tick) -> SteeringContext | None``. The walkable set is
+    every street corridor / junction square near the recorded position (the
+    planner probes only ~10 units): the live loop restricts walls to the
+    active route segment, but the recorded route includes the virtual
+    route-start node that graph snapshots cannot contain, so the whole
+    street is the honest reconstructable equivalent. Doors are every
+    non-target door node; the planner distance-filters them itself.
+    Recordings without graph snapshots (or ticks without pose/route data)
+    degrade to None: cogs-only planning, exactly like the live no-context
+    fallback.
+    """
+    from gap_planner import SteeringContext
+    from graph_io import graph_from_snapshot
+    from navigation import (
+        DEFAULT_NODE_AREA_SIZE,
+        NodeArea,
+        corridor_area,
+        distance,
+        project_to_segment,
+    )
+
+    graphs = {}
+    for name, data in (manifest.get("graph_snapshots") or {}).items():
+        try:
+            graphs[name] = graph_from_snapshot(name, data)
+        except (KeyError, TypeError, ValueError) as error:
+            print(f"Ignoring unusable graph snapshot {name!r}: {error}")
+    default_name = next(iter(manifest.get("graphs") or []), None)
+    nearby = 40.0
+
+    def build(tick: dict) -> SteeringContext | None:
+        position = tick.get("position")
+        heading = tick.get("heading")
+        unbiased = tick.get("command_unbiased") or tick.get("command")
+        graph = graphs.get(tick.get("graph_name") or default_name)
+        if (
+            position is None
+            or heading is None
+            or graph is None
+            or unbiased is None
+            or unbiased.get("heading_error") is None
+        ):
+            return None
+        position = (float(position[0]), float(position[1]))
+        walkable = []
+        for left, right in graph.edges:
+            start = tuple(graph.nodes[left]["pos"])
+            end = tuple(graph.nodes[right]["pos"])
+            projected, _ = project_to_segment(position, start, end)
+            if distance(position, projected) <= nearby:
+                walkable.append(
+                    corridor_area(start, end, dict(graph.edges[left, right]))
+                )
+        for node, data in graph.nodes(data=True):
+            if data.get("avoid"):
+                continue
+            size = data.get("area_size")
+            half = (
+                float(size) / 2.0
+                if size is not None
+                else (0.0 if data.get("type") == "door" else DEFAULT_NODE_AREA_SIZE / 2.0)
+            )
+            if half <= 0.0:
+                continue
+            center = tuple(data["pos"])
+            if distance(position, center) <= nearby + half:
+                walkable.append(NodeArea(center, half))
+        route_ids = tick.get("route_node_ids") or []
+        target = route_ids[-1] if route_ids else None
+        doors = tuple(
+            tuple(data["pos"])
+            for node, data in graph.nodes(data=True)
+            if data.get("type") == "door" and node != target
+        )
+        return SteeringContext(
+            position=position,
+            heading=float(heading),
+            route_heading_error=float(unbiased["heading_error"]),
+            walkable=tuple(walkable),
+            door_positions=doors,
+        )
+
+    return build
+
+
 def run_rerun(
     directory: Path,
     manifest: dict,
@@ -1040,6 +1296,7 @@ def run_rerun(
     *,
     conf: float | None,
     imgsz: int | None,
+    ghost_memory: bool = False,
 ) -> int:
     frame_ticks = [tick for tick in ticks if tick.get("frame")]
     if not frame_ticks:
@@ -1062,14 +1319,19 @@ def run_rerun(
             f"available here; skipping: {error}"
         )
         return 1
-    avoider = CogAvoider()
+    avoider = CogAvoider(ghost_memory=ghost_memory)
 
     import cv2 as cv
 
     from street_runtime import avoidance_records
 
     output_path = directory / "rerun.jsonl"
+    build_context = _rerun_context_builder(manifest)
     processed = 0
+    context_ticks = 0
+    forward_blocked_ticks = 0
+    no_gap_ticks = 0
+    gap_violations = 0
     recorded_counts: list[int] = []
     rerun_counts: list[int] = []
     count_deltas: list[int] = []
@@ -1083,11 +1345,28 @@ def run_rerun(
             # Ghost lifetimes are wall-clock: feed the avoider the RECORDED
             # tick time so offline behaviour matches the live cadence.
             t_ms = tick.get("t_ms")
+            context = build_context(tick)
+            if context is not None:
+                context_ticks += 1
             state = avoider.update(
                 [(item.box, item.confidence) for item in detections],
                 (frame.shape[1], frame.shape[0]),
                 now=(t_ms / 1000.0 if t_ms is not None else float(index)),
+                context=context,
             )
+            if not state.forward_allowed:
+                forward_blocked_ticks += 1
+            if state.hold_turn:
+                no_gap_ticks += 1
+            elif state.heading_bias != 0.0:
+                # Structural invariant: the chosen bearing must sit inside
+                # a free gap. Any hit here is a planner bug.
+                route_error = (
+                    context.route_heading_error if context is not None else 0.0
+                )
+                target = route_error + state.heading_bias
+                if not any(low <= target <= high for low, high in state.gaps):
+                    gap_violations += 1
             detection_rows, threats, summary = avoidance_records(state)
             # avoidance_records serializes every threat as a detection row;
             # ghosts are memory, not detections — mark them and keep them
@@ -1128,6 +1407,12 @@ def run_rerun(
                     )
 
     print(f"Re-ran {processed} frames; wrote {output_path}")
+    print(
+        f"Gap planner: context on {context_ticks}/{processed} ticks; "
+        f"forward blocked on {forward_blocked_ticks}; no-gap rotation on "
+        f"{no_gap_ticks}; target-outside-gap violations {gap_violations} "
+        "(must be 0)"
+    )
     if recorded_counts:
         differing = sum(1 for delta in count_deltas if delta != 0)
         print(
@@ -1204,6 +1489,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--imgsz", type=int, default=None, help="rerun inference image size"
     )
+    parser.add_argument(
+        "--ghost-danger",
+        action="store_true",
+        help="rerun with decaying ghost-threat memory for vanished "
+        "detections (including blind-spot pessimism), matching the "
+        "live --ghost-danger flag; off by default",
+    )
     args = parser.parse_args(argv)
 
     directory = args.recording
@@ -1228,7 +1520,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.rerun:
         return run_rerun(
-            directory, manifest, ticks, conf=args.conf, imgsz=args.imgsz
+            directory,
+            manifest,
+            ticks,
+            conf=args.conf,
+            imgsz=args.imgsz,
+            ghost_memory=args.ghost_danger,
         )
     report = analyze(ticks, manifest, panel_margin=args.panel_margin)
     print(format_report(report, manifest))

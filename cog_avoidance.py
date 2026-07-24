@@ -1,23 +1,33 @@
-"""Screen-space cog avoidance: nametag detections in, steering modifier out.
+"""Screen-space cog perception: nametag detections in, steering modifier out.
 
 Pure logic — no game, capture, or inference imports — so it is fully unit
 testable. The navigator feeds it ``(box, confidence)`` tuples from the
-nametag detector plus the frame size, and receives an :class:`AvoidanceState`
-whose ``heading_bias`` (degrees) is ADDED to the path follower's heading
-error before the deadband / stop-to-turn booleans are re-derived, and whose
-``forward_allowed`` can veto the forward key entirely.
+nametag detector plus the frame size (and, when driving, a
+``gap_planner.SteeringContext`` with the toon's pose and corridor geometry),
+and receives an :class:`AvoidanceState` whose ``heading_bias`` (degrees) is
+ADDED to the path follower's heading error before the deadband /
+stop-to-turn booleans are re-derived, and whose ``forward_allowed`` can veto
+the forward key entirely.
 
-The model is intentionally screen-space only: tag bbox HEIGHT approximates
-proximity, horizontal center offset approximates bearing. The planned route
-is never replanned — the bias makes the toon bow around a cog and the
-follower's path projection re-converges afterwards.
+This module owns the PERCEPTION side: per-detection threat assessment (tag
+bbox HEIGHT approximates proximity, horizontal center offset approximates
+bearing) and detection memory (ghosts, below). Steering itself is delegated
+to :class:`gap_planner.GapPlanner`: live and ghost threats paint blocked
+bearing-wedges into a histogram — alongside corridor walls and shop doors
+when context is available — and the planner picks the free gap closest to
+the route pull. ``heading_bias`` is defined as ``chosen_target_bearing -
+route_heading_error``, so adding it to the follower's error reproduces the
+planner's chosen bearing exactly; the planned route is never replanned, and
+the follower's path projection re-converges after the maneuver. When no
+admissible gap exists the state is ``blocked``: forward is vetoed and a
+definite away-turn is commanded (``hold_turn``) — never a key-free freeze.
 
 Sign convention matches ``PathFollower``: positive heading error steers LEFT.
-A cog on the right half of the screen therefore produces a positive bias
-(steer left, away from it) and vice versa.
+A cog on the right half of the screen blocks negative bearings, so the
+surviving gaps produce a positive bias (steer left, away from it).
 
-Detection memory (ghost-threats and the blind-spot rule)
---------------------------------------------------------
+Detection memory (ghost-threats and the blind-spot rule) — opt-in
+-------------------------------------------------------------------
 The nametag detector flickers, and it flickers WORST exactly when a cog is
 most dangerous: a closing, centered cog's tag rises into the F1 info bubble
 (the big white thought-bubble debug overlay) and detection dies while the
@@ -25,7 +35,17 @@ cog is still there. Recording ``recordings/20260722-025914`` shows the
 forward block flickering on/off four times during a fatal approach, with the
 bias collapsing between flickers, because the avoider had no memory.
 
-Two mitigations, both handled by lightweight in-avoider tracking:
+Ghost memory is OFF by default (``CogAvoider(ghost_memory=False)``): by user
+preference, the decaying "still might be there" assumption — including the
+blind-spot escalation below — causes more unwanted steering than the flicker
+it mitigates. Pass ``ghost_memory=True`` (``--ghost-danger`` on the
+navigator CLIs) to opt back in. When disabled, a vanished detection is
+simply dropped: no ghost is created, no blind-spot escalation runs, and
+``forward_allowed`` releases immediately once the last live detection is
+gone.
+
+Two mitigations, both handled by lightweight in-avoider tracking when
+``ghost_memory`` is enabled:
 
 * **Ghost-threats** — when a detection whose threat was meaningful (or that
   was blocking) disappears, a decaying "ghost" threat is retained at its
@@ -49,6 +69,8 @@ import time
 from dataclasses import dataclass, replace
 from typing import Sequence
 
+from gap_planner import GapPlanner, SteeringContext
+
 
 Box = tuple[float, float, float, float]
 
@@ -66,14 +88,10 @@ Box = tuple[float, float, float, float]
 INFO_BUBBLE_ZONE_FRACTION: Box = (390 / 800, 45 / 600, 635 / 800, 275 / 600)
 
 
-# |screen offset| (0.5 = frame edge) the dominant blocker must exceed before
-# a forward block releases into the escape arc (forward again, away-turn
-# held). Sized from the fatal window of recording 20260722-034922: the block
-# used to release at |offset| ~0.21 with a still-closing cog at height 0.084,
-# and the route error immediately steered the toon back into it. This is the
-# BASE margin; it widens with proximity by the same amount as the block lane
-# (see ``block_offset_widen``) so the escape hysteresis gap stays constant.
-ESCAPE_OFFSET_MARGIN = 0.30
+# Degrees of |heading_bias| beyond which the state commits to an away side
+# for telemetry (matches PathFollower's steering deadband, so a committed
+# side always corresponds to an actual turn key).
+AWAY_DIRECTION_COMMIT_DEGREES = 7.0
 
 
 def info_bubble_zone(frame_size: tuple[float, float]) -> Box:
@@ -138,28 +156,31 @@ class DetectionThreat:
 class AvoidanceState:
     """Steering modifier for one frame.
 
-    ``heading_bias`` is in degrees and already smoothed, clamped, and gated
-    by hysteresis; ``0.0`` means no steering effect. ``forward_allowed`` is
-    False while a close, central tag blocks the lane. ``engaged`` is True
+    ``heading_bias`` is ``chosen_target_bearing - route_heading_error`` in
+    degrees: adding it to the follower's heading error reproduces the gap
+    planner's chosen bearing exactly. ``0.0`` means the route pull itself
+    was chosen (no steering effect). ``raw_bias`` is the same delta for the
+    tick's ideal gap before commit hysteresis. ``forward_allowed`` is False
+    exactly while ``blocked`` (no admissible free gap). ``engaged`` is True
     whenever avoidance is actively modifying steering (bias or block).
     ``threats`` contains live detections first, then any active ghosts
     (``ghost=True``).
 
-    ``away_direction`` is the commanded escape side derived from the threat
-    GEOMETRY (dominant threat's screen-offset sign / the raw bias sign), not
-    from any summed heading error: ``+1.0`` = steer left (threat on the
-    right), ``-1.0`` = steer right, ``0.0`` = no commitment. While it is
-    nonzero the merged command must never emit a turn toward the opposite
-    side — the route error may weaken or zero the away-turn but can never
-    flip it (the recorded positive-feedback collision of recording
-    20260722-034922).
+    ``away_direction`` is the commanded rotation side while ``blocked``
+    (``+1.0`` = left, ``-1.0`` = right, from the planner's blocked-rotation
+    choice), else the bias sign once |bias| clears
+    :data:`AWAY_DIRECTION_COMMIT_DEGREES`; ``0.0`` = no commitment.
+    ``hold_turn`` is True while the away-turn key must be HELD outright
+    (== ``blocked``: never freeze — rotate toward free space instead).
+    ``escaping`` is retained for recording-schema compatibility and is
+    always False: gap commitment now does the old escape arc's job.
 
-    ``hold_turn`` is True while the away-turn key must be HELD outright:
-    either the forward block is active (never freeze — turn away instead)
-    or the post-block escape arc is running (``escaping``: the dominant
-    blocker cleared :data:`ESCAPE_OFFSET_MARGIN`, forward is re-allowed,
-    and the turn is kept so the toon arcs past the cog before the follower
-    re-converges on the route).
+    ``gaps`` lists the planner's free bearing intervals (degrees relative
+    to the current facing), ``target_bearing`` the chosen bearing itself
+    (``route_heading_error + heading_bias``; the blocked-rotation aim while
+    no gap exists), and ``context_used`` whether corridor / door geometry
+    participated — for telemetry, replay validation, and the dashboard's
+    histogram strip.
     """
 
     heading_bias: float
@@ -169,11 +190,14 @@ class AvoidanceState:
     total_threat: float
     raw_bias: float
     threats: tuple[DetectionThreat, ...]
-    # Defaults keep hand-built states (tests, tooling) on the legacy
-    # additive semantics: no committed side, no mandatory turn.
+    # Defaults keep hand-built states (tests, tooling) valid: no committed
+    # side, no mandatory turn.
     away_direction: float = 0.0
     hold_turn: bool = False
     escaping: bool = False
+    gaps: tuple[tuple[float, float], ...] = ()
+    target_bearing: float = 0.0
+    context_used: bool = False
 
 
 @dataclass
@@ -200,97 +224,68 @@ class _TrackedTag:
 
 
 class CogAvoider:
-    """Stateful threat-weighted steering bias with smoothing and hysteresis.
+    """Stateful threat assessment + detection memory, steering via GapPlanner.
 
-    All constants are constructor parameters so stress runs can retune them.
+    This class owns perception state (per-tag tracking, ghosts, blind-spot
+    pessimism) and threat scoring; each update it hands the combined live +
+    ghost threats to its :class:`gap_planner.GapPlanner` and converts the
+    resulting :class:`gap_planner.GapDecision` into an
+    :class:`AvoidanceState`. All constants are constructor parameters so
+    stress runs can retune them.
 
     Parameters
     ----------
     far_height_fraction:
         Tag height (as a fraction of frame height) at or below which a cog is
-        considered too far to matter; proximity weight is 0 there.
+        considered too far to matter; proximity weight is 0 there, so the
+        cog scores zero threat and paints no wedge — no steering response
+        at all. Calibrated 2026-07-24 from a user-provided decision-boundary
+        screenshot (Bottom Feeder mid-street, tag ~27 px at 600 = 0.045):
+        cogs at that distance or farther need no avoidance. Raised from the
+        original 0.02 after live runs showed far cogs bending the path
+        (recording 20260724-011748: every far-only engagement came through
+        soft wedge cost). Equals ``lane_widen_start_height``, so the
+        proximity and lane-widening ramps now start together.
     near_height_fraction:
         Tag height fraction at which proximity saturates to 1 (cog is close).
         Proximity ramps linearly between ``far`` and ``near``.
     edge_offset:
         |center offset| (0.5 = frame edge) at which centrality reaches 0
         for a FAR cog. Centrality ramps linearly from 1 at dead center to 0
-        here, so distant cogs near the screen edge barely steer. For close
+        here, so distant cogs near the screen edge barely score. For close
         cogs the falloff scale WIDENS (see ``edge_offset_widen``): recording
-        20260722-042637 shows 33 ticks where a turn key was held toward a
-        close cog (height >= 0.045) because the fixed 0.45 falloff crushed
-        its threat to ~0.1-0.17 regardless of proximity — e.g. the t~22.8 s
-        cog at offset +0.38, height 0.078 scored 0.17 and avoidance never
-        engaged. Cogs are physically wide; a very close cog at offset ~0.38
-        is a collision course even without turning toward it.
+        20260722-042637 shows a close cog at offset +0.38 whose threat was
+        crushed to 0.17 by the fixed falloff (FM-7). Threat no longer sums
+        into a steering bias directly, but it still sets wedge cost /
+        hardness in the planner and the ghost-memory thresholds.
     lane_widen_start_height:
         Tag height fraction at which the proximity widening ramp starts
         (0 there), rising linearly to 1 at ``near_height_fraction``. The
-        widening ramp scales ``edge_offset_widen``, ``block_offset_widen``,
-        and the ghost-threshold relaxation. Below this height nothing
-        changes, so far-away behavior is untouched.
+        widening ramp scales ``edge_offset_widen`` and the ghost-threshold
+        relaxation. Below this height nothing changes, so far-away behavior
+        is untouched.
     edge_offset_widen:
         How much the centrality falloff scale grows at full proximity
         widening: effective edge offset = ``edge_offset + edge_offset_widen
         * widen``. The default doubles the falloff (0.45 -> 0.90) for a
-        point-blank cog: the recorded t~22.8 s cog (height 0.078, offset
-        +0.38) then scores ~0.58 and engages decisively, while the same
-        offset at height 0.03 still scores ~0.03 and stays ignorable.
+        point-blank cog: the recorded FM-7 cog (height 0.078, offset +0.38)
+        then scores ~0.58 — a hard wedge — while the same offset at height
+        0.03 still scores ~0.03 and stays ignorable.
+    block_height_fraction:
+        Tag height fraction at which a sufficiently central cog is flagged
+        ``blocking``: it paints a HARD wedge in the planner regardless of
+        its scalar threat, and its disappearance always leaves a ghost.
+    block_center_offset:
+        |center offset| within which a close tag counts as "in the lane"
+        for the ``blocking`` flag. Off-lane close cogs still harden via
+        their widened threat score (>= the planner's ``hard_wedge_threat``)
+        but only ``blocking`` threats may veto the forward key.
     block_offset_widen:
-        How much the forward-block lane half-width grows at full proximity
+        How much the blocking lane half-width grows at full proximity
         widening: effective lane = ``block_center_offset +
         block_offset_widen * widen`` (0.18 -> 0.32 at the default), so a
-        very close cog at offset ~0.3 blocks forward instead of being
-        walked into. The escape margin widens by the SAME amount, keeping
-        the block/escape hysteresis gap (0.12 by default) constant so the
-        two never flip-flop.
-    bias_gain_degrees:
-        Degrees of raw bias per unit of signed threat. Each detection pushes
-        ``threat`` in its away direction; the signed sum times this gain is
-        the raw bias before clamping. Raised 45 -> 60 after the recorded
-        collisions: with 45 a genuinely closing cog spent seconds with a
-        bias below the follower's 7-degree steering deadband, so the bias
-        now clears the deadband at threat ~0.12 instead of ~0.16.
-    maximum_bias_degrees:
-        Hard clamp on the bias magnitude (also the bias used while forward is
-        blocked). Kept below ``PathFollower.stop_to_turn_angle`` = 55 so bias
-        alone cannot stop a well-aligned toon.
-    smoothing:
-        Exponential smoothing factor per update (0..1). Higher = smoother
-        and slower: ``bias = smoothing * bias + (1 - smoothing) * raw``.
-        Lowered 0.6 -> 0.5 alongside the gain change so a closing cog
-        produces an actionable turn roughly one tick sooner.
-    engage_threshold_degrees:
-        Smoothed |bias| must exceed this before avoidance engages, so a
-        single-frame flicker never wobbles the steering.
-    release_threshold_degrees:
-        Once engaged, avoidance keeps steering until the smoothed |bias|
-        falls below this (must be lower than the engage threshold).
-    block_height_fraction:
-        Tag height fraction at which a sufficiently central cog blocks the
-        forward key (stop and turn away instead of walking into it).
-    block_center_offset:
-        |center offset| within which a close tag counts as "in the lane" and
-        can trigger the forward block.
-    block_release_margin:
-        Hysteresis factor (0..1) for the block: a tag still counts as a
-        close blocker while its height exceeds
-        ``block_height_fraction * margin`` — so the block does not flicker
-        as a tag hovers at the threshold.
-    escape_offset_margin:
-        BASE |screen offset| the dominant close blocker must exceed before
-        the forward block releases into the escape arc (forward re-allowed,
-        the away-turn still held until the blocker recedes). The effective
-        margin widens with the blocker's proximity by the same amount as
-        the block lane (see ``block_offset_widen``), keeping the
-        block/escape hysteresis gap constant. While blocked the
-        away-turn key is always emitted — a blocked state never releases
-        every key. Blocking GHOSTS have frozen geometry, so they never
-        escape by offset; they release on expiry as before.
-    center_direction_epsilon:
-        |offset| below which a tag is treated as dead-center and its away
-        direction is taken from the last committed direction instead of the
-        offset's sign, keeping the escape turn stable across frames.
+        very close cog at offset ~0.3 still counts as a forward-vetoing
+        blocker instead of being walked into (FM-7).
     ghost_threat_threshold:
         Minimum threat a FAR detection must have carried for its
         disappearance to leave a ghost (blocking detections always leave
@@ -340,27 +335,32 @@ class CogAvoider:
         re-appeared 104 px (at 800 wide) from its pre-dropout box, so the
         gate must exceed that or the track loses its growth history exactly
         when the blind-spot escalation needs it.
+    planner:
+        The :class:`gap_planner.GapPlanner` performing gap selection; a
+        default-configured one is built when omitted.
+    ghost_memory:
+        Opt-in switch for ghost-threats and the blind-spot escalation (see
+        the module docstring). ``False`` by default: a vanished track is
+        simply dropped from tracking, never becomes a ghost, and
+        ``forward_allowed`` releases the moment the live detection is gone.
+        Live-track bookkeeping (association, height/x trend smoothing)
+        always runs regardless of this flag, since it costs nothing when
+        idle and is needed immediately if ghosts are turned on mid-run.
+        Set ``True`` (or pass ``--ghost-danger`` on the navigator CLIs) to
+        restore the decaying-memory behavior.
     """
 
     def __init__(
         self,
         *,
-        far_height_fraction: float = 0.02,
+        far_height_fraction: float = 0.045,
         near_height_fraction: float = 0.075,
         edge_offset: float = 0.45,
         lane_widen_start_height: float = 0.045,
         edge_offset_widen: float = 0.45,
-        block_offset_widen: float = 0.14,
-        bias_gain_degrees: float = 60.0,
-        maximum_bias_degrees: float = 35.0,
-        smoothing: float = 0.5,
-        engage_threshold_degrees: float = 5.0,
-        release_threshold_degrees: float = 2.0,
         block_height_fraction: float = 0.06,
         block_center_offset: float = 0.18,
-        block_release_margin: float = 0.85,
-        escape_offset_margin: float = ESCAPE_OFFSET_MARGIN,
-        center_direction_epsilon: float = 0.04,
+        block_offset_widen: float = 0.14,
         ghost_threat_threshold: float = 0.3,
         ghost_close_threat_threshold: float = 0.1,
         ghost_lifetime_seconds: float = 0.9,
@@ -371,6 +371,8 @@ class CogAvoider:
         trend_smoothing: float = 0.5,
         ghost_match_iou: float = 0.1,
         ghost_match_distance_fraction: float = 0.15,
+        planner: GapPlanner | None = None,
+        ghost_memory: bool = False,
     ) -> None:
         if not far_height_fraction < near_height_fraction:
             raise ValueError("far_height_fraction must be below near_height_fraction")
@@ -385,14 +387,6 @@ class CogAvoider:
                 "ghost_close_threat_threshold must be in "
                 "[0, ghost_threat_threshold]"
             )
-        if not release_threshold_degrees < engage_threshold_degrees:
-            raise ValueError("release threshold must be below engage threshold")
-        if not 0.0 <= smoothing < 1.0:
-            raise ValueError("smoothing must be in [0, 1)")
-        if not 0.0 < block_release_margin <= 1.0:
-            raise ValueError("block_release_margin must be in (0, 1]")
-        if not 0.0 < escape_offset_margin <= 0.5:
-            raise ValueError("escape_offset_margin must be in (0, 0.5]")
         if ghost_lifetime_seconds < 0.0 or blind_spot_lifetime_seconds < 0.0:
             raise ValueError("ghost lifetimes must be non-negative")
         if not 0.0 <= trend_smoothing < 1.0:
@@ -402,17 +396,9 @@ class CogAvoider:
         self.edge_offset = edge_offset
         self.lane_widen_start_height = lane_widen_start_height
         self.edge_offset_widen = edge_offset_widen
-        self.block_offset_widen = block_offset_widen
-        self.bias_gain_degrees = bias_gain_degrees
-        self.maximum_bias_degrees = maximum_bias_degrees
-        self.smoothing = smoothing
-        self.engage_threshold_degrees = engage_threshold_degrees
-        self.release_threshold_degrees = release_threshold_degrees
         self.block_height_fraction = block_height_fraction
         self.block_center_offset = block_center_offset
-        self.block_release_margin = block_release_margin
-        self.escape_offset_margin = escape_offset_margin
-        self.center_direction_epsilon = center_direction_epsilon
+        self.block_offset_widen = block_offset_widen
         self.ghost_threat_threshold = ghost_threat_threshold
         self.ghost_close_threat_threshold = ghost_close_threat_threshold
         self.ghost_lifetime_seconds = ghost_lifetime_seconds
@@ -423,26 +409,23 @@ class CogAvoider:
         self.trend_smoothing = trend_smoothing
         self.ghost_match_iou = ghost_match_iou
         self.ghost_match_distance_fraction = ghost_match_distance_fraction
+        self.planner = planner if planner is not None else GapPlanner()
+        self.ghost_memory = ghost_memory
         self.reset()
 
     def reset(self) -> None:
-        """Forget bias, engagement, block/escape latches, direction, tracks."""
-        self._bias = 0.0
-        self._engaged = False
-        self._blocked = False
-        self._escaping = False
-        self._block_direction = 1.0
-        self._last_direction = 1.0
+        """Forget detection tracks and the planner's committed maneuver."""
         self._tracks: list[_TrackedTag] = []
+        self.planner.reset()
 
     def _lane_widening(self, height_fraction: float) -> float:
         """Proximity widening ramp: 0 at/below ``lane_widen_start_height``,
         1 at/above ``near_height_fraction``.
 
         Cogs are physically wide, so the closer one is the wider the screen
-        wedge it occupies: the danger lane (centrality falloff), the forward
-        block lane, the escape margin, and the ghost-threshold relaxation
-        all scale with this ramp. Far-away geometry is untouched.
+        wedge it occupies: the centrality falloff and the ghost-threshold
+        relaxation scale with this ramp (the planner widens its wedges from
+        ``proximity`` for the same reason). Far-away geometry is untouched.
         """
         ramp = (height_fraction - self.lane_widen_start_height) / (
             self.near_height_fraction - self.lane_widen_start_height
@@ -450,20 +433,9 @@ class CogAvoider:
         return min(1.0, max(0.0, ramp))
 
     def _block_lane_offset(self, height_fraction: float) -> float:
-        """The forward-block lane half-width for a tag of this height."""
+        """The forward-vetoing blocking-lane half-width for this height."""
         return (
             self.block_center_offset
-            + self.block_offset_widen * self._lane_widening(height_fraction)
-        )
-
-    def _escape_margin(self, height_fraction: float) -> float:
-        """The escape |offset| for a blocker of this height.
-
-        Widens by the same amount as the block lane so the hysteresis gap
-        between "entering the lane" and "escaped past it" never shrinks.
-        """
-        return (
-            self.escape_offset_margin
             + self.block_offset_widen * self._lane_widening(height_fraction)
         )
 
@@ -504,18 +476,6 @@ class CogAvoider:
                 and abs(offset) <= self._block_lane_offset(height_fraction)
             ),
         )
-
-    def _away_direction(self, offset: float) -> float:
-        """+1 to steer left (cog on the right), -1 to steer right.
-
-        Dead-center tags reuse the last committed direction so the chosen
-        escape side stays stable frame to frame.
-        """
-        if abs(offset) <= self.center_direction_epsilon:
-            return self._last_direction
-        direction = 1.0 if offset > 0 else -1.0
-        self._last_direction = direction
-        return direction
 
     # ------------------------------------------------------------------
     # Ghost-threat tracking
@@ -591,7 +551,14 @@ class CogAvoider:
         return False
 
     def _ghost_threats(self, now: float) -> list[DetectionThreat]:
-        """Active ghosts as decayed :class:`DetectionThreat` entries."""
+        """Active ghosts as decayed :class:`DetectionThreat` entries.
+
+        Empty whenever ``ghost_memory`` is disabled: with it off no track
+        ever becomes a ghost (see :meth:`update`), so this is a defensive
+        no-op rather than the sole gate.
+        """
+        if not self.ghost_memory:
+            return []
         ghosts: list[DetectionThreat] = []
         for track in self._tracks:
             if not track.is_ghost:
@@ -608,8 +575,9 @@ class CogAvoider:
         detections: Sequence[tuple[Box, float]],
         frame_size: tuple[int, int],
         now: float | None = None,
+        context: SteeringContext | None = None,
     ) -> AvoidanceState:
-        """Fold one frame of detections into the smoothed avoidance state.
+        """Fold one frame of detections into the avoidance state.
 
         ``detections`` are ``(xyxy_box, confidence)`` tuples in frame pixels;
         ``frame_size`` is ``(width, height)``. Confidence is carried through
@@ -617,6 +585,9 @@ class CogAvoider:
         confidence-filtered upstream. ``now`` is a monotonic timestamp in
         seconds (defaults to ``time.monotonic()``); offline replay passes the
         recorded tick time so ghost lifetimes match the recording.
+        ``context`` supplies the toon's pose, route pull, corridor geometry,
+        and nearby doors; without it the planner runs cogs-only with a
+        straight-ahead route pull (dashboards, degraded replay).
         """
         if now is None:
             now = time.monotonic()
@@ -653,8 +624,12 @@ class CogAvoider:
             elif track.is_ghost:
                 if now - track.ghost_since < track.ghost_lifetime:
                     survivors.append(track)
-            elif self._begin_ghost(track, now, float(width), float(height)):
+            elif self.ghost_memory and self._begin_ghost(
+                track, now, float(width), float(height)
+            ):
                 survivors.append(track)
+            # else: ghost_memory is off (or the vanished track didn't
+            # qualify) — the track is simply dropped, no ghost retained.
         for threat_index, threat in enumerate(threats):
             if threat_index not in matched_threats:
                 survivors.append(_TrackedTag(threat=threat, live_box=threat.box))
@@ -663,110 +638,38 @@ class CogAvoider:
         ghosts = self._ghost_threats(now)
         combined = threats + ghosts
 
-        raw = sum(
-            item.threat * self._away_direction(item.offset) for item in combined
-        ) * self.bias_gain_degrees
-        raw = min(self.maximum_bias_degrees, max(-self.maximum_bias_degrees, raw))
-        self._bias = self.smoothing * self._bias + (1.0 - self.smoothing) * raw
-
-        if self._engaged:
-            if abs(self._bias) < self.release_threshold_degrees:
-                self._engaged = False
-        elif abs(self._bias) >= self.engage_threshold_degrees:
-            self._engaged = True
-
-        # -- forward block / escape-arc state machine ----------------------
-        # While blocked the toon turns away (never freezes) until the
-        # dominant close blocker's screen offset clears escape_offset_margin;
-        # then it ESCAPES: forward returns but the away-turn is held so the
-        # toon arcs past the cog, re-converging to the route only once the
-        # blocker has receded (or its ghost expired).
-        blocking_ghosts = [item for item in ghosts if item.blocking]
-        close_live = [
-            item
-            for item in threats
-            if item.height_fraction
-            >= self.block_height_fraction * self.block_release_margin
-        ]
-        entering_blockers = [
-            item
-            for item in threats
-            if item.height_fraction >= self.block_height_fraction
-            and abs(item.offset) <= self._block_lane_offset(item.height_fraction)
-        ] + blocking_ghosts
-
-        if self._blocked:
-            candidates = close_live + blocking_ghosts
-            if not candidates:
-                # The blocker receded (or its ghost expired): fully release.
-                self._blocked = False
-                self._escaping = False
-            else:
-                dominant = max(candidates, key=lambda item: item.threat)
-                self._block_direction = self._away_direction(dominant.offset)
-                if (
-                    not dominant.ghost
-                    and abs(dominant.offset)
-                    >= self._escape_margin(dominant.height_fraction)
-                ):
-                    self._blocked = False
-                    self._escaping = True
-        elif self._escaping:
-            if entering_blockers:
-                # The blocker swung back into the lane: block again.
-                worst = max(entering_blockers, key=lambda item: item.threat)
-                self._blocked = True
-                self._escaping = False
-                self._block_direction = self._away_direction(worst.offset)
-            else:
-                candidates = close_live + blocking_ghosts
-                if not candidates:
-                    self._escaping = False
-                else:
-                    dominant = max(candidates, key=lambda item: item.threat)
-                    self._block_direction = self._away_direction(
-                        dominant.offset
-                    )
-        elif entering_blockers:
-            worst = max(entering_blockers, key=lambda item: item.threat)
-            self._blocked = True
-            self._block_direction = self._away_direction(worst.offset)
-
-        if self._blocked:
-            heading_bias = self._block_direction * self.maximum_bias_degrees
-            forward_allowed = False
-        elif self._escaping:
-            heading_bias = self._block_direction * self.maximum_bias_degrees
-            forward_allowed = True
-        elif self._engaged:
-            heading_bias = self._bias
-            forward_allowed = True
-        else:
-            heading_bias = 0.0
-            forward_allowed = True
-
-        # The commanded escape side comes from the threat geometry (block
-        # direction, else the raw/smoothed bias sign) — never from any
-        # route-error superposition downstream.
-        if self._blocked or self._escaping:
-            away_direction = self._block_direction
-        elif self._engaged:
-            reference = raw if raw != 0.0 else self._bias
-            away_direction = (
-                0.0 if reference == 0.0 else (1.0 if reference > 0.0 else -1.0)
-            )
+        # -- steering: delegate to the gap planner --------------------------
+        # Live + ghost threats paint blocked wedges; with context the
+        # corridor walls and nearby doors join them, and the route pull is
+        # the follower's own (unbiased) heading error. The bias is defined
+        # as target - route so the downstream additive merge reproduces the
+        # chosen bearing exactly.
+        decision = self.planner.plan(combined, context)
+        route_bearing = 0.0 if context is None else context.route_heading_error
+        heading_bias = decision.target_bearing - route_bearing
+        # Forward is vetoed while no gap exists (hold_turn: pure rotation)
+        # or while a veto wedge — blocking cog, wall, door — covers dead
+        # ahead; rotation clears the latter geometrically.
+        forward_allowed = not (decision.blocked or decision.forward_blocked)
+        if decision.blocked:
+            away_direction = decision.turn_direction
+        elif abs(heading_bias) > AWAY_DIRECTION_COMMIT_DEGREES:
+            away_direction = 1.0 if heading_bias > 0.0 else -1.0
         else:
             away_direction = 0.0
 
         return AvoidanceState(
             heading_bias=heading_bias,
             forward_allowed=forward_allowed,
-            engaged=self._engaged or self._blocked or self._escaping,
-            blocked=self._blocked,
+            engaged=not forward_allowed or heading_bias != 0.0,
+            blocked=not forward_allowed,
             total_threat=sum(item.threat for item in combined),
-            raw_bias=raw,
+            raw_bias=decision.raw_target_bearing - route_bearing,
             threats=tuple(combined),
             away_direction=away_direction,
-            hold_turn=self._blocked or self._escaping,
-            escaping=self._escaping,
+            hold_turn=decision.blocked,
+            escaping=False,
+            gaps=decision.gaps,
+            target_bearing=decision.target_bearing,
+            context_used=decision.context_used,
         )

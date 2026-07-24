@@ -8,6 +8,8 @@ suffix of legs as a repeating cycle that runs until Escape.
 The default mission, ``loopylane-loop``, starts anywhere in the Toontown
 Central playground, drives into the Loopy Lane tunnel, then shuttles the
 street's length between the waypoints beside the two tunnels until Escape.
+``loopylane-shuttle`` is the same street shuttle alone, with no Toontown
+Central leg, for when the toon is already standing on Loopy Lane.
 
 Run it, focus the game during the countdown, and press Escape at any time to
 release all movement keys. There is no recovery logic yet: entering the wrong
@@ -17,6 +19,7 @@ console message.
 Examples:
   python navigate_mission.py
   python navigate_mission.py --mission loopylane-loop --dry-run
+  python navigate_mission.py --mission loopylane-shuttle
   python navigate_mission.py --no-cog-detection --fps 20
 """
 
@@ -39,7 +42,7 @@ import pyautogui as pg
 from combat_vision import find_panel
 from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
-from graph_io import load_graph as load_named_graph
+from graph_io import load_graph as load_named_graph, serialise_graph
 from navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
@@ -59,6 +62,7 @@ from street_runtime import (
     add_record_arguments,
     bias_and_guard,
     build_recorder,
+    build_steering_context,
     door_guard_record,
     export_annotated_after_run,
     keep_window_on_top,
@@ -627,9 +631,33 @@ def loopylane_danger_loop() -> Mission:
     return loopylane_loop("loopylane-danger")
 
 
+def loopylane_shuttle(street_graph: str = "loopylane") -> Mission:
+    """Just the Loopy Lane street shuttle, with no Toontown Central leg.
+
+    The toon is assumed to already be standing on the street: the first leg
+    starts in ACQUIRING as usual and plans from wherever it is. Both legs
+    reuse ``loopylane_loop``'s street waypoints (the ones beside the two
+    tunnels, never the tunnels themselves) and drive with cog avoidance on.
+    """
+    return Mission(
+        name="loopylane-shuttle",
+        legs=(
+            Leg(street_graph, AdjacentTarget("mml-tunnel")),
+            Leg(street_graph, AdjacentTarget("ttc-tunnel")),
+        ),
+        cycle_from=0,
+    )
+
+
 MISSIONS = {
     "loopylane-loop": loopylane_loop,
     "loopylane-danger-loop": loopylane_danger_loop,
+    "loopylane-shuttle": loopylane_shuttle,
+}
+STREET_GRAPH_MISSIONS = {
+    "loopylane-loop": loopylane_loop,
+    "loopylane-danger-loop": loopylane_loop,
+    "loopylane-shuttle": loopylane_shuttle,
 }
 
 
@@ -646,6 +674,14 @@ def main() -> None:
         help="mission name from the registry (default: %(default)s)",
     )
     parser.add_argument("--graph", type=Path, default=Path("graphs.json"))
+    parser.add_argument(
+        "--street-graph",
+        default=None,
+        help=(
+            "graph entry to use for the Loopy Lane street legs "
+            "(for example: loopylane-new)"
+        ),
+    )
     parser.add_argument("--window", default="Toontown Rewritten")
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
@@ -680,6 +716,14 @@ def main() -> None:
         default=1,
         help="run cog inference every N loop iterations (default: %(default)s)",
     )
+    parser.add_argument(
+        "--ghost-danger",
+        action="store_true",
+        help="keep a decaying memory of vanished cog detections (including "
+        "blind-spot pessimism for a closing cog that vanishes into the F1 "
+        "info bubble) and let it continue to steer/block; off by default "
+        "since it can cause unwanted steering",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
     add_record_arguments(parser)
@@ -687,7 +731,12 @@ def main() -> None:
     if args.cog_every < 1:
         parser.error("--cog-every must be at least 1")
 
-    mission = MISSIONS[args.mission]()
+    if args.street_graph is not None:
+        if args.mission not in STREET_GRAPH_MISSIONS:
+            parser.error("--street-graph is only supported by the Loopy Lane missions")
+        mission = STREET_GRAPH_MISSIONS[args.mission](args.street_graph)
+    else:
+        mission = MISSIONS[args.mission]()
     capture = DXCamCapture(args.window)
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
@@ -695,6 +744,7 @@ def main() -> None:
         enabled=not args.no_cog_detection,
         every=args.cog_every,
         steer=not args.no_cog_avoidance,
+        ghost_memory=args.ghost_danger,
     )
 
     graphs: dict[str, nx.Graph] = {}
@@ -727,6 +777,9 @@ def main() -> None:
         args,
         entry_point="navigate_mission",
         graphs=sorted(graphs),
+        graph_snapshots={
+            name: serialise_graph(graph) for name, graph in graphs.items()
+        },
         mission=mission.name,
         panel_roi=perception.reader.roi,
     )
@@ -796,6 +849,7 @@ def main() -> None:
             position=position,
             heading=heading,
             route_node_ids=route.node_ids if route is not None else None,
+            graph_name=directive.leg.graph_name,
             command=command,
             command_unbiased=unbiased_command,
             avoidance=avoidance,
@@ -919,24 +973,36 @@ def main() -> None:
                                 f"{leg.description}: {error}"
                             )
                             break
-                        follower = PathFollower(route.points)
+                        follower = PathFollower(
+                            route.points,
+                            corridors=route.corridors,
+                            node_areas=route.node_areas,
+                        )
                         print(
                             f"Route {route.node_ids}; start snap "
                             f"{route.start_distance:.1f} units"
                         )
                     command = follower.update(position, heading)
                     unbiased_command = command
-                    if leg.avoidance and cog.active:
-                        avoidance = cog.update(perceived.frame)
-                        cog_view_frame = perceived.frame
-                    else:
-                        avoidance = None
                     door_state = door_guard.assess(
                         graphs[leg.graph_name],
                         position,
                         heading,
                         target=targets[directive.leg_index],
                     )
+                    if leg.avoidance and cog.active:
+                        # The gap planner sees the toon's pose, the route
+                        # pull, corridor walls, and nearby doors.
+                        avoidance = cog.update(
+                            perceived.frame,
+                            build_steering_context(
+                                follower, command, position, heading,
+                                door_state,
+                            ),
+                        )
+                        cog_view_frame = perceived.frame
+                    else:
+                        avoidance = None
                     steering = bias_and_guard(
                         cog, follower, command, avoidance, door_state
                     )

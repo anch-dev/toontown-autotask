@@ -9,8 +9,13 @@ Node fields:
             against task OCR text ("Toontown Central Toon HQ")
   avoid     true marks a hazard position (e.g. a cog building door) that
             planning must never route through; avoid nodes may be isolated
+  area_size optional full side length of the node's navigation square
 
 Fields at their defaults are omitted on save so v1 graphs stay diff-clean.
+
+Edge fields:
+  width     optional full walkable corridor width in world units; when absent,
+            navigation uses its fixed default
 """
 
 from __future__ import annotations
@@ -33,8 +38,15 @@ def load_graph(path: Path, name: str) -> nx.Graph:
     if name not in all_graphs:
         available = ", ".join(sorted(all_graphs))
         raise ValueError(f'Unknown graph "{name}". Available graphs: {available}')
+    return graph_from_snapshot(name, all_graphs[name])
 
-    data = all_graphs[name]
+
+def graph_from_snapshot(name: str, data: dict) -> nx.Graph:
+    """Build a graph from one graphs.json-format entry.
+
+    Shared by :func:`load_graph` and recording replay, whose manifests
+    embed ``serialise_graph`` snapshots of the graphs a run drove with.
+    """
     graph = nx.Graph(name=name)
     for node in data["nodes"]:
         node_type = node.get("type", "waypoint")
@@ -42,6 +54,9 @@ def load_graph(path: Path, name: str) -> nx.Graph:
             raise ValueError(
                 f'Node {node["id"]} in "{name}" has unknown type "{node_type}"'
             )
+        area_size = node.get("area_size")
+        if area_size is not None and float(area_size) < 0.0:
+            raise ValueError(f'Node {node["id"]} in "{name}" has negative area_size')
         graph.add_node(
             node["id"],
             pos=(float(node["x"]), float(node["y"])),
@@ -49,12 +64,19 @@ def load_graph(path: Path, name: str) -> nx.Graph:
             type=node_type,
             building=node.get("building"),
             avoid=bool(node.get("avoid", False)),
+            area_size=(float(area_size) if area_size is not None else None),
         )
     for edge in data["edges"]:
+        width = edge.get("width")
+        if width is not None and float(width) <= 0.0:
+            raise ValueError(
+                f'Edge {edge["start"]}-{edge["end"]} in "{name}" has non-positive width'
+            )
         graph.add_edge(
             edge["start"],
             edge["end"],
             weight=float(edge["distance"]),
+            width=(float(width) if width is not None else None),
         )
     return graph
 
@@ -76,6 +98,8 @@ def serialise_graph(graph: nx.Graph) -> dict[str, list[dict[str, object]]]:
             entry["building"] = data["building"]
         if data.get("avoid"):
             entry["avoid"] = True
+        if data.get("area_size") is not None:
+            entry["area_size"] = float(data["area_size"])
         nodes.append(entry)
 
     edges = []
@@ -83,13 +107,14 @@ def serialise_graph(graph: nx.Graph) -> dict[str, list[dict[str, object]]]:
         start, end = sorted((left, right))
         start_pos = tuple(graph.nodes[start]["pos"])
         end_pos = tuple(graph.nodes[end]["pos"])
-        edges.append(
-            {
-                "start": start,
-                "end": end,
-                "distance": distance(start_pos, end_pos),
-            }
-        )
+        entry = {
+            "start": start,
+            "end": end,
+            "distance": distance(start_pos, end_pos),
+        }
+        if graph.edges[left, right].get("width") is not None:
+            entry["width"] = float(graph.edges[left, right]["width"])
+        edges.append(entry)
     edges.sort(key=lambda edge: (edge["start"], edge["end"]))
     return {"nodes": nodes, "edges": edges}
 

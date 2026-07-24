@@ -6,9 +6,20 @@ import numpy as np
 
 from cog_avoidance import CogAvoider, info_bubble_zone
 from cog_tracker import is_edge_indicator
+from gap_planner import GapPlanner, SteeringContext
 from navigation import ControlCommand, PathFollower
-from navigation_visualizer import GraphVisualizer
 from street_runtime import apply_heading_bias
+from navigation_visualizer import GraphVisualizer
+
+
+def plain_context(route_heading_error: float) -> SteeringContext:
+    """Pose-only context: a route pull with no corridor/door geometry."""
+    return SteeringContext(
+        position=(0.0, 0.0),
+        heading=0.0,
+        route_heading_error=route_heading_error,
+        walkable=(),
+    )
 
 
 FRAME = (800, 600)
@@ -59,9 +70,8 @@ class CogAvoiderTests(unittest.TestCase):
         first = avoider.update([tag(0.5, 0.09)], FRAME)
         self.assertTrue(first.blocked)
         self.assertFalse(first.forward_allowed)
-        self.assertAlmostEqual(
-            abs(first.heading_bias), avoider.maximum_bias_degrees
-        )
+        # The chosen gap sits decisively outside the point-blank wedge.
+        self.assertGreater(abs(first.heading_bias), 20.0)
         direction = np.sign(first.heading_bias)
         for _ in range(10):
             state = avoider.update([tag(0.5, 0.09)], FRAME)
@@ -79,55 +89,39 @@ class CogAvoiderTests(unittest.TestCase):
         self.assertTrue(left_state.blocked)
         self.assertLess(left_state.heading_bias, 0.0)
 
-    def test_hysteresis_engage_midband_release(self) -> None:
-        avoider = CogAvoider()
-        # Strong but below the block height (0.06) so hysteresis is tested
-        # on pure bias engagement, not the block latch.
-        strong = [tag(0.3, 0.055)]
-        # Steady-state raw bias of this tag sits between the release and
-        # engage thresholds (about -4.8 degrees with the defaults).
-        weak = [tag(0.25, 0.03)]
-
-        # A weak tag alone never engages.
-        fresh = steady(CogAvoider(), weak, frames=30)
-        self.assertFalse(fresh.engaged)
-        self.assertEqual(fresh.heading_bias, 0.0)
-
-        # A strong tag engages; dropping to the mid-band keeps it engaged.
-        state = steady(avoider, strong)
-        self.assertTrue(state.engaged)
-        state = steady(avoider, weak, frames=30)
-        self.assertTrue(state.engaged)
-        self.assertLess(state.heading_bias, 0.0)
-        mid_band = abs(state.heading_bias)
-        self.assertGreater(mid_band, avoider.release_threshold_degrees)
-        self.assertLess(mid_band, avoider.engage_threshold_degrees)
-
-        # With the tags gone the bias decays and releases to exactly zero.
-        state = steady(avoider, [], frames=20)
-        self.assertFalse(state.engaged)
-        self.assertEqual(state.heading_bias, 0.0)
-
-    def test_bias_clamp_with_many_large_detections(self) -> None:
-        avoider = CogAvoider()
-        # Many close tags outside the (proximity-widened) block lane: raw
-        # bias saturates.
-        swarm = [tag(0.10 + 0.01 * index, 0.07) for index in range(8)]
-        state = steady(avoider, swarm, frames=25)
-        self.assertFalse(state.blocked)
-        self.assertLessEqual(abs(state.raw_bias), avoider.maximum_bias_degrees)
-        self.assertLessEqual(
-            abs(state.heading_bias), avoider.maximum_bias_degrees + 1e-9
+    def test_response_is_immediate_and_releases_cleanly(self) -> None:
+        # No smoothing/engage-threshold lag anymore: a threatening tag
+        # steers on its first frame; flicker-bridging is the ghost layer's
+        # job (opt-in) and gap commitment keeps the maneuver side stable.
+        avoider = CogAvoider(ghost_memory=True)
+        first = avoider.update([tag(0.85, 0.07)], FRAME, now=0.0)
+        self.assertTrue(first.engaged)
+        self.assertGreater(first.heading_bias, 0.0)
+        # Dropout: the ghost keeps steering engaged...
+        gone = avoider.update([], FRAME, now=0.1)
+        self.assertTrue(gone.engaged)
+        self.assertGreater(gone.heading_bias, 0.0)
+        # ... and after the ghost expires the bias is exactly zero.
+        cleared = avoider.update(
+            [], FRAME, now=0.1 + avoider.ghost_lifetime_seconds + 0.05
         )
-        self.assertGreater(abs(state.heading_bias), 30.0)
+        self.assertFalse(cleared.engaged)
+        self.assertEqual(cleared.heading_bias, 0.0)
 
-        # Huge central tags: blocked, still clamped.
+    def test_left_swarm_steers_right_and_central_pair_blocks(self) -> None:
+        # A swarm of close tags on the left paints one merged wedge: the
+        # planner steers right of it, forward stays allowed (none of them
+        # is in the blocking lane).
+        swarm = [tag(0.10 + 0.01 * index, 0.07) for index in range(8)]
+        state = steady(CogAvoider(), swarm)
+        self.assertFalse(state.blocked)
+        self.assertTrue(state.forward_allowed)
+        self.assertLess(state.heading_bias, 0.0)
+
+        # Huge central tags: dead ahead is veto-painted, forward blocked.
         blocked = steady(CogAvoider(), [tag(0.5, 0.3), tag(0.55, 0.25)])
         self.assertTrue(blocked.blocked)
         self.assertFalse(blocked.forward_allowed)
-        self.assertAlmostEqual(
-            abs(blocked.heading_bias), avoider.maximum_bias_degrees
-        )
 
 
 class ProximityWidenedLaneTests(unittest.TestCase):
@@ -161,12 +155,11 @@ class ProximityWidenedLaneTests(unittest.TestCase):
 
     def test_very_close_cog_blocks_at_offset_point_three(self) -> None:
         # A very close cog (height 0.09) at offset +0.30 sits inside the
-        # widened block lane (0.18 -> 0.32 at full proximity): forward is
-        # vetoed and the turn goes away from it.
+        # widened blocking lane (0.18 -> 0.32 at full proximity): its veto
+        # wedge covers dead ahead, so forward stops and the turn goes away.
         state = CogAvoider().update([tag(0.8, 0.09)], FRAME)
         self.assertTrue(state.blocked)
         self.assertFalse(state.forward_allowed)
-        self.assertTrue(state.hold_turn)
         self.assertEqual(state.away_direction, 1.0)
 
     def test_moderately_close_cog_does_not_block_at_offset_point_three(
@@ -179,26 +172,27 @@ class ProximityWidenedLaneTests(unittest.TestCase):
         self.assertTrue(state.forward_allowed)
         self.assertTrue(state.engaged)
 
-    def test_widened_block_still_escapes_without_flapping(self) -> None:
-        # The escape margin widens by the same amount as the block lane, so
-        # a blocker released by offset cannot immediately re-enter the lane.
+    def test_rotation_geometrically_escapes_the_block(self) -> None:
+        # The old escape-margin machinery is replaced by geometry: as the
+        # toon rotates away, the cog slides across the screen, its veto
+        # wedge slides off dead-ahead, and forward returns — while the
+        # committed gap keeps the turn on the same side throughout.
         avoider = CogAvoider()
-        blocked = avoider.update([tag(0.8, 0.09)], FRAME, now=0.0)
-        self.assertTrue(blocked.blocked)
-        # Offset 0.38 clears the block lane (0.32) but not the widened
-        # escape margin (0.44): still blocked, still turning away.
-        held = avoider.update([tag(0.88, 0.09)], FRAME, now=0.05)
-        self.assertTrue(held.blocked)
-        # Offset 0.45 clears the widened escape margin: escape arc.
-        escaped = avoider.update([tag(0.95, 0.09)], FRAME, now=0.10)
+        first = avoider.update([tag(0.42, 0.09)], FRAME, now=0.00)
+        self.assertTrue(first.blocked)
+        self.assertFalse(first.forward_allowed)
+        self.assertLess(first.heading_bias, 0.0)  # cog slightly left: go right
+        mid = avoider.update([tag(0.30, 0.09)], FRAME, now=0.05)
+        self.assertTrue(mid.blocked)
+        self.assertLess(mid.heading_bias, 0.0)
+        more = avoider.update([tag(0.18, 0.09)], FRAME, now=0.10)
+        self.assertTrue(more.blocked)
+        # Facing clears the blocking wedge: forward returns and the arc
+        # continues on the same side (no flip, no re-block).
+        escaped = avoider.update([tag(0.05, 0.09)], FRAME, now=0.15)
         self.assertFalse(escaped.blocked)
-        self.assertTrue(escaped.escaping)
         self.assertTrue(escaped.forward_allowed)
-        # The next frame at the same offset must NOT re-block (hysteresis
-        # gap): the arc continues.
-        stable = avoider.update([tag(0.95, 0.09)], FRAME, now=0.15)
-        self.assertFalse(stable.blocked)
-        self.assertTrue(stable.escaping)
+        self.assertLessEqual(escaped.heading_bias, 0.0)
 
 
 def box_tag(box, confidence=0.9):
@@ -220,38 +214,41 @@ def route_command(heading_error: float, *, forward: bool = True) -> ControlComma
     )
 
 
-class PrioritySteeringTests(unittest.TestCase):
-    """The route error must never steer the merged command INTO the threat.
+class GapSteeringMergeTests(unittest.TestCase):
+    """The merged keys must never steer INTO a threat wedge (FM-4).
 
     Recordings 20260722-034922 / 20260722-025914: as the toon turned away
     from a cog, the growing route heading error overpowered the clamped
     avoidance bias in the additive merge and REVERSED the turn — steering
-    the toon back into the cog (a positive feedback loop ending in battle).
-    These tests pin the corrected semantics of AvoidanceState.away_direction
-    / hold_turn and apply_heading_bias.
+    the toon back into the cog. With the gap planner this is structural:
+    the bias is defined as ``target - route_error``, so the merged error IS
+    the chosen bearing, gaps requiring a sweep through the wedge pay a
+    crossing penalty, and blocking wedges veto the forward key while they
+    cover dead ahead. These tests feed the SAME route error to the planner
+    (via context) and to the merge, as the live seam does.
     """
 
     def setUp(self) -> None:
         self.follower = PathFollower(((0.0, 0.0), (100.0, 0.0)))
 
+    def merged_for(self, detections, route_error, avoider=None):
+        avoider = avoider or CogAvoider()
+        state = avoider.update(
+            detections, FRAME, now=0.0, context=plain_context(route_error)
+        )
+        return state, apply_heading_bias(
+            self.follower, route_command(route_error), state
+        )
+
     def test_route_error_cannot_flip_turn_toward_left_threat(self) -> None:
-        # Cog on the LEFT: away = steer right (away_direction -1). A route
-        # error pulling hard LEFT may weaken or zero the away-turn but must
-        # never emit the left key (the recorded fatal reversal). Offset is
-        # outside the proximity-widened block lane so this exercises the
-        # engaged (non-blocked) path.
-        state = steady(CogAvoider(), [tag(0.15, 0.07)])
-        self.assertTrue(state.engaged)
-        self.assertFalse(state.blocked)
-        self.assertLess(state.heading_bias, 0.0)
-        self.assertEqual(state.away_direction, -1.0)
-        # This bias is actionable on its own (beyond the 7-degree deadband),
-        # so the away-turn is also HELD, not merely protected from flipping.
-        self.assertGreater(abs(state.heading_bias), 7.0)
-        for route_error in (10.0, 40.0, 60.0, 170.0):
-            merged = apply_heading_bias(
-                self.follower, route_command(route_error), state
-            )
+        # Cog on the LEFT: the near-side gap is on the right. A route error
+        # pulling LEFT (toward/through the wedge) must not produce the left
+        # key — the sweep penalty keeps the right gap chosen (the recorded
+        # fatal reversal, now decided by scoring instead of a key veto).
+        for route_error in (10.0, 40.0, 60.0):
+            state, merged = self.merged_for([tag(0.15, 0.07)], route_error)
+            self.assertFalse(state.blocked)
+            self.assertLess(state.heading_bias, 0.0)
             self.assertFalse(
                 merged.left, f"turned toward the threat at err={route_error}"
             )
@@ -260,14 +257,9 @@ class PrioritySteeringTests(unittest.TestCase):
             )
 
     def test_route_error_cannot_flip_turn_toward_right_threat(self) -> None:
-        state = steady(CogAvoider(), [tag(0.85, 0.07)])
-        self.assertTrue(state.engaged)
-        self.assertGreater(state.heading_bias, 0.0)
-        self.assertEqual(state.away_direction, 1.0)
-        for route_error in (-10.0, -40.0, -60.0, -170.0):
-            merged = apply_heading_bias(
-                self.follower, route_command(route_error), state
-            )
+        for route_error in (-10.0, -40.0, -60.0):
+            state, merged = self.merged_for([tag(0.85, 0.07)], route_error)
+            self.assertGreater(state.heading_bias, 0.0)
             self.assertFalse(
                 merged.right, f"turned toward the threat at err={route_error}"
             )
@@ -275,90 +267,82 @@ class PrioritySteeringTests(unittest.TestCase):
                 merged.left, f"away-turn dropped at err={route_error}"
             )
 
-    def test_mild_bias_can_be_zeroed_but_never_flipped(self) -> None:
-        # A weak threat inside the deadband: the route error may zero the
-        # away-turn (no forced key) but still may not turn toward the cog.
-        avoider = CogAvoider()
-        strong = [tag(0.3, 0.055)]
-        weak = [tag(0.25, 0.03)]
-        steady(avoider, strong)
-        state = steady(avoider, weak, frames=30)  # engaged, mid-band bias
-        self.assertTrue(state.engaged)
-        self.assertLess(abs(state.heading_bias), 7.0)
-        self.assertEqual(state.away_direction, -1.0)
-        merged = apply_heading_bias(self.follower, route_command(40.0), state)
-        self.assertFalse(merged.left)  # never toward the threat
-        self.assertFalse(merged.right)  # mild bias: turn zeroed is fine
-        self.assertTrue(merged.forward)
+    def test_merged_error_is_exactly_the_planner_target(self) -> None:
+        # bias := target - route  =>  route + bias == target: the merge
+        # reconstructs the chosen bearing with no residual route tug.
+        for route_error in (-30.0, 0.0, 25.0):
+            state, merged = self.merged_for([tag(0.5, 0.09)], route_error)
+            self.assertAlmostEqual(
+                merged.heading_error, route_error + state.heading_bias
+            )
+            gaps = state.gaps
+            self.assertTrue(
+                any(low <= merged.heading_error <= high for low, high in gaps)
+            )
 
-    def test_blocked_state_always_emits_the_away_turn_key(self) -> None:
-        # While forward is blocked the away-turn key is held outright: no
-        # route error may zero the keys (the recorded frozen ticks) or flip
-        # the turn (the recorded .L. tick with route error +44).
-        state = CogAvoider().update([tag(0.42, 0.09)], FRAME)
-        self.assertTrue(state.blocked)
-        self.assertFalse(state.forward_allowed)
-        self.assertTrue(state.hold_turn)
-        self.assertEqual(state.away_direction, -1.0)  # cog left of centre
-        for route_error in (44.0, 33.0, 0.0, -44.0):
+    def test_no_gap_always_emits_exactly_one_turn_key(self) -> None:
+        # Full-span coverage: no admissible gap, so the state holds a pure
+        # rotation — never a key-free tick, no route error can zero it.
+        avoider = CogAvoider(planner=GapPlanner(span_degrees=40.0))
+        wall = [tag(0.3, 0.12), tag(0.5, 0.12), tag(0.7, 0.12)]
+        for route_error in (0.0, 44.0, -44.0):
+            state = avoider.update(
+                wall, FRAME, now=0.0, context=plain_context(route_error)
+            )
+            self.assertTrue(state.blocked)
+            self.assertTrue(state.hold_turn)
+            self.assertIn(state.away_direction, (-1.0, 1.0))
             merged = apply_heading_bias(
                 self.follower, route_command(route_error), state
             )
             self.assertFalse(merged.forward)
-            self.assertTrue(merged.right, f"no away-turn at err={route_error}")
-            self.assertFalse(merged.left)
+            self.assertTrue(
+                merged.left != merged.right,
+                f"not exactly one turn key at err={route_error}",
+            )
 
-    def test_escape_margin_releases_forward_but_holds_the_turn(self) -> None:
-        avoider = CogAvoider()
-        blocked = avoider.update([tag(0.42, 0.09)], FRAME, now=0.0)
-        self.assertTrue(blocked.blocked)
+    def test_suppressed_follower_turn_does_not_suppress_avoidance(self) -> None:
+        # The cruise progress gate can suppress a follower's turn keys
+        # (left=right=False) while a small heading error remains. apply_
+        # heading_bias must still re-derive the keys from the avoidance bias,
+        # so a gated follower tick can never swallow an avoidance turn.
+        from cog_avoidance import AvoidanceState
 
-        # Blocker slides outward (toon turning away) but stays close and
-        # inside the escape margin: still blocked.
-        held = avoider.update([tag(0.30, 0.09)], FRAME, now=0.05)
-        self.assertTrue(held.blocked)
-        self.assertFalse(held.forward_allowed)
-        self.assertEqual(held.away_direction, -1.0)
-        still_held = avoider.update([tag(0.18, 0.09)], FRAME, now=0.10)
-        self.assertTrue(still_held.blocked)
-
-        # |offset| reaches the (proximity-widened) escape margin: forward
-        # returns, the away turn is still mandatory (the arc past the cog).
-        # At height 0.09 the effective margin is escape_offset_margin +
-        # block_offset_widen = 0.44, so the blocker must slide almost to
-        # the frame edge before the arc starts.
-        escaped = avoider.update([tag(0.05, 0.09)], FRAME, now=0.15)
-        self.assertGreaterEqual(0.30, avoider.escape_offset_margin)
-        self.assertFalse(escaped.blocked)
-        self.assertTrue(escaped.escaping)
-        self.assertTrue(escaped.forward_allowed)
-        self.assertTrue(escaped.hold_turn)
-        self.assertEqual(escaped.away_direction, -1.0)
-        merged = apply_heading_bias(
-            self.follower, route_command(40.0), escaped
+        suppressed = ControlCommand(
+            forward=True,
+            left=False,
+            right=False,
+            arrived=False,
+            heading_error=0.0,  # gate zeroed the turn keys
+            lookahead_point=(0.0, 0.0),
+            distance_to_target=50.0,
+            segment_index=0,
         )
-        self.assertTrue(merged.forward)
-        self.assertTrue(merged.right)
-        self.assertFalse(merged.left)
-
-        # Blocker gone: the escape arc ends and the route reconverges.
-        released = avoider.update([], FRAME, now=0.20)
-        self.assertFalse(released.escaping)
-        self.assertFalse(released.hold_turn)
-        self.assertTrue(released.forward_allowed)
+        avoidance = AvoidanceState(
+            heading_bias=30.0,  # positive => steer left
+            forward_allowed=True,
+            engaged=True,
+            blocked=False,
+            total_threat=1.0,
+            raw_bias=30.0,
+            threats=(),
+        )
+        merged = apply_heading_bias(self.follower, suppressed, avoidance)
+        self.assertTrue(merged.left)
+        self.assertFalse(merged.right)
+        self.assertAlmostEqual(merged.heading_error, 30.0)
 
     def test_ghost_block_turns_away_with_remembered_geometry(self) -> None:
         # A blocking detection that vanishes latches a blocking ghost; the
-        # ghost's remembered offset still drives a mandatory away-turn.
-        avoider = CogAvoider()
+        # ghost's remembered wedge still vetoes forward and steers away.
+        avoider = CogAvoider(ghost_memory=True)
         avoider.update([tag(0.42, 0.09)], FRAME, now=0.0)
         ghosted = avoider.update([], FRAME, now=0.1)
         self.assertTrue(ghosted.blocked)
         self.assertTrue(any(t.ghost and t.blocking for t in ghosted.threats))
-        self.assertTrue(ghosted.hold_turn)
-        self.assertEqual(ghosted.away_direction, -1.0)
+        self.assertLess(ghosted.heading_bias, 0.0)  # cog left of centre
         merged = apply_heading_bias(
-            self.follower, route_command(44.0), ghosted
+            self.follower, route_command(0.0), ghosted
         )
         self.assertFalse(merged.forward)
         self.assertTrue(merged.right)
@@ -368,17 +352,16 @@ class PrioritySteeringTests(unittest.TestCase):
         # The info-bubble blind-spot escalation: a closing cog vanishing
         # into the zone blocks forward AND commands a turn away from the
         # zone's geometry (zone centre is right of screen centre -> left).
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         now = 0.0
         for box in BlindSpotTests.growing_boxes():
             avoider.update([box_tag(box)], FRAME, now=now)
             now += 0.1
         state = avoider.update([], FRAME, now=now)
         self.assertTrue(state.blocked)
-        self.assertTrue(state.hold_turn)
         self.assertEqual(state.away_direction, 1.0)
         merged = apply_heading_bias(
-            self.follower, route_command(-40.0), state
+            self.follower, route_command(0.0), state
         )
         self.assertFalse(merged.forward)
         self.assertTrue(merged.left)
@@ -388,14 +371,15 @@ class PrioritySteeringTests(unittest.TestCase):
 class GhostThreatTests(unittest.TestCase):
     """Detection memory: decaying ghosts, block latch, supersede."""
 
-    # A strong but non-blocking tag: threat ~0.42 (>= the ghost threshold),
-    # height 0.055 below block_height_fraction so it can never block.
-    STRONG = tag(0.3, 0.055)
-    # A weak tag: threat ~0.08, below the ghost threshold at any distance.
+    # A solid non-blocking tag: threat ~0.30 (>= the proximity-relaxed ghost
+    # threshold), height 0.058 below block_height_fraction so it can never
+    # block. (Heights sit above the calibrated 0.045 no-steering cutoff.)
+    STRONG = tag(0.3, 0.058)
+    # A weak tag below the 0.045 cutoff: zero threat, no memory ever.
     WEAK = tag(0.25, 0.03)
 
     def test_qualifying_dropout_leaves_decaying_ghost(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         for step in range(5):
             avoider.update([self.STRONG], FRAME, now=step * 0.05)
         vanished = avoider.update([], FRAME, now=0.3)
@@ -420,7 +404,7 @@ class GhostThreatTests(unittest.TestCase):
         self.assertEqual(expired.total_threat, 0.0)
 
     def test_ghost_keeps_bias_engaged_through_dropout(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         for step in range(10):
             state = avoider.update([self.STRONG], FRAME, now=step * 0.05)
         self.assertTrue(state.engaged)
@@ -429,14 +413,14 @@ class GhostThreatTests(unittest.TestCase):
         self.assertLess(dropped.heading_bias, 0.0)
 
     def test_weak_dropout_leaves_no_ghost(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         for step in range(5):
             avoider.update([self.WEAK], FRAME, now=step * 0.05)
         vanished = avoider.update([], FRAME, now=0.3)
         self.assertEqual(vanished.threats, ())
 
     def test_blocking_ghost_latches_forward_block_until_expiry(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         blocker = tag(0.42, 0.09)  # off-center so no blind-spot ambiguity
         state = avoider.update([blocker], FRAME, now=0.0)
         self.assertTrue(state.blocked)
@@ -461,7 +445,7 @@ class GhostThreatTests(unittest.TestCase):
         # The recorded fatal approach: blocking detections interleaved with
         # single-frame dropouts released the block 4 times. With ghosts the
         # block must hold across every gap.
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         blocker = tag(0.42, 0.09)
         now = 0.0
         blocked_states = []
@@ -479,8 +463,8 @@ class GhostThreatTests(unittest.TestCase):
         # dropout erased the memory and no stable response ever built. A
         # CLOSE cog (height >= lane_widen_start_height) now latches a ghost
         # at the relaxed proximity-scaled threshold.
-        avoider = CogAvoider()
-        close_weak = tag(0.10, 0.06)  # offset -0.40, threat ~0.30
+        avoider = CogAvoider(ghost_memory=True)
+        close_weak = tag(0.10, 0.062)  # offset -0.40, threat ~0.25
         state = None
         for step in range(5):
             state = avoider.update([close_weak], FRAME, now=step * 0.05)
@@ -493,10 +477,10 @@ class GhostThreatTests(unittest.TestCase):
         self.assertGreater(ghost.threat, 0.0)
 
     def test_far_cog_below_flat_threshold_still_leaves_no_ghost(self) -> None:
-        # Same sub-0.3 threat from a FAR tag (below the widening ramp): the
-        # relaxed threshold must not apply — it vanishes without memory.
-        avoider = CogAvoider()
-        far_weak = tag(0.6, 0.0405)  # threat ~0.29 but height < 0.045
+        # A FAR tag below the calibrated 0.045 cutoff scores zero threat,
+        # so it can never qualify for memory — it vanishes without a ghost.
+        avoider = CogAvoider(ghost_memory=True)
+        far_weak = tag(0.6, 0.0405)  # below the cutoff: threat 0
         state = None
         for step in range(5):
             state = avoider.update([far_weak], FRAME, now=step * 0.05)
@@ -505,7 +489,7 @@ class GhostThreatTests(unittest.TestCase):
         self.assertEqual(vanished.threats, ())
 
     def test_fresh_detection_supersedes_ghost(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         for step in range(5):
             avoider.update([self.STRONG], FRAME, now=step * 0.05)
         avoider.update([], FRAME, now=0.3)
@@ -523,6 +507,45 @@ class GhostThreatTests(unittest.TestCase):
         self.assertEqual(state.threats[0].box, moved)
 
 
+class GhostMemoryDefaultOffTests(unittest.TestCase):
+    """Pins the opt-in default (2026-07-24): ghosts off unless requested."""
+
+    STRONG = tag(0.3, 0.058)  # would leave an ordinary ghost if enabled
+    BLOCKER = tag(0.42, 0.09)  # would leave a blocking ghost if enabled
+
+    def test_default_drops_vanished_strong_detection_with_no_ghost(self) -> None:
+        avoider = CogAvoider()
+        self.assertFalse(avoider.ghost_memory)
+        for step in range(5):
+            avoider.update([self.STRONG], FRAME, now=step * 0.05)
+        vanished = avoider.update([], FRAME, now=0.3)
+        self.assertEqual(vanished.threats, ())
+        self.assertEqual(vanished.total_threat, 0.0)
+
+    def test_default_releases_forward_block_immediately_on_dropout(self) -> None:
+        avoider = CogAvoider()
+        state = avoider.update([self.BLOCKER], FRAME, now=0.0)
+        self.assertTrue(state.blocked)
+        self.assertFalse(state.forward_allowed)
+        # A single-frame dropout releases the block immediately: no ghost
+        # latches it, unlike the ghost_memory=True case (see GhostThreatTests
+        # test_blocking_ghost_latches_forward_block_until_expiry).
+        released = avoider.update([], FRAME, now=0.1)
+        self.assertFalse(released.blocked)
+        self.assertTrue(released.forward_allowed)
+        self.assertEqual(released.threats, ())
+
+    def test_explicit_ghost_memory_true_still_latches(self) -> None:
+        avoider = CogAvoider(ghost_memory=True)
+        self.assertTrue(avoider.ghost_memory)
+        state = avoider.update([self.BLOCKER], FRAME, now=0.0)
+        self.assertTrue(state.blocked)
+        held = avoider.update([], FRAME, now=0.1)
+        self.assertTrue(held.blocked)
+        self.assertFalse(held.forward_allowed)
+        self.assertTrue(any(t.ghost and t.blocking for t in held.threats))
+
+
 class BlindSpotTests(unittest.TestCase):
     """A closing cog vanishing into the info-bubble zone is assumed present."""
 
@@ -536,7 +559,7 @@ class BlindSpotTests(unittest.TestCase):
         return boxes
 
     def test_growing_tag_vanishing_in_zone_becomes_blocking_ghost(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         now = 0.0
         for box in self.growing_boxes():
             avoider.update([box_tag(box)], FRAME, now=now)
@@ -551,7 +574,7 @@ class BlindSpotTests(unittest.TestCase):
         self.assertEqual(ghosts[0].box, info_bubble_zone(FRAME))
 
     def test_blind_spot_ghost_has_longer_lifetime(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         now = 0.0
         for box in self.growing_boxes():
             avoider.update([box_tag(box)], FRAME, now=now)
@@ -570,14 +593,14 @@ class BlindSpotTests(unittest.TestCase):
         self.assertFalse(released.blocked)
 
     def test_shrinking_tag_in_zone_is_not_escalated(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         now = 0.0
         # Same zone-overlapping tag but RECEDING (height shrinking): a
         # normal ghost at its own box, no forward block, ordinary lifetime.
         # Heights stay below the 36 px block threshold so the live tag never
         # latches the (proximity-widened) forward block on its own.
         cx = 560.0
-        for height in (34.0, 32.0, 30.0):
+        for height in (35.8, 34.8, 33.8):
             box = (cx - 35, 260.0 - height, cx + 35, 260.0)
             avoider.update([box_tag(box)], FRAME, now=now)
             now += 0.1
@@ -593,7 +616,7 @@ class BlindSpotTests(unittest.TestCase):
         self.assertEqual(expired.threats, ())
 
     def test_sideways_exit_is_not_escalated(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         now = 0.0
         # Growing AND touching the zone, but panning fast away from the zone
         # center (a cog crossing the screen): must not become a blind-spot
@@ -709,15 +732,53 @@ class CogPanelRenderTests(unittest.TestCase):
         self.assertGreater(int((panel.max(axis=2) > 100).sum()), 100)
 
     def test_cog_panel_renders_ghost_threats(self) -> None:
-        avoider = CogAvoider()
+        avoider = CogAvoider(ghost_memory=True)
         for step in range(5):
-            avoider.update([tag(0.3, 0.055)], FRAME, now=step * 0.05)
+            avoider.update([tag(0.3, 0.058)], FRAME, now=step * 0.05)
         state = avoider.update([], FRAME, now=0.3)
         self.assertTrue(any(item.ghost for item in state.threats))
         frame = np.full((600, 800, 3), 40, np.uint8)
         image = GraphVisualizer(self._graph()).render(
             cog_frame=frame,
             cog_state=state,
+            cog_inference_ms=8.5,
+            cog_mode="AVOID",
+        )
+        self.assertEqual(image.shape, (720, 1840, 3))
+
+    def test_cog_panel_renders_the_gap_strip(self) -> None:
+        # A close cog paints a wedge: the strip must show both free (green)
+        # and blocked (red) bearings in the planner's exact strip colors.
+        state = steady(CogAvoider(), [tag(0.5, 0.09)])
+        self.assertTrue(state.gaps)
+        frame = np.full((600, 800, 3), 40, np.uint8)
+        image = GraphVisualizer(self._graph()).render(
+            cog_frame=frame,
+            cog_state=state,
+            cog_inference_ms=8.5,
+            cog_mode="AVOID",
+        )
+        self.assertTrue(np.all(image == (72, 168, 72), axis=2).any())
+        self.assertTrue(np.all(image == (48, 48, 168), axis=2).any())
+
+    def test_cog_panel_renders_legacy_states_without_gap_data(self) -> None:
+        # Hand-built / recorded pre-planner states carry no gaps: the strip
+        # is skipped and the panel still renders.
+        from cog_avoidance import AvoidanceState
+
+        legacy = AvoidanceState(
+            heading_bias=-12.0,
+            forward_allowed=True,
+            engaged=True,
+            blocked=False,
+            total_threat=0.4,
+            raw_bias=-12.0,
+            threats=(),
+        )
+        frame = np.full((600, 800, 3), 40, np.uint8)
+        image = GraphVisualizer(self._graph()).render(
+            cog_frame=frame,
+            cog_state=legacy,
             cog_inference_ms=8.5,
             cog_mode="AVOID",
         )

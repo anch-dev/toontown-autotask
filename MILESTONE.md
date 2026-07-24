@@ -27,11 +27,25 @@ Build them with Graph Studio (`graph_studio.py`, see GRAPH_STUDIO.md).
       Navigator flags: `--no-cog-avoidance` (detect + visualize only),
       `--no-cog-detection` (fully off), `--cog-every N` (inference every Nth
       loop). Avoidance constants live on `CogAvoider` for stress-run retuning.
+      **Reworked 2026-07-24** into a VFH gap planner (`gap_planner.py`): cog
+      threats + corridor walls + shop doors paint blocked bearing-wedges;
+      steering picks the free gap nearest the route pull (commit hysteresis,
+      sweep-through penalty, dead-ahead veto wedge for the forward key).
+      `cog_avoidance.py` keeps threat assessment + ghost/blind-spot memory
+      and delegates steering; FM-4/FM-8 protections are now structural.
+      Constants live on `GapPlanner` + `CogAvoider`. Live re-validation on a
+      danger loop pending.
 - [ ] Unified bot-state dashboard: one window with state, graph + route,
       position/heading, cog detections, key states, per-channel health.
 - [x] Graph schema v2: node `type` (tunnel/door/waypoint), `building` name,
       `avoid` flag — so the finalized graphs land in their final format.
       See GRAPH_SCHEMA.md for the format and editor controls.
+- [ ] Door navigation in the corridor model: door nodes may be placed on a
+      corridor boundary without graph edges. When door targeting is enabled,
+      attach the requested door virtually to its containing corridor for that
+      route only; non-target doors must remain unavailable as transit nodes.
+      Until then, isolated doors are ignored by backbone-connectivity
+      validation and are not expected to be navigable targets.
 - [ ] Stress-test on the dangerous graphs; catalogue failure modes.
 - [ ] Recovery: anomaly detection (BATTLE_ENTERED, COORDS_LOST,
       UNKNOWN_LOCATION), recovery escalation ending in Shticker book →

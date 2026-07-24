@@ -16,7 +16,13 @@ from typing import Hashable
 import networkx as nx
 
 from graph_io import NODE_TYPES, load_graph, save_graph, serialise_graph
-from navigation import GraphPlanner, Point, distance
+from navigation import (
+    DEFAULT_CORRIDOR_WIDTH,
+    DEFAULT_NODE_AREA_SIZE,
+    GraphPlanner,
+    Point,
+    distance,
+)
 
 UNDO_DEPTH = 200
 DEFAULT_AUTO_SPACING = 20.0
@@ -234,6 +240,7 @@ class StudioState:
             type="waypoint",
             building=None,
             avoid=False,
+            area_size=None,
         )
         if connect and self.selected is not None and self.selected in self.graph:
             self._add_edge(self.selected, node)
@@ -292,6 +299,10 @@ class StudioState:
             value = bool(value)
         elif field in TEXT_FIELDS:
             value = str(value).strip() or None if value is not None else None
+        elif field == "area_size":
+            value = None if value in (None, "") else float(value)
+            if value is not None and value < 0.0:
+                raise ValueError("Node area size must not be negative")
         else:
             raise ValueError(f'Unknown field "{field}"')
         data = self.graph.nodes[node]
@@ -303,6 +314,21 @@ class StudioState:
         tag = ("field", node, field) if field in TEXT_FIELDS else None
         self._snapshot(tag)
         data[field] = value
+        self.dirty = True
+
+    def set_edge_width(
+        self, left: Hashable, right: Hashable, value: object
+    ) -> None:
+        """Set a full corridor width, or None to restore the fixed default."""
+        if not self.graph.has_edge(left, right):
+            raise ValueError(f"Unknown edge: {left}-{right}")
+        width = None if value in (None, "") else float(value)
+        if width is not None and width <= 0.0:
+            raise ValueError("Edge corridor width must be positive")
+        if self.graph.edges[left, right].get("width") == width:
+            return
+        self._snapshot()
+        self.graph.edges[left, right]["width"] = width
         self.dirty = True
 
     # ------------------------------------------------------------------
@@ -375,6 +401,19 @@ class StudioState:
     def view(self) -> dict[str, object]:
         """JSON-safe snapshot of everything the browser needs to render."""
         entry = serialise_graph(self.graph)
+        for node in entry["nodes"]:
+            default_area = (
+                0.0
+                if node.get("type") == "door"
+                else DEFAULT_NODE_AREA_SIZE
+            )
+            node["effective_area_size"] = float(
+                node.get("area_size", default_area)
+            )
+        for edge in entry["edges"]:
+            edge["effective_width"] = float(
+                edge.get("width", DEFAULT_CORRIDOR_WIDTH)
+            )
         return {
             "name": self.name,
             "names": self.names(),
