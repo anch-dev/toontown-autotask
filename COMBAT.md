@@ -325,7 +325,21 @@ What is now **TTR-verified** on the reference set: gag-grid geometry + badge
 counts + n/m XP, PASS/RUN buttons, sticky-note total gags, single-cog plate
 (level + green + full health), the cog-info panel (name/level/dept/health +
 close), the run-away dialog (detect + OK/Cancel), own laff, bottom-right
-timer. Remaining gaps:
+timer. Also verified live 2026-07-26: the **"Waiting for other Toons…" box**
+(`reference_ui/combat/ttr_waiting_for_other_toons.png`). It is a red rounded
+panel of nearly the gag panel's shade and aspect, so `find_panel` matches it;
+`is_waiting_panel` tells them apart by the big white text box filling its
+middle (largest near-white blob ≥ 10% of the panel — measured 39.7% on the
+waiting box, ≤ 0.4% on every real gag panel), and `analyze` reports
+`IN_BATTLE_WAITING` with no `panel_bbox`. **Multi-toon battles are the normal
+case on a live street**: after you pick, the gag panel stays up for seconds
+and is then replaced by this box while the other toons choose. Reading either
+as CHOOSING made the controller decide its click had failed and re-click —
+onto the box's BACK arrow, which cancels the pick. See also
+`BattleMachine._round_clock_running`: the click-confirm retry is suppressed
+while the round timer is confidently counting down.
+
+Remaining gaps:
 
 1. **Target-selection UI capture** — the post-gag cog-choice state (2+ cogs)
    has NO screenshot. `CombatActions.click_cog_target` is a clearly-marked
@@ -345,9 +359,12 @@ timer. Remaining gaps:
    such; it is simply a state where the F1 coordinate panel is still hidden,
    so the coordinate-based exit correctly waits through it and only declares
    `exited` once the street (and its panel) return (see the controller
-   section). (Note: during the run-away dialog the background cog plate is
-   obscured, so `analyze` reports NOT_IN_BATTLE there — the controller keys
-   on `detect_run_confirmation` for that sub-state, not on phase.)
+   section). Captured live 2026-07-26 as
+   `reference_ui/combat/ttr_battle_reward_screen.png`; `analyze` reads it as
+   NOT_IN_BATTLE (no red panel, no plate), which is the harmless outcome.
+   (Note: during the run-away dialog the background cog plate is obscured, so
+   `analyze` reports NOT_IN_BATTLE there too — the controller keys on
+   `detect_run_confirmation` for that sub-state, not on phase.)
 6. **Lure/trap state indicators** — lured/trapped cog markers are not read;
    policy cannot avoid double-luring.
 7. **Own-toon panel identification** in multi-toon battles (own_laff).

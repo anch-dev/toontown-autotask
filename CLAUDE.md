@@ -55,6 +55,12 @@ Perception → planning → keys, one tick at a time:
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
   + IDLE/BATTLE/RECOVER_DOOR/RESET; recovery modules register detectors +
   handlers ONLY in the marked `wave-2 registrations` seam in `main()`.
+- **Where the toon is** is `runner.current_area.graph_key` (CurrentArea):
+  seeded by the INIT book read, then by every zone transition. It is the
+  STREET graph when the toon is on a graphed street, NOT the playground —
+  `task_missions.build_task_mission(dest, current_graph=...)` keys the
+  approach legs off it (already there / walk out of the playground / walk off
+  the wrong street first), so every leg plans in the frame it runs in.
 - **Recovery modules** (all default-ON flags): `battle_handler.py`
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
@@ -73,6 +79,10 @@ Perception → planning → keys, one tick at a time:
   gaps (target-selection UI, non-green bars, sad state, reward screen).
 - **Tasks**: `task_reader.py` + `task_vocab.py` (End-key frame → `Task`;
   TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict);
+  `task_executor.py` (task → legs → ack; **always constructed**, dormant with
+  no task — it is what turns a terminal DONE/FAILED into "park in IDLE", and
+  without it those states break the live loop and the process exits; a
+  completed RESET resumes the task from the playground rather than failing it);
   `task_provider.py` (protocol) + `live_task_reader.py` (presses End) +
   `scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
   task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
@@ -113,30 +123,41 @@ GRAPH_STUDIO.md, GRAPH_SCHEMA.md, NAMETAG_YOLO.md, COORDINATE_DETECTOR.md.
   (FM-2), 20260722-034922 (FM-4), 20260722-042637 (FM-7) — rerun after
   avoidance changes; "target-outside-gap violations" must stay 0.
 
-## Current state & next steps (2026-07-24, post integration push)
+## Current state & next steps (2026-07-26, after two live sessions)
 
-Ten-agent integration landed: recovery (battle / wrong door / stall /
-coords-lost / laff<10 → book reset → IDLE), task injection + live reading
-+ destination resolution, door targeting, cog homing, TTR combat
-recalibration, and the dashboard (Start/Stop, current target, battle
-panel). **All of it is offline-tested only** — the next step is live
-validation, in roughly this order:
+The dashboard workflow runs live end to end: INIT → pick a task → START →
+drive → fight → re-read progress. A VISIT task has been completed unattended
+(Silly Street, The Laughin' Place) and a WANTED cog hunt banks defeats. Two
+live sessions and nine fixed bugs are logged in **MILESTONE.md** — read that
+before starting a new live run; it also carries the measured loop budget.
 
-1. Dashboard IDLE workflow: `navigate_mission --idle --inject-task
-   example_injected_task.json` — check the resolved target reads right,
-   press START.
-2. Wrong-door recovery + watchdogs on a normal street run (all default-ON,
-   pure-observation risk is low).
-3. Battle recovery dry (default: fight is logged, not clicked, then
-   escalates to reset) → then `--battle-live` on a single street cog.
+Next, in order:
+
+1. **Unstick recovery** — the top blocker for an unattended cog hunt. The toon
+   walks into street geometry, the stall watchdog's only answer is a full
+   return-to-playground reset (the executor now resumes rather than giving up,
+   but the run still loses a minute). Wants a bounded back-up-and-turn nudge
+   at the `mission_contracts` seam before escalating.
+2. **The live lag is STILL OPEN — read PERF_HANDOFF.md first.** Four real
+   regressions were found and fixed offline (paint path, corridor cache,
+   capture staleness, and the coordinate smoother's centred heading estimate;
+   all in MILESTONE.md), and the offline tick is now faster than the
+   pre-tkinter baseline — but live the user still reports it worse than before
+   `b0ab3d1`. So the remaining cause is something the replay harness does not
+   model. The handoff carries the ranked hypotheses; the top one is that
+   `--f1-settle 0` reads the panel from *before* the F1 press. Three one-run
+   live experiments (`--f1-settle 0.02`, `--no-visualization`, `--cog-every 2`)
+   discriminate between them — do those before writing code. The `perf:` line
+   now reports **`frame age`**; loop fps alone never showed this.
+3. Missing captures: battle target-selection UI (blocks 2+-cog fighting),
+   non-green health bars, sad state, book non-map pages.
 4. Door targeting (`navigate_street --target-door <id>`) and homing
    (`--home-cog any`) as standalone street tests.
-5. Missing captures for coverage gaps: battle target-selection UI (blocks
-   2+-cog fighting), non-green health bars, sad state, reward screen,
-   book non-map pages.
 
-Known deferred items: resume-after-reset (today every reset parks in IDLE;
-re-resolving the task and driving back is future work), M4 interiors + NPC
-dialogue (excluded from the push), Silly Street / Punchline Place graphs
-(DEFEAT tasks there resolve as unresolvable until graphed), level-digit
-classification fixes (see NAMETAG_YOLO.md recommendations).
+Known deferred: M4 interiors + NPC dialogue, Punchline Place has a graph but
+no labelled tunnel (so no route back out of it), level-digit classification
+fixes (see NAMETAG_YOLO.md), cog-hunt identity (any won battle counts).
+Robustness gaps: the Shticker book's page is sticky state the bot neither
+reads nor normalises — a book left open (worse, left on Options → Video) by a
+killed run derails the next INIT *and* every book reset; and `place_beside`
+sizes against the full screen rather than the work area.

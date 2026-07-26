@@ -14,11 +14,23 @@ for the change:
 2. The old status panel was drawn **on top of** the graph column. Every field
    it carried now lives in the side panel, so nothing covers the graph.
 
-It is also cheaper: `cv.waitKey(1)` cost **15.3 ms/tick** on Windows' default
-15.6 ms timer granularity (it uses the legacy Win32 timer path). The Tk
-equivalent, `BotWindow.pump()`, costs **0.03 ms**; with the image refresh
-rate-limited to 15 fps the whole UI averages **5.2 ms/tick** against the old
-path's 15.45 ms.
+It was **not** cheaper, and the claim here that it was cost a fifth of the
+street frame rate for two commits. The original reasoning was that
+`cv.waitKey(1)` costs 15.3 ms/tick on Windows' default 15.6 ms timer
+granularity while `BotWindow.pump()` costs 0.03 ms. `waitKey(1)` really does
+block a full timer tick — but only when called with nothing to do, which is what
+a tight measurement loop does. In the mission loop there is ~28 ms of perception
+and planning between paints, so its queue is never empty and it returns
+immediately: measured in the real pipeline, `cv.imshow(1840x720)` + `waitKey(1)`
+is **1.8 ms**, and the pre-tkinter recordings confirm it (they ran 29–31 fps,
+which a 15 ms `waitKey` could not have allowed).
+
+The Tk paint that replaced it cost **22 ms** per painted frame, which is why the
+repaint was rate-limited to 15 fps. After the 2026-07-26 fixes (paste-based
+`_blit`, cached corridor layer, cheaper cog thumbnail) it is **13 ms** and the
+repaint is back at the loop's 30 fps. See MILESTONE.md, "The tkinter frame-rate
+regression", for the per-stage measurements — and do not re-benchmark a UI call
+in a tight loop, because that is the trap this paragraph fell into.
 
 ## Layout
 

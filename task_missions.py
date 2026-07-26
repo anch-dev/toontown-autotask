@@ -43,6 +43,7 @@ from typing import Any
 
 from navigate_mission import (
     AdjacentTarget,
+    AnyLabelTarget,
     HomeTarget,
     LabelTarget,
     Leg,
@@ -68,13 +69,45 @@ COG_STREETS: frozenset[str] = frozenset({"loopylane"})
 # set of its values, kept local so task_missions stays import-light.
 PLAYGROUND_GRAPHS: frozenset[str] = frozenset({"ttc"})
 
+# The playground each graphed street hangs off, as graphs.json keys.  Needed in
+# both directions: to pick the tunnel leg INTO a street, and to walk a toon that
+# is standing on the WRONG street back out to the playground first.
+STREET_PLAYGROUND: dict[str, str] = {
+    "loopylane": "ttc",
+    "sillystreet": "ttc",
+    "punchlineplace": "ttc",
+}
+
+
+def _playground_of(graph: str | None) -> str | None:
+    """The playground graph ``graph`` belongs to (itself, if it IS one)."""
+    if graph is None:
+        return None
+    if graph in PLAYGROUND_GRAPHS:
+        return graph
+    return STREET_PLAYGROUND.get(graph)
+
+
 # The playground approach leg, generalised from ``loopylane_loop``: drive from
-# the Toontown Central playground into the target street's tunnel (avoidance off
-# -- the playground has no cogs and toon nametags false-positive the detector).
-# The ttc graph labels each tunnel node with the street's graph key, so the
-# street key doubles as the label to steer at.
+# the playground into the target street's tunnel (avoidance off -- the
+# playground has no cogs and toon nametags false-positive the detector).  The
+# ttc graph labels each tunnel node with the street's graph key, so the street
+# key doubles as the label to steer at.
 def _playground_leg(street: str) -> Leg:
-    return Leg("ttc", LabelTarget(street), drive_through=True, avoidance=False)
+    return Leg(_playground_of(street) or "ttc", LabelTarget(street),
+               drive_through=True, avoidance=False)
+
+
+def _return_leg(street: str, playground: str) -> Leg:
+    """Walk off ``street`` back into its playground through the tunnel.
+
+    The label is ambiguous by history -- Silly Street calls the tunnel ``ttc``,
+    Loopy Lane ``ttc-tunnel`` -- so ask for either (AnyLabelTarget).  Avoidance
+    is on: this leg runs on a street, where cogs live.
+    """
+    return Leg(street, AnyLabelTarget((playground, f"{playground}-tunnel")),
+               drive_through=True, avoidance=True)
+
 
 # The two street shuttle waypoints (beside the tunnels), same as
 # ``loopylane_shuttle``.
@@ -105,14 +138,51 @@ class TaskMissionPlan:
     home_target: HomeTarget | None = None
 
 
-def _prefix(street: str, start_on_street: bool) -> tuple[Leg, ...]:
-    return () if start_on_street else (_playground_leg(street),)
+def _prefix(
+    street: str, start_on_street: bool, current_graph: str | None = None
+) -> tuple[Leg, ...]:
+    """The legs that get the toon from where it IS onto ``street``'s graph.
+
+    ``current_graph`` is where the bot believes the toon is standing (a
+    graphs.json key -- ``CurrentArea.graph_key``).  When it is known the prefix
+    is derived from it and ``start_on_street`` is ignored; when it is None the
+    old ``start_on_street`` guess stands.
+
+    Four cases, and the third is the one this exists for: a toon on a SIBLING
+    street (on Silly Street with a Loopy Lane cog task) used to get the bare
+    playground leg, which planned ttc-graph routes against Silly Street
+    coordinates and drove off the graph.  It now walks back out the tunnel
+    first, so every leg runs in the coordinate frame it was planned in.
+    """
+    if current_graph is None:
+        return () if start_on_street else (_playground_leg(street),)
+    if current_graph == street:
+        return ()                                   # already there
+    playground = _playground_of(street)
+    if current_graph == playground:
+        return (_playground_leg(street),)           # in the playground
+    home = _playground_of(current_graph)
+    if home is None:
+        # An ungraphed / unknown area: no way to route out of it, so assume the
+        # playground (the pre-existing behaviour) rather than refuse outright.
+        return (_playground_leg(street),)
+    if home != playground:
+        raise UnsupportedTaskError(
+            f"toon is in {home} but the task is in {playground}"
+            " (no route between playgrounds yet)"
+        )
+    return (_return_leg(current_graph, home), _playground_leg(street))
 
 
 def build_task_mission(
-    dest: "tr.ResolvedDestination", *, start_on_street: bool = False
+    dest: "tr.ResolvedDestination", *, start_on_street: bool = False,
+    current_graph: str | None = None,
 ) -> TaskMissionPlan:
     """Build a :class:`TaskMissionPlan` from a resolved destination.
+
+    ``current_graph`` (graphs.json key) is where the toon is standing now; when
+    given it decides the approach legs outright (see :func:`_prefix`) and
+    ``start_on_street`` is ignored.
 
     Raises :class:`UnsupportedTaskError` (with a dashboard-ready reason) when
     the destination is unresolvable, on an ungraphed/unsupported street, or of
@@ -128,9 +198,15 @@ def build_task_mission(
     if dest.target_kind == tr.DOOR and street in PLAYGROUND_GRAPHS:
         if dest.door_node is None:
             raise UnsupportedTaskError("door task resolved without a door node")
+        # A toon out on a street still has to walk back in through the tunnel
+        # before a playground door leg means anything.
+        approach: tuple[Leg, ...] = ()
+        if current_graph is not None and current_graph != street:
+            if _playground_of(current_graph) == street:
+                approach = (_return_leg(current_graph, street),)
         mission = Mission(
             name=f"task-visit-{dest.door_node}",
-            legs=(
+            legs=approach + (
                 Leg(
                     street,
                     NodeTarget(dest.door_node, dest.building or ""),
@@ -153,7 +229,7 @@ def build_task_mission(
     if street not in SUPPORTED_STREETS:
         where = dest.street_name or street or "that street"
         raise UnsupportedTaskError(f"no mission route to {where} (not graphed yet)")
-    prefix = _prefix(street, start_on_street)
+    prefix = _prefix(street, start_on_street, current_graph)
 
     if dest.target_kind == tr.DOOR:
         if dest.door_node is None:

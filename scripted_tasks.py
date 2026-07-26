@@ -260,5 +260,13 @@ class ScriptedTaskProvider:
                 self._quarantine(".consumed")
                 self._loaded_mtime_ns = None
 
+    def pending(self) -> "list[Task]":
+        """Every un-acked task, without consuming any (dashboard listing).
+
+        ``poll`` only ever exposes the head; INIT needs the whole file so each
+        injected task can be offered in the dropdown.
+        """
+        return list(self._queue)
+
     def __len__(self) -> int:
         return len(self._queue)

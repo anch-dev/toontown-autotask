@@ -221,6 +221,27 @@ def hq_pickup_option(
     )
 
 
+def street_graph_key(street_name: Optional[str], graph_path: Any) -> Optional[str]:
+    """graphs.json key for a street the book named, or None.
+
+    None covers all three "not a graphed street" cases: no sub-location at all,
+    the playground itself ("Playground" is the book's word, never a graph), and
+    a street nobody has graphed yet -- callers then fall back to the playground
+    graph.
+    """
+    if not street_name or street_name == book_reset_playground_word():
+        return None
+    key = task_resolver.graph_key(street_name)
+    return key if key in _graph_keys(graph_path) else None
+
+
+def _graph_keys(graph_path: Any) -> set:
+    try:
+        return task_resolver._available_graphs(Path(graph_path))
+    except Exception:                       # pragma: no cover - defensive
+        return set()
+
+
 def book_reset_playground_word() -> str:
     """The book's word for the playground hub ('Playground'), imported lazily."""
     try:
@@ -298,7 +319,13 @@ class InitReport:
     """What INIT found.  ``ok`` is False only when nothing at all could be read."""
 
     area_name: Optional[str] = None
+    # The graph the toon is actually standing in: the STREET graph when the book
+    # named a graphed street, else the playground graph. This is what the runner
+    # adopts as CurrentArea.
     area_graph: Optional[str] = None
+    # The neighbourhood's playground graph, regardless of where in it the toon
+    # is standing -- where Toon HQ and the gag shop live.
+    playground_graph: Optional[str] = None
     area_street: Optional[str] = None
     laff: Any = None
     gags: Any = None
@@ -383,7 +410,16 @@ def run_init(
             # the neighbourhood.
             if not report.area_street and getattr(loc, "in_playground", False):
                 report.area_street = book_reset_playground_word()
-            report.area_graph = mapping.get(report.area_name)
+            report.playground_graph = mapping.get(report.area_name)
+            # A toon standing on a STREET is in that STREET's coordinate frame,
+            # not the playground's, so area_graph must name the street graph --
+            # it is what the runner adopts as CurrentArea and what every "where
+            # am I / can I plan here" check keys on. Reporting the playground
+            # graph for a toon on Silly Street is what let a Loopy Lane cog task
+            # start planning in the ttc frame and drive off the graph.
+            report.area_graph = street_graph_key(
+                report.area_street, graph_path
+            ) or report.playground_graph
             if report.area_name and report.area_graph is None:
                 report.errors.append(
                     f"playground {report.area_name!r} has no graph mapping"
@@ -409,7 +445,9 @@ def run_init(
     report.options = build_task_options(
         slots=report.slots,
         json_tasks=json_tasks,
-        playground_graph=report.area_graph,
+        # Toon HQ lives in the PLAYGROUND, so the pickup option targets the
+        # playground graph even when the toon is currently out on a street.
+        playground_graph=report.playground_graph,
         playground_name=report.area_name,
         graph_path=graph_path,
         resolve_fn=resolve_fn,

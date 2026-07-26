@@ -688,6 +688,14 @@ class GraphVisualizer:
         self.margin = margin
         self._recalculate_viewport()
         self._base = self._draw_base()
+        # Cached "base + route corridors" layer. The corridor shading is a
+        # full-frame addWeighted plus ~60 fillPolys (2.6 ms of a 7.2 ms render,
+        # measured 2026-07-26) and it is IDENTICAL on every tick the toon
+        # spends inside one segment -- which is most of them. Keyed on the
+        # route object plus the active segment index, and holding a reference
+        # to the route so identity comparison stays sound.
+        self._route_layer: np.ndarray | None = None
+        self._route_layer_key: tuple[object, int | None] = (None, None)
 
     def _recalculate_viewport(self) -> None:
         positions = [tuple(data["pos"]) for _, data in self.graph.nodes(data=True)]
@@ -708,6 +716,10 @@ class GraphVisualizer:
         if recalculate_viewport:
             self._recalculate_viewport()
         self._base = self._draw_base()
+        # The cached route layer is drawn ON TOP of _base, so a base redraw
+        # (graph swap, editor mutation) invalidates it.
+        self._route_layer = None
+        self._route_layer_key = (None, None)
 
     def _draw_base(self) -> np.ndarray:
         image = np.full((self.height, self.width, 3), (30, 32, 38), np.uint8)
@@ -787,6 +799,35 @@ class GraphVisualizer:
                     cv.LINE_AA,
                 )
         return image
+
+    def _shaded_base(
+        self, route: Route | None, command: ControlCommand | None
+    ) -> np.ndarray:
+        """A fresh canvas with the route's corridor shading already on it.
+
+        The shading is the most expensive thing in a render (a full-frame
+        ``addWeighted`` plus one ``fillPoly`` per corridor: 2.6 ms of 7.2 ms,
+        measured 2026-07-26) and it depends only on the route and which segment
+        is active -- neither of which changes on the great majority of ticks.
+        So it is drawn once into a cached layer and copied thereafter, which is
+        the same cost as the ``_base.copy()`` a render needed anyway.
+        """
+        if route is None:
+            return self._base.copy()
+        active_segment = command.segment_index if command is not None else None
+        cached_route, cached_segment = self._route_layer_key
+        # IDENTITY, not ==: Route is a frozen dataclass whose first field is the
+        # networkx graph, so == would compare whole graphs every tick.
+        if (
+            self._route_layer is None
+            or cached_route is not route
+            or cached_segment != active_segment
+        ):
+            layer = self._base.copy()
+            self._draw_route_areas(layer, route, active_segment)
+            self._route_layer = layer
+            self._route_layer_key = (route, active_segment)
+        return self._route_layer.copy()
 
     def _draw_route_areas(
         self,
@@ -1086,8 +1127,11 @@ class GraphVisualizer:
         )
         thumb_width = max(1, round(frame.shape[1] * scale))
         thumb_height = max(1, round(frame.shape[0] * scale))
+        # INTER_LINEAR, not INTER_AREA: this is a barely-downscaled debug
+        # thumbnail (800x600 -> ~688x516) where INTER_AREA costs 1.00 ms and
+        # INTER_LINEAR 0.34 ms for a mean absolute pixel difference of 0.36.
         thumb = cv.resize(
-            frame, (thumb_width, thumb_height), interpolation=cv.INTER_AREA
+            frame, (thumb_width, thumb_height), interpolation=cv.INTER_LINEAR
         )
         for item in state.threats:
             x0, y0, x1, y1 = (round(value * scale) for value in item.box)
@@ -1217,13 +1261,8 @@ class GraphVisualizer:
         battle_debug=None,
         battle_dry_run: bool = False,
     ) -> np.ndarray:
-        image = self._base.copy()
+        image = self._shaded_base(route, command)
         if route is not None:
-            self._draw_route_areas(
-                image,
-                route,
-                command.segment_index if command is not None else None,
-            )
             transformed = [self.viewport.transform(point) for point in route.points]
             for index, (start, end) in enumerate(zip(transformed, transformed[1:])):
                 active = command is not None and index == command.segment_index

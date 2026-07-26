@@ -253,20 +253,49 @@ class FailurePathTests(unittest.TestCase):
         self.assertEqual(len(provider), 1)          # NOT acked -> re-START retries
         self.assertGreaterEqual(runner.park_calls, 1)
 
-    def test_reset_escalation_mid_task_does_not_ack(self) -> None:
+    def _reset_cycle(self, ex) -> None:
+        """One RESET -> IDLE -> (pre_update applies the pending resume)."""
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))
+        ex.pre_update((0.0, 0.0))
+
+    def test_a_completed_reset_resumes_the_task_instead_of_failing(self) -> None:
+        """The toon is standing in the playground -- a startable place.
+
+        Abandoning the task there is needlessly final: an 8-cog hunt cannot
+        survive a single stall if one reset ends the run.
+        """
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _cog_dest(count=8)})
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        ex.defeats = 2
+        self._reset_cycle(ex)
+        self.assertTrue(ex.active, "gave up after a completed reset")
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(ex.resets, 1)
+        self.assertEqual(ex.defeats, 2, "lost the defeats already banked")
+        self.assertEqual(len(ex._loaded), 2, "did not re-load a fresh mission")
+        self.assertEqual(len(provider), 1, "acked a task that is not done")
+
+    def test_repeated_resets_eventually_fail_the_task(self) -> None:
         runner = FakeRunner()
         task = object()
         runner.current_task = task
         runner.state = "ACQUIRING"
         provider = StaticTaskProvider([task])
         ex = _make(runner, provider, resolve_map={task: _cog_dest()})
+        ex.max_resets = 2
         ex.pre_update((0.0, 0.0))
         ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
-        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))     # escalating
-        tick = ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))  # parked
-        self.assertTrue(tick.handled)
+        for _ in range(3):
+            self._reset_cycle(ex)
         self.assertFalse(ex.active)
-        self.assertIn("reset", ex.failure_reason.lower())
+        self.assertIn("gave up", ex.failure_reason)
         self.assertEqual(len(provider), 1)
 
     def test_user_stop_aborts_quietly_and_keeps_task(self) -> None:
@@ -284,6 +313,58 @@ class FailurePathTests(unittest.TestCase):
         self.assertFalse(ex.active)
         self.assertIsNone(ex.failure_reason)
         self.assertEqual(len(provider), 1)
+
+
+class OfferedPlanTests(unittest.TestCase):
+    """START builds and loads the mission itself; the executor adopts it.
+
+    Without the hand-off the executor re-resolved the same task on its next
+    pre_update and loaded a second mission over the top -- and a resolver
+    hiccup there would park a run the user had just started.
+    """
+
+    def _plan(self):
+        import task_missions
+
+        return task_missions.build_task_mission(_cog_dest(3), current_graph="ttc")
+
+    def test_an_offered_plan_is_adopted_without_reloading(self) -> None:
+        runner = FakeRunner()
+        runner.state = "ACQUIRING"
+        ex = _make(runner, StaticTaskProvider([]), resolve_map={})
+        task = object()
+        ex.offer_plan(task, self._plan())
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex._loaded, [], "re-loaded a mission START already loaded")
+        self.assertIs(ex.task, task)
+        self.assertEqual(ex.plan.defeat_count, 3)
+
+    def test_a_taskless_option_still_activates(self) -> None:
+        """The Toon HQ pickup has no Task, and still needs the park-on-DONE."""
+        runner = FakeRunner()
+        runner.state = "ACQUIRING"
+        ex = _make(runner, StaticTaskProvider([]), resolve_map={})
+        ex.offer_plan(None, self._plan())
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+
+    def test_the_runners_area_decides_the_approach_legs(self) -> None:
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+
+        class Area:
+            graph_key = "sillystreet"
+
+        runner.current_area = Area()
+        ex = _make(runner, StaticTaskProvider([task]),
+                   resolve_map={task: _cog_dest()})
+        ex.pre_update((0.0, 0.0))
+        legs = ex._loaded[0].legs
+        self.assertEqual(legs[0].graph_name, "sillystreet")   # walk out first
+        self.assertEqual(legs[1].graph_name, "ttc")
 
 
 if __name__ == "__main__":

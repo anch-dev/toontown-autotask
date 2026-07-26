@@ -930,6 +930,85 @@ class ClickRetryTests(unittest.TestCase):
         m.advance()
         self.assertTrue(any(d.click_retries >= 1 for d in seen))
 
+    def test_a_running_round_clock_suppresses_the_retry(self):
+        """Multi-toon battles: the panel stays up while others choose.
+
+        Live (2026-07-26, 3-toon Loopy Lane battle) the panel stayed CHOOSING
+        for ~4 s after a gag that HAD registered; the retry re-clicked it, which
+        on the "Waiting for other Toons" box hits BACK and cancels the pick.
+        A confidently-counting round timer means waiting is correct.
+        """
+        clock = [0.0]
+        actions = _CountingActions()
+        vision = _ScriptedVision([CHOOSING] * 60, timer=25)
+        m = BattleMachine(
+            _FakeCapture(), ThrowSquirtPolicy(), actions, vision=vision,
+            agreement=2, tick=0, coords_probe=lambda _f: False,
+            escape_fn=lambda: False, log=lambda *_: None,
+            time_fn=lambda: clock[0], click_confirm_s=3.0,
+            max_click_retries=2, max_wait_ticks=100, act_below_timer=6)
+        m.advance(); m.advance()
+        self.assertEqual(len(actions.clicks), 1)
+        clock[0] = 20.0                 # long past the confirm deadline
+        m.advance(); m.advance()
+        self.assertEqual(len(actions.clicks), 1, "retried while the clock ran")
+
+    def test_an_expiring_round_clock_still_allows_the_retry(self):
+        """A genuinely lost click (FM-13) must still be recovered."""
+        clock = [0.0]
+        actions = _CountingActions()
+        vision = _ScriptedVision([CHOOSING] * 60, timer=3)
+        m = BattleMachine(
+            _FakeCapture(), ThrowSquirtPolicy(), actions, vision=vision,
+            agreement=2, tick=0, coords_probe=lambda _f: False,
+            escape_fn=lambda: False, log=lambda *_: None,
+            time_fn=lambda: clock[0], click_confirm_s=3.0,
+            max_click_retries=2, max_wait_ticks=100, act_below_timer=6)
+        m.advance(); m.advance()
+        clock[0] = 4.0
+        m.advance()
+        self.assertEqual(len(actions.clicks), 2)
+        self.assertIn("THROW", actions.clicks[1])
+
+
+class WaitingForToonsTests(unittest.TestCase):
+    """The "Waiting for other Toons..." box is a red panel of nearly the same
+    shade and aspect as the gag panel, so find_panel matches it.  Reading it as
+    CHOOSING is what made the controller re-click a gag it had already picked
+    (live, 2026-07-26)."""
+
+    REF = os.path.join("reference_ui", "combat",
+                       "ttr_waiting_for_other_toons.png")
+
+    @unittest.skipUnless(os.path.exists(REF), "reference capture missing")
+    def test_the_waiting_box_is_not_the_gag_panel(self):
+        import cv2
+
+        frame = cv2.imread(self.REF)
+        bbox = cv_mod.find_panel(frame)
+        self.assertIsNotNone(bbox, "find_panel still matches the waiting box")
+        self.assertTrue(cv_mod.is_waiting_panel(frame, bbox))
+        state = cv_mod.analyze(frame, CombatVision())
+        self.assertEqual(state.phase, IN_BATTLE_WAITING)
+        self.assertTrue(state.waiting_for_toons)
+        # No panel bbox means nothing downstream can click a gag cell in it.
+        self.assertIsNone(state.panel_bbox)
+
+    @unittest.skipUnless(
+        os.path.exists(os.path.join("reference_ui", "combat",
+                                    "ttr_screenshot_accurate.png")),
+        "reference capture missing")
+    def test_the_real_gag_panel_is_untouched(self):
+        import cv2
+
+        frame = cv2.imread(os.path.join("reference_ui", "combat",
+                                        "ttr_screenshot_accurate.png"))
+        bbox = cv_mod.find_panel(frame)
+        self.assertFalse(cv_mod.is_waiting_panel(frame, bbox))
+        state = cv_mod.analyze(frame, CombatVision())
+        self.assertEqual(state.phase, CHOOSING)
+        self.assertFalse(state.waiting_for_toons)
+
 
 class BattleMachineTickTests(unittest.TestCase):
     """The machine advances one cycle per call and gates by wall-clock time."""

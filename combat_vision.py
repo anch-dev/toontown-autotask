@@ -220,6 +220,9 @@ class BattleState:
     timer_seconds: int | None = None
     timer_confidence: float = 0.0
     total_gags: tuple[int, int] | None = None    # sticky-note "N / M"
+    # Multi-toon battles only: our gag is locked in and the "Waiting for other
+    # Toons..." box is up in place of the gag panel (see is_waiting_panel).
+    waiting_for_toons: bool = False
 
     def track(self, name: str) -> TrackState | None:
         for t in self.tracks:
@@ -674,6 +677,37 @@ def find_panel(frame: np.ndarray) -> tuple[int, int, int, int] | None:
         if best is None or area > best[1]:
             best = ((x, y, w, h), area)
     return best[0] if best else None
+
+
+# A "Waiting for other Toons..." box is a red rounded panel almost the same
+# shade and aspect as the gag panel, so find_panel matches it.  It is told apart
+# by the big white text box filling its middle: measured on TTR captures
+# (2026-07-26) the largest near-white blob is 39.7% of that panel and <= 0.4% of
+# every real gag panel -- a 100x margin, so the threshold is not delicate.
+WAITING_WHITE_BLOB_FRACTION = 0.10
+
+
+def is_waiting_panel(frame: np.ndarray, panel_bbox) -> bool:
+    """Is the red panel at ``panel_bbox`` the "Waiting for other Toons" box?
+
+    In a multi-toon battle the gag panel is replaced by this box after YOU pick,
+    while the others are still choosing.  Reading it as CHOOSING is what made
+    the controller decide its gag click had not registered and re-click -- onto
+    the box's BACK arrow, which CANCELS the pick.  With three toons that loop
+    never resolved and the stall watchdog eventually hauled the toon out of the
+    fight and back to the playground.
+    """
+    if panel_bbox is None:
+        return False
+    x, y, w, h = panel_bbox
+    crop = frame[y:y + h, x:x + w]
+    if crop.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    white = ((hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 200)).astype(np.uint8)
+    count, _labels, stats, _cent = cv2.connectedComponentsWithStats(white)
+    biggest = max((int(stats[i][4]) for i in range(1, count)), default=0)
+    return biggest / float(w * h) >= WAITING_WHITE_BLOB_FRACTION
 
 
 def _bar_color(bgr: np.ndarray) -> str | None:
@@ -1441,7 +1475,14 @@ def analyze(frame: np.ndarray, vision: CombatVision | None = None) -> BattleStat
     state = BattleState()
     state.panel_bbox = find_panel(frame)
     state.cogs = read_cogs(frame, vision.suit_reader, vision.ui_reader)
-    if state.panel_bbox is not None:
+    if state.panel_bbox is not None and is_waiting_panel(frame, state.panel_bbox):
+        # Our gag IS chosen; the other toons are still picking. Not CHOOSING --
+        # nothing to click, and the controller must not treat the still-red
+        # screen as a click that failed to register.
+        state.waiting_for_toons = True
+        state.panel_bbox = None
+        state.phase = IN_BATTLE_WAITING
+    elif state.panel_bbox is not None:
         state.phase = CHOOSING
         state.tracks = read_grid(frame, state.panel_bbox, reader)
         state.buttons = read_buttons(frame, state.panel_bbox)

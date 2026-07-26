@@ -16,6 +16,7 @@ class DXCamCapture:
     region = None
     offset_x = 0
     offset_y = 0
+    _frame_age_ms = None
 
     def __init__(self, window_name=None):
         self.lock = Lock()
@@ -66,6 +67,67 @@ class DXCamCapture:
             return False
         return win32gui.GetForegroundWindow() == self.hwnd
 
+    @staticmethod
+    def _age_of(camera):
+        """Age of ``camera``'s newest buffered frame in ms, or None.
+
+        Defensive on purpose: this is a diagnostic hanging off a third-party
+        attribute (``latest_frame_time``, documented as ``float | None``), and
+        capture must not break if a backend ever returns something else.
+        """
+        try:
+            return (time.perf_counter() - float(camera.latest_frame_time)) * 1000.0
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def frame_age_ms(self):
+        """How stale the last streamed frame was, in ms, or None.
+
+        Pure control latency: everything the bot decides this tick is based on
+        a screen this many milliseconds out of date, and it is invisible in the
+        loop's own frame rate -- a loop pinned at 30 fps can still be acting on
+        50 ms old pixels if the capture thread is sampling too slowly. Bounded
+        by ``start_stream(target_fps=...)``, which is why that is decoupled from
+        the loop rate. ``latest_frame_time`` is on the same QPC clock as
+        ``time.perf_counter``.
+        """
+        return self._frame_age_ms
+
+    def latest_frame_time(self):
+        """QPC timestamp (seconds) of the newest buffered frame, or None.
+
+        Same clock as ``time.perf_counter`` (dxcam converts the duplicator's
+        LastPresentTime with QueryPerformanceFrequency), so callers can compare
+        it against their own perf_counter readings directly.
+        """
+        try:
+            return float(self.camera.latest_frame_time)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def wait_for_frame_after(self, stamp, timeout=0.033):
+        """Block until the newest buffered frame is stamped after ``stamp``.
+
+        The F1 handshake (PERF_HANDOFF.md section 2): a streamed grab returns
+        the newest *buffered* frame, which is 10-20 ms old and was therefore
+        captured BEFORE whatever keypress the caller just sent. Polling
+        ``latest_frame_time`` until it passes ``stamp`` guarantees the next
+        grab sees pixels presented after the press, without guessing a settle
+        constant. Bounded by ``timeout`` so a game that stops presenting
+        (unfocused / paused) cannot stall the loop; returns True only when a
+        post-``stamp`` frame actually arrived.
+        """
+        if not getattr(self.camera, "is_capturing", False):
+            return False
+        deadline = time.perf_counter() + timeout
+        while True:
+            newest = self.latest_frame_time()
+            if newest is not None and newest > stamp:
+                return True
+            if time.perf_counter() >= deadline:
+                return False
+            time.sleep(0.001)
+
     def get_screenshot(self):
         if self.camera.is_capturing:
             # Read the most recent buffered frame without waiting for a new
@@ -75,6 +137,7 @@ class DXCamCapture:
             while frame is None:
                 time.sleep(0.001)
                 frame = self.camera.grab(copy=True)
+            self._frame_age_ms = self._age_of(self.camera)
             return np.ascontiguousarray(frame)
 
         # Reuse DXCam's cached frame if the desktop has not changed. This also

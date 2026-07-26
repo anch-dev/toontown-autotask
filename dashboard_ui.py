@@ -44,6 +44,18 @@ DANGER = "#e5484d"
 PANEL_WIDTH = 330
 NO_TASK = "— no tasks — press INIT —"
 
+# Ceiling on the area of the rendered view, in pixels. The blit is paid on the
+# control thread and scales with displayed pixels (measured 2026-07-26 with the
+# paste path: 0.16 Mpx 2.0 ms, 0.32 Mpx 3.6, 0.63 Mpx 6.9, 1.32 Mpx 11.4), so
+# an unbounded view lets the size of the user's window set the bot's frame rate.
+#
+# Note this cap only bites on a LARGE window: with the game at 800x600 and the
+# dashboard placed beside it, the view pane comes out ~1274 px wide, which fits
+# the 1840x720 render into 0.63 Mpx -- already under the cap. It is insurance
+# against a maximised dashboard, not a routine tuning knob.
+# See _target_size / _blit. Override per-window with max_view_pixels=.
+MAX_VIEW_PIXELS = 640_000
+
 # The smallest window Tk will actually give us once the control panel's widget
 # stack and the START button are laid out. MEASURED, not guessed: asking for
 # 636px high yielded 734, which silently overran the gap the window had been
@@ -223,7 +235,8 @@ class BotWindow:
         view_width: int = 0,
         screen_fraction: float = 0.92,
         avoid_rect: Optional[tuple] = None,
-        image_fps: float = 15.0,
+        image_fps: float = 30.0,
+        max_view_pixels: int = MAX_VIEW_PIXELS,
         on_init: Optional[Callable[[], None]] = None,
         on_start: Optional[Callable[[], None]] = None,
         on_stop: Optional[Callable[[], None]] = None,
@@ -246,10 +259,16 @@ class BotWindow:
         self.view_width = view_width
         self.fixed_view_width = view_width > 0
         self._view_size = (view_width or 920, 0)
-        # The control loop ticks at 30 fps; the graph does not need to. Redraw
-        # costs ~5 ms of repaint, so cap the image refresh and let the cheap
-        # 0.03 ms pump() carry the widgets every tick.
+        # Repaint rate. This was 15 -- half the control loop -- because a
+        # painted frame cost 22 ms (render 7 + blit 15) and the loop could not
+        # afford one every tick. Three fixes (the paste path in _blit, the
+        # cached route layer, and the cheaper cog thumbnail, all 2026-07-26)
+        # brought a painted frame to 13 ms, which fits inside a 33 ms tick
+        # alongside the ~16 ms bot half -- so the dashboard is back at the
+        # loop's own rate. If the perf line ever shows the loop falling under
+        # its --fps cap, --dashboard-fps 20 is the knob to reach for first.
         self.image_period = 1.0 / image_fps if image_fps > 0 else 0.0
+        self.max_view_pixels = max_view_pixels
         self._last_image_at = 0.0
         self._last_frame = None
 
@@ -512,6 +531,22 @@ class BotWindow:
         if text:
             self.set_message(text)
 
+    def image_due(self) -> bool:
+        """Would :meth:`set_image` accept a frame right now?
+
+        Lets the caller skip BUILDING a frame it would only throw away -- the
+        mission loop's render (graph + coordinate crop + cog view) costs far
+        more than the blit, and rate-limiting only the blit meant that whole
+        cost was paid every tick for nothing.
+        """
+        if self._closed:
+            return False
+        if not self.image_period:
+            return True
+        import time
+
+        return time.monotonic() - self._last_image_at >= self.image_period
+
     def set_image(self, frame, *, force: bool = False) -> None:
         """Show a BGR ndarray in the view pane, scaled to ``view_width``.
 
@@ -540,7 +575,27 @@ class BotWindow:
         self._blit(frame)
 
     def _blit(self, frame) -> None:
-        """Scale ``frame`` to fill the view pane and show it."""
+        """Scale ``frame`` to fill the view pane and show it.
+
+        **The PhotoImage is created once and then written in place.** Building
+        a fresh ``ImageTk.PhotoImage`` and handing it to
+        ``Label.configure(image=)`` every frame was the single largest cost in
+        the whole tick: measured 2026-07-26 on a 1274x498 view, ``configure``
+        alone is 4.4 ms (it allocates a new Tk image object, drops the old one,
+        and re-propagates the label's requested geometry), on top of 2.1 ms to
+        build the PhotoImage. ``paste`` reuses the existing Tk image, so the
+        geometry never changes and Tk simply redraws the pixels -- same output,
+        8.5 ms cheaper per painted frame (24.9 -> 16.4 ms including the render
+        and the pump that flushes the redraw).
+
+        The PhotoImage is only rebuilt when the target SIZE changes (a window
+        drag-resize), because ``paste`` cannot reshape a Tk image.
+
+        The downscale and the colour swap go through cv2, NOT PIL: PIL's
+        ``fromarray`` on the full 1840x720 render costs ~10.6 ms and its resize
+        another ~5.2 ms. ``cv.INTER_AREA`` is the right filter for a downscale
+        and keeps text and the coordinate crop legible.
+        """
         import cv2 as cv
         from PIL import Image, ImageTk
 
@@ -550,17 +605,33 @@ class BotWindow:
             frame = cv.resize(
                 frame, (target_w, target_h), interpolation=cv.INTER_AREA
             )
-        rgb = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
-        self._photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.view.configure(image=self._photo)
+        image = Image.fromarray(cv.cvtColor(frame, cv.COLOR_BGR2RGB))
+        photo = self._photo
+        if photo is None or (photo.width(), photo.height()) != (
+            target_w, target_h
+        ):
+            self._photo = ImageTk.PhotoImage(image, master=self.root)
+            self.view.configure(image=self._photo)
+        else:
+            photo.paste(image)
 
     def _target_size(self, width: int, height: int) -> tuple[int, int]:
         """Largest size fitting the pane while preserving aspect ratio.
 
         Fitting BOTH dimensions is what stops the grey border growing: a pure
         width-fit leaves vertical slack on a wide window and horizontal slack
-        on a tall one. Never upscales past 2x -- the render is not that
-        detailed and a huge upscale only costs repaint time.
+        on a tall one.
+
+        Two caps, both there to bound _blit's cost:
+
+        * **never upscale.** Blowing the render up past 1:1 adds no detail and
+          costs repaint time in proportion to the extra pixels. On a maximised
+          window the old 2x allowance turned an 1840x720 render into 2025x792.
+        * **``max_view_pixels``.** Even at 1:1 a big render is expensive (1.32
+          Mpx costs ~14 ms), and the window size is the user's choice, not a
+          performance budget. Clamping the AREA keeps a maximised dashboard
+          from starving the control loop; the view is then letterboxed in the
+          pane rather than filling it.
         """
         if self.fixed_view_width:
             scale = self.view_width / float(width)
@@ -569,7 +640,11 @@ class BotWindow:
             if pane_w <= 1 or pane_h <= 1:
                 return width, height
             scale = min(pane_w / float(width), pane_h / float(height))
-        scale = max(0.1, min(scale, 2.0))
+        scale = min(scale, 1.0)
+        if self.max_view_pixels > 0:
+            budget = (self.max_view_pixels / float(width * height)) ** 0.5
+            scale = min(scale, budget)
+        scale = max(0.1, scale)
         return max(1, int(width * scale)), max(1, int(height * scale))
 
     def _on_view_resize(self, event) -> None:
@@ -578,7 +653,10 @@ class BotWindow:
         if size == self._view_size:
             return
         self._view_size = size
-        self.view_width = size[0]
+        if not self.fixed_view_width:
+            # An explicit --view-width is a pin, not a starting point; letting
+            # the pane's Configure event overwrite it made the flag a no-op.
+            self.view_width = size[0]
         if self._last_frame is not None and not self._closed:
             # Immediate re-fit so a drag-resize tracks instead of waiting for
             # the next rate-limited tick.

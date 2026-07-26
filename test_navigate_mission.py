@@ -30,7 +30,9 @@ from street_runtime import (
     CogPipeline,
     CoordinateSmoother,
     bias_and_guard,
+    circular_mean,
     door_guard_record,
+    signed_heading_delta,
 )
 
 
@@ -42,6 +44,7 @@ def observation(
     distance: float | None = None,
     black: bool = False,
     battle: bool = False,
+    panel_blocked: bool = False,
 ) -> Observation:
     return Observation(
         now=now,
@@ -50,6 +53,7 @@ def observation(
         distance_to_target=distance,
         black_screen=black,
         battle=battle,
+        panel_blocked=panel_blocked,
     )
 
 
@@ -545,6 +549,61 @@ class CoordinateSmootherTests(unittest.TestCase):
         self.assertEqual(len(smoother.samples), 0)
 
 
+class HeadingLeadTests(unittest.TestCase):
+    """The circular mean is centred, so its heading is ~2 frames stale.
+
+    Measured 65-104 ms across all ten street recordings (2026-07-26). That is
+    dead time in the loop that steers on heading error, and dead time is what
+    makes a proportional controller oversteer.
+    """
+
+    def turning(self, smoother, *, rate_deg_s: float, ticks: int,
+                dt: float = 1 / 30, start: float = 0.0):
+        fix = None
+        for index in range(ticks):
+            now = index * dt
+            heading = (start + rate_deg_s * now) % 360.0
+            fix = smoother.update({"x": 0.0, "y": 0.0, "h": heading}, now)
+        return fix, (start + rate_deg_s * (ticks - 1) * dt) % 360.0
+
+    def test_a_steady_turn_reports_close_to_the_true_heading(self) -> None:
+        smoother = CoordinateSmoother()
+        fix, truth = self.turning(smoother, rate_deg_s=90.0, ticks=12)
+        # Without the lead the circular mean sits 2 frames back: at 90 deg/s
+        # and a 33 ms tick that is 6 degrees of error.
+        self.assertLess(abs(signed_heading_delta(fix.heading, truth)), 1.5)
+
+    def test_a_still_toon_gets_no_correction(self) -> None:
+        smoother = CoordinateSmoother()
+        fix, truth = self.turning(smoother, rate_deg_s=0.0, ticks=10, start=42.0)
+        self.assertAlmostEqual(fix.heading, truth, places=6)
+
+    def test_the_lead_is_clamped(self) -> None:
+        """A turn-rate blow-up must not be able to spin the heading."""
+        smoother = CoordinateSmoother()
+        fix, _ = self.turning(smoother, rate_deg_s=4000.0, ticks=12)
+        mean = circular_mean([s["h"] for s in smoother.samples])
+        self.assertLessEqual(
+            abs(signed_heading_delta(fix.heading, mean)),
+            CoordinateSmoother.MAX_HEADING_LEAD_DEG + 1e-6,
+        )
+
+    def test_the_lead_wraps_across_zero(self) -> None:
+        smoother = CoordinateSmoother()
+        fix, truth = self.turning(smoother, rate_deg_s=90.0, ticks=12, start=350.0)
+        self.assertLess(abs(signed_heading_delta(fix.heading, truth)), 1.5)
+        self.assertGreaterEqual(fix.heading, 0.0)
+        self.assertLess(fix.heading, 360.0)
+
+    def test_reset_forgets_the_turn_rate(self) -> None:
+        """A zone transition must not carry a turn rate into the new frame."""
+        smoother = CoordinateSmoother()
+        self.turning(smoother, rate_deg_s=90.0, ticks=12)
+        smoother.reset()
+        fix, truth = self.turning(smoother, rate_deg_s=0.0, ticks=5, start=10.0)
+        self.assertAlmostEqual(fix.heading, truth, places=6)
+
+
 class WiggleRecoveryTests(unittest.TestCase):
     """FM-3: pulse forward while coordinates stay lost so the camera settles."""
 
@@ -678,6 +737,40 @@ class CoordinateLossTimerTests(unittest.TestCase):
         for t in (11.0, 20.0, 30.0, 40.0):
             runner.update(observation(t))
         self.assertEqual(runner.state, MissionRunner.DRIVING)
+
+    def test_a_bot_held_book_does_not_burn_the_reacquire_timer(self) -> None:
+        """A post-battle progress re-read covers the F1 panel with the book.
+
+        Live (2026-07-26): the re-read blinded ACQUIRING and the mission failed
+        with "no coordinate lock within 15s" while the bot itself was holding
+        the book open.
+        """
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0))                 # ACQUIRING, no lock
+        for t in (1.0, 5.0, 10.0, 20.0, 40.0, 60.0):
+            directive = runner.update(observation(t, panel_blocked=True))
+            self.assertTrue(directive.release_keys, f"kept driving blind at {t}")
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        # The book closes: the timer resumes from where it paused, it does not
+        # trip instantly on the accumulated wall clock.
+        runner.update(observation(61.0))
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        runner.update(observation(77.0))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+
+    def test_park_clears_a_standing_failure(self) -> None:
+        """The live loop breaks on any tick with an unhandled directive.failure.
+
+        A failure left standing after the executor parked killed the process on
+        the very next tick.
+        """
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0))
+        runner.update(observation(20.0))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        runner.park()
+        self.assertIsNone(runner.failure)
+        self.assertIsNone(runner.update(observation(21.0)).failure)
 
     def test_blind_driving_fails_after_coord_loss_timeout(self) -> None:
         runner = self.driving_runner()

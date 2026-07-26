@@ -121,6 +121,23 @@ class TestScriptedProvider(unittest.TestCase):
         p.ack(Task(kind="RECOVER"))          # not the head
         self.assertEqual(len(p), 1)
 
+    def test_pending_lists_every_task_without_consuming(self):
+        """navigate_mission's INIT survey lists the whole file in the dropdown.
+
+        poll() only ever exposes the head, so the dashboard needs pending();
+        an empty result here is what makes injected tasks silently vanish
+        from the task list.
+        """
+        _write(self.path, [{"kind": "DEFEAT_COG", "cog": "Bloodsucker"},
+                           {"kind": "VISIT", "npc": "Flippy"}], 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        p._reload()
+        pending = p.pending()
+        self.assertEqual([t.kind for t in pending],
+                         ["DEFEAT_COG", "VISIT"])
+        self.assertEqual(len(p), 2)          # listing consumes nothing
+        self.assertTrue(self.path.exists())
+
     def test_new_file_after_consume_is_picked_up(self):
         _write(self.path, {"kind": "VISIT"}, 1_000)
         p = st.ScriptedTaskProvider(self.path)

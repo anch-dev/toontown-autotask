@@ -62,6 +62,7 @@ from street_runtime import (  # noqa: F401
     circular_mean,
     escape_pressed,
     keep_window_on_top,
+    parse_f1_settle,
     resolve_target_node,
 )
 
@@ -108,10 +109,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--window", default="Toontown Rewritten")
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
-        "--f1-settle",
+        "--capture-fps",
         type=float,
+        default=120.0,
+        help="rate the dxcam thread samples the screen at (default: "
+        "%(default)s); deliberately above --fps to bound how stale the frame "
+        "the loop acts on can be",
+    )
+    parser.add_argument(
+        "--f1-settle",
+        type=parse_f1_settle,
         default=0.01,
-        help="seconds to wait after each F1 refresh before capturing",
+        help="seconds to wait after each F1 refresh before capturing, "
+        "or 'auto' to wait for the first frame presented after the press",
     )
     parser.add_argument(
         "--no-f1-refresh",
@@ -329,7 +339,9 @@ def main() -> None:
 
     pg.PAUSE = 0
     frame_period = 1.0 / max(args.fps, 1.0)
-    capture.start_stream(target_fps=round(max(args.fps, 1.0)))
+    # Decoupled from the loop rate on purpose -- see the same call in
+    # navigate_mission.main for the latency measurements behind it.
+    capture.start_stream(target_fps=round(max(args.capture_fps, args.fps, 1.0)))
     emergency_stop = EmergencyStop()
 
     def walk_into_door(command: ControlCommand, seconds: float) -> None:

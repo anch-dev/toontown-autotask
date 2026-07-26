@@ -190,11 +190,68 @@ class BotWindowTests(unittest.TestCase):
     def test_image_is_rate_limited(self):
         import numpy as np
 
+        # Pin the period rather than leaning on the default: the default is now
+        # 30 fps (a 33 ms window) and a slow test machine can outrun it.
+        self.window.image_period = 5.0
         frame = np.zeros((360, 800, 3), dtype=np.uint8)
         self.window.set_image(frame, force=True)
         first = self.window._last_image_at
+        self.assertFalse(self.window.image_due())
         self.window.set_image(frame)          # immediately after: skipped
         self.assertEqual(self.window._last_image_at, first)
+
+    def test_the_view_area_is_capped_so_a_big_window_cannot_starve_the_loop(self):
+        """Handing pixels to Tk costs ~10.6 ms/Mpx ON THE CONTROL THREAD."""
+        self.window.fixed_view_width = False
+        self.window.max_view_pixels = 640_000
+        self.window._view_size = (3000, 1600)          # maximised on a big screen
+        w, h = self.window._target_size(1840, 720)
+        self.assertLessEqual(w * h, 640_000)
+        self.assertAlmostEqual(w / h, 1840 / 720, places=1)
+
+    def test_the_view_is_never_upscaled(self):
+        """Upscaling adds no detail and costs repaint time in proportion."""
+        self.window.fixed_view_width = False
+        self.window.max_view_pixels = 0                # cap off: only the 1:1 rule
+        self.window._view_size = (4000, 4000)
+        self.assertEqual(self.window._target_size(1840, 720), (1840, 720))
+
+    def test_repeat_blits_reuse_one_photoimage(self):
+        """The paste path is the single biggest saving in the tick.
+
+        Building a fresh ``ImageTk.PhotoImage`` and re-``configure``-ing the
+        label costs 8.5 ms more per painted frame than pasting into the
+        existing Tk image (measured 2026-07-26 at 1274x498), because
+        ``configure`` re-propagates the label's geometry every time. If this
+        ever regresses to a new PhotoImage per frame, the dashboard has to
+        drop back to half the loop rate.
+        """
+        import numpy as np
+
+        self.window.fixed_view_width = True
+        self.window.view_width = 400
+        frame = np.zeros((360, 800, 3), dtype=np.uint8)
+        self.window.set_image(frame, force=True)
+        first = self.window._photo
+        self.assertIsNotNone(first)
+        for value in (40, 90, 160):
+            frame[:] = value
+            self.window.set_image(frame, force=True)
+            self.assertIs(self.window._photo, first)
+
+    def test_a_size_change_rebuilds_the_photoimage(self):
+        """``paste`` cannot reshape a Tk image, so a resize must rebuild it."""
+        import numpy as np
+
+        self.window.fixed_view_width = True
+        self.window.view_width = 400
+        frame = np.zeros((360, 800, 3), dtype=np.uint8)
+        self.window.set_image(frame, force=True)
+        first = self.window._photo
+        self.window.view_width = 300               # drag-resize the pane
+        self.window.set_image(frame, force=True)
+        self.assertIsNot(self.window._photo, first)
+        self.assertEqual(self.window._photo.width(), 300)
 
     def test_image_fits_both_dimensions_of_the_pane(self):
         """No growing grey border: the fit is bounded by width AND height."""

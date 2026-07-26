@@ -232,6 +232,31 @@ class RunInitTests(unittest.TestCase):
         self.assertEqual(len(report.options), 2)   # task + Toon HQ
         self.assertTrue(report.ok)
 
+    def test_a_toon_on_a_street_reports_the_STREET_graph(self):
+        """area_graph is the frame the toon is actually standing in.
+
+        Reporting the playground graph for a toon out on Silly Street is what
+        let a Loopy Lane cog task start planning ttc-graph routes against Silly
+        Street coordinates and drive off the graph.
+        """
+        report = self.survey(
+            location_fn=lambda: FakeLocation(street="Silly Street"))
+        self.assertEqual(report.area_graph, "sillystreet")
+        self.assertEqual(report.playground_graph, "ttc")
+        self.assertEqual(report.errors, [])
+
+    def test_an_ungraphed_street_falls_back_to_the_playground_graph(self):
+        report = self.survey(
+            location_fn=lambda: FakeLocation(street="Maple Street"))
+        self.assertEqual(report.area_graph, "ttc")
+
+    def test_the_toon_hq_option_still_targets_the_playground(self):
+        report = self.survey(
+            location_fn=lambda: FakeLocation(street="Silly Street"))
+        hq = [o for o in report.options if o.source == SOURCE_HQ]
+        self.assertEqual(len(hq), 1)
+        self.assertEqual(hq[0].destination.street, "ttc")
+
     def test_area_text_flags_an_ungraphed_playground(self):
         report = self.survey(location_fn=lambda: FakeLocation("Donald's Dock"))
         self.assertIsNone(report.area_graph)

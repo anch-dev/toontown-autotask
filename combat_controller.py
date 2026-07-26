@@ -427,12 +427,38 @@ class BattleMachine:
             return "max-rounds"
         return None
 
+    def _round_clock_running(self) -> bool:
+        """Is the round timer still confidently counting down?
+
+        In a MULTI-TOON battle the gag panel stays up after your pick while the
+        other toons choose -- seconds of perfectly normal CHOOSING that the
+        3 s click-confirm deadline used to read as "my click failed", so it
+        re-clicked and cancelled a good pick.  A running clock means waiting is
+        the correct thing to do; only an expired/unreadable one makes a genuine
+        lost click (FM-13) indistinguishable from patience, and then the retry
+        still fires.
+        """
+        state = self.summary.last_state
+        if state is None or state.timer_seconds is None:
+            return False
+        return (state.timer_confidence >= 0.6
+                and state.timer_seconds > self._act_below_timer)
+
     def _maybe_retry_click(self, dbg) -> None:
         if not (self._pending_commit and self._pending_action is not None):
             return
         if self._click_deadline is None or self._time_fn() < self._click_deadline:
             return
+        if self._round_clock_running():
+            return
         if self._click_retries >= self._max_click_retries:
+            if self._click_retries == self._max_click_retries:
+                self._click_retries += 1        # log this once, not per tick
+                self._log(
+                    "combat: gag click still unconfirmed after "
+                    f"{self._max_click_retries} retries -- waiting for the "
+                    "phase to change (max_wait_ticks will end the fight)"
+                )
             return
         self._click_retries += 1
         self._log("combat: gag click did not register (phase still CHOOSING) "

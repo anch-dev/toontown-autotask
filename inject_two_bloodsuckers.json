@@ -1,0 +1,14 @@
+{
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Bloodsucker",
+            "count": 2,
+            "progress": [0, 2],
+            "location": {
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        }
+    ]
+}

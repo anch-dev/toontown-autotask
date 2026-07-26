@@ -9,6 +9,7 @@ from navigate_mission import AdjacentTarget, HomeTarget, NodeTarget
 from navigation import game_heading_to_math  # noqa: F401  (ensures import graph)
 from task_missions import (
     UnsupportedTaskError,
+    _return_leg,
     build_task_mission,
 )
 from task_resolver import COG, DOOR, NONE, CogSpec, ResolvedDestination
@@ -211,6 +212,59 @@ class PlaygroundDoorMissionTests(unittest.TestCase):
         )
         with self.assertRaises(UnsupportedTaskError):
             build_task_mission(dest, start_on_street=False)
+
+
+class CurrentGraphApproachTests(unittest.TestCase):
+    """``current_graph`` decides the approach legs (the wrong-street bug).
+
+    A toon standing on Silly Street with a Loopy Lane task used to get the bare
+    ttc->loopylane playground leg, which planned ttc-graph routes against Silly
+    Street coordinates and drove off the graph.
+    """
+
+    def test_on_a_sibling_street_walks_back_out_first(self) -> None:
+        plan = build_task_mission(_cog_dest(count=8), current_graph="sillystreet")
+        legs = plan.mission.legs
+        self.assertEqual(len(legs), 4)
+        self.assertEqual(legs[0].graph_name, "sillystreet")
+        self.assertTrue(legs[0].drive_through)
+        self.assertEqual(legs[1].graph_name, "ttc")
+        self.assertEqual(legs[1].target.label, "loopylane")
+        # The cycle must still start at the first shuttle leg, not the prefix.
+        self.assertEqual(plan.mission.cycle_from, 2)
+
+    def test_the_return_leg_resolves_on_both_label_conventions(self) -> None:
+        """Silly Street labels the tunnel 'ttc', Loopy Lane 'ttc-tunnel'."""
+        for street, expected in (("sillystreet", 34), ("loopylane", 0)):
+            graph = load_graph(Path("graphs.json"), street)
+            leg = _return_leg(street, "ttc")
+            self.assertEqual(leg.target.resolve(graph), expected, street)
+
+    def test_in_the_playground_keeps_the_single_tunnel_leg(self) -> None:
+        plan = build_task_mission(_cog_dest(), current_graph="ttc")
+        self.assertEqual(plan.mission.legs[0].graph_name, "ttc")
+        self.assertEqual(plan.mission.cycle_from, 1)
+
+    def test_already_on_the_target_street_needs_no_approach(self) -> None:
+        plan = build_task_mission(_cog_dest(), current_graph="loopylane")
+        self.assertEqual(plan.mission.legs[0].graph_name, "loopylane")
+        self.assertEqual(plan.mission.cycle_from, 0)
+
+    def test_an_unknown_area_falls_back_to_the_playground_assumption(self) -> None:
+        plan = build_task_mission(_cog_dest(), current_graph="somewhere-new")
+        self.assertEqual(plan.mission.legs[0].graph_name, "ttc")
+
+    def test_a_playground_door_from_a_street_walks_back_first(self) -> None:
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=DOOR, street="ttc",
+            street_name="Toontown Central", door_node=11, building="Toon HQ",
+        )
+        plan = build_task_mission(dest, current_graph="loopylane")
+        legs = plan.mission.legs
+        self.assertEqual(len(legs), 2)
+        self.assertEqual(legs[0].graph_name, "loopylane")
+        self.assertEqual(legs[1].graph_name, "ttc")
+        self.assertEqual(legs[1].target.node, 11)
 
 
 if __name__ == "__main__":

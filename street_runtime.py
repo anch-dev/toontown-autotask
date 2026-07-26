@@ -231,6 +231,11 @@ def circular_mean(values: list[float]) -> float:
     return degrees(atan2(y, x)) % 360.0
 
 
+def signed_heading_delta(to_heading: float, from_heading: float) -> float:
+    """Shortest signed turn from one heading to another, in (-180, 180]."""
+    return (to_heading - from_heading + 180.0) % 360.0 - 180.0
+
+
 class KeyController:
     def __init__(self, *, enabled: bool) -> None:
         self.enabled = enabled
@@ -411,12 +416,17 @@ class CoordinateSmoother:
     # Well above any legitimate toon speed (sprinting included); only
     # catches teleport-scale misreads.
     MAX_SPEED_UNITS_S = 100.0
+    # Biggest correction the heading lead may apply, in degrees. A turn-rate
+    # blow-up must never be able to spin the reported heading.
+    MAX_HEADING_LEAD_DEG = 25.0
 
     def __init__(self, sample_count: int = 5) -> None:
         self.samples: deque[dict[str, float]] = deque(maxlen=sample_count)
         self.heading_cache = HeadingCache()
         self.lost_since: float | None = None
         self._last_accepted: tuple[float, float, float] | None = None
+        # Recent (time, circular-mean heading) pairs, for the lead below.
+        self._heading_history: deque[tuple[float, float]] = deque(maxlen=4)
 
     def reset(self) -> None:
         """Forget samples, cached heading, and loss state (zone transition)."""
@@ -424,6 +434,50 @@ class CoordinateSmoother:
         self.heading_cache = HeadingCache()
         self.lost_since = None
         self._last_accepted = None
+        self._heading_history.clear()
+
+    def _led_heading(self, heading: float, now: float) -> float:
+        """Undo the averaging lag in ``heading`` by leading it with turn rate.
+
+        ``circular_mean`` over the sample window is a CENTRED estimator: it
+        describes the middle of the window, so the heading it reports is
+        ``(sample_count - 1) / 2`` frames old -- measured at 65-104 ms across
+        all ten street recordings (2026-07-26).  That is dead time in a loop
+        whose whole job is to steer on heading error, and dead time in a
+        proportional controller is exactly what makes it oversteer and wobble.
+
+        The turn rate is taken from the SMOOTHED output series, not from raw
+        samples, and reduced with a median.  That distinction is the whole
+        trick: fitting a line to raw samples (the obvious "zero-lag filter")
+        measured 5-9x MORE misreads leaking through than the plain median,
+        because least squares is outlier-dominated.  Leading the median with a
+        median-of-rates leaves both the leak count and the p99.9 step
+        indistinguishable from no lead at all, while removing most of the lag.
+
+        Position is deliberately NOT led: its lag is the same ~68 ms but at
+        walking speed that is under 1.5 units, far inside corridor widths and
+        arrival radii, and the position path is what FM-7's outlier rejection
+        protects.
+        """
+        history = self._heading_history
+        history.append((now, heading))
+        if len(history) < 3:
+            return heading
+        pairs = list(zip(history, list(history)[1:]))
+        rates = [
+            signed_heading_delta(later[1], earlier[1]) / (later[0] - earlier[0])
+            for earlier, later in pairs
+            if later[0] > earlier[0]
+        ]
+        steps = [later[0] - earlier[0] for earlier, later in pairs
+                 if later[0] > earlier[0]]
+        if not rates:
+            return heading
+        lead_frames = (self.samples.maxlen - 1) / 2.0
+        delta = float(np.median(rates)) * lead_frames * float(np.median(steps))
+        delta = max(-self.MAX_HEADING_LEAD_DEG,
+                    min(self.MAX_HEADING_LEAD_DEG, delta))
+        return (heading + delta) % 360.0
 
     def _plausible(self, coordinate: dict[str, float], now: float) -> bool:
         if self._last_accepted is None:
@@ -473,7 +527,9 @@ class CoordinateSmoother:
                 float(np.median([sample["x"] for sample in self.samples])),
                 float(np.median([sample["y"] for sample in self.samples])),
             )
-            heading = circular_mean([sample["h"] for sample in self.samples])
+            heading = self._led_heading(
+                circular_mean([sample["h"] for sample in self.samples]), now
+            )
             smoothed = {"x": position[0], "y": position[1], "h": heading}
             if all("z" in sample for sample in self.samples):
                 smoothed["z"] = float(
@@ -502,6 +558,14 @@ class PerceptionState:
     fix: CoordinateFix
 
 
+def parse_f1_settle(value: str):
+    """argparse type for ``--f1-settle``: a float, or the string ``auto``."""
+    text = str(value).strip().lower()
+    if text == "auto":
+        return "auto"
+    return float(text)
+
+
 class Perception:
     """F1 refresh + screen capture + coordinate OCR + smoothing, per tick."""
 
@@ -510,11 +574,20 @@ class Perception:
         capture,
         *,
         f1_refresh: bool = True,
-        f1_settle: float = 0.01,
+        f1_settle: "float | str" = 0.01,
     ) -> None:
         self.capture = capture
         self.f1_refresh = f1_refresh
-        self.f1_settle = f1_settle
+        # "auto" replaces the fixed post-press sleep with a timestamp
+        # handshake: wait (bounded) until the capture stream holds a frame
+        # presented AFTER the F1 press, so the panel OCR'd this tick cannot be
+        # the previous press's pixels (PERF_HANDOFF.md section 2). A fixed
+        # settle can only trade staleness against tick budget; the handshake
+        # pays exactly the capture latency, whatever it currently is.
+        self.f1_sync = f1_settle == "auto" and hasattr(
+            capture, "wait_for_frame_after"
+        )
+        self.f1_settle = 0.0 if f1_settle == "auto" else float(f1_settle)
         self.reader = CoordinateReader()
         self.smoother = CoordinateSmoother()
 
@@ -524,8 +597,11 @@ class Perception:
 
     def read(self) -> PerceptionState:
         if self.f1_refresh:
+            pressed_at = time.perf_counter()
             pg.press("f1")
-            if self.f1_settle > 0:
+            if self.f1_sync:
+                self.capture.wait_for_frame_after(pressed_at)
+            elif self.f1_settle > 0:
                 time.sleep(self.f1_settle)
         frame = self.capture.get_screenshot()
         coordinate_frame, result = self.reader.read(frame)

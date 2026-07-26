@@ -118,6 +118,32 @@ class _Atlas:
                             for c, m in self._digit_masks.items()}
         # Whole-number ink masks for the resize-to-fit correlation fallback.
         self._num_masks = {n: self._render_number(n) for n in range(0, 200)}
+        # match_number rescales up to 200 of those masks to the strip's size
+        # and mean-centres each one, EVERY call -- ~380 resizes a frame, which
+        # is 7 of the 7.9 ms read_laff used to cost. The strip size is a
+        # fraction of the laff dial and so is effectively constant, so the
+        # rescaled-and-centred templates are memoised on (number, target
+        # shape). Keyed by shape, it self-heals if the dial ever changes size.
+        self._num_corr: dict[tuple[int, int, int],
+                             tuple[np.ndarray, float]] = {}
+
+    def _correlation_template(self, cand: int, shape: tuple[int, int]):
+        """Mean-centred template at ``shape`` plus its norm, memoised."""
+        key = (cand, shape[0], shape[1])
+        cached = self._num_corr.get(key)
+        if cached is None:
+            import cv2
+
+            tt = cv2.resize(self._num_masks[cand] * 255, (shape[1], shape[0]),
+                            interpolation=cv2.INTER_AREA).astype(np.float32)
+            b = tt - tt.mean()
+            cached = (b, float(np.sqrt((b * b).sum())))
+            if len(self._num_corr) > 4 * len(self._num_masks):
+                # The dial resized (window/resolution change): drop the old
+                # shapes rather than growing without bound.
+                self._num_corr.clear()
+            self._num_corr[key] = cached
+        return cached
 
     @classmethod
     def get(cls) -> "_Atlas":
@@ -183,10 +209,7 @@ class _Atlas:
             tar = t.shape[1] / t.shape[0]
             if not (0.55 * ar <= tar <= 1.7 * ar):   # gross aspect gate
                 continue
-            tt = cv2.resize(t * 255, (up.shape[1], up.shape[0]),
-                            interpolation=cv2.INTER_AREA).astype(np.float32)
-            b = tt - tt.mean()
-            nb = float(np.sqrt((b * b).sum()))
+            b, nb = self._correlation_template(cand, up.shape)
             score = float((a * b).sum() / (na * nb)) if na * nb > 0 else 0.0
             if score > best_score:
                 best_score, best = score, cand
@@ -324,13 +347,20 @@ def read_laff(frame: Optional[np.ndarray]) -> Optional[LaffReading]:
     if blob is None:
         return None
     bx, by, bw, bh = blob
-    gray = _to_gray(frame)
-    y0 = by + int(round(_Y_LO * bh))
-    y1 = by + int(round(_Y_HI * bh))
-    lx0 = bx + int(round(_LEFT_X[0] * bw))
-    lx1 = bx + int(round(_LEFT_X[1] * bw))
-    rx0 = bx + int(round(_RIGHT_X[0] * bw))
-    rx1 = bx + int(round(_RIGHT_X[1] * bw))
+    # Grey the DIAL, not the screen. `_to_gray` is a float mean across the
+    # colour channels, so running it on the whole 800x600 frame cost 6.4 ms
+    # of the 14.7 ms this function took -- to read a box that `_find_dial_blob`
+    # has already located and that measures about 38x14 px. Cropping first
+    # brings that step to 0.09 ms. Every window below is a fraction of bw/bh
+    # and therefore lies inside the blob box, so the crop loses nothing; the
+    # offsets simply become blob-local.
+    gray = _to_gray(frame[by:by + bh, bx:bx + bw])
+    y0 = int(round(_Y_LO * bh))
+    y1 = int(round(_Y_HI * bh))
+    lx0 = int(round(_LEFT_X[0] * bw))
+    lx1 = int(round(_LEFT_X[1] * bw))
+    rx0 = int(round(_RIGHT_X[0] * bw))
+    rx1 = int(round(_RIGHT_X[1] * bw))
 
     cur, cur_conf = _read_eye(gray, y0, y1, lx0, lx1, _CUR_MIN, _CUR_MAX)
     mx, mx_conf = _read_eye(gray, y0, y1, rx0, rx1, _MAX_MIN, _MAX_MAX)

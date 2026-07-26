@@ -31,9 +31,11 @@ Phases of a single task
   180, walk back out the same door, reacquire the street) to finish the visit.
   This assumes the exit is the same door that was entered.
 
-A mission FAILED, or an IDLE reached via a RESET escalation, fails the task
-(no ack).  An IDLE reached any other way is a user STOP -> abort quietly (no
-ack), so a later START retries.
+A mission FAILED fails the task (no ack).  An IDLE reached via a *completed*
+RESET is NOT a failure: the toon is standing in the playground, a perfectly
+startable place, so the executor re-plans from there and carries on with the
+same task (``max_resets`` times; see :meth:`TaskExecutor._after_reset`).  Any
+other IDLE is a user STOP -> abort quietly (no ack), so a later START retries.
 """
 
 from __future__ import annotations
@@ -98,6 +100,7 @@ class TaskExecutor:
         planner_for: Optional[Callable[[str], Any]] = None,
         resolve_fn: Callable[..., Any] = task_resolver.resolve,
         auto_start: bool = False,
+        max_resets: int = 3,
         log: Callable[..., None] = print,
     ) -> None:
         self.runner = runner
@@ -108,6 +111,7 @@ class TaskExecutor:
         self.planner_for = planner_for
         self.resolve_fn = resolve_fn
         self.auto_start = auto_start
+        self.max_resets = max_resets
         self.log = log
 
         self.active = False
@@ -115,11 +119,13 @@ class TaskExecutor:
         self.task: Any = None
         self.plan: Optional[task_missions.TaskMissionPlan] = None
         self.defeats = 0
+        self.resets = 0
         self.failure_reason: Optional[str] = None
         self.phase_text: Optional[str] = None
         self._prev_state: Optional[str] = None
         self._pending: Optional[tuple] = None
         self._last_position: Any = None
+        self._offered: Optional[task_missions.TaskMissionPlan] = None
 
     # ------------------------------------------------------------------
     # Pre-update: activation + deferred mission swaps (must precede update)
@@ -137,10 +143,30 @@ class TaskExecutor:
         left_idle_with_task = (
             self.runner.state != _IDLE and self.runner.current_task is not None
         )
-        if self.auto_start or left_idle_with_task:
+        # An offered plan counts on its own: the Toon HQ pickup option has no
+        # Task behind it, and it still needs the executor to park the bot in
+        # IDLE when it finishes instead of ending the process.
+        if self.auto_start or left_idle_with_task or self._offered is not None:
             self._activate(position)
 
+    def offer_plan(self, task: Any, plan: "task_missions.TaskMissionPlan") -> None:
+        """Adopt a plan the dashboard's START already built AND loaded.
+
+        START does its own resolve-and-load so it can refuse on the dashboard
+        before the toon moves.  Without this hand-off the executor would
+        re-resolve the very same task on its next ``pre_update`` and load a
+        second mission over the top -- and a resolver hiccup there would park a
+        run the user had just started.
+        """
+        self.task = task
+        self._offered = plan
+
     def _activate(self, position: Any) -> None:
+        if self._offered is not None:
+            plan, self._offered = self._offered, None
+            # Already loaded by START; adopt it without reloading.
+            self._start_plan(plan, load=False)
+            return
         task = getattr(self.runner, "current_task", None) or self.provider.poll()
         if task is None:
             return
@@ -158,17 +184,21 @@ class TaskExecutor:
             return
         self._start_plan(plan)
 
-    def _start_plan(self, plan: "task_missions.TaskMissionPlan") -> None:
+    def _start_plan(
+        self, plan: "task_missions.TaskMissionPlan", *, load: bool = True
+    ) -> None:
         self.plan = plan
         self.active = True
         self.phase = self.RUN
         self.defeats = 0
+        self.resets = 0
         self.failure_reason = None
         self._prev_state = None
         self.runner.current_task = self.task
         self.phase_text = self._run_phase_text()
         self.log(f"executor: starting task {plan.kind} -- {plan.describe}")
-        self.on_load(plan.mission)
+        if load:
+            self.on_load(plan.mission)
 
     def _apply_pending(self, position: Any) -> None:
         pending, self._pending = self._pending, None
@@ -182,6 +212,12 @@ class TaskExecutor:
             self.runner.park()
         elif kind == "park_fail":
             self._park_failed(pending[1])
+        elif kind == "resume":
+            # Same task, fresh plan, defeats so far preserved (see _after_reset).
+            defeats, resets = self.defeats, self.resets
+            self._start_plan(pending[1])
+            self.defeats, self.resets = defeats, resets
+            self.phase_text = self._run_phase_text()
 
     # ------------------------------------------------------------------
     # Post-update: observe the runner + drive the exit phase
@@ -242,7 +278,7 @@ class TaskExecutor:
 
         if state == _IDLE:
             if self._prev_state == _RESET:
-                self._park_failed("reset/escalation returned to the playground")
+                self._after_reset(position)
             else:
                 # User pressed STOP: abort quietly, keep the task for a re-START.
                 self.log("executor: aborted by user STOP (task kept, re-START to retry)")
@@ -305,6 +341,37 @@ class TaskExecutor:
             return
         self._pending = ("load", plan)
 
+    def _after_reset(self, position: Any) -> None:
+        """A reset put the toon back in the playground -- retry, don't give up.
+
+        A completed return-to-playground reset leaves the toon in a known,
+        perfectly startable place, so abandoning the task there is needlessly
+        final: an 8-cog hunt cannot survive a single wrong turn if one stall
+        ends the run.  The plan is rebuilt from where the toon NOW is (the
+        playground), so the retry drives out through the tunnel again.
+
+        Bounded by ``max_resets`` so a task that resets every time fails loudly
+        instead of walking the same doomed route forever.
+        """
+        self.resets += 1
+        if self.resets > self.max_resets:
+            self._park_failed(
+                f"gave up after {self.max_resets} resets back to the playground"
+            )
+            return
+        try:
+            plan = self._plan_task(self.task, position)
+        except Exception as exc:
+            self._park_failed(f"cannot re-plan after reset: {exc}")
+            return
+        # Carry the progress already made: the defeats counted so far are real.
+        self.log(
+            f"executor: reset {self.resets}/{self.max_resets} -- resuming "
+            f"{plan.describe} from the playground"
+        )
+        self.phase_text = f"resuming after reset ({self.resets}/{self.max_resets})"
+        self._pending = ("resume", plan)
+
     def _park_failed(self, reason: str) -> None:
         self.failure_reason = reason
         self.phase_text = f"failed: {reason}"
@@ -324,8 +391,21 @@ class TaskExecutor:
             raise task_missions.UnsupportedTaskError(
                 dest.reason or "task could not be resolved"
             )
+        current_graph = self._current_graph()
+        if current_graph is not None:
+            # The runner knows which graph the toon is standing in; that decides
+            # the approach legs outright (a toon on the wrong street gets walked
+            # back through the playground instead of planned in the wrong frame).
+            return task_missions.build_task_mission(
+                dest, current_graph=current_graph
+            )
         on_street = self._start_on_street(dest, position)
         return task_missions.build_task_mission(dest, start_on_street=on_street)
+
+    def _current_graph(self) -> Optional[str]:
+        """graphs.json key of the runner's CurrentArea, when it has one."""
+        area = getattr(self.runner, "current_area", None)
+        return getattr(area, "graph_key", None)
 
     def _start_on_street(self, dest: Any, position: Any) -> bool:
         """True if the toon is already standing on the destination street.

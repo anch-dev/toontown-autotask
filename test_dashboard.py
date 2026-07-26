@@ -268,6 +268,63 @@ class BattlePanelTests(unittest.TestCase):
         self.assertEqual(image.shape, (720, 1840, 3))
 
 
+class RouteLayerCacheTests(unittest.TestCase):
+    """The cached corridor layer must be invisible in the output.
+
+    Corridor shading is a full-frame ``addWeighted`` plus one ``fillPoly`` per
+    corridor -- 2.6 ms of a 7.2 ms render (measured 2026-07-26) -- and it is
+    identical on every tick spent inside one segment. Caching it is worth that
+    2.6 ms only if a cache hit renders exactly what a fresh draw would.
+    """
+
+    def _route_and_visualizer(self):
+        import networkx as nx
+        from navigation import GraphPlanner
+
+        graph = nx.Graph()
+        graph.add_node(0, pos=(0.0, 0.0))
+        graph.add_node(1, pos=(100.0, 0.0))
+        graph.add_node(2, pos=(100.0, 100.0))
+        graph.add_edge(0, 1)
+        graph.add_edge(1, 2)
+        route = GraphPlanner(graph).plan((0.0, 0.0), target_id=2)
+        return route, viz.GraphVisualizer(graph)
+
+    def test_a_cache_hit_renders_what_a_fresh_draw_would(self) -> None:
+        import numpy as np
+
+        route, visualizer = self._route_and_visualizer()
+        cached = visualizer.render(route=route, position=(10.0, 0.0))
+        visualizer._route_layer = None                    # force a cache miss
+        visualizer._route_layer_key = (None, None)
+        fresh = visualizer.render(route=route, position=(10.0, 0.0))
+        self.assertTrue(np.array_equal(cached, fresh))
+
+    def test_the_layer_is_reused_across_ticks_on_the_same_segment(self) -> None:
+        route, visualizer = self._route_and_visualizer()
+        visualizer.render(route=route, position=(10.0, 0.0))
+        layer = visualizer._route_layer
+        self.assertIsNotNone(layer)
+        visualizer.render(route=route, position=(20.0, 0.0))
+        self.assertIs(visualizer._route_layer, layer)
+
+    def test_refresh_invalidates_the_layer(self) -> None:
+        """The layer sits on top of _base, so a base redraw must drop it."""
+        route, visualizer = self._route_and_visualizer()
+        visualizer.render(route=route, position=(10.0, 0.0))
+        self.assertIsNotNone(visualizer._route_layer)
+        visualizer.refresh()
+        self.assertIsNone(visualizer._route_layer)
+
+    def test_a_different_route_object_redraws(self) -> None:
+        route, visualizer = self._route_and_visualizer()
+        visualizer.render(route=route, position=(10.0, 0.0))
+        layer = visualizer._route_layer
+        other, _ = self._route_and_visualizer()
+        visualizer.render(route=other, position=(10.0, 0.0))
+        self.assertIsNot(visualizer._route_layer, layer)
+
+
 # ---------------------------------------------------------------------------
 # Battle PERCEPTION panel (rich debug view from a BattleDebugState)
 # ---------------------------------------------------------------------------

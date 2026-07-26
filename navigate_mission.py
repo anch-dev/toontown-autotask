@@ -56,6 +56,7 @@ from mission_contracts import (
     summarize_task,
 )
 from bot_init import InitRunner as BotInitRunner
+import dashboard_ui
 from dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
 from preflight import ShopExitWatcher
 from task_provider import NullTaskProvider, TaskProvider
@@ -86,11 +87,17 @@ from street_runtime import (
     door_guard_record,
     export_annotated_after_run,
     keep_window_on_top,
+    parse_f1_settle,
     resolve_target_node,
 )
 
 
 BLACK_SCREEN_THRESHOLD = 0.95
+# How often the live loop prints its rolling tick-cost line (see render_tick).
+PERF_REPORT_S = 10.0
+# How often the Tk status rows are rewritten. pump() still runs every tick, so
+# the buttons stay responsive; only the text refresh is throttled.
+STATUS_REFRESH_S = 0.2
 REACQUIRE_TIMEOUT_S = 15.0
 STUCK_TIMEOUT_S = 20.0
 TRANSITION_GRACE_S = 2.0
@@ -124,12 +131,29 @@ BATTLE_CONFIRM_TICKS = 2
 DRIVING_COORD_LOSS_TIMEOUT_S = 45.0
 
 
+# Every Nth row and column is sampled instead of the whole frame. This runs on
+# EVERY tick, and the full-frame form (`np.all(frame == 0, axis=-1)` over 480k
+# pixels) cost 3.36 ms -- the largest per-tick item after the F1 settle sleep
+# and YOLO inference, to answer a yes/no question with a 0.9 threshold.
+# Reading 1/64 of the pixels costs 0.125 ms and, measured over 25 recorded
+# frames plus an all-black one, moves the returned fraction by at most 0.0002.
+BLACK_SCREEN_STRIDE = 8
+
+
 def black_screen_fraction(frame: np.ndarray) -> float:
-    """Fraction of pixels that are pure black in a captured frame."""
+    """Fraction of pixels that are pure black in a captured frame.
+
+    Estimated from a strided subsample (see BLACK_SCREEN_STRIDE): a loading
+    blackout covers the screen, so it is uniform at any sampling density.
+    """
     if frame is None or frame.size == 0:
         return 0.0
-    height, width = frame.shape[:2]
-    return float(np.sum(np.all(frame == 0, axis=-1)) / (height * width))
+    sample = frame[::BLACK_SCREEN_STRIDE, ::BLACK_SCREEN_STRIDE]
+    height, width = sample.shape[:2]
+    if not height or not width:
+        return 0.0
+    # max() over the channel axis beats all(== 0): one pass, no bool temporary.
+    return float(np.count_nonzero(sample.max(axis=-1) == 0) / (height * width))
 
 
 def is_black_screen(
@@ -197,6 +221,33 @@ class LabelTarget:
 
 
 @dataclass(frozen=True)
+class AnyLabelTarget:
+    """Navigate to the first of several labels the graph actually carries.
+
+    Streets were graphed at different times and name their playground tunnel
+    differently -- Silly Street labels it ``ttc``, Loopy Lane ``ttc-tunnel`` --
+    so the return-to-playground leg asks for either instead of pinning one
+    convention and refusing to route on the other street.
+    """
+
+    labels: tuple[str, ...]
+
+    def resolve(self, graph: nx.Graph):
+        for label in self.labels:
+            try:
+                return resolve_target_node(graph, label)
+            except ValueError:
+                continue
+        raise ValueError(
+            "None of " + ", ".join(f'"{label}"' for label in self.labels)
+            + " labels a node in this graph"
+        )
+
+    def describe(self) -> str:
+        return " or ".join(self.labels)
+
+
+@dataclass(frozen=True)
 class AdjacentTarget:
     """Navigate to the waypoint beside a labelled entrance, not the entrance."""
 
@@ -252,7 +303,7 @@ class Leg:
     """
 
     graph_name: str
-    target: LabelTarget | AdjacentTarget | NodeTarget
+    target: LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget
     drive_through: bool = False
     avoidance: bool = True
     home_target: HomeTarget | None = None
@@ -403,6 +454,11 @@ class Observation:
     # Raw per-tick battle signal (red gag panel on screen); the runner
     # debounces it over BATTLE_CONFIRM_TICKS consecutive ticks.
     battle: bool = False
+    # The BOT is deliberately covering the F1 coordinate panel (the Shticker
+    # book, open for a post-interaction progress re-read). Coordinates are
+    # unreadable by design, so no clock may accrue against them -- see the
+    # rebase at the top of update(). Additive; defaults to the old behaviour.
+    panel_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -491,6 +547,10 @@ class MissionRunner:
 
     # States whose per-tick body is delegated to an injected StateHandler.
     HANDLER_STATES = (BATTLE, RECOVER_DOOR, RESET)
+
+    # States that are actively navigating the mission (as opposed to IDLE, a
+    # terminal state, or a recovery handler running its own show).
+    DRIVING_STATES = (ACQUIRING, DRIVING, ENTERING_TUNNEL, TRANSITION)
 
     STATUS = {
         IDLE: "IDLE - WAITING TO START",
@@ -642,7 +702,7 @@ class MissionRunner:
         polled and no handler runs, so the FSM behaves exactly as before.
         """
         now = observation.now
-        self._last_now = now
+        previous_now, self._last_now = self._last_now, now
         # Fresh each tick: only a handler that runs BUSY this tick sets these.
         self._handler_command = None
         self._handler_hold_forward = False
@@ -654,6 +714,23 @@ class MissionRunner:
         if self.state_entered is None:
             self.state_entered = now
             self._last_progress = now
+        if observation.panel_blocked and self.state in self.DRIVING_STATES:
+            # The bot has the Shticker book open over the F1 panel (a progress
+            # re-read after a won battle). Coordinates are unreadable BY
+            # DESIGN, so every clock that punishes a missing lock is rebased by
+            # this tick's delta instead of being left to run: live (2026-07-26)
+            # a post-battle re-read blinded the reacquire timer and failed the
+            # mission with "no coordinate lock within 15s" while the bot was
+            # itself holding the book. Keys are released for the same reason --
+            # steering blind into a shop door is the other way this ends badly.
+            # Handler states (BATTLE/RESET) are excluded: the reset opens the
+            # book on purpose and must keep running.
+            elapsed = 0.0 if previous_now is None else now - previous_now
+            for attr in ("state_entered", "_last_progress", "_coords_lost_since"):
+                value = getattr(self, attr)
+                if value is not None:
+                    setattr(self, attr, value + elapsed)
+            return self._directive(observation, release_keys=True)
         if observation.coordinates_ready:
             self._coords_lost_since = None
         elif self._coords_lost_since is None:
@@ -870,6 +947,11 @@ class MissionRunner:
         self.state = self.IDLE
         self.state_entered = None
         self._battle_ticks = 0
+        # Clearing the failure is load-bearing, not tidiness: the live loop
+        # breaks (and the process exits) on any tick where directive.failure is
+        # set and the executor is not handling it. A failure left standing after
+        # the executor parked killed the bot on the VERY NEXT tick.
+        self.failure = None
 
     # ---- anomaly detectors --------------------------------------------------
 
@@ -897,6 +979,13 @@ class MissionRunner:
     ) -> None:
         self._last_anomaly = event
         target = event.target_state
+        # Say WHY out loud. A watchdog diverting a run to RESET was previously
+        # silent on the console: the toon just walked home mid-street with no
+        # trace of which detector fired or what it saw.
+        print(
+            f"ANOMALY {event.kind.value} -> {target}: "
+            f"{event.detail or 'no detail'}"
+        )
         self._enter(target, now)
         if target in self.HANDLER_STATES:
             self._enter_handler(target, snapshot)
@@ -1437,10 +1526,29 @@ def main() -> None:
     parser.add_argument("--window", default="Toontown Rewritten")
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
-        "--f1-settle",
+        "--capture-fps",
         type=float,
-        default=0.01,
-        help="seconds to wait after each F1 refresh before capturing",
+        default=120.0,
+        help="rate the dxcam thread samples the screen at (default: "
+        "%(default)s). Deliberately ABOVE --fps: it bounds how stale the "
+        "frame the loop acts on can be, which is control latency the perf "
+        "line cannot show. Lower it if the game itself starts stuttering",
+    )
+    parser.add_argument(
+        # 0 by default since 2026-07-26: the sleep was 10 ms of a 40 ms street
+        # tick -- a quarter of the budget -- and removing it measured NO loss of
+        # perception (coord-lock 100% while driving a Loopy Lane leg, 23.4 ->
+        # 36 fps uncapped). BUT a streamed grab returns a frame captured
+        # 10-20 ms ago, i.e. BEFORE this tick's F1 press -- "auto" waits
+        # (bounded, ~one capture period) for a frame stamped after the press
+        # instead of guessing a constant; see PERF_HANDOFF.md section 2.
+        "--f1-settle",
+        type=parse_f1_settle,
+        default=0.0,
+        help="seconds to wait after each F1 refresh before capturing "
+        "(default: %(default)s), or 'auto' to wait for the first frame "
+        "presented after the press. Raise it if coord-lock in the perf "
+        "line drops",
     )
     parser.add_argument(
         "--no-f1-refresh",
@@ -1519,6 +1627,24 @@ def main() -> None:
         default=0,
         help="pin the rendered view to this width in pixels; 0 (default) "
         "scales it to fill the window, so resizing the window resizes the view",
+    )
+    parser.add_argument(
+        "--dashboard-fps",
+        type=float,
+        default=30.0,
+        help="dashboard repaint rate (default: %(default)s). A street-leg "
+        "repaint costs ~13 ms (render ~2 + blit ~11) and is paid on the "
+        "control thread, so it fits once per tick at the 30 fps cap. Drop it "
+        "to 20 if the perf line shows the loop under its --fps cap",
+    )
+    parser.add_argument(
+        "--view-pixels",
+        type=int,
+        default=dashboard_ui.MAX_VIEW_PIXELS,
+        help="ceiling on the rendered view's AREA in pixels (default: "
+        "%(default)s). The blit is paid on the control thread and scales with "
+        "displayed pixels, so this is what stops a MAXIMISED window slowing "
+        "the bot; beside an 800x600 game the view is already under the cap",
     )
     parser.add_argument(
         "--screen-fraction",
@@ -1748,6 +1874,25 @@ def main() -> None:
     printed_leg = -1
     stop_reason = "Stopped."
     view_status = "WAITING FOR COORDINATES"
+    # Tick-cost accounting (see the perf line at the end of render_tick).
+    dash_ms = tick_ms = 0.0
+    status_at = 0.0
+    perf_at: float | None = None
+    perf_ticks = 0
+    perf_tick_ms = perf_dash_ms = 0.0
+    # Dashboard half, split: "paint" is render+blit, "pump" is root.update().
+    # They are billed separately because they respond to different fixes --
+    # paint scales with displayed pixels, pump with how much Tk work is queued.
+    perf_paint_ms = perf_pump_ms = perf_render_ms = 0.0
+    perf_locked = 0
+    # Staleness of the captured frame, averaged over the report window. Not
+    # derivable from the loop rate, and it is what "30 fps but laggy" is.
+    perf_age_ms = 0.0
+    perf_age_n = 0
+    # Worst single tick in the window: averages hide the occasional 100+ ms
+    # hitch (e.g. a battle-gate false positive paying read_cogs on a street
+    # frame), and a hitch is exactly what a live "it stutters" report means.
+    perf_worst_ms = 0.0
     # The graph the dashboard is currently showing (it follows CurrentArea, not
     # the active leg); the visualizer was built on leg 0's graph above.
     displayed_area_key = mission.legs[0].graph_name
@@ -1787,6 +1932,8 @@ def main() -> None:
             title=window_title,
             view_width=args.view_width,
             screen_fraction=args.screen_fraction,
+            image_fps=args.dashboard_fps,
+            max_view_pixels=args.view_pixels,
             # Keep the dashboard OFF the game window: dxcam captures that
             # screen region, so covering it means every reader sees dashboard
             # pixels and every synthetic click lands on the dashboard.
@@ -1817,7 +1964,14 @@ def main() -> None:
 
     pg.PAUSE = 0
     frame_period = 1.0 / max(args.fps, 1.0)
-    capture.start_stream(target_fps=round(max(args.fps, 1.0)))
+    # The capture thread is deliberately DECOUPLED from the loop rate. It used
+    # to be started at args.fps, which meant two free-running 30 Hz clocks: the
+    # buffered frame the loop reads was then 21 ms old at the median and 36 ms
+    # at p90 (measured 2026-07-26), all of it pure control latency on top of
+    # the ~12 ms the tick spends between capture and pressing a key. Sampling
+    # faster bounds that staleness -- at 120 Hz the frame is 10.5 ms old
+    # (p90 15.4) -- and costs 4% of one core with no change in tick time.
+    capture.start_stream(target_fps=round(max(args.capture_fps, args.fps, 1.0)))
     emergency_stop = EmergencyStop()
 
     # ---- dashboard panel data (all pure reads; no control-path effect) ----
@@ -1971,7 +2125,7 @@ def main() -> None:
 
             provider = ScriptedTaskProvider(args.inject_task)
             provider._reload()
-            return list(getattr(provider, "_tasks", []) or [])
+            return provider.pending()
         except Exception as exc:
             print(f"init: could not load injected tasks: {exc!r}")
             return []
@@ -2064,8 +2218,14 @@ def main() -> None:
             print(f"preflight REFUSED: {result.reason}")
             return
         if result.needs_gags:
+            # The gag shop is in the PLAYGROUND; CurrentArea may well be a
+            # street the toon is standing on, so map it back to its playground
+            # before looking for the door.
+            import task_missions
+
             plan = preflight.plan_gag_shop(
-                runner.current_area.graph_key, args.graph
+                task_missions._playground_of(runner.current_area.graph_key),
+                args.graph,
             )
             if not plan.available:
                 window.set_message(
@@ -2097,14 +2257,30 @@ def main() -> None:
         import task_missions
 
         destination = getattr(option, "destination", None)
+        if gag_shop is not None:
+            # The restock detour: drive to the SHOP door, not to the task. The
+            # loop's pending_preflight watcher re-calls this without gag_shop
+            # once the toon is back outside, and the task runs then.
+            import task_resolver
+
+            destination = task_resolver.ResolvedDestination(
+                resolvable=True,
+                target_kind=task_resolver.DOOR,
+                street=gag_shop.graph_key,
+                street_name=area_display_name(gag_shop.graph_key),
+                door_node=gag_shop.door_node,
+                building=gag_shop.building,
+            )
         if destination is None:
             return
         try:
-            on_street = (
-                runner.current_area.graph_key == getattr(destination, "street", None)
-            )
+            # CurrentArea is the ground truth for where the toon is standing
+            # (seeded by the INIT book read, then by every zone transition), so
+            # it -- not a guess -- decides the approach legs: already there,
+            # walk out of the playground, or walk off the street the toon is on
+            # and back through the playground.
             plan = task_missions.build_task_mission(
-                destination, start_on_street=on_street
+                destination, current_graph=runner.current_area.graph_key
             )
         except Exception as exc:
             window.set_message(f"could not plan: {exc}", DASH_DANGER)
@@ -2126,6 +2302,11 @@ def main() -> None:
             window.set_message(f"cannot route: {exc}", DASH_DANGER)
             print(f"start: cannot route - {exc}")
             return
+        # Hand the built plan to the executor rather than letting it re-resolve
+        # the same task on its next pre_update. The gag-shop detour is NOT a
+        # task, so it stays outside the executor's bookkeeping.
+        if executor is not None and gag_shop is None:
+            executor.offer_plan(getattr(option, "task", None), plan)
         runner.start()
         print(f"start: {plan.describe}")
 
@@ -2286,8 +2467,26 @@ def main() -> None:
                 f"remaining={command.distance_to_target:.1f}{cog_report}"
             )
             last_report = now
-        if visualizer is not None and window is not None:
-            loop_ms = (time.perf_counter() - started) * 1000.0
+        nonlocal dash_ms, tick_ms, perf_at, perf_ticks, perf_tick_ms, perf_dash_ms
+        nonlocal status_at, perf_paint_ms, perf_pump_ms, perf_render_ms
+        nonlocal perf_locked, perf_age_ms, perf_age_n, perf_worst_ms
+        dash_started = time.perf_counter()
+        # The bot half of the tick: perception, planning, keys. Reported
+        # separately from the dashboard half because they are starved by
+        # completely different things.
+        bot_ms = (dash_started - started) * 1000.0
+        # Only BUILD the dashboard image on a tick the window will actually
+        # accept one. set_image has always been rate-limited to image_fps, but
+        # the render above it -- graph redraw, coordinate crop, cog view, panels
+        # -- ran every single tick and was then thrown away on the ticks the
+        # blit skipped. The widgets still refresh every tick (set_status/pump).
+        if visualizer is not None and window is not None and window.image_due():
+            # Report the PREVIOUS tick's whole-tick cost, not this tick's bot
+            # half: measuring up to here and calling it "loop" hid the entire
+            # dashboard render (the expensive half) from the number meant to
+            # expose it -- which is why the loop looked like a comfortable 20 ms
+            # while the toon was actually ticking far slower than that.
+            loop_ms = tick_ms if tick_ms else bot_ms
             if cog.mode == "OFF" or leg.avoidance:
                 cog_mode = cog.mode
             else:
@@ -2326,34 +2525,102 @@ def main() -> None:
                 ),
                 battle_dry_run=args.dry_run or not args.battle_live,
             )
+            rendered_at = time.perf_counter()
+            perf_render_ms += (rendered_at - dash_started) * 1000.0
             window.set_image(image)
-            window.set_status(
-                runner.status(),
-                laff=live_laff(),
-                gags=getattr(init_report, "gags", None),
-                progress=current_progress(),
-                phase=task_phase or directive.status,
-                laff_floor=args.laff_floor,
-            )
+        blit_at = time.perf_counter()
+        if window is not None:
+            # pump() -- which is what keeps the Start/Stop button responsive --
+            # runs every tick. The status ROWS do not need to: each _set_row is
+            # a Tk round-trip and there are six of them plus a status() build,
+            # for text no human can read at 30 Hz.
+            if now - status_at >= STATUS_REFRESH_S:
+                status_at = now
+                window.set_status(
+                    runner.status(),
+                    laff=live_laff(),
+                    gags=getattr(init_report, "gags", None),
+                    progress=current_progress(),
+                    phase=task_phase or directive.status,
+                    laff_floor=args.laff_floor,
+                )
+            status_at_ms = time.perf_counter()
             window.pump()
+            perf_pump_ms += (time.perf_counter() - status_at_ms) * 1000.0
+        perf_paint_ms += (blit_at - dash_started) * 1000.0
+        dash_ms = (time.perf_counter() - dash_started) * 1000.0
         record_this_tick(perceived, directive, started, view_status)
         elapsed = time.perf_counter() - started
+        tick_ms = elapsed * 1000.0
+        # Rolling perf line: how long a whole tick really takes, and which half
+        # is eating it. Without this the only loop number on screen excluded the
+        # dashboard entirely, so "the bot feels slower since Tk" had no evidence
+        # either way. Printed every PERF_REPORT_S so it never floods the log.
+        perf_ticks += 1
+        perf_tick_ms += tick_ms
+        perf_dash_ms += dash_ms
+        if tick_ms > perf_worst_ms:
+            perf_worst_ms = tick_ms
+        # Frame age: how stale the pixels this tick acted on were. The loop
+        # rate cannot show this -- a solid 30 fps loop reading 40 ms old frames
+        # steers like a laggy one -- so it is reported alongside.
+        age = capture.frame_age_ms() if hasattr(capture, "frame_age_ms") else None
+        if age is not None:
+            perf_age_ms += age
+            perf_age_n += 1
+        # Coordinate-lock rate over the window. Any change that speeds the loop
+        # up by capturing sooner (--f1-settle) trades against this, so the two
+        # numbers have to be read together: fps alone cannot tell you whether
+        # the toon still knows where it is.
+        if perceived.fix.ready:
+            perf_locked += 1
+        if perf_at is None:
+            perf_at = now
+        elif now - perf_at >= PERF_REPORT_S:
+            span = now - perf_at
+            print(
+                f"perf: {perf_ticks / span:.1f} fps (cap {args.fps:.0f}) | "
+                f"tick {perf_tick_ms / perf_ticks:.1f} ms "
+                f"(worst {perf_worst_ms:.0f}) "
+                f"= bot {(perf_tick_ms - perf_dash_ms) / perf_ticks:.1f} "
+                f"+ dashboard {perf_dash_ms / perf_ticks:.1f} "
+                f"(render {perf_render_ms / perf_ticks:.1f} "
+                f"blit {(perf_paint_ms - perf_render_ms) / perf_ticks:.1f} "
+                f"pump {perf_pump_ms / perf_ticks:.1f}) | "
+                f"yolo {cog.inference_ms or 0.0:.1f} ms | "
+                f"frame age "
+                + (f"{perf_age_ms / perf_age_n:.1f} ms" if perf_age_n else "—")
+                + f" | coord-lock {100.0 * perf_locked / perf_ticks:.0f}%"
+            )
+            perf_at = now
+            perf_ticks = 0
+            perf_tick_ms = perf_dash_ms = 0.0
+            perf_paint_ms = perf_pump_ms = perf_render_ms = 0.0
+            perf_locked = 0
+            perf_age_ms = 0.0
+            perf_age_n = 0
+            perf_worst_ms = 0.0
         if elapsed < frame_period:
             time.sleep(frame_period - elapsed)
 
-    executor = None
-    if args.inject_task is not None:
-        from task_executor import TaskExecutor
-        from door_recovery import DoorRecoveryHandler as _ExitDoorHandler
-        executor = TaskExecutor(
-            runner,
-            provider=task_provider,
-            on_load=apply_mission,
-            exit_handler=_ExitDoorHandler(),
-            graph_path=args.graph,
-            planner_for=planner_for,
-            auto_start=args.task_mission,
-        )
+    # ALWAYS built, not just for --inject-task. The executor is what turns a
+    # terminal runner state into "park in IDLE and say why"; without it DONE and
+    # FAILED break the live loop and the process exits -- so a task started from
+    # the dashboard used to take the whole bot down with it the moment a battle
+    # escalated or a visit finished. With no task in flight it stays dormant
+    # (active=False) and every tick passes straight through, exactly as the
+    # plain --mission CLI runs behave today.
+    from task_executor import TaskExecutor
+    from door_recovery import DoorRecoveryHandler as _ExitDoorHandler
+    executor = TaskExecutor(
+        runner,
+        provider=task_provider,
+        on_load=apply_mission,
+        exit_handler=_ExitDoorHandler(),
+        graph_path=args.graph,
+        planner_for=planner_for,
+        auto_start=args.task_mission,
+    )
     armed_home: HomeTarget | None = None
 
     try:
@@ -2424,6 +2691,10 @@ def main() -> None:
                     ),
                     black_screen=black,
                     battle=battle,
+                    # A progress re-read has the Shticker book open over the F1
+                    # panel: the runner must hold still and stop its clocks,
+                    # not fail the mission for coordinates the bot itself hid.
+                    panel_blocked=progress_reader.busy,
                 ),
                 snapshot,
             )
