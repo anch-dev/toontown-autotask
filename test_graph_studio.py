@@ -425,6 +425,108 @@ class ValidationTests(StudioStateBase):
         self.assertIn(3, load_graph(self.path, "street"))
 
 
+class CreateModeTests(StudioStateBase):
+    def _size_of(self, node: int) -> object:
+        return self.state.graph.nodes[node].get("area_size")
+
+    def _effective(self, node: int) -> float:
+        view = self.state.view()
+        return next(n for n in view["nodes"] if n["id"] == node)[
+            "effective_area_size"
+        ]
+
+    def test_default_mode_is_waypoint(self) -> None:
+        self.assertEqual(self.state.create_mode, "waypoint")
+        node = self.state.add_node(30.0, 0.0)
+        self.assertEqual(self.state.graph.nodes[node]["type"], "waypoint")
+        # Waypoint size equals the effective default, so it stays omitted.
+        self.assertIsNone(self._size_of(node))
+        self.assertEqual(self._effective(node), 40.0)
+
+    def test_set_create_mode_rejects_unknown(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.set_create_mode("portal")
+
+    def test_setting_mode_is_not_a_graph_mutation(self) -> None:
+        self.state.set_create_mode("tunnel")
+        self.assertFalse(self.state.dirty)
+        self.assertFalse(self.state.can_undo)
+
+    def test_tunnel_mode_stamps_type_and_explicit_ten_size(self) -> None:
+        self.state.set_create_mode("tunnel")
+        node = self.state.add_node(30.0, 0.0)
+        self.assertEqual(self.state.graph.nodes[node]["type"], "tunnel")
+        self.assertEqual(self._size_of(node), 10.0)
+        self.assertEqual(self._effective(node), 10.0)
+
+    def test_door_mode_stamps_type_and_zero_size_diff_clean(self) -> None:
+        self.state.set_create_mode("door")
+        node = self.state.add_node(30.0, 0.0)
+        self.assertEqual(self.state.graph.nodes[node]["type"], "door")
+        # Door size equals its effective default (0), so it stays omitted.
+        self.assertIsNone(self._size_of(node))
+        self.assertEqual(self._effective(node), 0.0)
+
+    def test_mode_persists_across_multiple_placements(self) -> None:
+        self.state.set_create_mode("tunnel")
+        first = self.state.add_node(30.0, 0.0)
+        second = self.state.add_node(40.0, 0.0)
+        third = self.state.add_node(50.0, 0.0)
+        for node in (first, second, third):
+            self.assertEqual(self.state.graph.nodes[node]["type"], "tunnel")
+            self.assertEqual(self._size_of(node), 10.0)
+
+    def test_record_and_auto_record_honor_mode(self) -> None:
+        self.state.set_create_mode("door")
+        self.state.select(2)
+        recorded = self.state.record((30.0, 0.0))
+        self.assertEqual(self.state.graph.nodes[recorded]["type"], "door")
+        self.state.set_create_mode("tunnel")
+        self.state.set_auto_record(enabled=True, spacing=20.0)
+        auto = self.state.maybe_auto_record((60.0, 0.0))
+        self.assertIsNotNone(auto)
+        self.assertEqual(self.state.graph.nodes[auto]["type"], "tunnel")
+        self.assertEqual(self._size_of(auto), 10.0)
+
+    def test_mode_survives_undo_redo(self) -> None:
+        self.state.set_create_mode("tunnel")
+        node = self.state.add_node(30.0, 0.0)
+        self.assertTrue(self.state.undo())
+        self.assertNotIn(node, self.state.graph)
+        # Undoing a placement never reverts the active create mode.
+        self.assertEqual(self.state.create_mode, "tunnel")
+        self.assertTrue(self.state.redo())
+        self.assertEqual(self.state.graph.nodes[node]["type"], "tunnel")
+        self.assertEqual(self._size_of(node), 10.0)
+
+    def test_mode_does_not_touch_existing_node_editing(self) -> None:
+        # Changing a node's type after the fact leaves its size alone.
+        self.state.set_create_mode("tunnel")
+        self.state.set_field(1, "type", "door")
+        self.assertIsNone(self.state.graph.nodes[1].get("area_size"))
+
+    def test_tunnel_node_round_trips_size_through_disk(self) -> None:
+        self.state.set_create_mode("tunnel")
+        self.state.select(2)
+        node = self.state.record((30.0, 0.0))
+        self.state.save()
+        loaded = load_graph(self.path, "street")
+        self.assertEqual(loaded.nodes[node]["type"], "tunnel")
+        self.assertEqual(loaded.nodes[node]["area_size"], 10.0)
+        raw = json.loads(self.path.read_text())
+        tunnel_entry = next(
+            n for n in raw["street"]["nodes"] if n["id"] == node
+        )
+        self.assertEqual(tunnel_entry["area_size"], 10.0)
+        # A pre-existing untouched waypoint still omits area_size on disk.
+        self.assertNotIn("area_size", raw["street"]["nodes"][1])
+
+    def test_view_reports_create_mode(self) -> None:
+        self.state.set_create_mode("door")
+        view = json.loads(json.dumps(self.state.view()))
+        self.assertEqual(view["create_mode"], "door")
+
+
 class ViewTests(StudioStateBase):
     def test_view_is_json_serialisable_and_complete(self) -> None:
         self.state.select(1)

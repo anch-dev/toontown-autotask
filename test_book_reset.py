@@ -1,0 +1,564 @@
+"""Tests for book_reset.py -- the Shticker-book reset + location sensor.
+
+Goldens run on the two 800x600 reference captures in
+``reference_ui/return_to_pg/``; the action/handler tests use synthetic frames
+and a scripted fake game so they need neither the game nor a GPU.  The single
+end-to-end OCR golden is skipped when PaddleOCR is unavailable.
+"""
+
+import os
+import unittest
+
+import numpy as np
+
+import book_reset as br
+from mission_contracts import (
+    BaseStateHandler, HandlerResult, StateHandler, TickSnapshot,
+)
+
+REF_DIR = os.path.join(os.path.dirname(__file__), "reference_ui", "return_to_pg")
+MAP_IMG = os.path.join(REF_DIR, "ttr-screenshot-Fri-Jul-24-06-16-40-2026-26467.png")
+STREET_IMG = os.path.join(REF_DIR, "ttr-screenshot-Thu-Jul-16-23-27-35-2026-136370.png")
+# Two captures of the book open on the GAG page -- the page the discriminator
+# used to mistake for the map page (see GagPageIsNotTheMapPage below).
+GAG_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+                       "gag_page_schticker_book.png")
+GAG_IMG_2 = os.path.join(REF_DIR, "map_button_highlighted.png")
+# The map page as seen FROM the playground: only "Go Home" is drawn, because
+# there is nowhere to go back to. Captured live 2026-07-26.
+PLAYGROUND_MAP_IMG = os.path.join(REF_DIR, "map_page_in_playground.png")
+
+
+# --------------------------------------------------------------------------
+# Synthetic frame builders (BGR, matching the live capture convention)
+# --------------------------------------------------------------------------
+
+def make_frame(*, is_open: bool, is_map: bool) -> np.ndarray:
+    """Build a fake 800x600 BGR frame with the requested book cues.
+
+    The backdrop is deliberately LIGHTER than ``br.LOCATION_INK_LEVEL`` so it
+    cannot be mistaken for the "You are in:" text; a map frame paints real ink
+    bars into the location box, because the map page now needs both a yellow
+    button AND location text (see br.detect_book_state).
+    """
+    f = np.full((600, 800, 3), 140, np.uint8)     # neutral grey backdrop
+    if is_open:
+        sage = (130, 164, 134)                     # BGR sage-green rail
+        for frac in (br.LEFT_BORDER_FRAC, br.RIGHT_BORDER_FRAC):
+            x0, y0, x1, y1 = frac
+            f[round(y0 * 600):round(y1 * 600),
+              round(x0 * 800):round(x1 * 800)] = sage
+    if is_map:
+        x0, y0, x1, y1 = br.BUTTON_BAND_FRAC
+        f[round(y0 * 600):round(y1 * 600),
+          round(x0 * 800):round(x1 * 800)] = (60, 190, 225)   # BGR yellow
+        # "You are in: ..." ink: two dark bars covering ~1/3 of the box.
+        lx, ly, lw, lh = br.LOCATION_ROI_FRAC
+        x, y = round(lx * 800), round(ly * 600)
+        w, h = round(lw * 800), round(lh * 600)
+        f[y + h // 6:y + h // 3, x:x + w] = 0
+        f[y + h // 2:y + 2 * h // 3, x:x + w] = 0
+    return f
+
+
+def black_frame() -> np.ndarray:
+    return np.zeros((600, 800, 3), np.uint8)
+
+
+class FakeOcr:
+    """Stand-in location OCR that returns preset lines."""
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+
+    def read_lines(self, roi):
+        return list(self.lines)
+
+
+class FakeGame:
+    """A tiny state machine that reacts to clicks like the real book UI."""
+
+    def __init__(self):
+        self.state = "closed"      # closed / other / map / black
+        self.clicks = []
+
+    def capture(self):
+        if self.state == "black":
+            return black_frame()
+        return make_frame(is_open=self.state in ("other", "map"),
+                          is_map=self.state == "map")
+
+    def click(self, sx, sy):
+        self.clicks.append((sx, sy))
+        # classify by nearest calibrated fraction (frame == screen here)
+        near = lambda frac, tol=40: (abs(sx - frac[0] * 800) < tol
+                                     and abs(sy - frac[1] * 600) < tol)
+        if near(br.BOOK_TOGGLE_FRAC):
+            self.state = "closed" if self.state != "closed" else "other"
+        elif near(br.MAP_TAB_FRAC) and self.state in ("other", "map"):
+            self.state = "map"
+        elif near(br.BACK_TO_PLAYGROUND_FRAC) and self.state == "map":
+            self.state = "black"
+
+
+# --------------------------------------------------------------------------
+# Detector goldens
+# --------------------------------------------------------------------------
+
+class TestDetectorGoldens(unittest.TestCase):
+    def test_map_image_is_open_map_page(self):
+        frame = br._load_frame(MAP_IMG)
+        state = br.detect_book_state(frame)
+        self.assertTrue(state.is_open)
+        self.assertEqual(state.page, br.PAGE_MAP)
+        self.assertTrue(state.is_map)
+        self.assertGreater(state.border_score, br.BORDER_OPEN_THRESHOLD)
+        self.assertGreater(state.button_score, br.BUTTON_YELLOW_THRESHOLD)
+
+    def test_street_image_is_closed(self):
+        frame = br._load_frame(STREET_IMG)
+        state = br.detect_book_state(frame)
+        self.assertFalse(state.is_open)
+        self.assertEqual(state.page, br.PAGE_NONE)
+        self.assertLess(state.border_score, br.BORDER_OPEN_THRESHOLD)
+
+    def test_none_and_empty_frames(self):
+        self.assertFalse(br.detect_book_state(None).is_open)
+        self.assertFalse(
+            br.detect_book_state(np.zeros((0, 0, 3), np.uint8)).is_open)
+
+    def test_black_screen_detection(self):
+        self.assertTrue(br.is_black_screen(black_frame()))
+        self.assertFalse(br.is_black_screen(br._load_frame(MAP_IMG)))
+        self.assertFalse(br.is_black_screen(br._load_frame(STREET_IMG)))
+
+    def test_synthetic_states_round_trip(self):
+        self.assertEqual(
+            br.detect_book_state(make_frame(is_open=False, is_map=False)).page,
+            br.PAGE_NONE)
+        self.assertEqual(
+            br.detect_book_state(make_frame(is_open=True, is_map=False)).page,
+            br.PAGE_OTHER)
+        self.assertEqual(
+            br.detect_book_state(make_frame(is_open=True, is_map=True)).page,
+            br.PAGE_MAP)
+
+
+class TestGeometrySanity(unittest.TestCase):
+    def test_map_tab_in_right_column_upper_half(self):
+        x, y = br.MAP_TAB_FRAC
+        self.assertGreater(x, 0.8)              # right edge tab column
+        self.assertLess(y, 0.35)               # upper part of the book
+
+    def test_back_to_playground_right_of_go_home_in_bottom_band(self):
+        self.assertGreater(br.BACK_TO_PLAYGROUND_FRAC[0], br.GO_HOME_FRAC[0])
+        for frac in (br.GO_HOME_FRAC, br.BACK_TO_PLAYGROUND_FRAC):
+            self.assertGreater(frac[1], 0.7)   # bottom of the page
+            self.assertLess(frac[1], 0.85)
+
+    def test_toggle_icon_in_bottom_right_corner(self):
+        x, y = br.BOOK_TOGGLE_FRAC
+        self.assertGreater(x, 0.9)
+        self.assertGreater(y, 0.9)
+
+    def test_click_point_scales_with_frame_size(self):
+        clicks = []
+        acts = br.BookResetActions(
+            capture_fn=lambda: make_frame(is_open=True, is_map=True),
+            click_fn=lambda x, y: clicks.append((x, y)),
+            frame_size=(1600, 1200), offset=(10, 20), dry_run=False,
+            click_delay=0, retries=1, sleep_fn=lambda s: None, log=lambda *a: None)
+        acts._click(br.BACK_TO_PLAYGROUND_FRAC, "test")
+        # 0.7*1600 + 10 = 1130 ; 0.765*1200 + 20 = 938
+        self.assertEqual(clicks[0], (1130, 938))
+
+
+# --------------------------------------------------------------------------
+# Location parsing (no OCR backend needed)
+# --------------------------------------------------------------------------
+
+class TestLocationParsing(unittest.TestCase):
+    def test_toontown_central_punchline(self):
+        loc = br.parse_location_lines(
+            ["You are in: Toontown Central", "Punchline Place"])
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertEqual(loc.street, "Punchline Place")
+        self.assertTrue(loc.resolved)
+
+    def test_other_playground_street(self):
+        loc = br.parse_location_lines(["You are in: The Brrrgh", "Polar Place"])
+        self.assertEqual(loc.playground, "The Brrrgh")
+        self.assertEqual(loc.street, "Polar Place")
+
+    def test_ocr_noise_still_snaps(self):
+        loc = br.parse_location_lines(
+            ["You are in: Toontown Centrai", "Punchtine Place"])
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertEqual(loc.street, "Punchline Place")
+
+    def test_prefix_only_playground(self):
+        loc = br.parse_location_lines(["You are in: Daisy Gardens"])
+        self.assertEqual(loc.playground, "Daisy Gardens")
+
+    def test_read_location_without_ocr_returns_none(self):
+        frame = make_frame(is_open=True, is_map=True)
+
+        class NoBackend:
+            def read_lines(self, roi):
+                return []
+        reading = br.read_location(frame, ocr=NoBackend())
+        self.assertIsNotNone(reading)
+        self.assertIsNone(reading.playground)
+
+
+@unittest.skipUnless(br.PaddleLocationOcr.available(),
+                     "PaddleOCR not available in this process")
+class TestLocationOcrGolden(unittest.TestCase):
+    def test_read_map_image_location(self):
+        frame = br._load_frame(MAP_IMG)
+        loc = br.read_location(frame)
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertEqual(loc.street, "Punchline Place")
+
+
+# --------------------------------------------------------------------------
+# Action sequences
+# --------------------------------------------------------------------------
+
+class TestActionsDryRun(unittest.TestCase):
+    def _dry_actions(self, capture_frame, lines=("You are in: Toontown Central",
+                                                 "Punchline Place")):
+        self.logs = []
+        return br.BookResetActions(
+            capture_fn=lambda: capture_frame,
+            ocr=FakeOcr(lines), dry_run=True, click_delay=0,
+            log=self.logs.append)
+
+    def test_run_book_reset_sequence_from_closed(self):
+        acts = self._dry_actions(make_frame(is_open=False, is_map=False))
+        result = acts.run_book_reset()
+        self.assertTrue(result.book_opened)
+        self.assertTrue(result.teleport_initiated)
+        self.assertEqual(result.location.playground, "Toontown Central")
+        clicks = [m for m in self.logs if "click" in m]
+        joined = " | ".join(clicks)
+        self.assertIn("open book", joined)
+        self.assertIn("goto map page", joined)
+        self.assertIn("Back to Playground", joined)
+        # Back to Playground must be the LAST click issued.
+        self.assertIn("Back to Playground", clicks[-1])
+
+    def test_read_location_via_book_does_not_teleport(self):
+        acts = self._dry_actions(make_frame(is_open=True, is_map=True))
+        loc = acts.read_location_via_book()
+        self.assertEqual(loc.street, "Punchline Place")
+        joined = " | ".join(m for m in self.logs if "click" in m)
+        self.assertNotIn("Back to Playground", joined)
+        self.assertIn("close book", joined)
+
+
+class TestActionsFakeGame(unittest.TestCase):
+    def test_full_reset_against_fake_game(self):
+        game = FakeGame()
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        result = acts.run_book_reset()
+        self.assertTrue(result.teleport_initiated)
+        self.assertEqual(game.state, "black")
+        self.assertEqual(result.location.playground, "Toontown Central")
+
+    def test_open_failure_reports_not_opened(self):
+        # A game whose clicks never open the book (capture stuck on grey).
+        stuck = make_frame(is_open=False, is_map=False)
+        t = {"v": 0.0}
+
+        def clock():
+            t["v"] += 0.2
+            return t["v"]
+        acts = br.BookResetActions(
+            capture_fn=lambda: stuck, click_fn=lambda x, y: None,
+            dry_run=False, click_delay=0, poll_interval=0, retries=2,
+            step_timeout=0.5, sleep_fn=lambda s: None, time_fn=clock,
+            log=lambda *a: None)
+        result = acts.run_book_reset()
+        self.assertFalse(result.book_opened)
+        self.assertFalse(result.teleport_initiated)
+
+
+# --------------------------------------------------------------------------
+# Handler protocol conformance
+# --------------------------------------------------------------------------
+
+def drive_reset(handler, snap, limit=20):
+    """Tick a tick-based RESET handler until it returns a non-BUSY result.
+
+    BookResetHandler.step now advances a BookResetMachine one stage-step per
+    call (returning BUSY in between), so tests drive it the way the mission loop
+    does -- call step() every tick until DONE/ESCALATE.
+    """
+    for _ in range(limit):
+        result = handler.step(snap)
+        if result.status != HandlerResult.BUSY:
+            return result
+    raise AssertionError("reset handler never resolved (stuck BUSY)")
+
+
+class TestBookResetHandler(unittest.TestCase):
+    def _handler(self, capture_frame, dry_run=True):
+        acts = br.BookResetActions(
+            capture_fn=lambda: capture_frame,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=dry_run, click_delay=0, sleep_fn=lambda s: None,
+            log=lambda *a: None)
+        return br.BookResetHandler(acts, log=lambda *a: None)
+
+    def _snap(self):
+        return TickSnapshot(now=0.0, state="RESET", leg_index=0,
+                            leg_description="leg")
+
+    def test_conforms_to_state_handler_protocol(self):
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        self.assertIsInstance(handler, StateHandler)
+        self.assertIsInstance(handler, BaseStateHandler)
+
+    def test_step_done_on_successful_reset(self):
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIn("Toontown Central", result.detail)
+        self.assertTrue(handler.last_result.teleport_initiated)
+
+    def test_step_returns_busy_before_resolving(self):
+        # The reset genuinely spans multiple ticks (never blocks to completion).
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        snap = self._snap()
+        handler.enter(snap)
+        self.assertEqual(handler.step(snap).status, HandlerResult.BUSY)
+
+    def test_step_escalates_when_book_wont_open(self):
+        stuck = make_frame(is_open=False, is_map=False)
+        t = {"v": 0.0}
+
+        def clock():
+            t["v"] += 0.3
+            return t["v"]
+        acts = br.BookResetActions(
+            capture_fn=lambda: stuck, click_fn=lambda x, y: None,
+            dry_run=False, click_delay=0, poll_interval=0, retries=1,
+            step_timeout=0.5, sleep_fn=lambda s: None, time_fn=clock,
+            log=lambda *a: None)
+        handler = br.BookResetHandler(acts, log=lambda *a: None)
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap)
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+
+    def _handler_with(self, ocr_lines, *, available_graphs):
+        acts = br.BookResetActions(
+            capture_fn=lambda: make_frame(is_open=True, is_map=True),
+            ocr=FakeOcr(ocr_lines), dry_run=True, click_delay=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        return br.BookResetHandler(
+            acts, log=lambda *a: None, available_graphs=available_graphs)
+
+    def test_reset_graph_resolves_ttc_when_graphed(self):
+        # The location reads Toontown Central and ttc is a graphs.json key:
+        # the DONE result carries reset_graph="ttc" so the runner localizes
+        # against the playground graph (FM-10).
+        handler = self._handler_with(
+            ["You are in: Toontown Central", "Punchline Place"],
+            available_graphs={"ttc", "loopylane"})
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_graph, "ttc")
+
+    def test_reset_graph_none_when_playground_is_ungraphed(self):
+        # Toontown Central maps to "ttc", but graphs.json has no such key:
+        # no swap (reset_graph=None) -> the runner parks in IDLE, no failure.
+        handler = self._handler_with(
+            ["You are in: Toontown Central", "Punchline Place"],
+            available_graphs={"loopylane"})
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIsNone(result.reset_graph)
+
+    def test_reset_graph_none_when_location_unreadable(self):
+        # OCR produced nothing snappable: the playground is unknown, so no
+        # graph swap is attempted (still DONE -> park in IDLE).
+        handler = self._handler_with(
+            ["!!!"], available_graphs={"ttc"})
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIsNone(result.reset_graph)
+
+
+# --------------------------------------------------------------------------
+# Tick-based reset machine + explicit MAP-tab click stage (Part B1 / FM-13)
+# --------------------------------------------------------------------------
+
+class TestBookResetMachine(unittest.TestCase):
+    def _actions(self, game):
+        return br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+
+    def _drive(self, machine, limit=40):
+        for _ in range(limit):
+            if machine.advance() == br.BookResetMachine.DONE:
+                return machine.result
+        raise AssertionError("machine never finished")
+
+    def test_opens_clicks_map_tab_then_confirms_map(self):
+        # The book opens on a NON-map page ("other"); the machine must click the
+        # 3rd tab (MAP) before reading, and end on the map page.
+        game = FakeGame()
+        machine = br.BookResetMachine(self._actions(game))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        # A MAP-tab click was actually issued (open landed on a non-map page).
+        near = lambda frac: any(
+            abs(x - frac[0] * 800) < 40 and abs(y - frac[1] * 600) < 40
+            for x, y in game.clicks)
+        self.assertTrue(near(br.MAP_TAB_FRAC), "map tab was never clicked")
+
+    def test_skips_map_tab_click_when_already_on_map(self):
+        # The book opens directly on the map page -> the map-tab click is
+        # skipped (page detection), but the reset still proceeds.
+        game = FakeGame()
+        game.state = "map"          # already open on the map page
+        machine = br.BookResetMachine(self._actions(game))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        map_tab_clicks = [
+            (x, y) for x, y in game.clicks
+            if abs(x - br.MAP_TAB_FRAC[0] * 800) < 40
+            and abs(y - br.MAP_TAB_FRAC[1] * 600) < 40]
+        self.assertEqual(map_tab_clicks, [], "map tab should not be clicked")
+
+    def test_advance_does_one_stage_per_call(self):
+        # A single advance() never runs the whole flow: it returns BUSY for the
+        # early stages and only DONE at the end.
+        game = FakeGame()
+        machine = br.BookResetMachine(self._actions(game))
+        first = machine.advance()
+        self.assertEqual(first, br.BookResetMachine.BUSY)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class GagPageIsNotTheMapPage(unittest.TestCase):
+    """Regression: the book remembers its last page.
+
+    ``BUTTON_BAND_FRAC`` used to span x 405..640, which overlapped the GAG
+    page's yellow sticky note (x 382..478). The note scored 0.313 against a
+    0.15 threshold, so a gag page classified as ``PAGE_MAP``. Because
+    ``_click_until`` returns immediately when its predicate already passes,
+    ``goto_map_page`` then never clicked the MAP tab at all: the reset OCR'd
+    the gag page for "You are in:", found nothing, and clicked
+    Back-to-Playground on empty space. The universal reset silently depended
+    on which page the book was last left on.
+    """
+
+    def _state(self, path):
+        import cv2 as cv
+
+        frame = cv.imread(path)
+        self.assertIsNotNone(frame, f"missing capture: {path}")
+        return br.detect_book_state(frame)
+
+    @unittest.skipUnless(os.path.exists(GAG_IMG), "gag capture missing")
+    def test_gag_page_is_open_but_not_the_map(self):
+        state = self._state(GAG_IMG)
+        self.assertTrue(state.is_open)
+        self.assertEqual(state.page, br.PAGE_OTHER)
+        self.assertFalse(state.is_map)
+
+    @unittest.skipUnless(os.path.exists(GAG_IMG_2), "second gag capture missing")
+    def test_second_gag_capture_agrees(self):
+        state = self._state(GAG_IMG_2)
+        self.assertTrue(state.is_open)
+        self.assertFalse(state.is_map)
+
+    @unittest.skipUnless(os.path.exists(MAP_IMG), "map capture missing")
+    def test_the_real_map_page_still_reads_as_the_map(self):
+        state = self._state(MAP_IMG)
+        self.assertTrue(state.is_open)
+        self.assertTrue(state.is_map)
+
+    @unittest.skipUnless(
+        os.path.exists(MAP_IMG) and os.path.exists(GAG_IMG),
+        "captures missing",
+    )
+    def test_location_ink_separates_the_pages_by_an_order_of_magnitude(self):
+        """The ink gate does the real work; it must not be marginal.
+
+        Yellow alone cannot decide this: the gag page's sticky note (0.313)
+        outscores an in-playground map page (0.200), so the button test is only
+        a "some button exists" sanity check.
+        """
+        gag = self._state(GAG_IMG).location_score
+        mp = self._state(MAP_IMG).location_score
+        self.assertGreaterEqual(mp, br.LOCATION_TEXT_THRESHOLD * 2)
+        self.assertLessEqual(gag, br.LOCATION_TEXT_THRESHOLD * 0.5)
+        self.assertGreater(mp, gag * 10)
+
+    @unittest.skipUnless(
+        os.path.exists(PLAYGROUND_MAP_IMG), "in-playground map capture missing"
+    )
+    def test_map_page_in_the_playground_is_still_the_map_page(self):
+        """Regression: in the playground there is no Back-to-Playground button.
+
+        Narrowing the yellow band to that button (the first fix for the gag
+        false positive) rejected every in-playground map page -- caught live,
+        where the reset clicked the MAP tab three times, landed on the map, and
+        still reported PAGE_OTHER because only "Go Home" was drawn.
+        """
+        state = self._state(PLAYGROUND_MAP_IMG)
+        self.assertTrue(state.is_open)
+        self.assertTrue(state.is_map)
+        self.assertLess(state.button_score, 0.30)   # one button, not two
+
+    def test_map_tab_is_the_third_and_gag_the_fourth(self):
+        self.assertEqual(br.MAP_TAB_FRAC, br._tab_frac(3))
+        self.assertEqual(br.GAG_TAB_FRAC, br._tab_frac(4))
+        self.assertEqual(br.TASKS_TAB_FRAC, br._tab_frac(5))
+
+    @unittest.skipUnless(os.path.exists(GAG_IMG), "gag capture missing")
+    def test_goto_map_page_actually_clicks_when_starting_on_gags(self):
+        """The end-to-end symptom: from the gag page the MAP tab gets clicked."""
+        import cv2 as cv
+
+        gag = cv.imread(GAG_IMG)
+        map_frame = cv.imread(MAP_IMG)
+        clicks = []
+        frames = [gag, gag]          # book already open, on the gag page
+
+        def capture():
+            return frames[-1]
+
+        def click(x, y):
+            clicks.append((x, y))
+            frames.append(map_frame)  # the click lands us on the map page
+
+        actions = br.BookResetActions(
+            capture_fn=capture, frame_size=(800, 600), click_fn=click,
+            sleep_fn=lambda *_: None, click_delay=0,
+        )
+        self.assertTrue(actions.goto_map_page())
+        self.assertTrue(clicks, "MAP tab was never clicked")

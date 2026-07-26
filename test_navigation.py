@@ -20,7 +20,16 @@ class TTCNavigationTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         from pathlib import Path
 
-        cls.graph = load_graph(Path("graphs.json"), "ttc")
+        # Frozen snapshot (test_fixtures/), NOT the live graphs.json: these
+        # tests are planner regressions over a realistic playground graph with
+        # labelled targets, and the live file is the user's working data --
+        # graphs get rebuilt in Graph Studio and labels may lag. Live-graph
+        # validation belongs to Graph Studio's validation panel.
+        cls.graph = load_graph(
+            Path(__file__).with_name("test_fixtures")
+            / "graphs_resolver_fixture.json",
+            "ttc",
+        )
 
     def test_planning_does_not_mutate_base_graph(self) -> None:
         nodes = self.graph.number_of_nodes()
@@ -349,6 +358,144 @@ class TTCNavigationTests(unittest.TestCase):
         cached_again, used_cache = cache.resolve({"x": 30.0, "y": 40.0})
         self.assertTrue(used_cache)
         self.assertEqual(cached_again["h"], 87.5)
+
+
+import networkx as nx
+
+from navigation import GraphPlanner as _GraphPlanner  # noqa: E402
+from navigation import distance as _distance  # noqa: E402
+
+
+def _door_street_graph() -> nx.Graph:
+    """A straight +X corridor with two edgeless doors off its north wall.
+
+    Doors 3 and 4 carry no persisted edges (authored on the corridor
+    boundary), exactly the case virtual attachment must handle.
+    """
+    graph = nx.Graph(name="door-street")
+    graph.add_node(0, pos=(0.0, 0.0), type="waypoint", avoid=False)
+    graph.add_node(1, pos=(50.0, 0.0), type="waypoint", avoid=False)
+    graph.add_node(2, pos=(100.0, 0.0), type="waypoint", avoid=False)
+    graph.add_node(3, pos=(50.0, 12.0), type="door", building="Target Shop", avoid=False)
+    graph.add_node(4, pos=(80.0, 12.0), type="door", building="Other Shop", avoid=False)
+    graph.add_edge(0, 1, weight=50.0, width=None)
+    graph.add_edge(1, 2, weight=50.0, width=None)
+    return graph
+
+
+class VirtualDoorAttachmentTests(unittest.TestCase):
+    """Routing to an edgeless door via a virtual corridor attachment."""
+
+    def test_edgeless_door_is_reachable(self) -> None:
+        graph = _door_street_graph()
+        route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
+        self.assertEqual(route.target, 3)
+        # Last route point is the door itself; the point before it is the
+        # attachment on the corridor centreline (same x, on the +X axis).
+        self.assertEqual(route.points[-1], (50.0, 12.0))
+        self.assertAlmostEqual(route.points[-2][1], 0.0)
+
+    def test_base_graph_is_not_mutated_by_planning(self) -> None:
+        graph = _door_street_graph()
+        nodes, edges = graph.number_of_nodes(), graph.number_of_edges()
+        planner = _GraphPlanner(graph)
+        planner.plan((0.0, 0.0), target_id=3)
+        # A second, different route in the same session must not see the door
+        # as connected — the door stays edgeless in the base graph.
+        self.assertEqual(graph.number_of_nodes(), nodes)
+        self.assertEqual(graph.number_of_edges(), edges)
+        self.assertEqual(graph.degree(3), 0)
+        self.assertNotIn(_GraphPlanner.DOOR_ATTACH_NODE, graph)
+        self.assertNotIn(_GraphPlanner.START_NODE, graph)
+
+    def test_second_route_ignores_the_prior_door_attachment(self) -> None:
+        graph = _door_street_graph()
+        planner = _GraphPlanner(graph)
+        planner.plan((0.0, 0.0), target_id=3)
+        # Routing to a plain waypoint afterwards must not run through door 3.
+        route = planner.plan((0.0, 0.0), target_id=2)
+        self.assertNotIn(3, route.node_ids)
+        self.assertEqual(route.node_ids[-1], 2)
+
+    def test_follower_reaches_the_edgeless_door(self) -> None:
+        graph = _door_street_graph()
+        route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
+        follower = PathFollower(
+            route.points, corridors=route.corridors, node_areas=route.node_areas
+        )
+        position, heading = (0.0, 0.0), 270.0  # facing +X
+        for _ in range(2000):
+            command = follower.update(position, heading)
+            if command.arrived:
+                break
+            position, heading = advance_simulation(position, heading, command)
+        self.assertTrue(command.arrived)
+        self.assertLessEqual(_distance(position, (50.0, 12.0)), follower.arrival_radius)
+
+    def test_connected_door_is_not_virtually_reattached(self) -> None:
+        # A door that already carries an edge routes through it unchanged.
+        graph = _door_street_graph()
+        graph.add_edge(1, 3, weight=12.0, width=None)
+        route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
+        self.assertEqual(route.node_ids[-1], 3)
+        self.assertNotIn(_GraphPlanner.DOOR_ATTACH_NODE, route.node_ids)
+
+
+class RouteDistanceRemainingTests(unittest.TestCase):
+    """The along-route progress metric (route_distance_remaining).
+
+    Regression for the danger-loop false stall: on a detour route the
+    straight-line ``distance_to_target`` plateaus or GROWS during honest
+    driving (measured: +10 units over ~142 units of progress on the
+    loopylane-danger return leg), which tripped the mission runner's 20s
+    no-progress fail-stop. The along-route metric must decrease under
+    forward progress regardless of route shape.
+    """
+
+    def _u_follower(self) -> PathFollower:
+        # U-shape: driving the first arm moves AWAY from the final target.
+        return PathFollower([(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)])
+
+    def test_decreases_where_euclidean_grows(self) -> None:
+        follower = self._u_follower()
+        a = follower.update((10.0, 0.0), 270.0)
+        b = follower.update((90.0, 0.0), 270.0)
+        # Straight-line distance to the final point grew...
+        self.assertGreater(b.distance_to_target, a.distance_to_target)
+        # ...but the along-route metric shrank by the distance driven.
+        self.assertIsNotNone(a.route_distance_remaining)
+        self.assertIsNotNone(b.route_distance_remaining)
+        self.assertAlmostEqual(
+            a.route_distance_remaining - b.route_distance_remaining,
+            80.0,
+            delta=1.0,
+        )
+
+    def test_monotone_along_the_whole_route(self) -> None:
+        follower = self._u_follower()
+        positions = [
+            (10.0, 0.0), (60.0, 0.0), (95.0, 0.0), (100.0, 10.0),
+            (100.0, 40.0), (90.0, 50.0), (40.0, 50.0),
+        ]
+        remaining = [
+            follower.update(p, 270.0).route_distance_remaining
+            for p in positions
+        ]
+        for earlier, later in zip(remaining, remaining[1:]):
+            self.assertGreater(earlier, later)
+
+    def test_arrival_command_carries_the_field(self) -> None:
+        follower = self._u_follower()
+        command = follower.update((0.0, 50.0), 270.0)
+        self.assertTrue(command.arrived)
+        self.assertIsNotNone(command.route_distance_remaining)
+        self.assertLessEqual(command.route_distance_remaining, 7.0)
+
+    def test_default_is_none_for_hand_built_commands(self) -> None:
+        command = ControlCommand(
+            True, False, False, False, 0.0, (0.0, 0.0), 5.0, 0
+        )
+        self.assertIsNone(command.route_distance_remaining)
 
 
 if __name__ == "__main__":

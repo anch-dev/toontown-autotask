@@ -1,13 +1,18 @@
 import unittest
 from pathlib import Path
 
+import networkx as nx
+
 from cog_avoidance import AvoidanceState
+from door_avoidance import DoorGuard
 from navigate_street import (
     DEFAULT_TARGET,
     EmergencyStop,
     GlobalHotkeys,
     STREET_GRAPH,
     apply_heading_bias,
+    build_parser,
+    build_steering_context,
     load_graph,
     resolve_target_node,
 )
@@ -103,6 +108,58 @@ class StreetNavigationTests(unittest.TestCase):
         self.assertEqual(hotkeys.poll(), [])
         states[ord("E")] = 0x8000
         self.assertEqual(hotkeys.poll(), [ord("e")])
+
+
+def _door_target_graph() -> nx.Graph:
+    """A +X corridor with an edgeless target door A and a hazard door B."""
+    graph = nx.Graph(name="door-target")
+    graph.add_node(0, pos=(0.0, 0.0), type="waypoint", avoid=False)
+    graph.add_node(1, pos=(60.0, 0.0), type="waypoint", avoid=False)
+    graph.add_node(2, pos=(30.0, 10.0), type="door", building="Door A", avoid=False)
+    graph.add_node(3, pos=(36.0, 8.0), type="door", building="Door B", avoid=False)
+    graph.add_edge(0, 1, weight=60.0, width=None)
+    return graph
+
+
+class TargetDoorCliTests(unittest.TestCase):
+    """--target-door parsing and its exclusivity with the other targets."""
+
+    def test_target_door_parses_with_walk_in_default(self) -> None:
+        args = build_parser().parse_args(["--target-door", "36"])
+        self.assertEqual(args.target_door, 36)
+        self.assertAlmostEqual(args.door_walk_in, 0.7)
+
+    def test_door_walk_in_override(self) -> None:
+        args = build_parser().parse_args(["--target-door", "36", "--door-walk-in", "1.5"])
+        self.assertAlmostEqual(args.door_walk_in, 1.5)
+
+    def test_target_door_is_mutually_exclusive_with_node_and_target(self) -> None:
+        for clash in (["--node", "5"], ["--target", "mml-tunnel"]):
+            with self.subTest(clash=clash):
+                with self.assertRaises(SystemExit):
+                    build_parser().parse_args(["--target-door", "36", *clash])
+
+
+class SteeringContextDoorFilterTests(unittest.TestCase):
+    """The target door must not be painted as a blocked wedge."""
+
+    def test_target_door_absent_from_context_door_positions(self) -> None:
+        graph = _door_target_graph()
+        route = GraphPlanner(graph).plan((0.0, 0.0), target_id=2)
+        follower = PathFollower(
+            route.points, corridors=route.corridors, node_areas=route.node_areas
+        )
+        position, heading = (30.0, 0.0), 270.0
+        command = follower.update(position, heading)
+        # assess() with the resolved leg target excludes the target door, so
+        # the door_positions the gap planner would wedge exclude door A but
+        # keep the real hazard door B.
+        state = DoorGuard().assess(graph, position, heading, target=route.target)
+        context = build_steering_context(
+            follower, command, position, heading, state
+        )
+        self.assertNotIn((30.0, 10.0), context.door_positions)  # target A
+        self.assertIn((36.0, 8.0), context.door_positions)  # hazard B
 
 
 def avoidance_state(bias: float, *, forward_allowed: bool = True) -> AvoidanceState:

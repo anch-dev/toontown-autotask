@@ -90,12 +90,27 @@ torch**; cog detection already uses ONNX, so the bot loop is unaffected.
 If torch was already imported by the host process, PaddleOCR reports
 unavailable and the reader degrades to rendered-line matching.
 
-## Realms → TTR calibration TODOs
+## Integration status (2026-07-24)
 
-The two 800x600 PNGs are Toontown **Realms** captures (user-confirmed
-pixel-accurate to TTR's End-key view), but per MILESTONE.md M3 every
-exact number below deserves re-verification on a real TTR capture at the
-bot's resolution:
+The reader is frame → Task only; **nothing presses End or feeds it live
+captures yet**. Nothing outside `test_task_reader.py` imports it. The
+missing glue for live use: press End (the runtime already drives
+pyautogui), capture, wait until `detect_slot_markers()` fires (that IS
+the panel-present check), `read_task_panel()`, press End to close.
+Constraint: the reading must happen in a **torch-free process** (see the
+environment note below); the bot loop itself is ONNX-only, so a same-
+process call is fine as long as torch stays unimported.
+Task → destination resolution (Task → graphs.json street/building) is
+not started.
+
+## Realms → TTR calibration notes
+
+The two 800x600 PNGs are Toontown **Realms** captures. **2026-07-24:
+user confirms Realms graphics are identical to TTR — that is why they
+were used.** The client-mismatch concern is retired; constants below are
+trusted. What remains is a cheap one-shot sanity check on a live TTR
+End-key capture at the bot's resolution (states or rendering paths the
+reference set simply never showed):
 
 - **Slot marker grid**: centres (169,173), (444,173), (169,353),
   (444,353) at 800x600; 13 px disk; grid tolerance 14 px; red HSV gates
@@ -126,3 +141,92 @@ bot's resolution:
   per frame.
 - Tiny 800x600 caption OCR wobbles (see bake-off); a caller needing the
   COMPLETE-card summary exactly should upscale or cross-check frames.
+
+## Live provider + injection + resolution (wave-2 task-pipeline)
+
+Three new modules turn "frame → Task" into "task → where to go", plumbed into
+`MissionRunner` through the `TaskProvider` protocol (`task_provider.py`: `poll()`
+returns the next Task idempotently, `ack(task)` consumes it). The runner polls a
+provider while IDLE.
+
+### `scripted_tasks.py` — inject a Task from a JSON file
+
+`ScriptedTaskProvider(path)` watches a JSON file and delivers the tasks in it.
+Wired via `navigate_mission --inject-task <path>` (registered in the integration
+seam). `task_to_json` / `task_from_json` are exact round-trip helpers, so a
+task read live can be dumped and re-injected offline.
+
+**JSON schema** (mirrors the `Task`/`Location` dataclasses; every field optional
+except `kind`, omitted fields take dataclass defaults). A file may hold a single
+object `{…}`, a list `[…]`, or `{"tasks":[…]}`:
+
+```json
+{
+  "kind": "DEFEAT_COG",          // VISIT|DEFEAT_COG|RECOVER|DEFEAT_BUILDING|COMPLETE
+  "npc": null, "cog": "Bloodsucker", "item": null, "summary": null,
+  "count": 6, "min_level": null, "stories": null, "dept": null,
+  "progress": [2, 6],            // [n,m] or null
+  "location": { "building": null, "street": "Loopy Lane", "playground": null,
+                "anywhere": false, "any_street": false,
+                "any_neighborhood": false, "toon_hq": false },
+  "slot": 1, "supported": true, "confidence": 1.0,
+  "field_confidence": {}, "raw_lines": [], "raw_fields": []   // set<->list
+}
+```
+
+**File lifecycle**: `poll()` reloads only on mtime change and returns the head
+without consuming; `ack()` drops the head and, when the queue drains, renames
+the file to `<path>.consumed` (numbered on collision) so a fresh drop at the same
+path is picked up. A malformed file is renamed `<path>.invalid` and `poll`
+returns None. Rewriting the file replaces any un-acked tasks. See
+`example_injected_task.json`.
+
+### `live_task_reader.py` — the End-key glue
+
+`LiveTaskProvider(capture_fn, key_press_fn, sleep_fn=…, clock_fn=…, reader=…)`:
+on `poll()` it presses End, captures until `detect_slot_markers` fires (timeout
+`panel_timeout`, one retry), `read_task_panel`s the frame, presses End to close
+and verifies the panel is gone, then returns the first occupied slot's Task (all
+`SlotReading`s on `last_slots`). `poll` is idempotent (the read is cached until
+`ack`) and a `read_cooldown` throttles End presses so an IDLE runner polling
+every tick cannot spam the key. No keys are pressed at import/construction — only
+inside `poll`. The reader stays **torch-free** (task_reader/OCR imported lazily;
+paddle loads first only when OCR actually runs). Caller contract: the toon must
+be stationary with no movement key held — guaranteed by IDLE (controls disabled).
+
+### `task_resolver.py` — Task → destination
+
+`resolve(task) -> ResolvedDestination`. Fields: `resolvable`, `target_kind`
+(`DOOR`/`COG`/`TUNNEL`/`NONE`), `playground`, `street` (graphs.json key),
+`street_name`, `door_node`, `building`, `cog_spec` (`CogSpec(name, dept,
+min_level, count)`), `reason`, plus `describe()` for the dashboard target panel.
+
+Rules:
+- **VISIT**: map `location.street` → graph key (`"Loopy Lane"`→`loopylane`);
+  fuzzy-match `location.building` (rapidfuzz `fuzz.ratio`, cutoff 78, the
+  task_vocab convention) against that graph's non-placeholder door-node
+  `building` names → `DOOR` + node id. No street but a building → search every
+  graphed street. Missing building or ungraphed street → `resolvable=False`.
+- **DEFEAT_COG / RECOVER**: honor a pinned `location.street`; otherwise pick the
+  best Toontown Central street for the cog's department from
+  `street_cog_spawns.json` (cog→dept from the fixed 32-suit table). If the chosen
+  street isn't graphed → `resolvable=False` with the street still named.
+- **COMPLETE / DEFEAT_BUILDING / unknown** → `NONE` with a reason. `TUNNEL` is a
+  reserved kind, not yet produced.
+
+### `street_cog_spawns.json` — TTC suit splits (source-noted, 2026-07-24)
+
+Roaming-cog department split per Toontown Central street (sums to 100):
+
+| street          | Sellbot | Cashbot | Lawbot | Bossbot | graphed |
+|-----------------|--------:|--------:|-------:|--------:|---------|
+| Loopy Lane      | 10 | 10 | **70** | 10 | yes (`loopylane`) |
+| Silly Street    | 25 | 25 | 25 | 25 | no |
+| Punchline Place | **40** | **40** | 10 | 10 | no |
+
+Normal street cog levels are 1–3 on all three (field office → a stray level-4
+Sellbot; invasions → 1–8; not encoded). Only Loopy Lane is graphed, so Sellbot/
+Cashbot/Bossbot-dominant tasks currently resolve to a named-but-ungraphed street.
+The `Task`-prompt hint "≈40% Lawbot" for Loopy Lane was an approximation; the
+sourced TTR value is 70%. Sources: toontownrewritten.wiki street pages +
+StrategyWiki Toontown Central Info.

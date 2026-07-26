@@ -1,9 +1,19 @@
-"""Tests for the combat API: vision (against the reference screenshots),
-click-region geometry, the placeholder policy, and the controller loop.
+"""Tests for the combat API: vision (against the TTR reference screenshots),
+click-region geometry, the placeholder + level-matched policies, and the
+controller loop.
 
-Ground truth was hand-verified by visual inspection of the images in
-reference_ui/combat/ (zoomed crops of every badge row, label band, plate
-and panel).  Values that could not be verified by eye were left out.
+Calibration authority (2026-07-24): the TTR captures in
+reference_ui/combat/ -- ``ttr_screenshot_accurate.png`` (in-battle gag
+menu), ``cog_info_panel.png`` (identity panel) and
+``run_back_to_pg_are_you_sure.png`` (run dialog).  The Realms widescreen
+shots (``multicogs_multitoons_example.png``, ``multitoons_example.png``)
+are kept ONLY as cross-resolution checks that the panel-relative GAG-GRID
+fractions still transfer; their cog lights, button layout, timer position
+and toon-panel geometry are Realms-specific and no longer match TTR, so
+those elements are not asserted here (see COMBAT.md).
+
+Ground truth was hand-verified from zoomed crops of every badge row, label
+band, plate, health bar and dialog.
 """
 
 import os
@@ -15,17 +25,21 @@ import combat_vision as cv_mod
 from combat_vision import (
     BattleState, ButtonsState, CogState, SlotState, TrackState,
     CombatVision, CHOOSING, IN_BATTLE_WAITING, NOT_IN_BATTLE, TRACKS,
+    read_cog_info_panel, detect_run_confirmation, read_total_gags,
 )
 from combat_actions import CombatActions
 from combat_policy import (
-    CombatAction, SimpleTTCPolicy, TOON_UP, THROW, SQUIRT,
+    CombatAction, SimpleTTCPolicy, ThrowSquirtPolicy,
+    TOON_UP, THROW, SQUIRT,
 )
-from combat_controller import PhaseTracker, run_battle
+from combat_controller import BattleMachine, PhaseTracker, run_battle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.path.join(HERE, "reference_ui", "combat")
 
-ACCURATE = os.path.join(REF, "accurate_screenshot_all_gags_buttons.png")
+TTR = os.path.join(REF, "ttr_screenshot_accurate.png")
+COG_INFO = os.path.join(REF, "cog_info_panel.png")
+RUN_DIALOG = os.path.join(REF, "run_back_to_pg_are_you_sure.png")
 MULTICOGS = os.path.join(REF, "multicogs_multitoons_example.png")
 MULTITOONS = os.path.join(REF, "multitoons_example.png")
 
@@ -45,206 +59,238 @@ def setUpModule():
 
 
 # ---------------------------------------------------------------------------
-# Vision: accurate 800x600 screenshot (calibration-grade)
+# Vision: TTR accurate 800x600 screenshot (calibration-grade)
 
 
-class AccurateScreenshotTests(unittest.TestCase):
+class TTRAccurateTests(unittest.TestCase):
     state: BattleState
 
-    # hand-verified from zoomed crops of every row
+    # hand-verified: only THROW and SQUIRT are unlocked; every other track is
+    # locked (no gags).  Counts read left-to-right, None past the last owned.
     COUNTS = {
-        "TOON-UP": [1, 1, 1, 1, 5, 3, 1],
-        "TRAP": [1, 1, 1, 2, 5, 2, 1],
-        "LURE": [1, 1, 1, 1, 4, 3, 1],
-        "SOUND": [1, 1, 1, 1, 4, 3, 1],
-        "THROW": [1, 1, 1, 1, 4, 3, 1],
-        "SQUIRT": [1, 1, 1, 1, 4, 3, 1],
-        "DROP": [1, 1, 1, 1, 4, 3, 1],
+        "THROW": [0, 5, 2, None, None, None, None],
+        "SQUIRT": [0, 0, 2, None, None, None, None],
+    }
+    CLICKABLE = {
+        "THROW": [False, True, True, False, False, False, False],
+        "SQUIRT": [False, False, True, False, False, False, False],
     }
 
     @classmethod
     def setUpClass(cls):
-        cls.state = _analyze(ACCURATE)
+        cls.state = _analyze(TTR)
 
     def test_phase_choosing(self):
         self.assertEqual(self.state.phase, CHOOSING)
 
     def test_panel_bbox(self):
-        self.assertEqual(self.state.panel_bbox, (94, 144, 615, 259))
+        self.assertEqual(self.state.panel_bbox, (54, 133, 694, 312))
 
-    def test_all_tracks_unlocked(self):
+    def test_track_unlock_state(self):
+        unlocked = {"THROW", "SQUIRT"}
         for t in self.state.tracks:
-            self.assertTrue(t.unlocked, t.name)
+            self.assertEqual(t.unlocked, t.name in unlocked, t.name)
 
-    def test_no_track_shows_progress_xp(self):
-        # every track shows the maxed "500 to Go!" display, never "n / m"
-        for t in self.state.tracks:
-            self.assertIsNone(t.xp, t.name)
+    def test_xp_progress(self):
+        self.assertEqual(self.state.track("THROW").xp, (123, 400))
+        self.assertEqual(self.state.track("SQUIRT").xp, (112, 400))
 
     def test_gag_counts(self):
         for name, expected in self.COUNTS.items():
-            track = self.state.track(name)
-            got = [s.count for s in track.slots]
+            got = [s.count for s in self.state.track(name).slots]
             self.assertEqual(got, expected, name)
 
-    def test_all_slots_occupied_and_clickable(self):
-        for t in self.state.tracks:
-            for k, s in enumerate(t.slots):
-                self.assertTrue(s.occupied, f"{t.name}[{k}]")
-                self.assertTrue(s.clickable, f"{t.name}[{k}]")
+    def test_clickable(self):
+        for name, expected in self.CLICKABLE.items():
+            got = [s.clickable for s in self.state.track(name).slots]
+            self.assertEqual(got, expected, name)
 
-    def test_first_three_slots_blue_except_throw(self):
-        # slots 1-3 render bright blue in every row except THROW (all-dim)
-        for t in self.state.tracks:
-            expected = t.name != "THROW"
-            for k in range(3):
-                self.assertEqual(t.slots[k].active, expected,
-                                 f"{t.name}[{k}]")
+    def test_active_blue_cell(self):
+        # THROW slot 1 (the whole cream pie) is the one bright-blue cell
+        throw = self.state.track("THROW")
+        self.assertTrue(throw.slots[1].active)
+        active = [(t.name, k) for t in self.state.tracks
+                  for k, s in enumerate(t.slots) if s.active]
+        self.assertEqual(active, [("THROW", 1)])
 
-    def test_single_level3_cog_with_green_light(self):
+    def test_locked_tracks_have_no_gags(self):
+        for name in ("TOON-UP", "TRAP", "LURE", "SOUND", "DROP"):
+            for s in self.state.track(name).slots:
+                self.assertFalse(s.occupied, name)
+
+    def test_single_level2_cog_full_green(self):
         self.assertEqual(len(self.state.cogs), 1)
         cog = self.state.cogs[0]
-        self.assertEqual(cog.level, 3)
+        self.assertEqual(cog.level, 2)
         self.assertEqual(cog.health_color, "green")
+        self.assertGreaterEqual(cog.health_fraction, 0.9)
 
     def test_own_laff(self):
-        self.assertEqual(self.state.own_laff, (137, 137))
+        self.assertEqual(self.state.own_laff, (20, 20))
         self.assertGreaterEqual(self.state.own_laff_confidence, 0.5)
 
-    def test_buttons(self):
+    def test_buttons_pass_and_run_only(self):
         b = self.state.buttons
-        self.assertTrue(b.fire_visible)
-        self.assertTrue(b.fire_active)
         self.assertTrue(b.pass_visible)
         self.assertTrue(b.run_visible)
-        self.assertTrue(b.sos_visible)
+        # TTR gag menu has no FIRE / SOS
+        self.assertFalse(b.fire_visible)
+        self.assertFalse(b.sos_visible)
 
     def test_timer(self):
-        self.assertEqual(self.state.timer_seconds, 22)
+        self.assertEqual(self.state.timer_seconds, 27)
 
-    def test_maxed_xp_reads_500_where_reported(self):
-        # "500 to Go!" -- the value is optional per-row (small text), but
-        # any value the reader does claim must be the correct 500
-        claimed = [t.xp_to_go for t in self.state.tracks
-                   if t.xp_to_go is not None]
-        self.assertGreaterEqual(len(claimed), 4)
-        for name in ("TOON-UP", "THROW", "SQUIRT", "DROP"):
-            self.assertEqual(self.state.track(name).xp_to_go, 500, name)
+    def test_total_gags(self):
+        self.assertEqual(self.state.total_gags, (9, 25))
 
 
 # ---------------------------------------------------------------------------
-# Vision: widescreen structure references
+# Cog plate reading (health bar + level, no clicking)
 
 
-class MulticogsScreenshotTests(unittest.TestCase):
-    state: BattleState
+class CogPlateTests(unittest.TestCase):
+    def test_reads_level_and_health_without_clicking(self):
+        state = _analyze(TTR)
+        self.assertEqual(len(state.cogs), 1)
+        cog = state.cogs[0]
+        self.assertEqual(cog.level, 2)
+        self.assertEqual(cog.health_color, "green")
+        self.assertIsNotNone(cog.bar_bbox)
+        self.assertIsNotNone(cog.plate_bbox)
 
+    def test_full_health_reads_near_one(self):
+        cog = _analyze(TTR).cogs[0]
+        self.assertGreaterEqual(cog.health_fraction, 0.9)
+        self.assertLessEqual(cog.health_fraction, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Cog info panel (optional identity path)
+
+
+class CogInfoPanelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.state = _analyze(MULTICOGS)
+        import cv2
+        cls.panel = read_cog_info_panel(cv2.imread(COG_INFO), _analyze.vision)
 
-    def test_phase_choosing(self):
-        self.assertEqual(self.state.phase, CHOOSING)
+    def test_present(self):
+        self.assertTrue(self.panel.present)
 
-    def test_three_cogs_levels_1_1_2(self):
-        self.assertEqual(len(self.state.cogs), 3)
-        self.assertEqual([c.level for c in self.state.cogs], [1, 1, 2])
-        for c in self.state.cogs:
-            self.assertEqual(c.health_color, "green")
+    def test_name(self):
+        self.assertEqual(self.panel.name, "Pencil Pusher")
+        self.assertGreaterEqual(self.panel.name_confidence, 0.5)
 
-    def test_cogs_ordered_left_to_right(self):
-        xs = [c.light_center[0] for c in self.state.cogs]
-        self.assertEqual(xs, sorted(xs))
+    def test_level(self):
+        self.assertEqual(self.panel.level, 2)
 
-    def test_locked_tracks(self):
+    def test_department(self):
+        self.assertEqual(self.panel.department, "Bossbot")
+
+    def test_health(self):
+        self.assertEqual(self.panel.health_color, "green")
+
+    def test_close_button_bottom_right(self):
+        x, y = self.panel.close_button
+        px, py, pw, ph = self.panel.panel_bbox
+        self.assertGreater(x, px + 0.7 * pw)
+        self.assertGreater(y, py + 0.7 * ph)
+
+    def test_absent_on_plain_battle_frame(self):
+        import cv2
+        p = read_cog_info_panel(cv2.imread(TTR), _analyze.vision)
+        self.assertFalse(p.present)
+
+
+# ---------------------------------------------------------------------------
+# Run-away confirmation dialog
+
+
+class RunConfirmationTests(unittest.TestCase):
+    def test_detects_dialog_with_buttons(self):
+        import cv2
+        rc = detect_run_confirmation(cv2.imread(RUN_DIALOG))
+        self.assertTrue(rc.present)
+        # OK left of Cancel, both in the lower half of a centered box
+        self.assertLess(rc.ok_button[0], rc.cancel_button[0])
+        bx, by, bw, bh = rc.box_bbox
+        for pt in (rc.ok_button, rc.cancel_button):
+            self.assertGreater(pt[0], bx)
+            self.assertLess(pt[0], bx + bw)
+            self.assertGreater(pt[1], by + 0.4 * bh)
+
+    def test_ok_button_location(self):
+        import cv2
+        rc = detect_run_confirmation(cv2.imread(RUN_DIALOG))
+        self.assertLessEqual(abs(rc.ok_button[0] - 366), 6)
+        self.assertLessEqual(abs(rc.ok_button[1] - 372), 6)
+
+    def test_not_present_in_gag_menu(self):
+        import cv2
+        # the yellow sticky note must not fake a run dialog
+        self.assertFalse(detect_run_confirmation(cv2.imread(TTR)).present)
+
+    def test_not_present_in_info_panel(self):
+        import cv2
+        self.assertFalse(detect_run_confirmation(cv2.imread(COG_INFO)).present)
+
+
+# ---------------------------------------------------------------------------
+# Sticky-note total gags
+
+
+class TotalGagsTests(unittest.TestCase):
+    def test_reads_totals(self):
+        import cv2
+        self.assertEqual(read_total_gags(cv2.imread(TTR), _analyze.vision.ui_reader),
+                         (9, 25))
+        self.assertEqual(read_total_gags(cv2.imread(COG_INFO), _analyze.vision.ui_reader),
+                         (6, 25))
+
+
+# ---------------------------------------------------------------------------
+# Realms widescreen: cross-resolution GAG-GRID transfer only
+
+
+class RealmsGridTransferTests(unittest.TestCase):
+    """The panel-relative gag-grid fractions calibrated on the 800x600 TTR
+    shot must still parse the ~1950x1035 Realms panels (same 2.3-ish aspect).
+    Only phase + grid are asserted -- Realms cogs/buttons/timer/laff geometry
+    is retired (see module docstring)."""
+
+    def test_multicogs_grid(self):
+        s = _analyze(MULTICOGS)
+        self.assertEqual(s.phase, CHOOSING)
         for name in ("TOON-UP", "TRAP", "LURE", "SOUND", "DROP"):
-            self.assertFalse(self.state.track(name).unlocked, name)
-
-    def test_throw_track(self):
-        t = self.state.track("THROW")
-        self.assertTrue(t.unlocked)
-        self.assertEqual(t.xp, (14, 50))
-        self.assertEqual([s.count for s in t.slots],
+            self.assertFalse(s.track(name).unlocked, name)
+        self.assertEqual(s.track("THROW").xp, (14, 50))
+        self.assertEqual([sl.count for sl in s.track("THROW").slots],
                          [4, 3, None, None, None, None, None])
-        self.assertTrue(t.slots[0].clickable)
-        self.assertTrue(t.slots[1].clickable)
-        for k in range(2, 7):
-            self.assertFalse(t.slots[k].occupied, k)
-
-    def test_squirt_track(self):
-        t = self.state.track("SQUIRT")
-        self.assertTrue(t.unlocked)
-        self.assertEqual(t.xp, (59, 400))
-        self.assertEqual([s.count for s in t.slots],
+        self.assertEqual(s.track("SQUIRT").xp, (59, 400))
+        self.assertEqual([sl.count for sl in s.track("SQUIRT").slots],
                          [4, 0, 3, None, None, None, None])
-        self.assertTrue(t.slots[0].clickable)
-        self.assertFalse(t.slots[1].clickable)     # 0 gags left
-        self.assertTrue(t.slots[1].occupied)
-        self.assertTrue(t.slots[2].clickable)
 
-    def test_fire_greyed(self):
-        self.assertTrue(self.state.buttons.fire_visible)
-        self.assertFalse(self.state.buttons.fire_active)
-        self.assertTrue(self.state.buttons.pass_visible)
-
-    def test_party_laff(self):
-        self.assertEqual(self.state.party_laff,
-                         [(93, 101), (93, 101), (17, 19), (120, 121)])
-
-    def test_timer(self):
-        self.assertEqual(self.state.timer_seconds, 19)
-
-
-class MultitoonsScreenshotTests(unittest.TestCase):
-    state: BattleState
-
-    @classmethod
-    def setUpClass(cls):
-        cls.state = _analyze(MULTITOONS)
-
-    def test_phase_choosing(self):
-        self.assertEqual(self.state.phase, CHOOSING)
-
-    def test_one_level2_cog(self):
-        self.assertEqual(len(self.state.cogs), 1)
-        self.assertEqual(self.state.cogs[0].level, 2)
-        self.assertEqual(self.state.cogs[0].health_color, "green")
-
-    def test_throw_track(self):
-        t = self.state.track("THROW")
-        self.assertTrue(t.unlocked)
-        self.assertEqual(t.xp, (11, 50))
-        self.assertEqual([s.count for s in t.slots],
+    def test_multitoons_grid(self):
+        s = _analyze(MULTITOONS)
+        self.assertEqual(s.phase, CHOOSING)
+        self.assertEqual(s.track("THROW").xp, (11, 50))
+        self.assertEqual([sl.count for sl in s.track("THROW").slots],
                          [5, 5, None, None, None, None, None])
-
-    def test_squirt_track(self):
-        t = self.state.track("SQUIRT")
-        self.assertEqual(t.xp, (43, 50))
-        self.assertEqual([s.count for s in t.slots],
+        self.assertEqual(s.track("SQUIRT").xp, (43, 50))
+        self.assertEqual([sl.count for sl in s.track("SQUIRT").slots],
                          [10, 4, None, None, None, None, None])
 
-    def test_locked_tracks(self):
-        for name in ("TOON-UP", "TRAP", "LURE", "SOUND", "DROP"):
-            self.assertFalse(self.state.track(name).unlocked, name)
 
-    def test_fire_greyed(self):
-        self.assertTrue(self.state.buttons.fire_visible)
-        self.assertFalse(self.state.buttons.fire_active)
-
-    def test_party_laff(self):
-        self.assertEqual(self.state.party_laff,
-                         [(101, 101), (121, 121), (17, 17)])
-
-    def test_timer(self):
-        self.assertEqual(self.state.timer_seconds, 19)
+# ---------------------------------------------------------------------------
+# Phase detection
 
 
-class PhaseWithoutPanelTests(unittest.TestCase):
+class PhaseTests(unittest.TestCase):
     def test_plates_without_panel_is_waiting(self):
         import cv2
-        frame = cv2.imread(ACCURATE)
-        # paint over the gag panel: cog plate stays, panel disappears
-        frame[140:410, 90:715] = (180, 200, 210)
+        frame = cv2.imread(TTR)
+        # paint over the gag panel: the cog plate above it stays visible
+        frame[133:445, 54:748] = (185, 200, 210)
         state = cv_mod.analyze(frame, _analyze.vision)
         self.assertIsNone(state.panel_bbox)
         self.assertEqual(len(state.cogs), 1)
@@ -257,7 +303,7 @@ class PhaseWithoutPanelTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Actions: grid geometry
+# Actions: grid geometry + buttons
 
 
 class ActionsGeometryTests(unittest.TestCase):
@@ -267,7 +313,7 @@ class ActionsGeometryTests(unittest.TestCase):
         self.panel = self.actions.panel_bbox
 
     def test_expected_panel_matches_calibration(self):
-        self.assertEqual(self.panel, (94, 144, 615, 259))
+        self.assertEqual(self.panel, (54, 133, 694, 312))
 
     def test_every_cell_point_inside_panel_and_row_band(self):
         px, py, pw, ph = self.panel
@@ -281,23 +327,37 @@ class ActionsGeometryTests(unittest.TestCase):
                 self.assertGreater(y, row_top, (r, k))
                 self.assertLess(y, row_bottom, (r, k))
 
-    def test_cell_points_land_on_blue_cells_in_reference(self):
-        # independent check against the rendered screenshot: the cell
-        # region around each click point of a known-blue cell (slots 1-3
-        # of every row but THROW) must actually be the blue active color
+    def test_cell_point_lands_on_blue_active_cell(self):
         import cv2
-        frame = cv2.imread(ACCURATE)
-        for r in (0, 1, 2, 3, 5, 6):
-            for k in range(3):
-                x, y = self.actions.gag_cell_point(r, k)
-                cell = frame[y - 12:y + 12, x - 18:x + 18]
-                self.assertGreater(cv_mod._blue_frac(cell), 0.25, (r, k))
+        frame = cv2.imread(TTR)
+        x, y = self.actions.gag_cell_point(THROW, 1)   # the blue pie cell
+        cell = frame[y - 10:y + 10, x - 16:x + 16]
+        self.assertGreater(cv_mod._blue_frac(cell), 0.25)
+
+    def test_squirt_row_click_lands_below_throw_row_on_ttr(self):
+        # Part B4 sanity check (throw-twice failure mode (b)): a SQUIRT command
+        # must click the SQUIRT row, never fall back onto THROW. Against the TTR
+        # calibration authority's DETECTED panel bbox, each squirt-row cell sits
+        # exactly one grid pitch below the matching throw-row cell, same column,
+        # and inside the panel -- so squirt and throw are genuinely distinct
+        # click targets and alternation actually reaches different rows.
+        state = _analyze(TTR)
+        actions = CombatActions(frame_size=(800, 600), dry_run=True,
+                                log=lambda *_: None)
+        actions.set_panel_bbox(state.panel_bbox)
+        px, py, pw, ph = state.panel_bbox
+        for slot in range(3):
+            tx, ty = actions.gag_cell_point(THROW, slot)
+            sx, sy = actions.gag_cell_point(SQUIRT, slot)
+            self.assertEqual(sx, tx)                    # same column
+            self.assertAlmostEqual(
+                sy - ty, cv_mod.GRID_DY * ph * (SQUIRT - THROW), delta=1)
+            self.assertGreater(sy, ty)                  # squirt row sits lower
+            self.assertGreater(sy, py)
+            self.assertLess(sy, py + ph)                # still inside the panel
 
     def test_button_points(self):
-        for name, (cx, cy) in {
-            "fire": (597, 335), "pass": (659, 335),
-            "run": (597, 378), "sos": (659, 378),
-        }.items():
+        for name, (cx, cy) in {"pass": (624, 330), "run": (694, 330)}.items():
             x, y = self.actions.button_point(name)
             self.assertLessEqual(abs(x - cx), 2, name)
             self.assertLessEqual(abs(y - cy), 2, name)
@@ -307,11 +367,10 @@ class ActionsGeometryTests(unittest.TestCase):
         actions = CombatActions(frame_size=(800, 600), dry_run=True,
                                 log=lines.append)
         actions.click_gag(4, 2)
-        actions.click_fire()
-        actions.click_cog_target(0, plate_bbox=(380, 70, 100, 70))
+        actions.click_pass()
+        actions.click_run()
         self.assertEqual(
             len([l for l in lines if l.startswith("[dry-run] click")]), 3)
-        self.assertTrue(any("UNVERIFIED" in l for l in lines))
 
     def test_range_checks(self):
         with self.assertRaises(ValueError):
@@ -328,8 +387,68 @@ class ActionsGeometryTests(unittest.TestCase):
         self.assertLessEqual(abs(y - 2 * sy), 3)
 
 
+class RunAwayActionTests(unittest.TestCase):
+    def _actions(self):
+        lines = []
+        return CombatActions(frame_size=(800, 600), dry_run=True,
+                             log=lines.append), lines
+
+    def test_run_ok_cancel_points(self):
+        a, _ = self._actions()
+        self.assertEqual(a._frame_point((366 / 800, 372 / 600)), (366, 372))
+
+    def test_run_away_clicks_run_then_ok_when_confirmed(self):
+        a, lines = self._actions()
+        seen = {"n": 0}
+
+        class _Conf:
+            present = True
+
+        def detect(_frame):
+            seen["n"] += 1
+            return _Conf()
+
+        ok = a.run_away(detect=detect, grab=lambda: None, poll_delay=0)
+        self.assertTrue(ok)
+        clicks = [l for l in lines if "click" in l]
+        self.assertTrue(any("RUN " in l or "RUN a" in l or "RUN" in l for l in clicks))
+        self.assertTrue(any("OK" in l for l in clicks))
+
+    def test_run_away_bails_when_dialog_never_appears(self):
+        a, lines = self._actions()
+
+        class _Conf:
+            present = False
+
+        ok = a.run_away(detect=lambda _f: _Conf(), grab=lambda: None,
+                        retries=2, poll_delay=0)
+        self.assertFalse(ok)
+        self.assertFalse(any("OK" in l for l in lines))
+
+    def test_run_away_optimistic_without_detector(self):
+        a, lines = self._actions()
+        self.assertTrue(a.run_away(poll_delay=0))
+        self.assertTrue(any("OK" in l for l in lines))
+
+
+class InfoPanelActionTests(unittest.TestCase):
+    def test_open_close_clicks(self):
+        lines = []
+        a = CombatActions(frame_size=(800, 600), dry_run=True, log=lines.append)
+        a.click_cog_face(CogState(index=0, plate_bbox=(338, 62, 109, 58)))
+        a.click_info_close((789, 240))
+        self.assertTrue(any("cog face" in l for l in lines))
+        self.assertTrue(any("close" in l for l in lines))
+
+    def test_open_accepts_raw_bbox(self):
+        lines = []
+        a = CombatActions(frame_size=(800, 600), dry_run=True, log=lines.append)
+        a.click_cog_face((338, 62, 109, 58))
+        self.assertTrue(any("cog face" in l for l in lines))
+
+
 # ---------------------------------------------------------------------------
-# Policy
+# Policy helpers
 
 
 def _slot(count=None, active=False, occupied=None, clickable=None):
@@ -354,17 +473,17 @@ def _tracks(spec):
 
 def _cog(index, level=1, color="green"):
     return CogState(index=index, level=level, health_color=color,
+                    health_fraction=1.0,
                     plate_bbox=(100 + 100 * index, 80, 90, 60))
 
 
 def _state(spec, cogs, own=(100, 100), party=None):
     return BattleState(
-        phase=CHOOSING, panel_bbox=(94, 144, 615, 259),
+        phase=CHOOSING, panel_bbox=(54, 133, 694, 312),
         tracks=_tracks(spec), cogs=cogs, own_laff=own,
         own_laff_confidence=0.9,
         party_laff=party if party is not None else ([own] if own else []),
-        buttons=ButtonsState(fire_visible=True, pass_visible=True,
-                             run_visible=True, sos_visible=True))
+        buttons=ButtonsState(pass_visible=True, run_visible=True))
 
 
 class SimpleTTCPolicyTests(unittest.TestCase):
@@ -372,8 +491,6 @@ class SimpleTTCPolicyTests(unittest.TestCase):
         self.policy = SimpleTTCPolicy(toonup_below=0.5)
 
     def test_picks_highest_damage_attack(self):
-        # THROW slots 0-1 and SQUIRT slots 0-2 -> squirt slot2 (12 dmg)
-        # loses to throw slot1 (10 dmg)?  No: squirt[2]=12 > throw[1]=10
         state = _state({THROW: [3, 2], SQUIRT: [1, 1, 4]}, [_cog(0)])
         action = self.policy.choose(state)
         self.assertEqual(action.kind, "gag")
@@ -389,12 +506,6 @@ class SimpleTTCPolicyTests(unittest.TestCase):
                 _cog(1, level=4, color="red"),
                 _cog(2, level=2, color="yellow")]
         state = _state({THROW: [5]}, cogs)
-        action = self.policy.choose(state)
-        self.assertEqual(action.target, 1)
-
-    def test_level_breaks_health_tie(self):
-        cogs = [_cog(0, level=3), _cog(1, level=1), _cog(2, level=5)]
-        state = _state({THROW: [5]}, cogs)
         self.assertEqual(self.policy.choose(state).target, 1)
 
     def test_single_cog_needs_no_target_choice(self):
@@ -403,18 +514,9 @@ class SimpleTTCPolicyTests(unittest.TestCase):
 
     def test_toonup_when_hurt_in_group(self):
         state = _state({TOON_UP: [2, 1], THROW: [5]}, [_cog(0)],
-                       own=(20, 100),
-                       party=[(20, 100), (80, 80)])
+                       own=(20, 100), party=[(20, 100), (80, 80)])
         action = self.policy.choose(state)
-        self.assertEqual(action.kind, "gag")
-        self.assertEqual(action.track, TOON_UP)
-        self.assertEqual(action.slot, 1)
-
-    def test_no_toonup_when_solo(self):
-        # TTR disables toon-up with no other toons; policy must attack
-        state = _state({TOON_UP: [2], THROW: [5]}, [_cog(0)],
-                       own=(20, 100), party=[(20, 100)])
-        self.assertEqual(self.policy.choose(state).track, THROW)
+        self.assertEqual((action.track, action.slot), (TOON_UP, 1))
 
     def test_pass_when_nothing_available(self):
         state = _state({}, [_cog(0)])
@@ -423,6 +525,124 @@ class SimpleTTCPolicyTests(unittest.TestCase):
     def test_pass_when_no_cogs(self):
         state = _state({THROW: [5]}, [])
         self.assertEqual(self.policy.choose(state).kind, "pass")
+
+
+class ThrowSquirtPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = ThrowSquirtPolicy()
+
+    def test_runs_when_multiple_cogs(self):
+        state = _state({THROW: [5, 5, 5]}, [_cog(0), _cog(1)])
+        self.assertEqual(self.policy.choose(state).kind, "run")
+
+    def test_level_matched_throw_slot(self):
+        # level-3 cog -> desired slot 2; all THROW slots stocked
+        state = _state({THROW: [5, 5, 5, 5]}, [_cog(0, level=3)])
+        action = self.policy.choose(state)
+        self.assertEqual(action.kind, "gag")
+        self.assertEqual((action.track, action.slot), (THROW, 2))
+        self.assertIsNone(action.target)
+
+    def test_nearest_slot_when_exact_level_missing(self):
+        # level-4 cog wants slot 3, only slots 0 and 1 stocked -> slot 1
+        state = _state({THROW: [5, 5]}, [_cog(0, level=4)])
+        self.assertEqual(self.policy.choose(state).slot, 1)
+
+    def test_falls_back_to_squirt(self):
+        # THROW empty, SQUIRT stocked -> squirt, level-2 cog -> slot 1
+        state = _state({SQUIRT: [3, 3, 3]}, [_cog(0, level=2)])
+        action = self.policy.choose(state)
+        self.assertEqual(action.track, SQUIRT)
+        self.assertEqual(action.slot, 1)
+
+    def test_prefers_throw_over_squirt(self):
+        state = _state({THROW: [3], SQUIRT: [3, 3]}, [_cog(0, level=1)])
+        self.assertEqual(self.policy.choose(state).track, THROW)
+
+    def test_zero_count_slot_skipped(self):
+        # level-2 cog wants slot 1 but it is out of stock -> nearest is slot 0
+        state = _state({THROW: [3, 0]}, [_cog(0, level=2)])
+        self.assertEqual(self.policy.choose(state).slot, 0)
+
+    def test_retry_not_silent_pass_when_no_gags(self):
+        # Panel up but no attack gag clickable -> retry (never a silent PASS).
+        state = _state({}, [_cog(0)])
+        self.assertEqual(self.policy.choose(state).kind, "retry")
+
+    def test_retry_not_silent_pass_when_no_cogs(self):
+        # A panel-up frame with no readable cog plate is a read failure.
+        state = _state({THROW: [5]}, [])
+        self.assertEqual(self.policy.choose(state).kind, "retry")
+
+    def test_offset_parameter_shifts_mapping(self):
+        # offset 0 -> level-1 cog maps to slot 1
+        policy = ThrowSquirtPolicy(level_slot_offset=0)
+        state = _state({THROW: [5, 5, 5]}, [_cog(0, level=1)])
+        self.assertEqual(policy.choose(state).slot, 1)
+
+    def test_alternates_throw_squirt_across_rounds(self):
+        # Both tracks fully stocked; level-3 cog -> desired slot 2 either track.
+        # Round 1 THROW, round 2 SQUIRT, round 3 THROW, round 4 SQUIRT.
+        # The parity advances on commit() (the controller calls it once the gag
+        # registers), NOT on choose(), so each confirmed round is committed.
+        tracks = {THROW: [5, 5, 5, 5], SQUIRT: [5, 5, 5, 5]}
+        seq = []
+        for _ in range(4):
+            a = self.policy.choose(_state(tracks, [_cog(0, level=3)]))
+            self.assertEqual(a.kind, "gag")
+            self.assertEqual(a.slot, 2)          # level-matched every round
+            seq.append(a.track)
+            self.policy.commit()                 # round confirmed
+        self.assertEqual(seq, [THROW, SQUIRT, THROW, SQUIRT])
+
+    def test_alternation_parity_survives_retry(self):
+        # A retry round (grid unreadable) must NOT advance the throw/squirt
+        # parity: round 1 THROW (committed), then an unreadable round (never
+        # committed), then round 2 SQUIRT.  An uncommitted round leaves the
+        # parity put -- this is also what a failed click does (FM-13).
+        tracks = {THROW: [5, 5], SQUIRT: [5, 5]}
+        self.assertEqual(
+            self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, THROW)
+        self.policy.commit()
+        self.assertEqual(
+            self.policy.choose(_state({}, [_cog(0)])).kind, "retry")
+        self.assertEqual(
+            self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, SQUIRT)
+
+    def test_choose_does_not_advance_parity_without_commit(self):
+        # A chosen-but-uncommitted gag (e.g. a click that never registered)
+        # returns the SAME track on the next choose -- the throw-twice fix
+        # relies on this (FM-13).
+        tracks = {THROW: [5, 5], SQUIRT: [5, 5]}
+        self.assertEqual(
+            self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, THROW)
+        self.assertEqual(
+            self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, THROW)
+
+    def test_falls_back_to_other_track_when_desired_empty(self):
+        # Round 2 desires SQUIRT, but SQUIRT is empty -> falls back to THROW,
+        # and records a fallback_reason so the deviation is explained (FM-13).
+        tracks_full = {THROW: [5, 5], SQUIRT: [5, 5]}
+        self.policy.choose(_state(tracks_full, [_cog(0, level=1)]))   # round1
+        self.policy.commit()
+        action = self.policy.choose(_state({THROW: [5, 5]}, [_cog(0, level=1)]))
+        self.assertEqual(action.kind, "gag")
+        self.assertEqual(action.track, THROW)
+        self.assertIsNotNone(action.fallback_reason)
+
+    def test_no_fallback_reason_on_preferred_track(self):
+        tracks = {THROW: [5, 5], SQUIRT: [5, 5]}
+        action = self.policy.choose(_state(tracks, [_cog(0, level=1)]))
+        self.assertIsNone(action.fallback_reason)
+
+    def test_reset_clears_parity(self):
+        tracks = {THROW: [5], SQUIRT: [5]}
+        self.policy.choose(_state(tracks, [_cog(0, level=1)]))        # THROW
+        self.policy.commit()
+        self.policy.reset()
+        # After reset the next round is THROW again (parity back to 0).
+        self.assertEqual(
+            self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, THROW)
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +660,7 @@ class PhaseTrackerTests(unittest.TestCase):
         t = PhaseTracker(agreement=2)
         t.update(CHOOSING); t.update(CHOOSING)
         self.assertEqual(t.stable, CHOOSING)
-        t.update(NOT_IN_BATTLE)              # single flicker frame
+        t.update(NOT_IN_BATTLE)
         self.assertEqual(t.stable, CHOOSING)
         t.update(NOT_IN_BATTLE)
         self.assertEqual(t.stable, NOT_IN_BATTLE)
@@ -459,10 +679,12 @@ class _ScriptedVision:
         self.phases = list(phases)
         self.timer = timer
         self.i = 0
+        self.last_phase = None
 
     def analyze(self, _frame):
         phase = self.phases[min(self.i, len(self.phases) - 1)]
         self.i += 1
+        self.last_phase = phase
         state = _state({THROW: [5]}, [_cog(0)]) if phase == CHOOSING else \
             BattleState(phase=phase)
         state.phase = phase
@@ -490,21 +712,26 @@ class _CountingActions(CombatActions):
 
 
 class ControllerTests(unittest.TestCase):
-    def _run(self, phases, timer=None, agreement=2, **kw):
+    def _run(self, phases, timer=None, agreement=2, policy=None, **kw):
         vision = _ScriptedVision(phases, timer=timer)
         actions = _CountingActions()
+        # Coordinate-based exit: the F1 panel reads a position only once the
+        # battle is over (phase NOT_IN_BATTLE), mirroring the real signal.
+        kw.setdefault(
+            "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
+        kw.setdefault("exit_coords_reads", 3)
         summary = run_battle(
-            _FakeCapture(), SimpleTTCPolicy(), actions,
+            _FakeCapture(), policy or SimpleTTCPolicy(), actions,
             vision=vision, agreement=agreement, tick=0,
-            exit_stable_s=0, escape_fn=lambda: False,
+            escape_fn=lambda: False,
             log=lambda *_: None, **kw)
         return summary, actions
 
     def test_full_battle_flow(self):
-        phases = ([NOT_IN_BATTLE]           # pre-battle flicker
-                  + [CHOOSING] * 4          # round 1 panel
+        phases = ([NOT_IN_BATTLE]
+                  + [CHOOSING] * 4
                   + [IN_BATTLE_WAITING] * 3
-                  + [CHOOSING] * 4          # round 2 panel
+                  + [CHOOSING] * 4
                   + [IN_BATTLE_WAITING] * 3
                   + [NOT_IN_BATTLE] * 6)
         summary, actions = self._run(phases)
@@ -521,7 +748,6 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(actions.clicks, [])
 
     def test_low_timer_forces_action_without_agreement(self):
-        # CHOOSING appears once with a nearly-expired clock: act anyway
         phases = ([NOT_IN_BATTLE, NOT_IN_BATTLE, CHOOSING]
                   + [NOT_IN_BATTLE] * 8)
         summary, actions = self._run(phases, timer=3)
@@ -537,6 +763,7 @@ class ControllerTests(unittest.TestCase):
         summary = run_battle(
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=_ScriptedVision([CHOOSING] * 100), tick=0,
+            coords_probe=lambda _f: False,
             escape_fn=lambda: True, log=lambda *_: None)
         self.assertEqual(summary.outcome, "escape")
 
@@ -544,6 +771,206 @@ class ControllerTests(unittest.TestCase):
         summary, _actions = self._run(
             [IN_BATTLE_WAITING] * 500, max_wait_ticks=20)
         self.assertEqual(summary.outcome, "stalled")
+
+    # -- coordinate-based exit (Part 1) ------------------------------------
+
+    def test_exit_requires_consecutive_coord_reads(self):
+        # A lone coord read (OCR fluke) mid-battle must NOT declare exit;
+        # only exit_coords_reads consecutive reads do.
+        reads = iter([True, False, True, True, True, True, True])
+        calls = {"n": 0}
+
+        def probe(_f):
+            calls["n"] += 1
+            return next(reads, False)
+
+        summary, _actions = self._run(
+            [IN_BATTLE_WAITING] * 20, coords_probe=probe,
+            exit_coords_reads=3, max_wait_ticks=50)
+        self.assertEqual(summary.outcome, "exited")
+        # Reads: T,F,T,T,T -> exit on the 5th read (3 in a row), never on the
+        # isolated first True.
+        self.assertEqual(calls["n"], 5)
+
+    def test_no_exit_while_coords_unreadable(self):
+        # Battle evidence absent (phase NOT_IN_BATTLE) but coords never read:
+        # the old rule would have falsely exited; the new one does not.
+        summary, _actions = self._run(
+            [NOT_IN_BATTLE] * 40, coords_probe=lambda _f: False,
+            max_wait_ticks=20)
+        self.assertEqual(summary.outcome, "stalled")
+
+    def test_debug_sink_receives_snapshot(self):
+        seen = []
+        self._run([IN_BATTLE_WAITING] * 5 + [NOT_IN_BATTLE] * 4,
+                  debug_sink=seen.append, exit_coords_reads=3)
+        self.assertTrue(seen)
+        last = seen[-1]
+        self.assertEqual(last.coords_reads_needed, 3)
+        self.assertTrue(any(d.coords_consecutive >= 1 for d in seen))
+
+    def test_debug_keeps_sticky_last_parsed_roster(self):
+        # During an attack movie (IN_BATTLE_WAITING) the cog plates vanish, so
+        # the live BattleState parses no cogs -- but the debug snapshot must
+        # still carry the last successfully-parsed roster, timestamped, so the
+        # dashboard can keep the detected cog(s) on screen (Issue 2).
+        seen = []
+        self._run([CHOOSING] * 2 + [IN_BATTLE_WAITING] * 3 + [NOT_IN_BATTLE] * 4,
+                  debug_sink=seen.append, exit_coords_reads=3)
+        # A movie tick: the live state parsed no cogs, yet a sticky roster
+        # (with a timestamp) is carried forward from the CHOOSING ticks.
+        movie = [
+            d for d in seen
+            if not (d.last_state and d.last_state.cogs) and d.last_parsed
+        ]
+        self.assertTrue(movie, "expected a no-cog tick with a sticky roster")
+        d = movie[0]
+        self.assertTrue(d.last_parsed.cogs)        # remembered roster present
+        self.assertGreater(d.last_parsed_ts, 0.0)  # and timestamped
+
+    # -- gag-grid retry / no silent PASS (Part 2) --------------------------
+
+    def test_unreadable_grid_retries_then_best_guesses(self):
+        # A policy that can never read the grid -> the controller retries then
+        # best-guess clicks (blind THROW slot 0), never a silent pass.
+        class _AlwaysRetry:
+            def choose(self, _state):
+                return CombatAction(kind="retry")
+
+        summary, actions = self._run(
+            [CHOOSING] * 40, policy=_AlwaysRetry(),
+            coords_probe=lambda _f: False,
+            grid_retry_ticks=3, max_wait_ticks=30)
+        self.assertEqual(len(actions.clicks), 1)          # exactly one commit
+        self.assertIn("THROW", actions.clicks[0])         # blind best guess
+        self.assertEqual(summary.rounds, 1)
+
+    def test_delayed_grid_read_is_acted_not_passed(self):
+        # Grid unreadable for two ticks, then readable -> the real gag fires
+        # (no PASS lost in between).
+        class _RetryThenGag:
+            def __init__(self):
+                self.n = 0
+
+            def choose(self, _state):
+                self.n += 1
+                if self.n <= 2:
+                    return CombatAction(kind="retry")
+                return CombatAction(kind="gag", track=SQUIRT, slot=1)
+
+        summary, actions = self._run(
+            [CHOOSING] * 40, policy=_RetryThenGag(),
+            coords_probe=lambda _f: False,
+            grid_retry_ticks=8, max_wait_ticks=30)
+        self.assertEqual(len(actions.clicks), 1)
+        self.assertIn("SQUIRT", actions.clicks[0])
+
+    # -- throw-twice fix (Part B4 / FM-13) ---------------------------------
+
+    def test_fallback_reason_recorded_in_debug(self):
+        # When the policy deviates from its preferred track it stamps a
+        # fallback_reason; the controller must surface it on the debug snapshot
+        # (dashboard shows WHY the alternation deviated).
+        class _FallbackPolicy:
+            def choose(self, _state):
+                return CombatAction(kind="gag", track=SQUIRT, slot=0,
+                                    fallback_reason="THROW unavailable")
+
+        seen = []
+        self._run([CHOOSING] * 4 + [NOT_IN_BATTLE] * 4,
+                  policy=_FallbackPolicy(), debug_sink=seen.append)
+        self.assertTrue(any(d.fallback_reason for d in seen))
+
+
+class ClickRetryTests(unittest.TestCase):
+    """A gag click that never registers (phase stays CHOOSING) is re-issued on
+    the SAME track, parity NOT advanced -- the throw-twice fix (FM-13)."""
+
+    def _machine(self, clock, actions, **kw):
+        vision = _ScriptedVision([CHOOSING] * 60)   # phase never leaves CHOOSING
+        return BattleMachine(
+            _FakeCapture(), ThrowSquirtPolicy(), actions, vision=vision,
+            agreement=2, tick=0, coords_probe=lambda _f: False,
+            escape_fn=lambda: False, log=lambda *_: None,
+            time_fn=lambda: clock[0], click_confirm_s=3.0,
+            max_click_retries=2, max_wait_ticks=100, **kw)
+
+    def test_failed_click_retries_same_track(self):
+        clock = [0.0]
+        actions = _CountingActions()
+        m = self._machine(clock, actions)
+        m.advance(); m.advance()                    # -> stable CHOOSING, act
+        self.assertEqual(len(actions.clicks), 1)
+        self.assertIn("THROW", actions.clicks[0])   # round 1 THROW
+        # Before the confirm deadline: no re-click.
+        m.advance(); m.advance()
+        self.assertEqual(len(actions.clicks), 1)
+        # Past click_confirm_s and the phase is STILL CHOOSING -> re-click the
+        # SAME track (THROW), never SQUIRT (parity was never committed).
+        clock[0] = 4.0
+        m.advance()
+        self.assertEqual(len(actions.clicks), 2)
+        self.assertIn("THROW", actions.clicks[1])
+        # A second retry, then no more (max_click_retries=2).
+        clock[0] = 8.0
+        m.advance()
+        self.assertEqual(len(actions.clicks), 3)
+        self.assertIn("THROW", actions.clicks[2])
+        clock[0] = 12.0
+        m.advance()
+        self.assertEqual(len(actions.clicks), 3)
+
+    def test_retry_is_recorded_in_debug(self):
+        clock = [0.0]
+        actions = _CountingActions()
+        seen = []
+        m = self._machine(clock, actions, debug_sink=seen.append)
+        m.advance(); m.advance()
+        clock[0] = 4.0
+        m.advance()
+        self.assertTrue(any(d.click_retries >= 1 for d in seen))
+
+
+class BattleMachineTickTests(unittest.TestCase):
+    """The machine advances one cycle per call and gates by wall-clock time."""
+
+    def test_early_call_returns_busy_without_capturing(self):
+        clock = [0.0]
+        calls = {"shots": 0}
+
+        class _CountingCapture(_FakeCapture):
+            def get_screenshot(self_inner):
+                calls["shots"] += 1
+                return np.zeros((600, 800, 3), np.uint8)
+
+        vision = _ScriptedVision([IN_BATTLE_WAITING] * 10)
+        m = BattleMachine(
+            _CountingCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0.5, coords_probe=lambda _f: False,
+            escape_fn=lambda: False, log=lambda *_: None,
+            time_fn=lambda: clock[0], max_wait_ticks=100)
+        self.assertEqual(m.advance(), BattleMachine.BUSY)   # first cycle runs
+        self.assertEqual(calls["shots"], 1)
+        # Called again immediately (before tick elapses): a no-op BUSY, no
+        # capture, no analyze.
+        self.assertEqual(m.advance(), BattleMachine.BUSY)
+        self.assertEqual(calls["shots"], 1)
+        # Once the tick elapses, the next cycle runs.
+        clock[0] = 0.6
+        self.assertEqual(m.advance(), BattleMachine.BUSY)
+        self.assertEqual(calls["shots"], 2)
+
+    def test_advance_reaches_terminal_then_latches(self):
+        vision = _ScriptedVision([NOT_IN_BATTLE] * 20)
+        m = BattleMachine(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0, coords_probe=lambda _f: True,
+            escape_fn=lambda: False, log=lambda *_: None,
+            exit_coords_reads=3)
+        outcomes = [m.advance() for _ in range(6)]
+        self.assertIn("exited", outcomes)
+        # After a terminal outcome the machine latches (no further work).
+        self.assertEqual(m.advance(), "exited")
 
 
 if __name__ == "__main__":

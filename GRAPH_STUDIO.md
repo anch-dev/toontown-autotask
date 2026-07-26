@@ -75,6 +75,10 @@ position feed shows STALE and auto-record pauses.
    do not match the map. Ordinary nodes default to a 40-unit square; doors
    default to a zero-size target area. Leaving either field blank restores
    its default.
+
+   To avoid retyping the type on every node, use the **new:** mode selector
+   in the toolbar (see below) *before* placing/recording — every node then
+   drops as that type at its default size.
 7. Watch the **Validation** panel — it flags disconnected graphs (via the
    real `GraphPlanner`), unlabeled tunnels, doors without building names,
    isolated non-avoid nodes, and zero-length edges. Warnings never block
@@ -90,6 +94,27 @@ To make a deliberately dangerous stress-test graph: open the safe graph
 `loopylane2-danger` — then edit the copy (route through cog-heavy areas,
 clear `avoid` flags, etc.) and Save. The duplicate only exists in memory
 until you save it, and the original entry on disk is never touched.
+
+## New-node mode
+
+The toolbar's **new:** segmented control (Waypoint / Tunnel / Door) picks the
+type stamped on every node you create next — click-placed, recorded with **N**,
+or auto-recorded — so you never have to retype the type per node. The active
+segment is highlighted, and the choice persists across placements (and across
+undo/redo and graph switches) until you pick another. Each type also carries a
+default **square** size on creation:
+
+| Mode | Type | Default square (side length) |
+|------|------|------------------------------|
+| Waypoint | `waypoint` | 40 u |
+| Tunnel | `tunnel` | 10 u |
+| Door | `door` | 0 u (a point target) |
+
+Because waypoint (40) and door (0) already equal their type's built-in default,
+those nodes leave `area_size` unset (diff-clean on disk); a tunnel node persists
+its explicit `area_size: 10`. The mode never touches already-placed nodes — edit
+their type/size in the inspector as before, and the inspector `square` field
+still overrides the per-type default on any node.
 
 ## Controls
 

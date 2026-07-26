@@ -44,6 +44,28 @@ class DXCamCapture:
 
         self.camera = dxcam.create(output_color="BGR")
 
+    def focus(self):
+        """Bring the captured window to the foreground; True if it took.
+
+        Synthetic keys go to whatever window has focus, so pressing a button on
+        the dashboard hands focus to the dashboard and every subsequent arrow
+        key is swallowed by it -- the toon stands still, wiggles, and the stall
+        watchdog resets a run that never started. Clicks are exempt (they focus
+        their target on the way in), which is why the book survey works and
+        driving does not.
+        """
+        try:
+            if win32gui.IsIconic(self.hwnd):
+                import win32con
+
+                win32gui.ShowWindow(self.hwnd, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(self.hwnd)
+        except Exception:
+            # Windows refuses foreground changes from a background process in
+            # some states; the caller only ever treats this as best-effort.
+            return False
+        return win32gui.GetForegroundWindow() == self.hwnd
+
     def get_screenshot(self):
         if self.camera.is_capturing:
             # Read the most recent buffered frame without waiting for a new

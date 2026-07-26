@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2 as cv
@@ -37,7 +38,7 @@ from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph
 from graph_io import serialise_graph
 from live_graph_editor import LiveGraphEditor
-from navigation import GraphPlanner, PathFollower
+from navigation import ControlCommand, GraphPlanner, PathFollower
 from navigation_visualizer import GraphVisualizer
 
 # Shared live-runtime machinery; re-exported here so existing imports (and
@@ -74,7 +75,8 @@ def load_graph(path: Path, name: str = STREET_GRAPH) -> nx.Graph:
     return load_named_graph(path, name)
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI parser (factory so tests can parse without running)."""
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group()
     target.add_argument(
@@ -83,6 +85,20 @@ def main() -> None:
         help="node label or door building name (default: %(default)s)",
     )
     target.add_argument("--node", type=int, help="navigate to a graph node ID")
+    target.add_argument(
+        "--target-door",
+        type=int,
+        metavar="NODE_ID",
+        help="route to a door node (final leg is a corridor->door approach); "
+        "on arrival the toon keeps walking forward briefly to enter it",
+    )
+    parser.add_argument(
+        "--door-walk-in",
+        type=float,
+        default=0.7,
+        help="seconds to hold forward after reaching a door target so the "
+        "toon walks onto the doormat (default: %(default)s)",
+    )
     parser.add_argument(
         "--street",
         default=STREET_GRAPH,
@@ -136,9 +152,31 @@ def main() -> None:
         "info bubble) and let it continue to steer/block; off by default "
         "since it can cause unwanted steering",
     )
+    parser.add_argument(
+        "--home-cog",
+        metavar="NAME|any",
+        default=None,
+        help="HOMING: deliberately steer INTO a cog to start a battle instead "
+        "of avoiding it. Pass a cog name (e.g. Flunky) or 'any' for the "
+        "nearest cog. Optional min level via --home-min-level. The route "
+        "still provides corridor context; the locked target overrides the "
+        "pull. (For defeat-cog tasks; battle entry itself is the mission FSM.)",
+    )
+    parser.add_argument(
+        "--home-min-level",
+        type=int,
+        default=None,
+        help="with --home-cog, require the read level to be at least this "
+        "(unreliable — see NAMETAG_YOLO.md; usually leave unset)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
     add_record_arguments(parser)
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     if args.cog_every < 1:
         parser.error("--cog-every must be at least 1")
@@ -154,6 +192,16 @@ def main() -> None:
         steer=not args.no_cog_avoidance,
         ghost_memory=args.ghost_danger,
     )
+    if args.home_cog is not None:
+        cog.set_home_target(args.home_cog, min_level=args.home_min_level)
+        print(
+            f"HOMING armed: steering into '{args.home_cog}'"
+            + (
+                f" (level >= {args.home_min_level})"
+                if args.home_min_level is not None
+                else ""
+            )
+        )
     graph = load_graph(args.graph, args.street)
     planner = GraphPlanner(graph)
     visualizer = None if args.no_visualization else GraphVisualizer(graph)
@@ -170,6 +218,8 @@ def main() -> None:
     )
 
     def route_target_id():
+        if args.target_door is not None:
+            return args.target_door
         if args.node is not None:
             return args.node
         return resolve_target_node(graph, args.target)
@@ -281,6 +331,23 @@ def main() -> None:
     frame_period = 1.0 / max(args.fps, 1.0)
     capture.start_stream(target_fps=round(max(args.fps, 1.0)))
     emergency_stop = EmergencyStop()
+
+    def walk_into_door(command: ControlCommand, seconds: float) -> None:
+        """Hold forward for ``seconds`` to step the toon onto the doormat.
+
+        The follower arrives just shy of the door (the door node has a
+        zero-size arrival area); a short straight walk-in carries the toon
+        onto the mat. In --dry-run the controller is disabled so no keys are
+        emitted, but the delay is still honored for realism.
+        """
+        if seconds <= 0.0:
+            return
+        walk = replace(
+            command, forward=True, left=False, right=False, arrived=False
+        )
+        controller.apply(walk)
+        time.sleep(seconds)
+        controller.stop()
 
     def record_this_tick() -> None:
         """Additive --record hook: snapshot the tick that just ran."""
@@ -449,7 +516,15 @@ def main() -> None:
                             last_report = now
                         if command.arrived:
                             controller.stop()
-                            print("Target reached.")
+                            if graph.nodes[route.target].get("type") == "door":
+                                # Doors need a walk-in: the arrival area sits a
+                                # few units shy of the doormat, so hold forward
+                                # briefly to step onto it. Transition detection
+                                # is the mission layer's job; here we just log.
+                                walk_into_door(command, args.door_walk_in)
+                                print("Door reached.")
+                            else:
+                                print("Target reached.")
                             record_this_tick()
                             return
 

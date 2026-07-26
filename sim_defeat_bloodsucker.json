@@ -1,0 +1,15 @@
+{
+    "tasks": [
+        
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Telemarketer",
+            "count": 1,
+            "progress": [0, 1],
+            "location": {
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        }
+    ]
+}

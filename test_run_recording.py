@@ -219,6 +219,7 @@ class RunRecorderTests(unittest.TestCase):
             "keys",
             "cog_inference_ms",
             "loop_ms",
+            "current_area",
         ):
             self.assertIn(key, tick)
             self.assertIsNone(tick[key])

@@ -255,6 +255,19 @@ class KeyController:
         for key in self.state:
             self._set(key, False)
 
+    def set_enabled(self, enabled: bool) -> None:
+        """Toggle synthetic key output (IDLE / controls-off gating).
+
+        Disabling first releases any held key while output is still live, so
+        the game is never left with a key stuck down; re-enabling simply
+        resumes sending. Idempotent.
+        """
+        if enabled == self.enabled:
+            return
+        if not enabled:
+            self.stop()
+        self.enabled = enabled
+
 
 class HeadingCache:
     """Persist the last observed heading while position OCR remains valid."""
@@ -538,6 +551,11 @@ class CogPipeline:
         self.steer = steer
         self.tracker = None
         self.avoider = None
+        # Homing (opt-in): a nametag classifier is built lazily only when a
+        # NAMED / min-level home target is armed (see set_home_target); "any"
+        # homing and plain avoidance never construct or run it.
+        self._classifier = None
+        self._classifier_levels = False
         if enabled:
             try:
                 self.tracker = CogTracker(every=every)
@@ -567,6 +585,28 @@ class CogPipeline:
         if self.avoider is not None:
             self.avoider.reset()
 
+    def set_home_target(self, name: str | None = "any", *, min_level=None) -> None:
+        """Arm cog homing (pass-through to CogAvoider; builds the classifier
+        lazily only when a specific name / min level is requested)."""
+        if self.avoider is None:
+            return
+        self.avoider.set_home_target(name, min_level=min_level)
+        need_class = (
+            name is not None and str(name).lower() != "any"
+        ) or min_level is not None
+        if need_class:
+            want_levels = min_level is not None
+            if self._classifier is None or (want_levels and not self._classifier_levels):
+                from nametag_classifier import TTCNametagClassifier
+
+                self._classifier = TTCNametagClassifier(read_levels=want_levels)
+                self._classifier_levels = want_levels
+
+    def clear_home_target(self) -> None:
+        """Disarm cog homing (pass-through to CogAvoider)."""
+        if self.avoider is not None:
+            self.avoider.clear_home_target()
+
     def update(
         self,
         frame: np.ndarray,
@@ -575,10 +615,19 @@ class CogPipeline:
         if self.tracker is None or self.avoider is None:
             return None
         detections = self.tracker.detect(frame)
+        # Classify only when a named/min-level home target needs identities;
+        # "any" homing and plain avoidance pass identities=None (no cost).
+        identities = None
+        if self._classifier is not None and detections:
+            identities = [
+                self._classifier.classify(frame, detection.box)
+                for detection in detections
+            ]
         return self.avoider.update(
             [(detection.box, detection.confidence) for detection in detections],
             (frame.shape[1], frame.shape[0]),
             context=context,
+            identities=identities,
         )
 
     def bias(
@@ -683,6 +732,13 @@ def avoidance_records(
         ],
         "target_bearing": float(getattr(state, "target_bearing", 0.0)),
         "context_used": bool(getattr(state, "context_used", False)),
+        # Homing (additive; absent in pre-homing recordings).
+        "homing_locked": bool(getattr(state, "homing_locked", False)),
+        "homing_target_bearing": (
+            float(state.homing_target_bearing)
+            if getattr(state, "homing_target_bearing", None) is not None
+            else None
+        ),
     }
     return detections, threats, summary
 
@@ -847,6 +903,7 @@ class RunRecorder:
         loop_ms: float | None = None,
         battle: bool | None = None,
         door_guard: dict | None = None,
+        current_area: dict | None = None,
     ) -> None:
         """Record one loop tick; every argument is optional and None-safe."""
         if self._closed:
@@ -906,6 +963,9 @@ class RunRecorder:
             "keys": dict(keys) if keys is not None else None,
             "battle": bool(battle) if battle is not None else None,
             "door_guard": dict(door_guard) if door_guard is not None else None,
+            "current_area": (
+                dict(current_area) if current_area is not None else None
+            ),
             "cog_inference_ms": (
                 float(cog_inference_ms) if cog_inference_ms is not None else None
             ),

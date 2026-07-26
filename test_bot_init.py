@@ -1,0 +1,295 @@
+"""Tests for the INIT survey and the dashboard task-option list."""
+
+from __future__ import annotations
+
+import unittest
+
+import bot_init
+import task_resolver
+from bot_init import (
+    HQ_OPTION_KEY,
+    SOURCE_HQ,
+    SOURCE_JSON,
+    SOURCE_LIVE,
+    InitReport,
+    build_task_options,
+    hq_pickup_option,
+    run_init,
+    target_text,
+    task_headline,
+    where_text,
+)
+
+
+class FakeTask:
+    def __init__(self, kind="DEFEAT_COG", cog=None, count=None, progress=None,
+                 npc=None):
+        self.kind = kind
+        self.cog = cog
+        self.count = count
+        self.progress = progress
+        self.npc = npc
+        self.item = None
+        self.summary = None
+
+
+class FakeSlot:
+    def __init__(self, slot, task=None):
+        self.slot = slot
+        self.task = task
+        self.occupied = task is not None
+
+
+def cog_dest(street="loopylane", name="Bloodsucker", count=5):
+    return task_resolver.ResolvedDestination(
+        resolvable=True,
+        target_kind=task_resolver.COG,
+        street=street,
+        street_name="Loopy Lane",
+        cog_spec=task_resolver.CogSpec(name=name, count=count),
+    )
+
+
+def door_dest(building="Bottled Cans", node=32):
+    return task_resolver.ResolvedDestination(
+        resolvable=True,
+        target_kind=task_resolver.DOOR,
+        street="loopylane",
+        street_name="Loopy Lane",
+        door_node=node,
+        building=building,
+    )
+
+
+def unresolvable(reason="street not graphed"):
+    return task_resolver.ResolvedDestination(resolvable=False, reason=reason)
+
+
+# ---------------------------------------------------------------------------
+# Pure text helpers
+# ---------------------------------------------------------------------------
+
+class TextHelperTests(unittest.TestCase):
+    def test_headline_includes_count_and_subject(self):
+        task = FakeTask(kind="DEFEAT_COG", cog="Bloodsucker", count=5)
+        self.assertEqual(task_headline(task), "Defeat Cog 5 Bloodsucker")
+
+    def test_headline_survives_a_bare_task(self):
+        self.assertEqual(task_headline(FakeTask(kind="VISIT")), "Visit")
+        self.assertEqual(task_headline(None), "task")
+
+    def test_target_text_picks_building_for_a_door(self):
+        self.assertEqual(target_text(door_dest()), "Bottled Cans")
+
+    def test_target_text_describes_the_cog_spec(self):
+        self.assertIn("Bloodsucker", target_text(cog_dest()))
+
+    def test_target_and_where_are_dashes_when_unresolved(self):
+        self.assertEqual(target_text(unresolvable()), "-")
+        self.assertEqual(where_text(None), "-")
+
+    def test_where_text_prefers_the_street_name(self):
+        self.assertEqual(where_text(cog_dest()), "Loopy Lane")
+
+
+# ---------------------------------------------------------------------------
+# Option building
+# ---------------------------------------------------------------------------
+
+class BuildTaskOptionsTests(unittest.TestCase):
+    def test_live_tasks_become_options_with_where_and_target(self):
+        slots = [FakeSlot(0, FakeTask(cog="Bloodsucker", count=5))]
+        options = build_task_options(slots=slots, max_slots=1,
+                                     resolve_fn=lambda t, p: cog_dest())
+        self.assertEqual(len(options), 1)
+        option = options[0]
+        self.assertEqual(option.source, SOURCE_LIVE)
+        self.assertIn("Loopy Lane", option.label)
+        self.assertIn("Bloodsucker", option.label)
+        self.assertTrue(option.runnable)
+
+    def test_detail_lines_carry_where_target_and_progress(self):
+        slots = [FakeSlot(0, FakeTask(cog="Bloodsucker", count=5, progress=(2, 5)))]
+        options = build_task_options(slots=slots, resolve_fn=lambda t, p: cog_dest())
+        lines = " ".join(options[0].detail_lines)
+        self.assertIn("Loopy Lane", lines)
+        self.assertIn("Bloodsucker", lines)
+        self.assertIn("2 / 5", lines)
+
+    def test_free_slot_adds_the_hq_pickup_option(self):
+        slots = [FakeSlot(0, FakeTask(cog="Bloodsucker")), FakeSlot(1, None)]
+        options = build_task_options(
+            slots=slots, playground_graph="ttc", playground_name="Toontown Central",
+            resolve_fn=lambda t, p: cog_dest(),
+        )
+        keys = [o.key for o in options]
+        self.assertIn(HQ_OPTION_KEY, keys)
+        hq = next(o for o in options if o.key == HQ_OPTION_KEY)
+        self.assertEqual(hq.source, SOURCE_HQ)
+
+    def test_a_full_task_book_offers_no_hq_option(self):
+        """Four carried tasks = no capacity, so no pickup option."""
+        slots = [FakeSlot(i, FakeTask(cog=c)) for i, c in enumerate("ABCD")]
+        options = build_task_options(slots=slots, resolve_fn=lambda t, p: cog_dest())
+        self.assertNotIn(HQ_OPTION_KEY, [o.key for o in options])
+
+    def test_fewer_cards_than_slots_offers_the_hq_option(self):
+        """An empty ToonTasks slot draws no poster, so free capacity is
+        inferred from the CARD COUNT, not from an unoccupied slot record."""
+        slots = [FakeSlot(0, FakeTask(cog="A"))]
+        options = build_task_options(slots=slots, playground_graph="ttc",
+                                     resolve_fn=lambda t, p: cog_dest())
+        self.assertIn(HQ_OPTION_KEY, [o.key for o in options])
+
+    def test_json_tasks_are_always_offered(self):
+        options = build_task_options(
+            json_tasks=[FakeTask(cog="Bloodsucker")], max_slots=0,
+            resolve_fn=lambda t, p: cog_dest()
+        )
+        self.assertEqual([o.source for o in options], [SOURCE_JSON])
+
+    def test_ordering_is_live_then_hq_then_json(self):
+        slots = [FakeSlot(0, FakeTask(cog="A")), FakeSlot(1, None)]
+        options = build_task_options(
+            slots=slots, json_tasks=[FakeTask(cog="B")], playground_graph="ttc",
+            resolve_fn=lambda t, p: cog_dest(),
+        )
+        self.assertEqual(
+            [o.source for o in options], [SOURCE_LIVE, SOURCE_HQ, SOURCE_JSON]
+        )
+
+    def test_unresolvable_task_is_offered_but_not_runnable(self):
+        slots = [FakeSlot(0, FakeTask(cog="Bloodsucker"))]
+        options = build_task_options(
+            slots=slots, resolve_fn=lambda t, p: unresolvable("Silly Street ungraphed")
+        )
+        self.assertFalse(options[0].runnable)
+        self.assertIn("UNRESOLVED", options[0].label)
+        self.assertIn("Silly Street ungraphed", " ".join(options[0].detail_lines))
+
+    def test_a_raising_resolver_does_not_kill_the_list(self):
+        def boom(task, path):
+            raise RuntimeError("resolver exploded")
+
+        slots = [FakeSlot(0, FakeTask(cog="Bloodsucker"))]
+        options = build_task_options(slots=slots, max_slots=1, resolve_fn=boom)
+        self.assertEqual(len(options), 1)
+        self.assertFalse(options[0].runnable)
+        self.assertIn("resolver exploded", options[0].destination.reason)
+
+
+class HqOptionTests(unittest.TestCase):
+    def test_resolves_to_the_toon_hq_door_of_the_playground(self):
+        option = hq_pickup_option("ttc", playground_name="Toontown Central")
+        self.assertTrue(option.runnable)
+        self.assertEqual(option.destination.target_kind, task_resolver.DOOR)
+        self.assertEqual(option.destination.building, bot_init.TOON_HQ_BUILDING)
+        self.assertEqual(option.destination.door_node, 11)
+        self.assertIn("Toontown Central", option.label)
+
+    def test_unknown_playground_is_offered_but_unavailable(self):
+        option = hq_pickup_option(None)
+        self.assertFalse(option.runnable)
+        self.assertIn("UNAVAILABLE", option.label)
+        self.assertIn("unknown", option.destination.reason)
+
+    def test_graph_without_a_toon_hq_door_is_unavailable_with_reason(self):
+        option = hq_pickup_option("loopylane")
+        self.assertFalse(option.runnable)
+        self.assertIn("Toon HQ", option.destination.reason)
+
+
+# ---------------------------------------------------------------------------
+# The survey
+# ---------------------------------------------------------------------------
+
+class FakeLocation:
+    def __init__(self, playground="Toontown Central", street=None):
+        self.playground = playground
+        self.street = street
+
+
+class FakeLaff:
+    def __init__(self, current=42, maximum=45):
+        self.current = current
+        self.maximum = maximum
+
+
+class RunInitTests(unittest.TestCase):
+    def survey(self, **kwargs):
+        kwargs.setdefault("location_fn", lambda: FakeLocation())
+        kwargs.setdefault("laff_fn", lambda: FakeLaff())
+        kwargs.setdefault("slots_fn", lambda: [FakeSlot(0, FakeTask(cog="Bloodsucker"))])
+        kwargs.setdefault("resolve_fn", lambda t, p: cog_dest())
+        kwargs.setdefault("log", lambda *a, **k: None)
+        return run_init(**kwargs)
+
+    def test_reads_area_laff_and_tasks(self):
+        report = self.survey()
+        self.assertEqual(report.area_name, "Toontown Central")
+        self.assertEqual(report.area_graph, "ttc")
+        self.assertEqual(report.laff.current, 42)
+        self.assertEqual(len(report.options), 2)   # task + Toon HQ
+        self.assertTrue(report.ok)
+
+    def test_area_text_flags_an_ungraphed_playground(self):
+        report = self.survey(location_fn=lambda: FakeLocation("Donald's Dock"))
+        self.assertIsNone(report.area_graph)
+        self.assertIn("ungraphed", report.area_text)
+        self.assertTrue(any("no graph mapping" in e for e in report.errors))
+
+    def test_a_failing_laff_read_does_not_cost_the_task_list(self):
+        def boom():
+            raise RuntimeError("dial unreadable")
+
+        report = self.survey(laff_fn=boom)
+        self.assertEqual(report.laff_text, "unknown")
+        self.assertEqual(len(report.options), 2)      # tasks still surveyed
+        self.assertTrue(any("laff read failed" in e for e in report.errors))
+
+    def test_a_failing_location_read_still_lists_tasks(self):
+        report = self.survey(location_fn=lambda: None)
+        self.assertIsNone(report.area_name)
+        self.assertEqual(len(report.options), 2)
+        self.assertTrue(any("book location" in e for e in report.errors))
+
+    def test_absent_gag_reader_leaves_stock_unknown(self):
+        report = self.survey(gag_fn=None)
+        self.assertIsNone(report.gags)
+        self.assertEqual(report.gags_text, "unknown")
+
+    def test_free_slot_offers_hq_pickup_against_the_read_playground(self):
+        report = self.survey(
+            slots_fn=lambda: [FakeSlot(0, None)],
+        )
+        hq = next(o for o in report.options if o.key == HQ_OPTION_KEY)
+        self.assertTrue(hq.runnable)
+        self.assertEqual(hq.destination.street, "ttc")
+
+    def test_json_tasks_join_the_live_list(self):
+        report = self.survey(json_tasks=[FakeTask(cog="Injected")])
+        self.assertEqual(
+            [o.source for o in report.options],
+            [SOURCE_LIVE, SOURCE_HQ, SOURCE_JSON],
+        )
+
+    def test_laff_text_without_a_maximum(self):
+        report = self.survey(laff_fn=lambda: FakeLaff(30, None))
+        self.assertEqual(report.laff_text, "30")
+
+
+class InitReportTests(unittest.TestCase):
+    def test_empty_report_is_not_ok(self):
+        self.assertFalse(InitReport().ok)
+
+    def test_area_text_unknown_without_a_reading(self):
+        self.assertEqual(InitReport().area_text, "unknown")
+
+    def test_area_text_includes_the_street_when_known(self):
+        report = InitReport(area_name="Toontown Central", area_graph="ttc",
+                            area_street="Loopy Lane")
+        self.assertIn("Loopy Lane", report.area_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass
 from math import atan2, degrees
 from pathlib import Path
+from typing import Hashable, Sequence
 
 import cv2 as cv
 import networkx as nx
@@ -43,6 +44,21 @@ from combat_vision import find_panel
 from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph, serialise_graph
+from mission_contracts import (
+    DEFAULT_HANDLERS,
+    AnomalyDetector,
+    AnomalyEvent,
+    AnomalyKind,
+    BotStatus,
+    HandlerResult,
+    StateHandler,
+    TickSnapshot,
+    summarize_task,
+)
+from bot_init import InitRunner as BotInitRunner
+from dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
+from preflight import ShopExitWatcher
+from task_provider import NullTaskProvider, TaskProvider
 from navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
@@ -53,7 +69,11 @@ from navigation import (
     game_heading_to_math,
     signed_angle_error,
 )
-from navigation_visualizer import GraphVisualizer
+from navigation_visualizer import (
+    GraphVisualizer,
+    dashboard_click_toggles,
+    toggle_runner,
+)
 from street_runtime import (
     CogPipeline,
     EmergencyStop,
@@ -81,6 +101,12 @@ TRANSITION_GRACE_S = 2.0
 WIGGLE_AFTER_S = 1.5
 WIGGLE_ON_S = 0.4
 WIGGLE_OFF_S = 0.8
+# A pure forward pulse only lurches the camera straight into whatever pinned
+# it; layering a slow left/right sweep (sign of cos(2*pi*t/period)) makes the
+# toon actually turn, which is what un-sticks the oversized F1 bubble. The
+# direction flips every WIGGLE_TURN_PERIOD_S/2 seconds off observation.now, so
+# it is fully deterministic with no extra state (FM-3, Part B2).
+WIGGLE_TURN_PERIOD_S = 3.0
 # Battle: walking into a cog starts a battle that hides the coordinate
 # panel; without a battle concept the runner wiggles into the cog's face
 # until a timeout (recording 20260722-034922). The red gag panel is the
@@ -184,13 +210,52 @@ class AdjacentTarget:
 
 
 @dataclass(frozen=True)
+class NodeTarget:
+    """Navigate to a specific graph node id (e.g. a resolved shop door).
+
+    Used by the task executor, which resolves a task to a concrete door node
+    up front (``ResolvedDestination.door_node``) and targets it directly;
+    GraphPlanner virtually attaches an edgeless door on the way.
+    """
+
+    node: int
+    name: str = ""
+
+    def resolve(self, graph: nx.Graph):
+        return self.node
+
+    def describe(self) -> str:
+        return self.name or f"node {self.node}"
+
+
+@dataclass(frozen=True)
+class HomeTarget:
+    """Cog-homing spec carried by a leg (armed while the leg is active).
+
+    Frozen/by-value so the live loop can cheaply detect an arm/disarm edge by
+    comparing the current leg's ``home_target`` against what is armed.
+    """
+
+    name: str | None = None
+    min_level: int | None = None
+    count: int | None = None
+
+
+@dataclass(frozen=True)
 class Leg:
-    """One mission step: a graph, a target on it, and how to finish it."""
+    """One mission step: a graph, a target on it, and how to finish it.
+
+    ``home_target`` (default None) arms cog homing while this leg is the
+    active one -- the live loop calls ``CogPipeline.set_home_target`` on entry
+    and ``clear_home_target`` when it ends. It is additive: pre-existing
+    missions leave it None and behave exactly as before.
+    """
 
     graph_name: str
-    target: LabelTarget | AdjacentTarget
+    target: LabelTarget | AdjacentTarget | NodeTarget
     drive_through: bool = False
     avoidance: bool = True
+    home_target: HomeTarget | None = None
 
     @property
     def description(self) -> str:
@@ -217,6 +282,79 @@ class Mission:
             raise ValueError(
                 f"cycle_from {self.cycle_from} is outside 0..{len(self.legs) - 1}"
             )
+
+
+# Friendly display names for known graphs.json keys. The reset path reads the
+# true playground name off the book; start/transition seeding only has the
+# graph key, so this map gives it a human label (falling back to the key).
+AREA_DISPLAY_NAMES = {
+    "ttc": "Toontown Central",
+    "ttc-old": "Toontown Central",
+    "loopylane": "Loopy Lane",
+    "loopylane-danger": "Loopy Lane",
+    "loopylane-new": "Loopy Lane",
+    "altoavenue": "Alto Avenue",
+    "seaweedstreet": "Seaweed Street",
+    "punchlineplace": "Punchline Place",
+    "sillystreet": "Silly Street",
+}
+
+
+def area_display_name(graph_key: str | None) -> str | None:
+    """Human-readable name for a graph key (friendly map, else the key)."""
+    if graph_key is None:
+        return None
+    return AREA_DISPLAY_NAMES.get(graph_key, graph_key)
+
+
+@dataclass
+class CurrentArea:
+    """Ground-truth "where the toon IS", decoupled from the active mission leg.
+
+    Today "which graph is the toon in" is inferred from the active leg's graph,
+    which silently goes wrong whenever mission structure diverges from reality
+    (a book reset to the playground, a MISSION FAILED mid-transition, a task
+    with street-only legs). ``CurrentArea`` holds the belief explicitly and is
+    updated by GROUND TRUTH in priority order (book reading > tunnel transition
+    > mission start), so the dashboard and the planner can consult where the
+    toon actually stands rather than which leg happens to be active.
+
+    ``graph_key`` is the graphs.json key for that area, or None when the area is
+    ungraphed or unknown (the name may still be set — an ungraphed playground
+    has a readable name). ``source`` records how it was last established and
+    ``since`` is the observation-clock time of that update, for a staleness cue.
+    """
+
+    SOURCE_START = "start"
+    SOURCE_TRANSITION = "transition"
+    SOURCE_RESET = "reset"
+    SOURCE_UNKNOWN = "unknown"
+
+    graph_key: str | None = None
+    name: str | None = None
+    source: str = SOURCE_UNKNOWN
+    since: float | None = None
+
+    @property
+    def graphed(self) -> bool:
+        return self.graph_key is not None
+
+
+def dashboard_graph_key(
+    current_area: CurrentArea, displayed_key: str | None
+) -> str | None:
+    """Which graph the dashboard should display, following CurrentArea.
+
+    Returns the area's graph key when it is graphed (the dashboard tracks where
+    the toon *is*, even when that differs from the active leg's graph — the
+    parked-in-playground-while-mission-is-street case). When the area is
+    ungraphed/unknown (``graph_key is None``) it keeps whatever is already
+    displayed; the status panel flags the mismatch with an "(ungraphed)" cue
+    rather than switching to a lie.
+    """
+    if current_area.graph_key is not None:
+        return current_area.graph_key
+    return displayed_key
 
 
 def drive_toward_command(
@@ -290,6 +428,19 @@ class Directive:
     # Recovery pulse: press forward briefly to make the post-zone-entry
     # camera settle so the oversized info bubble returns to the OCR ROI.
     wiggle_forward: bool = False
+    # Cosine left/right sweep layered on the forward pulse (Part B2): +1 steers
+    # LEFT, -1 steers RIGHT, 0 straight. Derived purely from ``observation.now``
+    # so it is deterministic and carries no new wall-clock state; only non-zero
+    # while ``wiggle_forward`` is active.
+    wiggle_turn: int = 0
+    # ---- integration seam (additive; default = pre-integration behavior) ----
+    # ``controls_enabled`` is the key-sender gate the live loop mirrors onto
+    # KeyController.enabled (False in IDLE / after a laff reset).
+    # ``handler_command`` is a steering command a state handler wants applied
+    # this tick (e.g. door-recovery walking forward); None means fall back to
+    # release_keys / hold_forward as before.
+    controls_enabled: bool = True
+    handler_command: ControlCommand | None = None
 
 
 class MissionRunner:
@@ -327,20 +478,29 @@ class MissionRunner:
       FAILED           all keys released; ``failure`` explains why.
     """
 
+    IDLE = "IDLE"
     ACQUIRING = "ACQUIRING"
     DRIVING = "DRIVING"
     ENTERING_TUNNEL = "ENTERING TUNNEL"
     TRANSITION = "TRANSITION"
     BATTLE = "BATTLE"
+    RECOVER_DOOR = "RECOVER DOOR"
+    RESET = "RESET"
     DONE = "DONE"
     FAILED = "FAILED"
 
+    # States whose per-tick body is delegated to an injected StateHandler.
+    HANDLER_STATES = (BATTLE, RECOVER_DOOR, RESET)
+
     STATUS = {
+        IDLE: "IDLE - WAITING TO START",
         ACQUIRING: "WAITING FOR COORDINATES",
         DRIVING: "DRIVING",
         ENTERING_TUNNEL: "ENTERING TUNNEL",
         TRANSITION: "TRANSITION - WAITING FOR COORDINATES",
         BATTLE: "IN BATTLE",
+        RECOVER_DOOR: "RECOVERING - WRONG DOOR",
+        RESET: "RESETTING - RETURN TO PLAYGROUND",
         DONE: "MISSION COMPLETE",
         FAILED: "FAILED",
     }
@@ -356,9 +516,14 @@ class MissionRunner:
         wiggle_after: float = WIGGLE_AFTER_S,
         wiggle_on: float = WIGGLE_ON_S,
         wiggle_off: float = WIGGLE_OFF_S,
+        wiggle_turn_period: float = WIGGLE_TURN_PERIOD_S,
         battle_timeout: float = BATTLE_TIMEOUT_S,
         battle_confirm_ticks: int = BATTLE_CONFIRM_TICKS,
         coord_loss_timeout: float = DRIVING_COORD_LOSS_TIMEOUT_S,
+        start_idle: bool = False,
+        task_provider: TaskProvider | None = None,
+        detectors: "Sequence[AnomalyDetector]" = (),
+        handlers: "dict[str, StateHandler] | None" = None,
     ) -> None:
         self.mission = mission
         self.reacquire_timeout = reacquire_timeout
@@ -368,10 +533,36 @@ class MissionRunner:
         self.wiggle_after = wiggle_after
         self.wiggle_on = wiggle_on
         self.wiggle_off = wiggle_off
+        self.wiggle_turn_period = wiggle_turn_period
         self.battle_timeout = battle_timeout
         self.battle_confirm_ticks = battle_confirm_ticks
         self.coord_loss_timeout = coord_loss_timeout
-        self.state = self.ACQUIRING
+        # ---- integration seam (wave-2): injected detectors + handlers ----
+        # Empty/None defaults keep the FSM byte-for-byte identical to the
+        # pre-integration runner: no detector fires, RECOVER_DOOR/RESET are
+        # unreachable, and BATTLE keeps its built-in inline behavior.
+        self.task_provider: TaskProvider = task_provider or NullTaskProvider()
+        self.detectors: tuple[AnomalyDetector, ...] = tuple(detectors)
+        self.handlers: dict[str, StateHandler] = dict(handlers or {})
+        self.state = self.IDLE if start_idle else self.ACQUIRING
+        self._controls_enabled = not start_idle
+        self.current_task = None
+        # Ground-truth "where the toon is" (see CurrentArea). Seeded from the
+        # active leg's graph -- the best available guess at construction/START,
+        # later overwritten by tunnel transitions and (highest priority) the
+        # book reset's "You are in:" reading.
+        self._last_now: float | None = None
+        self.current_area = CurrentArea()
+        self._set_current_area(
+            self.mission.legs[0].graph_name,
+            source=CurrentArea.SOURCE_START,
+            now=None,
+            tentative=True,
+        )
+        self._last_anomaly: AnomalyEvent | None = None
+        self._handler_command: ControlCommand | None = None
+        self._handler_hold_forward = False
+        self._handler_detail = ""
         self.leg_index = 0
         self.failure: str | None = None
         self.state_entered: float | None = None
@@ -416,8 +607,15 @@ class MissionRunner:
             self._pending.add("graph")
         if via_transition:
             # The coordinate frame changed zones: clear samples and heading
-            # cache, and wait for 5 fresh stable samples before planning.
+            # cache, and wait for 5 fresh stable samples before planning. The
+            # zone changed, so ground-truth area moves to the next leg's graph
+            # (today's implicit behaviour, now explicit on CurrentArea).
             self._pending.add("reset")
+            self._set_current_area(
+                self.leg.graph_name,
+                source=CurrentArea.SOURCE_TRANSITION,
+                now=now,
+            )
             self._enter(self.TRANSITION, now)
         else:
             self._enter(self.DRIVING, now)
@@ -433,8 +631,24 @@ class MissionRunner:
             self._best_distance = observation.distance_to_target
             self._last_progress = observation.now
 
-    def update(self, observation: Observation) -> Directive:
+    def update(
+        self, observation: Observation, snapshot: TickSnapshot | None = None
+    ) -> Directive:
+        """Advance one tick.
+
+        ``snapshot`` is the richer perception bundle the live loop supplies so
+        registered detectors/handlers can inspect the frame and pose.  It is
+        optional: when omitted (the pure state-machine tests) no detector is
+        polled and no handler runs, so the FSM behaves exactly as before.
+        """
         now = observation.now
+        self._last_now = now
+        # Fresh each tick: only a handler that runs BUSY this tick sets these.
+        self._handler_command = None
+        self._handler_hold_forward = False
+        self._handler_detail = ""
+        if self.state == self.IDLE:
+            return self._idle_tick(observation)
         if self.state in (self.DONE, self.FAILED):
             return self._directive(observation, release_keys=True)
         if self.state_entered is None:
@@ -466,22 +680,25 @@ class MissionRunner:
             # the reacquire nor the stuck timeout can fire on this tick.
             release_keys = True
             self._enter(self.BATTLE, now)
+            self._enter_handler(self.BATTLE, snapshot)
         elif self.state == self.BATTLE:
-            if not observation.battle and observation.coordinates_ready:
-                # Battle over and coordinates re-locked: replan from
-                # wherever the toon ended up.
-                self._pending.add("replan")
-                self._enter(self.ACQUIRING, now)
-            elif now - self.state_entered >= self.battle_timeout:
-                release_keys = True
-                self._fail(
-                    f"battle did not end within {self.battle_timeout:.0f}s "
-                    f"on {self._describe_leg()}",
-                    now,
-                )
+            release_keys = self._battle_tick(observation, snapshot, now)
+        elif self.state in (self.RECOVER_DOOR, self.RESET):
+            release_keys = self._handler_state_tick(observation, snapshot, now)
         elif self.state in (self.ACQUIRING, self.TRANSITION):
             if observation.coordinates_ready:
-                self._enter(self.DRIVING, now)
+                # Before planning the active leg, reconcile it against the
+                # ground-truth area (a completed reset / a mission whose legs
+                # don't cover where the toon stands). This is the general
+                # mechanism _localize_to_playground's leg-search became: move
+                # the pointer onto the leg for the toon's actual graph, or park
+                # in IDLE if the mission has no such leg rather than plan in the
+                # wrong coordinate frame and fail off-graph. Gated on a snapshot
+                # so the pure state-machine tests keep their prior behavior.
+                if snapshot is not None and self._reconcile_leg_with_area(now):
+                    release_keys = True
+                else:
+                    self._enter(self.DRIVING, now)
             elif now - self.state_entered >= self.reacquire_timeout:
                 release_keys = True
                 self._fail(
@@ -490,7 +707,14 @@ class MissionRunner:
                     now,
                 )
         elif self.state == self.DRIVING:
-            if observation.black_screen:
+            event = self._poll_detectors(snapshot)
+            if event is not None:
+                # An anomaly hook fired: switch into the mapped recovery
+                # state. This sits above the black-screen/arrival/progress
+                # chain so a detector wins the tick it triggers.
+                release_keys = True
+                self._trigger_anomaly(event, now, snapshot)
+            elif observation.black_screen:
                 release_keys = True
                 if self.leg.drive_through:
                     # The tunnel can trigger before the arrival radius does.
@@ -549,6 +773,490 @@ class MissionRunner:
             release_keys = True
         return self._directive(observation, release_keys=release_keys)
 
+    # ---- IDLE / start-stop --------------------------------------------------
+
+    def _idle_tick(self, observation: Observation) -> Directive:
+        """Keys off, poll the task provider, store the latest task.
+
+        Resolving a Task into mission legs is wave-1 (task_resolver); for now
+        a polled task is only stored and surfaced in status, and is NOT acked
+        (the provider keeps offering it until resolution consumes it).
+        """
+        self._last_now = observation.now
+        task = self.task_provider.poll()
+        if task is not None:
+            self.current_task = task
+        return self._directive(observation, release_keys=True)
+
+    def start(self) -> None:
+        """Enable controls and begin the mission (dashboard Start button).
+
+        A no-op unless the runner is parked in IDLE; from IDLE it re-enters
+        ACQUIRING and requests a replan. Terminal states are not restarted.
+        """
+        if self.state in (self.DONE, self.FAILED):
+            return
+        self._controls_enabled = True
+        if self.state == self.IDLE:
+            self.state = self.ACQUIRING
+            self.state_entered = None
+            self._last_progress = None
+            self._coords_lost_since = None
+            self._battle_ticks = 0
+            self._pending.add("replan")
+            # Seed the area from the active leg as a GUESS: an observed area
+            # (INIT reading, completed reset, tunnel transition) is preserved,
+            # so START does not overwrite where the toon actually is. The
+            # precedence check lives in _set_current_area.
+            self._set_current_area(
+                self.leg.graph_name,
+                source=CurrentArea.SOURCE_START,
+                now=self._last_now,
+                tentative=True,
+            )
+
+    def stop(self) -> None:
+        """Disable controls and park in IDLE (dashboard Stop button).
+
+        Callable from any non-terminal state; the next live tick releases the
+        keys via the IDLE directive.
+        """
+        if self.state in (self.DONE, self.FAILED):
+            return
+        self._controls_enabled = False
+        self.state = self.IDLE
+        self.state_entered = None
+
+    def load_mission(self, mission: Mission) -> None:
+        """Swap in a new mission at runtime and re-arm for driving.
+
+        Used by the task executor to run task-built missions one after another
+        on the same runner. Resets the leg pointer, per-leg progress trackers,
+        the battle debounce and every pending edge (replan/graph/reset), clears
+        any prior failure, enables controls, and re-enters ACQUIRING so the live
+        loop re-plans on the new graph from wherever the toon currently is.
+        ``current_task``, the registered detectors and handlers are untouched.
+        """
+        self.mission = mission
+        self.leg_index = 0
+        self.failure = None
+        self._controls_enabled = True
+        self.state = self.ACQUIRING
+        self.state_entered = None
+        self._best_distance = None
+        self._last_progress = None
+        self._coords_lost_since = None
+        self._battle_ticks = 0
+        self._pending = {"replan", "graph", "reset"}
+        # Seed the area from the new leg 0 -- but only as a GUESS. Which mission
+        # was just loaded says nothing about where the toon is standing, so an
+        # observed area (an INIT book reading, a completed reset) survives the
+        # swap; ``tentative`` enforces that in _set_current_area.
+        self._set_current_area(
+            mission.legs[0].graph_name,
+            source=CurrentArea.SOURCE_START,
+            now=self._last_now,
+            tentative=True,
+        )
+
+    def park(self) -> None:
+        """Force IDLE with controls off from ANY state (executor abort/park).
+
+        Unlike :meth:`stop`, this also recovers the runner from the terminal
+        DONE/FAILED states so the executor can park after a failed task and let
+        a later ``load_mission`` (a re-START, the next task) reuse the runner.
+        """
+        self._controls_enabled = False
+        self.state = self.IDLE
+        self.state_entered = None
+        self._battle_ticks = 0
+
+    # ---- anomaly detectors --------------------------------------------------
+
+    def _poll_detectors(
+        self, snapshot: TickSnapshot | None
+    ) -> AnomalyEvent | None:
+        """First non-None event from the registered detectors (order = wins).
+
+        Returns None without a snapshot (the pure state-machine tests) or when
+        no detector is registered, so the default runner never diverts.
+        """
+        if snapshot is None or not self.detectors:
+            return None
+        for detector in self.detectors:
+            event = detector.check(snapshot)
+            if event is not None:
+                return event
+        return None
+
+    def _trigger_anomaly(
+        self,
+        event: AnomalyEvent,
+        now: float,
+        snapshot: TickSnapshot | None,
+    ) -> None:
+        self._last_anomaly = event
+        target = event.target_state
+        self._enter(target, now)
+        if target in self.HANDLER_STATES:
+            self._enter_handler(target, snapshot)
+
+    # ---- handler-delegated states (BATTLE / RECOVER_DOOR / RESET) -----------
+
+    def _active_handler(self, state: str) -> StateHandler | None:
+        """The handler for ``state``: the registered one, else the stub.
+
+        BATTLE has no stub default (DEFAULT_HANDLERS omits it): with nothing
+        registered it falls back to the built-in inline behavior instead.
+        """
+        return self.handlers.get(state) or DEFAULT_HANDLERS.get(state)
+
+    def _enter_handler(
+        self, state: str, snapshot: TickSnapshot | None
+    ) -> None:
+        handler = self._active_handler(state)
+        if handler is not None and snapshot is not None:
+            enter = getattr(handler, "enter", None)
+            if callable(enter):
+                enter(snapshot)
+
+    def _exit_handler(
+        self, state: str, snapshot: TickSnapshot | None
+    ) -> None:
+        handler = self._active_handler(state)
+        if handler is not None and snapshot is not None:
+            leave = getattr(handler, "exit", None)
+            if callable(leave):
+                leave(snapshot)
+
+    def _battle_tick(
+        self,
+        observation: Observation,
+        snapshot: TickSnapshot | None,
+        now: float,
+    ) -> bool:
+        """BATTLE body: delegate to a registered handler, else run inline.
+
+        The inline branch is the exact pre-integration behavior (release
+        keys, wait for the battle signal to clear with coordinates relocked,
+        fail after battle_timeout), preserved so existing tests pass byte-for-
+        byte when no battle handler is registered.
+        """
+        if self.BATTLE in self.handlers and snapshot is not None:
+            return self._handler_state_tick(observation, snapshot, now)
+        if not observation.battle and observation.coordinates_ready:
+            self._pending.add("replan")
+            self._enter(self.ACQUIRING, now)
+            return False
+        if now - self.state_entered >= self.battle_timeout:
+            self._fail(
+                f"battle did not end within {self.battle_timeout:.0f}s "
+                f"on {self._describe_leg()}",
+                now,
+            )
+            return True
+        return False
+
+    def _handler_state_tick(
+        self,
+        observation: Observation,
+        snapshot: TickSnapshot | None,
+        now: float,
+    ) -> bool:
+        """Run the current state's handler and act on its HandlerResult."""
+        state = self.state
+        if snapshot is None:
+            # No perception context to run a handler against: escalate rather
+            # than silently stall (only reachable via the live loop, which
+            # always supplies a snapshot; belt-and-braces for direct callers).
+            result = HandlerResult.escalate("no snapshot")
+        else:
+            handler = self._active_handler(state)
+            result = handler.step(snapshot)
+        return self._apply_handler_result(state, result, now, snapshot)
+
+    def _apply_handler_result(
+        self,
+        state: str,
+        result: HandlerResult,
+        now: float,
+        snapshot: TickSnapshot | None,
+    ) -> bool:
+        if result.status == HandlerResult.DONE:
+            self._exit_handler(state, snapshot)
+            if state == self.RESET:
+                # A completed reset parks the bot in IDLE with controls off
+                # (also the tail of the LOW_LAFF flow). Before parking, treat
+                # the return-to-playground like any other zone transition:
+                # switch the active leg onto the playground graph the reset
+                # landed in and clear the stale street-frame samples, so a
+                # later resume localizes against the playground graph instead
+                # of reading the playground-frame position as ~200 units off
+                # the street graph (FM-10).
+                self._controls_enabled = False
+                # Highest-priority ground truth: the book's "You are in:"
+                # reading establishes CurrentArea regardless of mission legs,
+                # so the dashboard localizes to the playground even when the
+                # mission has no leg there (the exact live complaint). The name
+                # is set even when the playground is ungraphed (reset_graph
+                # None) so the dashboard can show "area: <name> (ungraphed)".
+                self._set_current_area(
+                    result.reset_graph,
+                    name=result.reset_area,
+                    source=CurrentArea.SOURCE_RESET,
+                    now=now,
+                )
+                self._localize_to_playground(result.reset_graph, now)
+                self._enter(self.IDLE, now)
+            else:
+                # Recovered: resume the leg from wherever the toon ended up.
+                # "reset" mirrors the tunnel path (_advance via_transition):
+                # door recovery is a street->interior->street zone round-trip
+                # and a battle freezes perception for its whole duration, so
+                # the smoother/cog/door-guard must not carry stale samples
+                # into the reacquire.
+                self._pending.add("replan")
+                self._pending.add("reset")
+                self._enter(self.ACQUIRING, now)
+                # FM-12 rebase (defense-in-depth). The PRIMARY cause is GONE:
+                # the battle/book-reset handlers no longer run a whole fight
+                # inside one tick -- they are tick-based state machines
+                # (BattleMachine / BookResetMachine) that return BUSY, so ``now``
+                # advances normally between ticks and ``state_entered`` is no
+                # longer stranded ~60s in the past. We STILL null the wall-clock
+                # baselines here as belt-and-braces: a single handler tick can
+                # still legitimately span a couple of seconds (a book-reset
+                # teleport blackout, a slow OCR read), and a stale baseline would
+                # let ACQUIRING's reacquire timeout fire before the smoother
+                # reads a fresh sample. Nulling forces the next tick to re-stamp
+                # from a FRESH ``now`` (update()'s ``state_entered`` /
+                # ``_last_progress`` / ``_coords_lost_since`` re-stamp) -- the
+                # same rebase ``start()`` does on IDLE->ACQUIRING.
+                self.state_entered = None
+                self._last_progress = None
+                self._coords_lost_since = None
+            return True
+        if result.status == HandlerResult.ESCALATE:
+            self._exit_handler(state, snapshot)
+            if state == self.RESET:
+                self._fail(
+                    "reset failed: " + (result.detail or "escalated"), now
+                )
+            else:
+                self._enter(self.RESET, now)
+                self._enter_handler(self.RESET, snapshot)
+            return True
+        # BUSY: stay in the state; carry the handler's steering for _directive.
+        self._handler_command = result.command
+        self._handler_hold_forward = result.hold_forward
+        self._handler_detail = result.detail
+        return result.release_keys
+
+    def _localize_to_playground(self, graph_name: str | None, now: float) -> None:
+        """Switch the active leg onto the playground graph after a reset.
+
+        A completed return-to-playground reset leaves the toon in the
+        playground's own coordinate frame; the mission's active leg, however,
+        still names the street graph it was driving, so a resume would try to
+        localize the playground-frame position against the street graph and
+        read it as far off-graph (the FM-10 false "MISSION FAILED"). Mirroring
+        a tunnel transition (:meth:`_advance` ``via_transition``), we move the
+        leg pointer to the mission's leg on ``graph_name`` (the first such leg,
+        i.e. the playground approach leg) and raise the graph/reset/replan
+        edges so the live loop reloads that graph and drops the stale samples.
+
+        Graceful no-op when ``graph_name`` is falsy (the handler could not tell
+        which playground it landed in, or it is ungraphed) or the current
+        mission has no leg on that graph (e.g. a pure street shuttle with no
+        playground leg): the bot still parks in IDLE with controls off — no
+        graph swap, and crucially no spurious failure.
+        """
+        if not graph_name:
+            return
+        target_leg = self._leg_index_on_graph(graph_name)
+        if target_leg is None:
+            return
+        # The playground teleport changed the coordinate frame, so drop the
+        # stale street-frame samples (reset_frame=True) as a tunnel would.
+        self._switch_active_leg_to(target_leg, now, reset_frame=True)
+
+    # ---- ground-truth CurrentArea -------------------------------------------
+
+    def _set_current_area(
+        self,
+        graph_key: str | None,
+        *,
+        name: str | None = None,
+        source: str,
+        now: float | None,
+        tentative: bool = False,
+    ) -> None:
+        """Record where the toon IS (see :class:`CurrentArea`).
+
+        ``name`` defaults to a friendly label for ``graph_key``; it is kept even
+        when ``graph_key`` is None so an ungraphed-but-named area still shows.
+
+        **Precedence lives here, not at the call sites.** Writers are of two
+        kinds:
+
+        * **Observations** -- the book reading (init / reset) and a tunnel
+          transition. These are evidence of where the toon actually is and
+          always win.
+        * **Guesses** (``tentative=True``) -- seeding from a mission's leg 0 at
+          construction, ``load_mission`` or ``start``. Mission structure is not
+          evidence about the toon's position, so a guess may only fill a vacuum;
+          it must never overwrite an observation.
+
+        This rule used to be duplicated in ``start()`` alone, so every new
+        writer had to remember it -- and ``load_mission`` did not, silently
+        downgrading "Toontown Central / Playground" (read from the book) back to
+        "Toontown Central" (inferred from leg 0) the moment a task was selected.
+        Centralising it makes that class of bug unreachable.
+        """
+        if tentative and self.current_area.source not in (
+            CurrentArea.SOURCE_UNKNOWN,
+            CurrentArea.SOURCE_START,
+        ):
+            return
+        self.current_area = CurrentArea(
+            graph_key=graph_key,
+            name=name or area_display_name(graph_key),
+            source=source,
+            since=now,
+        )
+
+    def adopt_area(
+        self, graph_key: str | None, name: str | None, *, source: str = "init"
+    ) -> None:
+        """Adopt an externally-read area as ground truth (the INIT survey).
+
+        INIT reads the book's "You are in:" box exactly as a completed reset
+        does, so the reading deserves the same standing: it establishes
+        :class:`CurrentArea` regardless of which mission leg is active, and the
+        dashboard graph follows it. Unlike a reset this does NOT move the leg
+        pointer or drop coordinate samples -- the toon has not teleported, we
+        have merely learned where it was standing all along.
+        """
+        self._set_current_area(
+            graph_key, name=name, source=source, now=self._last_now
+        )
+
+    def _leg_index_on_graph(self, graph_name: str) -> int | None:
+        """Index of the first mission leg on ``graph_name`` (or None)."""
+        return next(
+            (
+                index
+                for index, leg in enumerate(self.mission.legs)
+                if leg.graph_name == graph_name
+            ),
+            None,
+        )
+
+    def _switch_active_leg_to(
+        self, index: int, now: float, *, reset_frame: bool
+    ) -> None:
+        """Point the active leg at ``index`` and raise the replan/graph edges.
+
+        The shared mechanism behind both a post-reset localization and an
+        ACQUIRING leg/area reconciliation. ``reset_frame`` raises the extra
+        coordinate-drop edge for a genuine zone change (a playground teleport);
+        an in-frame reconciliation (the toon already stands in this graph, only
+        the leg pointer was wrong) leaves the freshly locked samples intact.
+        """
+        self.leg_index = index
+        self._pending.add("replan")
+        self._pending.add("graph")
+        if reset_frame:
+            self._pending.add("reset")
+        self._best_distance = None
+        self._last_progress = now
+        self._coords_lost_since = None
+        self._battle_ticks = 0
+
+    def _reconcile_leg_with_area(self, now: float) -> bool:
+        """Reconcile the active leg with the ground-truth area before driving.
+
+        Returns True when it parked the runner in IDLE (the caller must NOT
+        enter DRIVING). Behaviour by case:
+
+        * area unknown, or already the active leg's graph -> no-op (drive).
+        * mission has a leg on the toon's actual graph -> move the pointer there
+          and drive that leg (the general mechanism that FM-10's playground
+          leg-search became).
+        * mission has NO leg on the toon's actual graph -> park in IDLE with a
+          clear failure-free stop instead of planning in the wrong coordinate
+          frame and failing off-graph.
+        """
+        area_key = self.current_area.graph_key
+        if area_key is None or area_key == self.leg.graph_name:
+            return False
+        index = self._leg_index_on_graph(area_key)
+        if index is not None:
+            self._switch_active_leg_to(index, now, reset_frame=False)
+            return False
+        # The toon is somewhere this mission never drives: don't plan there.
+        # Deliberately NOT a failure (the toon is safe, just elsewhere) -- but
+        # say so on the console, or a live run reads as a silent freeze.
+        print(
+            f"Parking in IDLE: toon is in "
+            f"{self.current_area.name or area_key} ({area_key}) but the "
+            f"mission has no leg on that graph -- inject/START a new task."
+        )
+        self._controls_enabled = False
+        self._enter(self.IDLE, now)
+        return True
+
+    def status(self) -> BotStatus:
+        """Read-only snapshot for the dashboard (see BotStatus).
+
+        ``battle_info`` and ``laff`` are populated additively here (the seam
+        note in INTEGRATION.md §7): the battle summary is read off the
+        registered BATTLE handler, and laff is the most recent LOW_LAFF
+        detector reading (only a low-laff anomaly carries a laff value through
+        to the runner, so it stays None until one fires -- rendered as "-").
+        """
+        leg = self.leg
+        active = self.state not in (self.IDLE, self.DONE, self.FAILED)
+        battle_handler = self.handlers.get(self.BATTLE)
+        battle_summary = getattr(battle_handler, "last_battle_summary", None)
+        if self.state == self.BATTLE:
+            battle_info = battle_summary or "fighting..."
+        elif battle_summary:
+            battle_info = f"last: {battle_summary}"
+        else:
+            battle_info = None
+        laff = None
+        if (
+            self._last_anomaly is not None
+            and self._last_anomaly.kind == AnomalyKind.LOW_LAFF
+        ):
+            laff = self._last_anomaly.data.get("laff")
+        return BotStatus(
+            state=self.state,
+            controls_enabled=self._controls_enabled,
+            task_summary=summarize_task(self.current_task),
+            target_description=leg.description if active else None,
+            battle_info=battle_info,
+            laff=laff,
+            last_anomaly=(
+                self._last_anomaly.kind.value
+                if self._last_anomaly is not None
+                else None
+            ),
+            leg_index=self.leg_index,
+            leg_count=len(self.mission.legs),
+            leg_progress=None,
+            area_name=self.current_area.name,
+            area_graph=self.current_area.graph_key,
+            area_source=self.current_area.source,
+            area_age=(
+                self._last_now - self.current_area.since
+                if self._last_now is not None
+                and self.current_area.since is not None
+                else None
+            ),
+        )
+
     def _wiggle_forward(self, observation: Observation) -> bool:
         """Pulse forward to settle the post-zone-entry camera (FM-3).
 
@@ -574,6 +1282,22 @@ class MissionRunner:
         phase = elapsed % (self.wiggle_on + self.wiggle_off)
         return phase < self.wiggle_on
 
+    def _wiggle_turn(self, observation: Observation) -> int:
+        """Left/right sweep direction layered on the forward wiggle (Part B2).
+
+        The sign of ``cos(2*pi*t/period)`` over ``observation.now``: +1 steers
+        LEFT, -1 steers RIGHT (repo convention: positive = left). It flips
+        every ``wiggle_turn_period``/2 seconds, so the toon sweeps side to side
+        instead of only lurching forward. Derived purely from the observation
+        clock -- deterministic, and it adds no new wall-clock state.
+        """
+        from math import cos, pi
+
+        period = self.wiggle_turn_period
+        if period <= 0:
+            return 0
+        return 1 if cos(2.0 * pi * observation.now / period) >= 0 else -1
+
     def _directive(
         self, observation: Observation, *, release_keys: bool
     ) -> Directive:
@@ -583,24 +1307,40 @@ class MissionRunner:
             and observation.now - self.state_entered <= self.transition_grace
         )
         wiggle = not release_keys and self._wiggle_forward(observation)
+        wiggle_turn = self._wiggle_turn(observation) if wiggle else 0
+        # A handler driving this tick (command or a forward hold) suppresses
+        # the loop's coordinate-loss key release so its steering survives.
+        handler_driving = (
+            self._handler_command is not None or self._handler_hold_forward
+        )
         status = self.STATUS[self.state]
         if wiggle:
             status += " | WIGGLING FORWARD"
+        if self._handler_detail:
+            status += f" | {self._handler_detail}"
         directive = Directive(
             state=self.state,
             leg_index=self.leg_index,
             leg=self.leg,
             status=status,
             release_keys=release_keys,
-            hold_forward=self.state == self.ENTERING_TUNNEL,
+            hold_forward=(
+                self.state == self.ENTERING_TUNNEL or self._handler_hold_forward
+            ),
             suppress_coordinate_loss=(
-                self.state == self.ENTERING_TUNNEL or in_grace or wiggle
+                self.state == self.ENTERING_TUNNEL
+                or in_grace
+                or wiggle
+                or handler_driving
             ),
             reset_coordinates="reset" in self._pending,
             graph_changed="graph" in self._pending,
             needs_replan="replan" in self._pending,
             failure=self.failure,
             wiggle_forward=wiggle,
+            wiggle_turn=wiggle_turn,
+            controls_enabled=self._controls_enabled,
+            handler_command=self._handler_command,
         )
         self._pending.clear()
         return directive
@@ -659,6 +1399,18 @@ STREET_GRAPH_MISSIONS = {
     "loopylane-danger-loop": loopylane_loop,
     "loopylane-shuttle": loopylane_shuttle,
 }
+
+
+# NOTE: the old ``set_pump_refresh`` / ``_ui_pump_sleep`` OpenCV-event pump and
+# its battle-panel redraw hook lived here. They existed only because the battle
+# and book-reset handlers used to BLOCK the main loop for a whole fight/reset
+# (60s+) inside a single runner tick, which made Windows mark the dashboard
+# "not responding" and froze the Start/Stop button. Both handlers are now
+# tick-based state machines (BattleMachine / BookResetMachine) advanced one
+# capture-analyze-act cycle per tick, so the main loop keeps ticking -- and
+# rendering -- between cycles. The normal per-tick dashboard render already
+# feeds the live BattleHandler.debug_state (render_tick's ``battle_debug=``),
+# so the pump path is dead and has been deleted (Part A4).
 
 
 def main() -> None:
@@ -724,8 +1476,87 @@ def main() -> None:
         "info bubble) and let it continue to steer/block; off by default "
         "since it can cause unwanted steering",
     )
+    parser.add_argument(
+        "--door-recovery",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="recover from clipping into a shop door: turn 180, walk back out "
+        "the same door, then reacquire and resume the leg (default: on)",
+    )
+    parser.add_argument(
+        "--watchdogs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable the stall / lost-coordinates / low-laff watchdogs and the "
+        "return-to-playground reset they trigger (default: on)",
+    )
+    parser.add_argument(
+        "--battle",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="detect bumping a cog into a battle while driving, fight it via "
+        "the combat stack, then resume the leg (or run away from 2+ cog "
+        "battles, which escalates to a return-to-playground reset) "
+        "(default: on)",
+    )
+    parser.add_argument(
+        "--battle-live",
+        action="store_true",
+        help="actually click gag buttons during battles (UNVERIFIED live); "
+        "off by default so the fight is only logged. The global --dry-run "
+        "always overrides this to no-clicks",
+    )
+    parser.add_argument(
+        "--laff-floor",
+        type=int,
+        default=10,
+        help="return to the playground and park (controls off) when the "
+        "overworld laff dial drops below this value (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--view-width",
+        type=int,
+        default=0,
+        help="pin the rendered view to this width in pixels; 0 (default) "
+        "scales it to fill the window, so resizing the window resizes the view",
+    )
+    parser.add_argument(
+        "--screen-fraction",
+        type=float,
+        default=0.92,
+        help="fraction of the screen the dashboard window fills on open "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-gag-check",
+        action="store_true",
+        help="skip the gag-stock preflight so START never routes to the gag "
+        "shop (the laff floor is still enforced)",
+    )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--idle",
+        action="store_true",
+        help="start parked in IDLE with controls disabled (await start() from "
+        "the dashboard or a task); default starts the mission immediately",
+    )
     parser.add_argument("--countdown", type=int, default=3)
+    parser.add_argument(
+        "--inject-task",
+        type=Path,
+        default=None,
+        help="watch a JSON file for injected tasks "
+        "(scripted_tasks.ScriptedTaskProvider); tasks dropped or updated at "
+        "this path are delivered to the IDLE runner. See "
+        "example_injected_task.json for the schema.",
+    )
+    parser.add_argument(
+        "--task-mission",
+        action="store_true",
+        help="skip the IDLE hand-off and immediately execute the first injected "
+        "task (dev/testing shortcut for --inject-task; without it the runner "
+        "parks in IDLE and executes on START)",
+    )
     add_record_arguments(parser)
     args = parser.parse_args()
     if args.cog_every < 1:
@@ -758,7 +1589,106 @@ def main() -> None:
         leg.target.resolve(graphs[leg.graph_name]) for leg in mission.legs
     ]
 
-    runner = MissionRunner(mission)
+    # ===================== INTEGRATION SEAM =============================
+    # navigate_mission.py is owned by the FSM/integration agent. Later
+    # (wave-2) agents may ONLY append their detector/handler registrations
+    # between the marked lines below -- they must not edit MissionRunner,
+    # its update loop, or anything else in this file. See INTEGRATION.md.
+    task_provider: TaskProvider = NullTaskProvider()
+    detectors: list[AnomalyDetector] = []
+    handlers: dict[str, StateHandler] = {}
+    # ----------------- wave-2 registrations: BEGIN ----------------------
+    # battle-recovery:  handlers[MissionRunner.BATTLE] = BattleHandler(...)
+    # door-recovery:    detectors.append(WrongInteriorDetector(...))
+    #                   handlers[MissionRunner.RECOVER_DOOR] = DoorRecovery(...)
+    # watchdogs:        detectors.append(StallWatchdog(...))
+    #                   detectors.append(CoordsLostWatchdog(...))
+    #                   detectors.append(LowLaffWatchdog(...))
+    #                   handlers[MissionRunner.RESET] = BookResetHandler(...)
+    # task-pipeline:    task_provider = LiveTaskReaderProvider(...)
+    if args.inject_task is not None:
+        from scripted_tasks import ScriptedTaskProvider
+        task_provider = ScriptedTaskProvider(args.inject_task)
+    if args.door_recovery:
+        # door-recovery: a black screen while DRIVING a non-tunnel leg is a
+        # wrong-door teleport (drive-through legs' black screens are expected
+        # tunnels and stay with the FSM). Turn 180, walk back out, reacquire.
+        from door_recovery import DoorRecoveryHandler, WrongInteriorDetector
+        # Exempt drive-through legs by DESCRIPTION (the "(drive through)" suffix)
+        # rather than a fixed leg-index set: the task executor swaps missions at
+        # runtime, so an index set captured now would go stale. Description
+        # sniffing is equivalent for the static missions (their tunnel/door legs
+        # all carry the suffix) and stays correct across every swapped mission.
+        detectors.append(WrongInteriorDetector())
+        handlers[MissionRunner.RECOVER_DOOR] = DoorRecoveryHandler()
+    if args.watchdogs:
+        # watchdogs: stall / lost-coordinates / low-laff detectors, plus the
+        # universal return-to-playground RESET handler they escalate into.
+        # Registering the RESET handler here is the decided owner call left
+        # open in INTEGRATION.md §7 (book-reset supplies the primitive;
+        # watchdogs owns the wiring). `capture` (line ~1039) already exists at
+        # this seam point, so BookResetActions is fully constructable here --
+        # no out-of-seam hookup was needed. Clicks default to pyautogui and are
+        # suppressed when --dry-run, so the reset never clicks in a dry run.
+        from watchdogs import (
+            CoordsLostDetector,
+            LowLaffDetector,
+            StallDetector,
+        )
+        detectors += [
+            StallDetector(),
+            CoordsLostDetector(),
+            LowLaffDetector(laff_floor=args.laff_floor),
+        ]
+        from book_reset import BookResetActions, BookResetHandler
+        reset_actions = BookResetActions(
+            capture_fn=capture.get_screenshot,
+            frame_size=(capture.w, capture.h),
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=args.dry_run,
+        )
+        handlers[MissionRunner.RESET] = BookResetHandler(
+            reset_actions, graph_path=args.graph
+        )
+    if args.battle:
+        # battle-recovery: bumping a cog starts a battle (camera swings, gag
+        # panel + cog plates appear -- NOT a black screen). Detect the battle
+        # UI while DRIVING with a cheap panel/plate presence gate (never the
+        # ~1s full analyze per tick), pause navigation, and fight it through
+        # combat_controller.run_battle with ThrowSquirtPolicy. A won battle
+        # resumes the leg (ACQUIRING + replan); a 2+ cog run-away teleports to
+        # the playground and escalates into the RESET chain (parks in IDLE).
+        # Real gag clicks are gated behind --battle-live; --dry-run always
+        # wins, so a dry run only logs the fight and then times out -> reset.
+        from battle_handler import BattleEnteredDetector, BattleHandler
+        from combat_controller import _default_coords_probe
+        battle_dry_run = args.dry_run or not args.battle_live
+        detectors.append(BattleEnteredDetector())
+        # Battle-exit is coordinate-based: the fight is over when the F1
+        # coordinate panel reads a position again (hidden during battle, back
+        # while roaming) — a zero-false-positive signal that also means the
+        # mission has valid coordinates the instant BATTLE resumes, so the old
+        # false-exit -> coordinate-hunt -> book-reset cascade cannot recur.
+        # Built once here so the first battle has no mid-fight reader hitch.
+        battle_coords_probe = _default_coords_probe()
+        # In dry-run the fight can never progress (clicks only log), so the
+        # 180s live timeout would just freeze the bot; 30s logs a few rounds
+        # of intended actions and moves on to the reset.
+        handlers[MissionRunner.BATTLE] = BattleHandler(
+            capture,
+            dry_run=battle_dry_run,
+            battle_timeout_s=30.0 if battle_dry_run else 180.0,
+            coords_probe=battle_coords_probe,
+        )
+    # ----------------- wave-2 registrations: END ------------------------
+    runner = MissionRunner(
+        mission,
+        start_idle=args.idle,
+        task_provider=task_provider,
+        detectors=detectors,
+        handlers=handlers,
+    )
+    # =================== END INTEGRATION SEAM ===========================
     # World-space keep-out around every non-target shop door (recording
     # 20260722-110407: a doormat auto-opened and pulled the toon inside).
     door_guard = DoorGuard()
@@ -818,14 +1748,69 @@ def main() -> None:
     printed_leg = -1
     stop_reason = "Stopped."
     view_status = "WAITING FOR COORDINATES"
+    # The graph the dashboard is currently showing (it follows CurrentArea, not
+    # the active leg); the visualizer was built on leg 0's graph above.
+    displayed_area_key = mission.legs[0].graph_name
 
+    # ---- Tk shell: native widgets beside the render, never over it ---------
+    # Replaces the OpenCV window. The status overlay is no longer drawn onto
+    # the graph (render() is called with bot_status=None); every readout lives
+    # in the side panel instead, so the graph column is unobstructed. The Tk
+    # pump also costs 0.03 ms against cv.waitKey(1)'s 15 ms on the default
+    # Windows timer.
+    window: "BotWindow | None" = None
+    init_runner = BotInitRunner()
+    progress_reader = BotInitRunner()
+    init_report = None
+    task_progress = None
+    selected_option = None
+    pending_preflight = None
+    shop_watcher = None
+    prev_directive_state = None
     if visualizer is not None:
-        cv.namedWindow(window_title, cv.WINDOW_NORMAL)
-        cv.resizeWindow(window_title, visualizer.width, visualizer.height)
-        cv.imshow(window_title, visualizer.render(status=view_status))
-        cv.waitKey(1)
-        if not keep_window_on_top(window_title):
-            print("Warning: could not pin the dashboard window on top.")
+        from dashboard_ui import BotWindow
+
+        def _on_init() -> None:
+            start_init_survey()
+
+        def _on_start() -> None:
+            request_start()
+
+        def _on_stop() -> None:
+            runner.stop()
+
+        def _on_select(option) -> None:
+            nonlocal selected_option
+            selected_option = option
+
+        window = BotWindow(
+            title=window_title,
+            view_width=args.view_width,
+            screen_fraction=args.screen_fraction,
+            # Keep the dashboard OFF the game window: dxcam captures that
+            # screen region, so covering it means every reader sees dashboard
+            # pixels and every synthetic click lands on the dashboard.
+            avoid_rect=capture.region,
+            on_init=_on_init,
+            on_start=_on_start,
+            on_stop=_on_stop,
+            on_select=_on_select,
+        )
+        window.set_image(visualizer.render(status=view_status), force=True)
+        window.set_status(runner.status(), laff_floor=args.laff_floor)
+        if window.overlaps_game:
+            print(
+                "WARNING: no screen room beside the game, so the dashboard "
+                "overlaps it. Move the dashboard (or the game) before pressing "
+                "INIT -- capture reads that screen region, so an overlapped "
+                "game means the readers see the dashboard instead."
+            )
+            window.set_message(
+                "dashboard overlaps the game - move it before INIT", DASH_DANGER
+            )
+        else:
+            window.set_message("press INIT to survey the toon")
+        window.pump()
     for remaining in range(args.countdown, 0, -1):
         print(f"Starting in {remaining}...")
         time.sleep(1)
@@ -834,6 +1819,64 @@ def main() -> None:
     frame_period = 1.0 / max(args.fps, 1.0)
     capture.start_stream(target_fps=round(max(args.fps, 1.0)))
     emergency_stop = EmergencyStop()
+
+    # ---- dashboard panel data (all pure reads; no control-path effect) ----
+    resolved_cache: dict[str, object] = {"task": None, "text": None}
+
+    def resolved_target_text():
+        """``task_resolver.resolve(current_task).describe()``, cached per task.
+
+        Resolution reads graphs.json, so it only reruns when the stored task
+        object changes (IDLE injection). Unresolvable tasks surface their
+        reason so the dashboard shows what the resolver decided and why.
+        """
+        task = runner.current_task
+        if task is None:
+            return None
+        if resolved_cache["task"] is not task:
+            try:
+                from task_resolver import resolve as resolve_task
+                dest = resolve_task(task, args.graph)
+                if dest.resolvable:
+                    text = dest.describe()
+                else:
+                    text = "UNRESOLVABLE: " + (dest.reason or dest.describe())
+            except Exception as exc:  # pragma: no cover - defensive
+                text = f"resolve error: {exc!r}"
+            resolved_cache["task"] = task
+            resolved_cache["text"] = text
+        return resolved_cache["text"]
+
+    def homing_text_from(state) -> str | None:
+        """Homing lock summary (locked cog spec + bearing) or None."""
+        if state is None or not getattr(state, "homing_locked", False):
+            return None
+        bearing = getattr(state, "homing_target_bearing", None)
+        spec = None
+        for threat in getattr(state, "threats", ()) or ():
+            if getattr(threat, "is_home_target", False):
+                name = getattr(threat, "name", None) or "cog"
+                level = getattr(threat, "level", None)
+                spec = f"{name} lvl{level}" if level is not None else name
+                break
+        parts = []
+        if spec:
+            parts.append(spec)
+        if bearing is not None:
+            parts.append(f"{abs(bearing):.0f}deg {'L' if bearing > 0 else 'R'}")
+        return " @ ".join(parts) if parts else "locked"
+
+    def door_target_text():
+        """Building name when the current leg's target node is a shop door."""
+        try:
+            node_id = targets[runner.leg_index]
+            data = graphs[runner.leg.graph_name].nodes[node_id]
+        except (IndexError, KeyError):
+            return None
+        if data.get("type") != "door":
+            return None
+        building = data.get("building")
+        return f"{building} (node {node_id})" if building else f"node {node_id}"
 
     def record_this_tick(perceived, directive, started, status) -> None:
         """Additive --record hook: snapshot the tick that just ran."""
@@ -860,18 +1903,486 @@ def main() -> None:
             door_guard=door_guard_record(
                 door_state, shaped=door_shaped, masked=door_masked
             ),
+            current_area={
+                "graph": runner.current_area.graph_key,
+                "name": runner.current_area.name,
+                "source": runner.current_area.source,
+            },
         )
+
+    # ---- task executor: build/run/ack injected tasks (task -> legs) --------
+    # The executor sits above the runner: when a task is present at START it
+    # translates it into a mission, loads it into the runner, drives it to
+    # completion, acks it, and polls the next one. With no task it stays
+    # dormant and the runner drives the static --mission exactly as before.
+    def ensure_graphs(new_mission) -> None:
+        for name in {leg.graph_name for leg in new_mission.legs}:
+            if name not in graphs:
+                graph = load_named_graph(args.graph, name)
+                # Build the planner FIRST: it validates the graph, and a graph
+                # left in `graphs` without its planner turns a clear routing
+                # error into a KeyError at the first plan() call.
+                planners[name] = GraphPlanner(graph)
+                graphs[name] = graph
+
+    def planner_for(street_key: str):
+        if street_key not in planners:
+            graphs[street_key] = load_named_graph(args.graph, street_key)
+            planners[street_key] = GraphPlanner(graphs[street_key])
+        return planners[street_key]
+
+    # ---- INIT survey + the START gate --------------------------------------
+    # INIT answers "where am I / how healthy / what gags / what tasks" without
+    # moving the toon, and fills the dropdown. It runs on a worker thread
+    # (BotInitRunner) because opening the book and reading the End panel takes
+    # seconds; the loop keeps ticking and pumping the window meanwhile, and the
+    # finished report is applied back here, on the mission thread.
+    # NOTE: the per-page book readers that used to live here (_survey_location /
+    # _survey_gags / _survey_slots) are gone -- each opened and closed the book
+    # on its own, three times per INIT. book_reset.survey_book does the whole
+    # walk in one open/close; see start_init_survey below. Laff needs no book,
+    # and the progress re-read wants only the tasks page, so those two stay.
+
+    def _survey_laff():
+        from laff_reader import read_laff
+
+        return read_laff(capture.get_screenshot())
+
+    def _read_task_slots():
+        """Book -> ToonTasks page -> SlotReadings (the progress re-read).
+
+        NOT the End key: pressing End was verified live to do nothing in TTR
+        (the overlay it was written for is a Realms feature).
+        """
+        from live_task_reader import read_tasks_via_book
+
+        return read_tasks_via_book(
+            capture_fn=capture.get_screenshot,
+            frame_size=(capture.w, capture.h),
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=args.dry_run,
+        )
+
+    def _json_tasks():
+        if args.inject_task is None:
+            return []
+        try:
+            from scripted_tasks import ScriptedTaskProvider
+
+            provider = ScriptedTaskProvider(args.inject_task)
+            provider._reload()
+            return list(getattr(provider, "_tasks", []) or [])
+        except Exception as exc:
+            print(f"init: could not load injected tasks: {exc!r}")
+            return []
+
+    def start_init_survey() -> None:
+        """INIT: one trip into the book for location+gags+tasks, plus laff.
+
+        The book is opened ONCE and its tabs walked in strip order (map -> gags
+        -> tasks); the three readers used to open and close it separately.
+        ``survey_book`` fault-isolates each page, so the shared trip does not
+        make one failure cost the others. Laff needs no book at all.
+        """
+        if window is None or init_runner.busy:
+            return
+        window.set_busy(True, "surveying: book, laff, gags, tasks...")
+        survey: dict = {}
+
+        def run_book():
+            from book_reset import survey_book
+
+            survey["book"] = survey_book(
+                capture_fn=capture.get_screenshot,
+                frame_size=(capture.w, capture.h),
+                offset=(capture.offset_x, capture.offset_y),
+                dry_run=args.dry_run,
+            )
+            return survey["book"].location
+
+        # run_init calls location_fn first, so the book pass has already run by
+        # the time these read from it; .get keeps them harmless if it raised.
+        init_runner.start(
+            location_fn=run_book,           # performs the single book pass
+            laff_fn=_survey_laff,
+            gag_fn=lambda: getattr(survey.get("book"), "gags", None),
+            slots_fn=lambda: getattr(survey.get("book"), "task_slots", []),
+            json_tasks=_json_tasks(),
+            graph_path=args.graph,
+        )
+
+    def apply_init_report(report, error) -> None:
+        """Land a finished survey on the widgets (mission thread only)."""
+        nonlocal init_report
+        window.set_busy(False)
+        if error is not None or report is None:
+            window.set_message(error or "init failed", DASH_WARN)
+            return
+        init_report = report
+        window.set_options(report.options)
+        window.set_status(
+            runner.status(), laff=report.laff, gags=report.gags,
+            laff_floor=args.laff_floor,
+        )
+        # The book reading is the same ground truth a completed reset uses, so
+        # adopt it as CurrentArea: the dashboard graph follows it immediately.
+        if report.area_name:
+            # area_where carries the sub-location ("... / Playground",
+            # "... / Loopy Lane") so the panel says WHERE in the neighbourhood,
+            # not just which neighbourhood.
+            runner.adopt_area(
+                report.area_graph, report.area_where, source="init"
+            )
+            sync_dashboard_graph()
+        if not report.options:
+            window.set_message("no tasks found - inject one or visit Toon HQ",
+                               DASH_WARN)
+        else:
+            window.set_message(
+                f"{len(report.options)} task(s) - pick one and press START"
+            )
+
+    def request_start() -> None:
+        """The START button: gate on laff/gags, then load the chosen task."""
+        nonlocal pending_preflight
+        import preflight
+
+        option = window.selected_option() if window is not None else None
+        laff = getattr(init_report, "laff", None)
+        gags = getattr(init_report, "gags", None)
+        result = preflight.evaluate(
+            option=option,
+            laff=laff,
+            gags=gags,
+            laff_floor=args.laff_floor,
+            require_gags=not args.no_gag_check,
+        )
+        for warning in result.warnings:
+            print(f"preflight: {warning}")
+        if not result.may_start:
+            window.set_message(f"cannot start: {result.reason}", DASH_DANGER)
+            print(f"preflight REFUSED: {result.reason}")
+            return
+        if result.needs_gags:
+            plan = preflight.plan_gag_shop(
+                runner.current_area.graph_key, args.graph
+            )
+            if not plan.available:
+                window.set_message(
+                    f"gags low and no shop to route to: {plan.reason}",
+                    DASH_DANGER,
+                )
+                print(f"preflight: gag shop unavailable - {plan.reason}")
+                return
+            pending_preflight = (option, plan)
+            window.set_message(f"restocking first: {result.reason}", DASH_WARN)
+            print(f"preflight: gag shop detour - {result.reason}")
+            _focus_game()
+            load_option_mission(option, gag_shop=plan)
+            return
+        window.set_message(f"running: {getattr(option, 'label', '')}")
+        print(f"preflight OK: {result.reason}")
+        _focus_game()
+        load_option_mission(option)
+
+    def _focus_game() -> None:
+        """Hand focus back to Toontown before any key is pressed."""
+        if not capture.focus():
+            print("WARNING: could not focus Toontown; click the game window")
+            window.set_message("click the Toontown window to give it focus",
+                               DASH_WARN)
+
+    def load_option_mission(option, gag_shop=None) -> None:
+        """Turn the chosen dropdown option into a mission and start driving."""
+        import task_missions
+
+        destination = getattr(option, "destination", None)
+        if destination is None:
+            return
+        try:
+            on_street = (
+                runner.current_area.graph_key == getattr(destination, "street", None)
+            )
+            plan = task_missions.build_task_mission(
+                destination, start_on_street=on_street
+            )
+        except Exception as exc:
+            window.set_message(f"could not plan: {exc}", DASH_DANGER)
+            print(f"start: could not build a mission - {exc!r}")
+            return
+        # Everything the plan needs -- graphs, planners, resolved target nodes
+        # -- is loaded and validated inside apply_mission BEFORE the runner is
+        # swapped, so a bad plan refuses here instead of half-applying. Both
+        # halves used to fail after the swap: an unroutable street died on the
+        # NEXT leg with a bare KeyError, and an unknown tunnel label left the
+        # loop driving new legs against stale targets (a Silly Street task
+        # walked the toon to Loopy Lane rather than saying it could not go).
+        previous_task = runner.current_task
+        runner.current_task = getattr(option, "task", None)
+        try:
+            apply_mission(plan.mission)
+        except Exception as exc:
+            runner.current_task = previous_task
+            window.set_message(f"cannot route: {exc}", DASH_DANGER)
+            print(f"start: cannot route - {exc}")
+            return
+        runner.start()
+        print(f"start: {plan.describe}")
+
+    def apply_mission(new_mission) -> None:
+        """Swap the runner onto a new (task-built) mission and rebuild the
+        loop's per-mission state (graphs, resolved targets, visualizer graph,
+        follower/route/command)."""
+        nonlocal targets, follower, route, command, unbiased_command
+        nonlocal avoidance, printed_leg
+        # Resolve EVERYTHING before the runner is touched. load_mission is the
+        # point of no return: once it has swapped missions, a target that fails
+        # to resolve (an unknown tunnel label, say) leaves the loop driving the
+        # NEW legs against the OLD `targets` -- which is how a Silly Street task
+        # silently walked the toon to Loopy Lane instead of refusing.
+        ensure_graphs(new_mission)
+        new_targets = [
+            leg.target.resolve(graphs[leg.graph_name])
+            for leg in new_mission.legs
+        ]
+        runner.load_mission(new_mission)
+        targets = new_targets
+        nonlocal displayed_area_key
+        if visualizer is not None:
+            visualizer.graph = graphs[new_mission.legs[0].graph_name]
+            visualizer.refresh(recalculate_viewport=True)
+            # load_mission re-seeded CurrentArea to the new leg 0; keep the
+            # dashboard-follow tracker in step so it doesn't re-switch.
+            displayed_area_key = new_mission.legs[0].graph_name
+        follower = route = command = unbiased_command = avoidance = None
+        printed_leg = -1
+        print(f"Executor loaded mission {new_mission.name}: "
+              f"{len(new_mission.legs)} legs.")
+
+    def sync_dashboard_graph() -> None:
+        """Point the dashboard at the graph for the ground-truth CurrentArea.
+
+        Follows ``runner.current_area`` (where the toon IS) rather than the
+        active leg's graph, lazy-loading the graph if the task/reset moved into
+        one not yet loaded (the planner_for/ensure_graphs pattern). When the
+        area is ungraphed/unknown the display is left as-is -- the status panel
+        surfaces the "(ungraphed)" cue instead of switching to a wrong graph.
+        """
+        nonlocal displayed_area_key
+        if visualizer is None:
+            return
+        key = dashboard_graph_key(runner.current_area, displayed_area_key)
+        if key is None or key == displayed_area_key:
+            return
+        if key not in graphs:
+            try:
+                graphs[key] = load_named_graph(args.graph, key)
+                planners[key] = GraphPlanner(graphs[key])
+            except (KeyError, ValueError, OSError) as exc:
+                # Area names a graph we cannot load: keep the current display.
+                print(f"dashboard: cannot load area graph {key!r}: {exc!r}")
+                return
+        visualizer.graph = graphs[key]
+        visualizer.refresh(recalculate_viewport=True)
+        displayed_area_key = key
+
+    # ---- live dashboard readouts -------------------------------------------
+    def live_laff():
+        """Freshest laff: the watchdog's per-second read, else INIT's."""
+        for detector in runner.detectors:
+            reading = getattr(detector, "last_reading", None)
+            if reading is not None:
+                return reading
+        return getattr(init_report, "laff", None)
+
+    def current_progress():
+        """The selected task's N/M, refreshed after each interaction."""
+        if task_progress is not None:
+            return task_progress
+        option = window.selected_option() if window is not None else None
+        return getattr(option, "progress", None)
+
+    def note_interaction(reason: str) -> None:
+        """A deliberate cog/NPC interaction finished -> re-read the task panel.
+
+        Task progress is the game's own ground truth ("3 of 5 defeated"), so
+        rather than inferring completion from battle counts we simply re-read
+        it after every interaction that could have moved it. The read opens the
+        Shticker book and OCRs the ToonTasks page, so it runs on a worker thread
+        exactly like INIT and lands via poll_progress_read() on the mission
+        thread.
+        """
+        if progress_reader.busy or runner.state == MissionRunner.BATTLE:
+            return
+        print(f"progress: re-reading the task page after {reason}")
+        progress_reader.start(
+            slots_fn=_read_task_slots,
+            location_fn=None,
+            laff_fn=None,
+            gag_fn=None,
+            graph_path=args.graph,
+            log=lambda *a, **k: None,
+        )
+
+    def poll_progress_read() -> None:
+        """Apply a finished progress re-read (mission thread only)."""
+        nonlocal task_progress
+        done = progress_reader.poll()
+        if done is None:
+            return
+        report, error = done
+        if error is not None or report is None:
+            print(f"progress: re-read failed ({error})")
+            return
+        option = window.selected_option() if window is not None else None
+        wanted = getattr(option, "task", None)
+        kind = getattr(wanted, "kind", None)
+        for slot in report.slots:
+            task = getattr(slot, "task", None)
+            progress = getattr(task, "progress", None)
+            if progress is None:
+                continue
+            # Match the slot back to the running task by kind + subject so a
+            # second task in another slot cannot overwrite this one's progress.
+            if wanted is not None and getattr(task, "kind", None) != kind:
+                continue
+            task_progress = progress
+            print(f"progress: {progress[0]}/{progress[1]}")
+            if progress[0] >= progress[1]:
+                print("progress: task requirement met")
+            return
+
+    def render_tick(base_status: str, leg, task_phase) -> None:
+        """Shared per-tick dashboard render + telemetry + frame pacing.
+
+        Called for both normal driving ticks and executor-handled ticks (the
+        visit-exit phase), so the dashboard keeps updating while the executor
+        owns steering."""
+        nonlocal view_status, last_report
+        view_status = (
+            f"LEG {directive.leg_index + 1}/{len(runner.mission.legs)} "
+            f"{leg.description} | {base_status}"
+        )
+        if (
+            command is not None
+            and position is not None
+            and heading is not None
+            and now - last_report >= 0.25
+        ):
+            cog_report = ""
+            if avoidance is not None:
+                cog_report = (
+                    f" threat={avoidance.total_threat:.2f} "
+                    f"bias={avoidance.heading_bias:+.1f}"
+                )
+                if not avoidance.forward_allowed:
+                    cog_report += " FWD-BLOCKED"
+            print(
+                f"[{directive.leg_index + 1}/{len(runner.mission.legs)} "
+                f"{directive.status}] "
+                f"pos=({position[0]:.1f}, {position[1]:.1f}) "
+                f"heading={heading:.1f} "
+                f"error={command.heading_error:+.1f} "
+                f"remaining={command.distance_to_target:.1f}{cog_report}"
+            )
+            last_report = now
+        if visualizer is not None and window is not None:
+            loop_ms = (time.perf_counter() - started) * 1000.0
+            if cog.mode == "OFF" or leg.avoidance:
+                cog_mode = cog.mode
+            else:
+                cog_mode = f"{cog.mode} (OFF THIS LEG)"
+            battle_handler_obj = runner.handlers.get(MissionRunner.BATTLE)
+            battle_active = directive.state == MissionRunner.BATTLE or battle
+            image = visualizer.render(
+                route=route,
+                position=position,
+                game_heading=heading,
+                command=command,
+                status=view_status,
+                coordinate_frame=perceived.coordinate_frame,
+                coordinate_result=perceived.coordinate_result,
+                raw_coordinate=perceived.fix.raw,
+                smoothed_coordinate=smoothed_coordinate,
+                key_state=controller.state,
+                loop_ms=loop_ms,
+                cog_frame=cog_view_frame,
+                cog_state=avoidance,
+                cog_inference_ms=cog.inference_ms,
+                cog_mode=cog_mode,
+                # bot_status=None on purpose: the status overlay used to be
+                # drawn ON TOP of the graph column. Every field it carried now
+                # lives in the Tk side panel, so the graph is never covered.
+                bot_status=None,
+                homing_text=homing_text_from(avoidance),
+                door_target=door_target_text(),
+                task_phase=task_phase,
+                battle_active=battle_active,
+                battle_summary=getattr(
+                    battle_handler_obj, "last_battle_summary", None
+                ),
+                battle_debug=getattr(
+                    battle_handler_obj, "debug_state", None
+                ),
+                battle_dry_run=args.dry_run or not args.battle_live,
+            )
+            window.set_image(image)
+            window.set_status(
+                runner.status(),
+                laff=live_laff(),
+                gags=getattr(init_report, "gags", None),
+                progress=current_progress(),
+                phase=task_phase or directive.status,
+                laff_floor=args.laff_floor,
+            )
+            window.pump()
+        record_this_tick(perceived, directive, started, view_status)
+        elapsed = time.perf_counter() - started
+        if elapsed < frame_period:
+            time.sleep(frame_period - elapsed)
+
+    executor = None
+    if args.inject_task is not None:
+        from task_executor import TaskExecutor
+        from door_recovery import DoorRecoveryHandler as _ExitDoorHandler
+        executor = TaskExecutor(
+            runner,
+            provider=task_provider,
+            on_load=apply_mission,
+            exit_handler=_ExitDoorHandler(),
+            graph_path=args.graph,
+            planner_for=planner_for,
+            auto_start=args.task_mission,
+        )
+    armed_home: HomeTarget | None = None
 
     try:
         while True:
             if emergency_stop.poll(False) == EmergencyStop.STOP:
                 stop_reason = "Emergency stop."
                 break
+            if window is not None and window.closed:
+                stop_reason = "Dashboard window closed."
+                break
+            # Worker-thread surveys land here, on the mission thread, so only
+            # this thread ever touches Tk widgets.
+            done = init_runner.poll()
+            if done is not None:
+                apply_init_report(*done)
+            poll_progress_read()
             started = time.perf_counter()
             door_state = None
             door_shaped = door_masked = False
             perceived = perception.read()
             now = time.monotonic()
+            current_position = (
+                perceived.fix.position if perceived.fix.ready else position
+            )
+            if executor is not None:
+                # Runs BEFORE runner.update so an activation / next-task swap
+                # lands on this tick's planned mission (load_mission re-enters
+                # ACQUIRING with fresh replan/reset pending edges).
+                executor.pre_update(current_position)
             black = is_black_screen(perceived.frame)
             # The battle check (red gag panel) only runs when coordinates
             # are lost and the screen is not a loading blackout — the one
@@ -881,21 +2392,111 @@ def main() -> None:
                 and not black
                 and is_battle_frame(perceived.frame)
             )
+            snapshot = TickSnapshot(
+                now=now,
+                state=runner.state,
+                leg_index=runner.leg_index,
+                leg_description=runner.leg.description,
+                frame=perceived.frame,
+                position=perceived.fix.position,
+                heading=perceived.fix.heading,
+                coordinates_ready=perceived.fix.ready,
+                black_screen=black,
+                battle=battle,
+            )
             directive = runner.update(
                 Observation(
                     now=now,
                     coordinates_ready=perceived.fix.ready,
                     arrived=command is not None and command.arrived,
+                    # Progress metric: distance ALONG the route when the
+                    # follower provides it. Straight-line distance plateaus
+                    # on detour routes (danger loops) and used to trip the
+                    # 20s no-progress fail-stop during honest driving.
                     distance_to_target=(
-                        command.distance_to_target
+                        (
+                            command.route_distance_remaining
+                            if command.route_distance_remaining is not None
+                            else command.distance_to_target
+                        )
                         if command is not None
                         else None
                     ),
                     black_screen=black,
                     battle=battle,
-                )
+                ),
+                snapshot,
             )
-            if directive.release_keys:
+            if directive.state in (
+                MissionRunner.ACQUIRING,
+                MissionRunner.TRANSITION,
+            ):
+                # Part B3: instrument the coordinate RE-LOCK after a battle /
+                # zone transition so a wedged reacquire is diagnosable from the
+                # console. The battle-exit probe uses a bare CoordinateReader,
+                # but the mission path here re-locks through the ROI + 5-sample
+                # smoother (reset on the transition's ``reset`` edge), so log the
+                # per-tick raw read outcome and how many fresh samples the
+                # smoother has toward its lock. This is the resume path the live
+                # "F1 not reactivated after a fight" report pointed at; the
+                # tick-based handlers keep perception.read() running every tick,
+                # so the smoother re-fills here on its own once the panel is back.
+                raw = perceived.fix.raw or {}
+                raw_ok = "x" in raw and "y" in raw
+                print(
+                    f"[{directive.state}] resume: "
+                    f"raw_coords={'ok' if raw_ok else 'MISS'} "
+                    f"samples={len(perception.smoother.samples)}/"
+                    f"{perception.smoother.samples.maxlen} "
+                    f"status={perceived.fix.status}"
+                )
+            # Controls gating: the runner disables keys in IDLE / after a laff
+            # reset. Dry-run keeps output off regardless.
+            controller.set_enabled(directive.controls_enabled and not args.dry_run)
+
+            # ---- deliberate interactions + the gag-shop detour -------------
+            # A won battle (BATTLE -> ACQUIRING) and a finished building visit
+            # are the two moments task progress can move, so each triggers a
+            # panel re-read rather than the bot inferring completion itself.
+            if (
+                prev_directive_state == MissionRunner.BATTLE
+                and directive.state == MissionRunner.ACQUIRING
+            ):
+                note_interaction("a won battle")
+            elif (
+                prev_directive_state != MissionRunner.DONE
+                and directive.state == MissionRunner.DONE
+            ):
+                note_interaction("a building visit")
+            prev_directive_state = directive.state
+
+            if pending_preflight is not None:
+                # Driving to the gag shop: the user restocks inside, and the
+                # bot resumes on its own once a stable lock says it is back out.
+                if shop_watcher is None:
+                    shop_watcher = ShopExitWatcher()
+                if directive.state == MissionRunner.DONE or shop_watcher.exited:
+                    if shop_watcher.update(now, perceived.fix.ready):
+                        option, _plan = pending_preflight
+                        pending_preflight = None
+                        shop_watcher = None
+                        print("gag shop: back outside, resuming the task")
+                        if window is not None:
+                            window.set_message("restocked - resuming the task")
+                        load_option_mission(option)
+                        continue
+                else:
+                    shop_watcher.update(now, perceived.fix.ready)
+            # Executor observes the runner's outcome and, in the visit-exit
+            # phase, owns steering for the tick (ex_tick.handled).
+            task_phase = None
+            executor_handled = False
+            ex_tick = None
+            if executor is not None:
+                ex_tick = executor.post_update(directive, snapshot, current_position)
+                task_phase = executor.phase_text
+                executor_handled = ex_tick.handled
+            if directive.release_keys and not executor_handled:
                 controller.stop()
             if directive.reset_coordinates:
                 perception.reset()
@@ -910,40 +2511,94 @@ def main() -> None:
                 route = None
                 command = None
                 unbiased_command = None
-            if directive.graph_changed and visualizer is not None:
-                visualizer.graph = graphs[directive.leg.graph_name]
-                visualizer.refresh(recalculate_viewport=True)
-            if directive.failure is not None:
-                stop_reason = (
-                    "MISSION FAILED (candidate for FAILURE_MODES.md): "
-                    f"{directive.failure}"
-                )
-                record_this_tick(perceived, directive, started, stop_reason)
-                break
-            if directive.state == MissionRunner.DONE:
-                stop_reason = "Mission complete."
-                record_this_tick(perceived, directive, started, stop_reason)
-                break
+            # Dashboard follows the ground-truth CurrentArea, NOT the active
+            # leg's graph -- so it shows the playground the toon is standing in
+            # even while the mission's legs are all street legs (the live "graph
+            # not updated to the playground on return" complaint). Ungraphed /
+            # unknown areas keep the last graph and are flagged in the status
+            # panel (see sync_dashboard_graph).
+            sync_dashboard_graph()
+            # DONE/FAILED end the run ONLY when no executor is driving tasks;
+            # with an active executor those states are transitions it consumes
+            # (visit finished -> exit; mission failed -> park without acking).
+            if not executor_handled:
+                if directive.failure is not None:
+                    stop_reason = (
+                        "MISSION FAILED (candidate for FAILURE_MODES.md): "
+                        f"{directive.failure}"
+                    )
+                    record_this_tick(perceived, directive, started, stop_reason)
+                    break
+                if directive.state == MissionRunner.DONE:
+                    stop_reason = "Mission complete."
+                    record_this_tick(perceived, directive, started, stop_reason)
+                    break
 
             leg = directive.leg
             if directive.leg_index != printed_leg:
                 print(
-                    f"Leg {directive.leg_index + 1}/{len(mission.legs)}: "
+                    f"Leg {directive.leg_index + 1}/{len(runner.mission.legs)}: "
                     f"{leg.description}"
                 )
                 printed_leg = directive.leg_index
+
+            if executor_handled:
+                # The executor owns steering this tick (visit-exit walk-out, or
+                # a terminal/parked transition it just consumed). Apply its
+                # control, refresh the pose for the dashboard, and skip the
+                # normal driving + coordinate-loss handling entirely.
+                controller.set_enabled(
+                    ex_tick.controls_enabled and not args.dry_run
+                )
+                if ex_tick.command is not None:
+                    controller.apply(ex_tick.command)
+                elif ex_tick.hold_forward:
+                    controller.apply(
+                        ControlCommand(
+                            forward=True,
+                            left=False,
+                            right=False,
+                            arrived=False,
+                            heading_error=0.0,
+                            lookahead_point=(0.0, 0.0),
+                            distance_to_target=0.0,
+                            segment_index=0,
+                        )
+                    )
+                elif ex_tick.release_keys:
+                    controller.stop()
+                if perceived.fix.ready:
+                    position = perceived.fix.position
+                    heading = perceived.fix.heading
+                    smoothed_coordinate = perceived.fix.smoothed
+                render_tick(task_phase or directive.status, leg, task_phase)
+                continue
+
+            # Homing: arm/disarm cog homing off the active leg's home_target
+            # (task cog-hunt legs carry one; every other leg carries None).
+            if leg.home_target != armed_home:
+                if leg.home_target is None:
+                    cog.clear_home_target()
+                else:
+                    cog.set_home_target(
+                        leg.home_target.name,
+                        min_level=leg.home_target.min_level,
+                    )
+                armed_home = leg.home_target
 
             if perceived.fix.lost and not directive.suppress_coordinate_loss:
                 controller.stop()
             if directive.wiggle_forward:
                 # FM-3 recovery: pulse forward so the post-zone-entry camera
                 # settles and the oversized info bubble shrinks back into the
-                # OCR ROI. Off-phases release keys via the loss path above.
+                # OCR ROI. A cosine-signed left/right sweep (Part B2) is layered
+                # on so the toon actually turns instead of lurching straight.
+                # Off-phases release keys via the loss path above.
                 controller.apply(
                     ControlCommand(
                         forward=True,
-                        left=False,
-                        right=False,
+                        left=directive.wiggle_turn > 0,
+                        right=directive.wiggle_turn < 0,
                         arrived=False,
                         heading_error=0.0,
                         lookahead_point=(0.0, 0.0),
@@ -951,6 +2606,12 @@ def main() -> None:
                         segment_index=0,
                     )
                 )
+            if directive.handler_command is not None:
+                # A recovery-state handler (BATTLE/RECOVER_DOOR/RESET) is
+                # steering this tick; its command wins. suppress_coordinate_loss
+                # is set for driving handlers so the loss path above left the
+                # keys alone.
+                controller.apply(directive.handler_command)
             if perceived.fix.ready:
                 position = perceived.fix.position
                 heading = perceived.fix.heading
@@ -984,11 +2645,25 @@ def main() -> None:
                         )
                     command = follower.update(position, heading)
                     unbiased_command = command
+                    # When the leg's target IS a shop door (a task VISIT leg),
+                    # whitelist it explicitly via target_door so the gap planner
+                    # never paints it as a blocked wedge and the key-level veto
+                    # never fires on the door we mean to walk into. target=
+                    # already exempts it; target_door= is the documented, leg-
+                    # keyed mirror of navigate_street's --target-door flow.
+                    leg_target = targets[directive.leg_index]
+                    leg_target_door = (
+                        leg_target
+                        if graphs[leg.graph_name].nodes[leg_target].get("type")
+                        == "door"
+                        else None
+                    )
                     door_state = door_guard.assess(
                         graphs[leg.graph_name],
                         position,
                         heading,
-                        target=targets[directive.leg_index],
+                        target=leg_target,
+                        target_door=leg_target_door,
                     )
                     if leg.avoidance and cog.active:
                         # The gap planner sees the toon's pose, the route
@@ -1040,64 +2715,7 @@ def main() -> None:
                     )
                     controller.apply(command)
 
-            view_status = (
-                f"LEG {directive.leg_index + 1}/{len(mission.legs)} "
-                f"{leg.description} | {base_status}"
-            )
-            if (
-                command is not None
-                and position is not None
-                and heading is not None
-                and now - last_report >= 0.25
-            ):
-                cog_report = ""
-                if avoidance is not None:
-                    cog_report = (
-                        f" threat={avoidance.total_threat:.2f} "
-                        f"bias={avoidance.heading_bias:+.1f}"
-                    )
-                    if not avoidance.forward_allowed:
-                        cog_report += " FWD-BLOCKED"
-                print(
-                    f"[{directive.leg_index + 1}/{len(mission.legs)} "
-                    f"{directive.status}] "
-                    f"pos=({position[0]:.1f}, {position[1]:.1f}) "
-                    f"heading={heading:.1f} "
-                    f"error={command.heading_error:+.1f} "
-                    f"remaining={command.distance_to_target:.1f}{cog_report}"
-                )
-                last_report = now
-
-            if visualizer is not None:
-                loop_ms = (time.perf_counter() - started) * 1000.0
-                if cog.mode == "OFF" or leg.avoidance:
-                    cog_mode = cog.mode
-                else:
-                    cog_mode = f"{cog.mode} (OFF THIS LEG)"
-                image = visualizer.render(
-                    route=route,
-                    position=position,
-                    game_heading=heading,
-                    command=command,
-                    status=view_status,
-                    coordinate_frame=perceived.coordinate_frame,
-                    coordinate_result=perceived.coordinate_result,
-                    raw_coordinate=perceived.fix.raw,
-                    smoothed_coordinate=smoothed_coordinate,
-                    key_state=controller.state,
-                    loop_ms=loop_ms,
-                    cog_frame=cog_view_frame,
-                    cog_state=avoidance,
-                    cog_inference_ms=cog.inference_ms,
-                    cog_mode=cog_mode,
-                )
-                cv.imshow(window_title, image)
-                cv.waitKey(1)
-
-            record_this_tick(perceived, directive, started, view_status)
-            elapsed = time.perf_counter() - started
-            if elapsed < frame_period:
-                time.sleep(frame_period - elapsed)
+            render_tick(base_status, leg, task_phase)
     except KeyboardInterrupt:
         stop_reason = "Interrupted."
     finally:
@@ -1106,15 +2724,21 @@ def main() -> None:
         if recorder is not None:
             recorder.close()
         print(stop_reason)
-        if visualizer is not None:
-            # Keep the last dashboard visible so a failed run can be
-            # inspected; any key (or 15 s) dismisses it.
-            cv.imshow(
-                window_title,
-                visualizer.render(status=stop_reason.upper()),
+        if visualizer is not None and window is not None and not window.closed:
+            # Keep the last dashboard up so a failed run can be inspected;
+            # closing the window (or 15 s) dismisses it.
+            window.set_image(
+                visualizer.render(status=stop_reason.upper()), force=True
             )
-            cv.waitKey(15000)
-            cv.destroyWindow(window_title)
+            window.set_status(runner.status(), laff=live_laff(),
+                              gags=getattr(init_report, "gags", None),
+                              phase=stop_reason, laff_floor=args.laff_floor)
+            window.set_message(stop_reason, DASH_WARN)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not window.closed:
+                window.pump()
+                time.sleep(0.05)
+            window.destroy()
         export_annotated_after_run(args, recorder)
 
 

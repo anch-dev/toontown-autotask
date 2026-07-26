@@ -1,0 +1,13 @@
+{
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "npc": "Shopkeeper",
+            "location": {
+                "street": "Loopy Lane",
+                "building": "Jest for Laughs"
+            },
+            "slot": 1
+        }
+    ]
+}

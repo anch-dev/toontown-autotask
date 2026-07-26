@@ -382,6 +382,8 @@ class Studio:
             state.select_edge(None if edge is None else (edge[0], edge[1]))
         elif cmd == "delete_edge":
             state.delete_edge(data["a"], data["b"])
+        elif cmd == "set_create_mode":
+            state.set_create_mode(str(data["mode"]))
         elif cmd == "add_node":
             state.add_node(
                 float(data["x"]),

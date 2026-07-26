@@ -11,6 +11,15 @@ import numpy as np
 
 from cog_avoidance import AvoidanceState
 from coordinate_detector import DetectionResult
+from mission_contracts import (
+    BATTLE,
+    DONE,
+    DRIVING,
+    FAILED,
+    IDLE,
+    RECOVER_DOOR,
+    RESET,
+)
 from navigation import ControlCommand, Point, Route, game_heading_to_math
 
 
@@ -74,6 +83,569 @@ def draw_gap_strip(
             cv.LINE_AA,
         )
     return height + 10
+
+
+# ---------------------------------------------------------------------------
+# Dashboard status / control panel (Start-Stop button + BotStatus readout) and
+# the battle panel that replaces the frozen cog panel during a fight. All are
+# free functions (image, data) -> ... so they unit-test without a cv2 window,
+# exactly like ``draw_gap_strip`` above.
+# ---------------------------------------------------------------------------
+
+# Colours (BGR).
+_TEXT = (225, 228, 234)
+_MUTED = (150, 158, 170)
+_WHITE = (240, 242, 246)
+_GREEN = (90, 210, 90)
+_RED = (70, 70, 235)
+_AMBER = (0, 165, 255)
+_BLUE = (235, 190, 60)
+
+# Status/control panel geometry: a top-left overlay on the graph column. Fixed
+# so the Start/Stop button hit-box is deterministic without a prior render.
+STATUS_PANEL_X = 8
+STATUS_PANEL_Y = 44
+STATUS_PANEL_WIDTH = 384
+BUTTON_WIDTH = 120
+BUTTON_HEIGHT = 30
+BUTTON_MARGIN = 8
+_ROW_STEP = 18
+_STATE_COLOURS = {
+    DRIVING: _GREEN,
+    BATTLE: (60, 90, 240),
+    RECOVER_DOOR: (60, 165, 240),
+    RESET: (60, 165, 240),
+    IDLE: (80, 200, 220),
+    FAILED: _RED,
+    DONE: (200, 160, 60),
+}
+
+
+def start_button_rect(
+    panel_x: int = STATUS_PANEL_X,
+    panel_y: int = STATUS_PANEL_Y,
+    panel_width: int = STATUS_PANEL_WIDTH,
+) -> tuple[int, int, int, int]:
+    """(x0, y0, x1, y1) of the Start/Stop button, in rendered-image pixels.
+
+    Deterministic from the panel geometry so a mouse callback can hit-test it
+    without waiting for a render pass.
+    """
+    x1 = panel_x + panel_width - BUTTON_MARGIN
+    x0 = x1 - BUTTON_WIDTH
+    y0 = panel_y + BUTTON_MARGIN
+    y1 = y0 + BUTTON_HEIGHT
+    return (x0, y0, x1, y1)
+
+
+def point_in_rect(
+    point: tuple[float, float], rect: tuple[int, int, int, int]
+) -> bool:
+    x, y = point
+    x0, y0, x1, y1 = rect
+    return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def start_button_label(running: bool) -> str:
+    """Button caption: it shows the action a click performs."""
+    return "STOP" if running else "START"
+
+
+def runner_is_running(runner) -> bool:
+    """True when the runner is actively driving (not parked / terminal)."""
+    return getattr(runner, "state", IDLE) not in (IDLE, DONE, FAILED)
+
+
+def toggle_runner(runner) -> None:
+    """Start a parked runner, or stop a running one (dashboard toggle)."""
+    if runner_is_running(runner):
+        runner.stop()
+    else:
+        runner.start()
+
+
+def dashboard_click_toggles(
+    runner,
+    rect: tuple[int, int, int, int],
+    event: int,
+    x: int,
+    y: int,
+) -> bool:
+    """Mouse-callback body: toggle the runner on a left click inside ``rect``.
+
+    Returns True when the click was handled (so callers can tell). Kept a
+    plain function so it is unit-testable with a fake runner and no cv window.
+    """
+    if event != cv.EVENT_LBUTTONDOWN:
+        return False
+    if not point_in_rect((x, y), rect):
+        return False
+    toggle_runner(runner)
+    return True
+
+
+def _wrap(text: str, max_chars: int) -> list[str]:
+    """Greedy word-wrap so long task / destination lines stay in the panel."""
+    words = str(text).split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        if current and len(current) + 1 + len(word) > max_chars:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _draw_button(
+    image: np.ndarray, rect: tuple[int, int, int, int], running: bool
+) -> None:
+    x0, y0, x1, y1 = rect
+    colour = (60, 60, 205) if running else (60, 165, 80)
+    cv.rectangle(image, (x0, y0), (x1, y1), colour, -1)
+    cv.rectangle(image, (x0, y0), (x1, y1), _WHITE, 1)
+    label = start_button_label(running)
+    (tw, th), _ = cv.getTextSize(label, cv.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    tx = x0 + (x1 - x0 - tw) // 2
+    ty = y0 + (y1 - y0 + th) // 2
+    cv.putText(
+        image, label, (tx, ty), cv.FONT_HERSHEY_SIMPLEX, 0.55, _WHITE, 2,
+        cv.LINE_AA,
+    )
+
+
+def area_status_text(status) -> str | None:
+    """"AREA:" line for the status panel, or None when no area is known.
+
+    Follows the ground-truth CurrentArea mirrored onto BotStatus. An ungraphed
+    area (``area_graph`` None but a name present) is flagged "(ungraphed)" so the
+    dashboard never implies the toon is on a graph it is not standing in.
+    """
+    name = getattr(status, "area_name", None)
+    graph = getattr(status, "area_graph", None)
+    source = getattr(status, "area_source", None)
+    age = getattr(status, "area_age", None)
+    if not name and not graph:
+        return None
+    label = name or graph or "?"
+    text = f"AREA: {label}"
+    if graph is None:
+        text += " (ungraphed)"
+    elif name and name != graph:
+        text += f" [{graph}]"
+    extras = []
+    if source and source != "unknown":
+        extras.append(f"via {source}")
+    if age is not None:
+        extras.append(f"{age:.0f}s")
+    if extras:
+        text += " (" + ", ".join(extras) + ")"
+    return text
+
+
+def draw_status_panel(
+    image: np.ndarray,
+    *,
+    status,
+    resolved_text: str | None = None,
+    homing_text: str | None = None,
+    door_target: str | None = None,
+    task_phase: str | None = None,
+    running: bool | None = None,
+    x: int = STATUS_PANEL_X,
+    y: int = STATUS_PANEL_Y,
+    width: int = STATUS_PANEL_WIDTH,
+) -> tuple[int, int, int, int]:
+    """Draw the FSM/status readout + Start-Stop button; return the button rect.
+
+    ``status`` is a duck-typed :class:`~mission_contracts.BotStatus` (or None,
+    in which case only the button rect is returned and nothing is drawn). The
+    IDLE-with-a-task case adds an explicit "press START" prompt so the two-stage
+    confirm workflow (inject task -> inspect resolved destination -> Start) is
+    obvious.
+    """
+    rect = start_button_rect(x, y, width)
+    if status is None:
+        return rect
+    state = getattr(status, "state", "?")
+    if running is None:
+        running = state not in (IDLE, DONE, FAILED)
+    controls_on = bool(getattr(status, "controls_enabled", False))
+    leg_index = getattr(status, "leg_index", 0) or 0
+    leg_count = getattr(status, "leg_count", 0) or 0
+    progress = getattr(status, "leg_progress", None)
+    laff = getattr(status, "laff", None)
+    anomaly = getattr(status, "last_anomaly", None)
+    task_summary = getattr(status, "task_summary", None)
+    battle_info = getattr(status, "battle_info", None)
+
+    leg_text = f"{leg_index + 1}/{leg_count}" if leg_count else "-"
+    if progress is not None:
+        leg_text += f"  {progress * 100:.0f}%"
+
+    lines: list[tuple[str, tuple[int, int, int]]] = []
+    lines.append((f"STATE: {state}", _STATE_COLOURS.get(state, _TEXT)))
+    lines.append(
+        (
+            f"CONTROLS: {'ON' if controls_on else 'OFF'}",
+            _GREEN if controls_on else _RED,
+        )
+    )
+    lines.append((f"LEG {leg_text}", _TEXT))
+    area_line = area_status_text(status)
+    if area_line:
+        # Amber when the toon's area is ungraphed (a "we can't graph-localize
+        # here" cue); otherwise the normal blue-ish info colour.
+        area_colour = _AMBER if getattr(status, "area_graph", None) is None else (
+            120, 200, 255
+        )
+        for line in _wrap(area_line, 50):
+            lines.append((line, area_colour))
+    laff_text = str(laff) if laff is not None else "-"
+    lines.append((f"LAFF: {laff_text}    LAST: {anomaly or '-'}", _TEXT))
+    for line in _wrap("TASK: " + (task_summary or "-"), 50):
+        lines.append((line, _TEXT))
+    if task_phase:
+        for line in _wrap("DOING: " + task_phase, 50):
+            lines.append((line, (80, 220, 255)))
+    if resolved_text:
+        for line in _wrap("DEST: " + resolved_text, 50):
+            lines.append((line, (120, 200, 255)))
+    if homing_text:
+        lines.append((f"HOMING: {homing_text}", _AMBER))
+    if door_target:
+        lines.append((f"DOOR: {door_target}", _GREEN))
+    if battle_info:
+        for line in _wrap("BATTLE: " + battle_info, 50):
+            lines.append((line, (60, 120, 240)))
+    if state == IDLE and task_summary:
+        lines.append(("-> press START to begin", (80, 220, 255)))
+
+    body_top = y + BUTTON_HEIGHT + 2 * BUTTON_MARGIN
+    panel_height = (body_top - y) + len(lines) * _ROW_STEP + 8
+    cv.rectangle(
+        image, (x, y), (x + width, y + panel_height), (24, 26, 32), -1
+    )
+    cv.rectangle(
+        image, (x, y), (x + width, y + panel_height), (80, 84, 94), 1
+    )
+    cv.putText(
+        image, "BOT STATUS", (x + 10, y + 24), cv.FONT_HERSHEY_SIMPLEX,
+        0.55, _WHITE, 1, cv.LINE_AA,
+    )
+    _draw_button(image, rect, running)
+    text_y = body_top + 12
+    for line, colour in lines:
+        cv.putText(
+            image, line, (x + 10, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4,
+            colour, 1, cv.LINE_AA,
+        )
+        text_y += _ROW_STEP
+    return rect
+
+
+# Gag-track names, mirrors ``combat_vision.TRACKS`` (kept local so the
+# visualizer -- also loaded by the replay tools and navigate_street -- never
+# has to import the PIL/cv2-heavy combat_vision module).
+_TRACK_NAMES = ("TOON-UP", "TRAP", "LURE", "SOUND", "THROW", "SQUIRT", "DROP")
+
+# Battle outcomes that mean the fight is over (panel is showing history).
+_BATTLE_FINISHED = ("exited", "escape", "max-rounds", "stalled")
+
+# Gag-cell colours (BGR), by parsed clickability.
+_CELL_CLICKABLE = (70, 165, 70)     # green: has a gag, count != 0
+_CELL_EMPTY_COUNT = (40, 120, 205)  # orange: occupied but count 0
+_CELL_UNOCCUPIED = (52, 54, 62)     # dark grey: empty slot, parsed
+_CELL_UNPARSED = (120, 40, 130)     # magenta: slot/track not read (a gap!)
+_CELL_LOCKED = (34, 36, 42)         # near-background: track locked
+_CELL_ACTIVE_BORDER = (235, 190, 60)  # bright-blue highlight border
+
+
+def _battle_action_text(debug) -> str:
+    """"round N: SQUIRT slot 2 @L3"-style summary of the committed gag."""
+    track = getattr(debug, "chosen_track", None)
+    slot = getattr(debug, "chosen_slot", None)
+    if track is None and slot is None:
+        return "action: (none committed yet)"
+    if isinstance(track, int) and 0 <= track < len(_TRACK_NAMES):
+        track_name = _TRACK_NAMES[track]
+    else:
+        track_name = f"track {track}"
+    round_no = getattr(debug, "round", 0) or 0
+    text = f"action: round {round_no}: {track_name} slot {slot}"
+    level = getattr(debug, "chosen_level", None)
+    if level is not None:
+        text += f" @L{level}"
+    return text
+
+
+def _draw_gag_grid(
+    image: np.ndarray, tracks, x: int, y: int, width: int, muted: bool
+) -> int:
+    """7x7 track x slot mini-grid, colour-coded by parsed clickability.
+
+    Each row is a gag track, each cell a slot; a failed grid read shows as a
+    row (or cell) of magenta "unparsed" cells so it is instantly visible.
+    Returns the vertical space consumed.
+    """
+    label_w = 66
+    cols = 7
+    gap = 2
+    cell_w = max(14, (width - label_w - (cols + 1) * gap) // cols)
+    cell_h = 15
+    grid_x0 = x + label_w
+    label_col = _MUTED if muted else _TEXT
+    for r in range(len(_TRACK_NAMES)):
+        row_y = y + r * (cell_h + gap)
+        track = tracks[r] if tracks is not None and r < len(tracks) else None
+        name = getattr(track, "name", None) or _TRACK_NAMES[r]
+        unlocked = bool(getattr(track, "unlocked", False)) if track else False
+        slots = list(getattr(track, "slots", []) or []) if track else []
+        cv.putText(
+            image, str(name)[:8], (x, row_y + cell_h - 3),
+            cv.FONT_HERSHEY_SIMPLEX, 0.34,
+            label_col if unlocked else _MUTED, 1, cv.LINE_AA,
+        )
+        for c in range(cols):
+            cx = grid_x0 + gap + c * (cell_w + gap)
+            slot = slots[c] if c < len(slots) else None
+            if track is None or (unlocked and not slots):
+                colour, count, active = _CELL_UNPARSED, None, False
+            elif not unlocked:
+                colour, count, active = _CELL_LOCKED, None, False
+            elif slot is None:
+                colour, count, active = _CELL_UNPARSED, None, False
+            elif not getattr(slot, "occupied", False):
+                colour, count, active = _CELL_UNOCCUPIED, None, False
+            elif getattr(slot, "clickable", False):
+                colour = _CELL_CLICKABLE
+                count = getattr(slot, "count", None)
+                active = getattr(slot, "active", False)
+            else:
+                colour = _CELL_EMPTY_COUNT
+                count = getattr(slot, "count", None)
+                active = getattr(slot, "active", False)
+            cv.rectangle(
+                image, (cx, row_y), (cx + cell_w, row_y + cell_h), colour, -1
+            )
+            if active:
+                cv.rectangle(
+                    image, (cx, row_y), (cx + cell_w, row_y + cell_h),
+                    _CELL_ACTIVE_BORDER, 1,
+                )
+            if count is not None:
+                cv.putText(
+                    image, str(count), (cx + cell_w // 2 - 3, row_y + cell_h - 3),
+                    cv.FONT_HERSHEY_SIMPLEX, 0.34, _WHITE, 1, cv.LINE_AA,
+                )
+    return len(_TRACK_NAMES) * (cell_h + gap)
+
+
+def _sticky_cog_roster(debug, state):
+    """Resolve which cog roster the battle panel should show, and its age.
+
+    Returns ``(cogs, sticky, age_s)``:
+
+    * ``cogs`` -- the roster to render (possibly empty).
+    * ``sticky`` -- True when it is the remembered last-known roster rather
+      than a live parse (so the panel dims it and shows a "last seen" cue).
+    * ``age_s`` -- seconds since that roster was parsed (``None`` if unknown).
+
+    A live parse (the current tick's ``state.cogs``) always wins. Only when it
+    is empty -- the attack-movie case where the plates vanish -- does this fall
+    back to the debug snapshot's ``last_parsed`` roster (its timestamp vs the
+    snapshot's ``timestamp`` gives the age). None-safe / duck-typed so a
+    half-built snapshot never breaks the redraw.
+    """
+    cogs = list(getattr(state, "cogs", []) or []) if state is not None else []
+    if cogs:
+        return cogs, False, None
+    last_parsed = getattr(debug, "last_parsed", None)
+    remembered = (
+        list(getattr(last_parsed, "cogs", []) or [])
+        if last_parsed is not None
+        else []
+    )
+    if not remembered:
+        return [], False, None
+    lp_ts = getattr(debug, "last_parsed_ts", 0.0) or 0.0
+    now_ts = getattr(debug, "timestamp", 0.0) or 0.0
+    age = max(0.0, now_ts - lp_ts) if (lp_ts and now_ts) else None
+    return remembered, True, age
+
+
+def draw_battle_panel(
+    image: np.ndarray,
+    *,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    summary: str | None = None,
+    debug=None,
+    dry_run: bool = False,
+) -> None:
+    """Battle-perception debug view in the cog panel's slot (the cog pipeline
+    is paused mid-fight, so its thumbnail would freeze).
+
+    ``debug`` is a duck-typed ``combat_controller.BattleDebugState`` (latest on
+    ``BattleHandler.debug_state``, updated once per mission tick as the
+    tick-based BattleMachine advances a cycle -- the normal render loop keeps
+    running between cycles, so no blocking-fight pump is involved any more).
+    When present it drives the rich view: phase/round/outcome, the
+    committed action, the gag grid as a colour-coded mini-grid, per-cog level +
+    health, laff/timer, and the coordinate exit-probe status. A finished
+    ``outcome`` greys the panel and labels it "last battle".
+
+    ``debug is None`` falls back to ``summary``
+    (``BattleHandler.last_battle_summary``, a ' | '-joined line) or a
+    "no battle yet" placeholder -- everything wrapped in a defensive read so a
+    malformed snapshot can never break the fight's redraw.
+    """
+    # Opaque fill so the panel fully replaces whatever is underneath -- the cog
+    # thumbnail on the battle-entry frame, or the previous refresh.
+    cv.rectangle(image, (x, y), (x + width, y + height), (30, 32, 38), -1)
+    cv.line(image, (x, 38), (x, y + height), (80, 84, 94), 1)
+    panel_x = x + 14
+    header_y = max(y + 23, 61)
+    outcome = getattr(debug, "outcome", None) if debug is not None else None
+    historical = outcome in _BATTLE_FINISHED
+    body_col = _MUTED if historical else _TEXT
+    title = "BATTLE (last)" if historical else "BATTLE"
+    cv.putText(
+        image, title, (panel_x, header_y), cv.FONT_HERSHEY_SIMPLEX, 0.55,
+        (60, 120, 240), 1, cv.LINE_AA,
+    )
+    cv.putText(
+        image, "DRY-RUN" if dry_run else "LIVE", (x + width - 96, header_y),
+        cv.FONT_HERSHEY_SIMPLEX, 0.5, _MUTED if dry_run else _RED, 1,
+        cv.LINE_AA,
+    )
+
+    if debug is None:
+        rows = str(summary).split(" | ") if summary else ["no battle yet"]
+        text_y = header_y + 31
+        for row in rows:
+            for line in _wrap(row, 46):
+                cv.putText(
+                    image, line, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX,
+                    0.44, body_col, 1, cv.LINE_AA,
+                )
+                text_y += 22
+        return
+
+    state = getattr(debug, "last_state", None)
+
+    # --- status lines -----------------------------------------------------
+    phase = getattr(debug, "phase", "?")
+    round_no = getattr(debug, "round", 0)
+    text_y = header_y + 28
+    status_rows = [
+        (f"phase {phase}   round {round_no}   outcome {outcome or 'unknown'}",
+         body_col),
+        (_battle_action_text(debug), (80, 220, 255) if not historical else _MUTED),
+    ]
+    # Exit probe.
+    if getattr(debug, "coords_readable", False):
+        probe = (f"coords readable {getattr(debug, 'coords_consecutive', 0)}/"
+                 f"{getattr(debug, 'coords_reads_needed', 0)}")
+    else:
+        probe = "coords: unreadable (in battle)"
+    grid_retries = getattr(debug, "grid_retries", 0) or 0
+    panels = getattr(debug, "toon_panels_present", False)
+    status_rows.append(
+        (f"{probe}   toon-panels {'yes' if panels else 'no'}"
+         f"   grid-retry {grid_retries}",
+         _AMBER if grid_retries else body_col))
+    for row, colour in status_rows:
+        for line in _wrap(row, 52):
+            cv.putText(
+                image, line, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.42,
+                colour, 1, cv.LINE_AA,
+            )
+            text_y += 20
+
+    # --- gag grid ---------------------------------------------------------
+    text_y += 4
+    cv.putText(
+        image, "GAG GRID (track x slot)", (panel_x, text_y),
+        cv.FONT_HERSHEY_SIMPLEX, 0.4, body_col, 1, cv.LINE_AA,
+    )
+    text_y += 8
+    tracks = getattr(state, "tracks", None) if state is not None else None
+    consumed = _draw_gag_grid(image, tracks, panel_x, text_y, width - 28,
+                              historical)
+    text_y += consumed + 4
+    cv.putText(
+        image,
+        "green=clickable  orange=empty  blue=active  magenta=UNREAD",
+        (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.34, _MUTED, 1, cv.LINE_AA,
+    )
+    text_y += 24
+
+    # --- cogs -------------------------------------------------------------
+    # Live parse wins; when the current tick parsed no roster (attack movie
+    # blanks the plates), fall back to the sticky last-known roster off the
+    # debug snapshot and flag it as memory with a staleness cue. The amber
+    # "none parsed" is reserved for "never parsed anything this battle".
+    cogs, sticky, sticky_age = _sticky_cog_roster(debug, state)
+    # Dim sticky/history rows so live parses are visually distinct from memory.
+    cog_col = _MUTED if (historical or sticky) else body_col
+    header = f"COGS: {len(cogs)}"
+    if sticky:
+        header += (
+            f"  (last seen {sticky_age:.1f}s ago)"
+            if sticky_age is not None
+            else "  (last seen)"
+        )
+    cv.putText(
+        image, header, (panel_x, text_y),
+        cv.FONT_HERSHEY_SIMPLEX, 0.42,
+        cog_col if cogs else _AMBER, 1, cv.LINE_AA,
+    )
+    text_y += 20
+    if not cogs:
+        cv.putText(
+            image, "  none parsed", (panel_x, text_y),
+            cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1, cv.LINE_AA,
+        )
+        text_y += 20
+    for cog in cogs:
+        level = getattr(cog, "level", None)
+        colour_name = getattr(cog, "health_color", None)
+        frac = getattr(cog, "health_fraction", None)
+        frac_text = "-" if frac is None else f"{frac:.0%}"
+        cv.putText(
+            image,
+            f"  #{getattr(cog, 'index', '?')}  "
+            f"L{level if level is not None else '?'}  "
+            f"{colour_name or '?'}  {frac_text}",
+            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, cog_col, 1,
+            cv.LINE_AA,
+        )
+        text_y += 20
+
+    # --- laff / timer / total gags ---------------------------------------
+    text_y += 4
+    if state is not None:
+        laff = getattr(state, "own_laff", None)
+        timer = getattr(state, "timer_seconds", None)
+        gags = getattr(state, "total_gags", None)
+        laff_text = f"{laff[0]}/{laff[1]}" if laff else "-"
+        timer_text = f"{timer}s" if timer is not None else "-"
+        gags_text = f"{gags[0]}/{gags[1]}" if gags else "-"
+        for row in (
+            f"laff {laff_text}    timer {timer_text}",
+            f"total gags {gags_text}",
+        ):
+            cv.putText(
+                image, row, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.42,
+                body_col, 1, cv.LINE_AA,
+            )
+            text_y += 20
 
 
 @dataclass(frozen=True)
@@ -635,6 +1207,15 @@ class GraphVisualizer:
         cog_state: AvoidanceState | None = None,
         cog_inference_ms: float | None = None,
         cog_mode: str = "OFF",
+        bot_status=None,
+        resolved_text: str | None = None,
+        homing_text: str | None = None,
+        door_target: str | None = None,
+        task_phase: str | None = None,
+        battle_active: bool = False,
+        battle_summary: str | None = None,
+        battle_debug=None,
+        battle_dry_run: bool = False,
     ) -> np.ndarray:
         image = self._base.copy()
         if route is not None:
@@ -715,11 +1296,40 @@ class GraphVisualizer:
             key_state=key_state,
             loop_ms=loop_ms,
         )
-        self._draw_cog_debug(
-            image,
-            frame=cog_frame,
-            state=cog_state,
-            inference_ms=cog_inference_ms,
-            mode=cog_mode,
-        )
+        if battle_active:
+            # The cog pipeline is paused during a fight, so its live thumbnail
+            # would freeze; swap in the battle readout over the same slot.
+            panel_left = self.graph_width + self.coordinate_width
+            draw_battle_panel(
+                image,
+                x=panel_left,
+                y=38,
+                width=self.width - panel_left,
+                height=self.height - 38,
+                summary=battle_summary,
+                debug=battle_debug,
+                dry_run=battle_dry_run,
+            )
+        else:
+            self._draw_cog_debug(
+                image,
+                frame=cog_frame,
+                state=cog_state,
+                inference_ms=cog_inference_ms,
+                mode=cog_mode,
+            )
+        if bot_status is not None:
+            draw_status_panel(
+                image,
+                status=bot_status,
+                resolved_text=resolved_text,
+                homing_text=homing_text,
+                door_target=door_target,
+                task_phase=task_phase,
+            )
         return image
+
+    @property
+    def start_button_rect(self) -> tuple[int, int, int, int]:
+        """Button hit-box in rendered-image pixels (fixed panel geometry)."""
+        return start_button_rect()

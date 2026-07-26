@@ -866,5 +866,148 @@ class CogTrackerSmokeTests(unittest.TestCase):
             self.tracker.reset()
 
 
+class _Ident:
+    """Duck-typed classifier identity (name/level) for homing tests."""
+
+    def __init__(self, name=None, level=None):
+        self.name = name
+        self.level = level
+
+
+class HomingTests(unittest.TestCase):
+    def _lock(self, avoider, detections, frames, **kwargs):
+        state = None
+        for index in range(frames):
+            state = avoider.update(detections, FRAME, now=index * 0.1, **kwargs)
+        return state
+
+    def test_off_by_default_and_additive_fields_default_compatible(self) -> None:
+        # A plain avoider never homes; the new state fields default cleanly.
+        state = steady(CogAvoider(), [tag(0.85, 0.07)])
+        self.assertFalse(state.homing_locked)
+        self.assertIsNone(state.homing_target_bearing)
+        # Hand-built AvoidanceState (tooling/tests) still constructs without
+        # the homing fields.
+        from cog_avoidance import AvoidanceState
+
+        bare = AvoidanceState(
+            heading_bias=0.0,
+            forward_allowed=True,
+            engaged=False,
+            blocked=False,
+            total_threat=0.0,
+            raw_bias=0.0,
+            threats=(),
+        )
+        self.assertFalse(bare.homing_locked)
+        self.assertIsNone(bare.homing_target_bearing)
+
+    def test_any_locks_after_n_frames_and_pulls_toward_target(self) -> None:
+        avoider = CogAvoider(home_lock_frames=3)
+        avoider.set_home_target("any")
+        cog = [tag(0.85, 0.07)]  # right of center
+        # Before N agreeing frames: not locked, avoiding (steer left, away).
+        first = avoider.update(cog, FRAME, now=0.0)
+        self.assertFalse(first.homing_locked)
+        self.assertGreater(first.heading_bias, 0.0)
+        avoider.update(cog, FRAME, now=0.1)
+        locked = avoider.update(cog, FRAME, now=0.2)
+        self.assertTrue(locked.homing_locked)
+        # Now the pull is the cog's bearing (right => negative), so we steer
+        # INTO it: bias flips negative.
+        self.assertLess(locked.heading_bias, 0.0)
+        self.assertLess(locked.homing_target_bearing, 0.0)
+
+    def test_unlocks_after_m_missing_frames(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2, home_unlock_frames=3)
+        cog = [tag(0.85, 0.07)]
+        avoider.set_home_target("any")
+        self._lock(avoider, cog, 3)
+        self.assertTrue(avoider._home_lock_id is not None)
+        # Two missing frames: still locked (bridging flicker).
+        avoider.update([], FRAME, now=1.0)
+        avoider.update([], FRAME, now=1.1)
+        self.assertIsNotNone(avoider._home_lock_id)
+        # Third missing frame: unlock.
+        state = avoider.update([], FRAME, now=1.2)
+        self.assertIsNone(avoider._home_lock_id)
+        self.assertFalse(state.homing_locked)
+
+    def test_named_target_selected_over_other_cog(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Flunky")
+        detections = [tag(0.2, 0.07), tag(0.8, 0.07)]  # left, right
+        identities = [_Ident("Flunky"), _Ident("Cold Caller")]
+        state = self._lock(avoider, detections, 3, identities=identities)
+        self.assertTrue(state.homing_locked)
+        # Flunky is on the LEFT (negative offset => positive bearing), so the
+        # pull and bias steer left toward it.
+        self.assertGreater(state.homing_target_bearing, 0.0)
+        self.assertGreater(state.heading_bias, 0.0)
+
+    def test_named_spec_ignores_unmatching_detection(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Flunky")
+        detections = [tag(0.85, 0.07)]
+        identities = [_Ident("Cold Caller")]  # never matches Flunky
+        state = self._lock(avoider, detections, 6, identities=identities)
+        self.assertFalse(state.homing_locked)
+        self.assertIsNone(avoider._home_lock_id)
+
+    def test_min_level_gate_rejects_low_level(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=5)
+        detections = [tag(0.85, 0.07)]
+        low = self._lock(avoider, detections, 5, identities=[_Ident("Flunky", 3)])
+        self.assertFalse(low.homing_locked)
+        avoider.set_home_target("any", min_level=5)  # reset lock/state
+        high = self._lock(avoider, detections, 3, identities=[_Ident("Flunky", 6)])
+        self.assertTrue(high.homing_locked)
+
+    def test_forward_veto_relaxed_only_for_locked_target(self) -> None:
+        # A close central cog normally blocks forward; homing INTO it must
+        # release forward so the toon walks in.
+        baseline = CogAvoider().update([tag(0.5, 0.09)], FRAME)
+        self.assertFalse(baseline.forward_allowed)
+        avoider = CogAvoider(home_lock_frames=1)
+        avoider.set_home_target("any")
+        state = self._lock(avoider, [tag(0.5, 0.09)], 2)
+        self.assertTrue(state.homing_locked)
+        self.assertTrue(state.forward_allowed)
+
+    def test_non_target_cog_still_avoided_while_homing(self) -> None:
+        # Home a Flunky far on the left; a Cold Caller close and central is
+        # NOT the target, so it must still block forward (not walked into).
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Flunky")
+        detections = [tag(0.15, 0.05), tag(0.5, 0.09)]
+        identities = [_Ident("Flunky"), _Ident("Cold Caller")]
+        state = self._lock(avoider, detections, 4, identities=identities)
+        self.assertTrue(state.homing_locked)
+        # The central Cold Caller is a blocking non-target: forward stays
+        # vetoed even though we are homing.
+        self.assertFalse(state.forward_allowed)
+
+    def test_clear_home_target_resumes_plain_avoidance(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any")
+        cog = [tag(0.85, 0.07)]
+        locked = self._lock(avoider, cog, 3)
+        self.assertTrue(locked.homing_locked)
+        avoider.clear_home_target()
+        resumed = avoider.update(cog, FRAME, now=1.0)
+        self.assertFalse(resumed.homing_locked)
+        self.assertGreater(resumed.heading_bias, 0.0)  # avoiding again
+
+    def test_reset_clears_lock_but_keeps_spec(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any")
+        self._lock(avoider, [tag(0.85, 0.07)], 3)
+        self.assertIsNotNone(avoider._home_lock_id)
+        avoider.reset()
+        self.assertIsNone(avoider._home_lock_id)
+        self.assertTrue(avoider.homing)  # spec survived
+
+
 if __name__ == "__main__":
     unittest.main()

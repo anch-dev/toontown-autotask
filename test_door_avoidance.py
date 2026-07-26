@@ -311,6 +311,70 @@ class ApplyDoorGuardTests(unittest.TestCase):
         self.assertIs(apply_door_guard(untouched, state), untouched)
 
 
+def two_door_graph() -> nx.Graph:
+    """A +X street flanked by two doors: A ahead-left, B ahead-right.
+
+    From the origin facing +X, both sit inside the guard radius but beyond
+    the block radius, on opposite sides of the approach cone — so A's
+    toward-turn is the left key and B's is the right key.
+    """
+    graph = nx.Graph(name="two-door")
+    graph.add_node(0, pos=(0.0, 0.0), label="start", type="waypoint")
+    graph.add_node(1, pos=(120.0, 0.0), label="end", type="waypoint")
+    graph.add_node(2, pos=(10.0, 6.0), label=None, type="door", building="Door A")
+    graph.add_node(3, pos=(11.0, -5.0), label=None, type="door", building="Door B")
+    graph.add_edge(0, 1, weight=120.0)
+    return graph
+
+
+class TargetDoorWhitelistTests(unittest.TestCase):
+    """The door we deliberately enter is exempt; every other door is not."""
+
+    def test_target_by_node_id_whitelists_only_that_door(self) -> None:
+        guard = DoorGuard()
+        state = guard.assess(
+            two_door_graph(), (0.0, 0.0), FACING_PLUS_X, target_door=2
+        )
+        threat_nodes = {threat.node for threat in state.threats}
+        self.assertNotIn(2, threat_nodes)  # target door A excluded
+        self.assertIn(3, threat_nodes)  # hazard door B still assessed
+        # A (left) is whitelisted so its toward-turn is not vetoed; B (right)
+        # is still a hazard so its toward-turn (right) stays vetoed.
+        self.assertFalse(state.veto_left)
+        self.assertTrue(state.veto_right)
+
+    def test_target_by_position_whitelists_the_matching_door(self) -> None:
+        guard = DoorGuard()
+        state = guard.assess(
+            two_door_graph(),
+            (0.0, 0.0),
+            FACING_PLUS_X,
+            target_door=(10.0, 6.0),  # Door A's position
+        )
+        threat_nodes = {threat.node for threat in state.threats}
+        self.assertNotIn(2, threat_nodes)
+        self.assertIn(3, threat_nodes)
+
+    def test_non_target_door_still_hard_blocks(self) -> None:
+        guard = DoorGuard()
+        # Close on door B (the hazard) while door A is the target — B must
+        # still latch a forward block.
+        state = guard.assess(
+            two_door_graph(), (5.0, -3.0), FACING_PLUS_X, target_door=2
+        )
+        self.assertTrue(state.block_forward)
+        self.assertEqual(state.nearest.node, 3)
+
+    def test_target_param_and_target_door_both_whitelist(self) -> None:
+        guard = DoorGuard()
+        # target= keeps working (legacy call); target_door= is additive.
+        state = guard.assess(
+            two_door_graph(), (0.0, 0.0), FACING_PLUS_X, target=2
+        )
+        self.assertNotIn(2, {threat.node for threat in state.threats})
+        self.assertIn(3, {threat.node for threat in state.threats})
+
+
 class ConstructionValidationTests(unittest.TestCase):
     def test_block_radius_must_not_exceed_guard_radius(self) -> None:
         with self.assertRaises(ValueError):

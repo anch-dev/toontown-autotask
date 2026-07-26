@@ -174,6 +174,11 @@ class DoorGuard:
         How many recent positions are remembered. Once the toon has been
         stationary for this many ticks the window holds no displaced
         sample and bearings fall back to the OCR facing.
+    target_door_match_distance:
+        When a ``target_door`` is given to :meth:`assess` as a *position*
+        (a 2-tuple) rather than a node id, a door node counts as the
+        whitelisted target when its position is within this many world
+        units of it.
     """
 
     def __init__(
@@ -188,6 +193,7 @@ class DoorGuard:
         direction_epsilon_degrees: float = 5.0,
         track_distance: float = 1.0,
         track_memory: int = 10,
+        target_door_match_distance: float = 2.0,
     ) -> None:
         if not 0.0 < block_radius <= guard_radius:
             raise ValueError("block_radius must be in (0, guard_radius]")
@@ -210,6 +216,7 @@ class DoorGuard:
         self.direction_epsilon_degrees = direction_epsilon_degrees
         self.track_distance = track_distance
         self.track_memory = track_memory
+        self.target_door_match_distance = target_door_match_distance
         self.reset()
 
     def reset(self) -> None:
@@ -246,12 +253,51 @@ class DoorGuard:
         return game_heading_to_math(heading), False
 
     @staticmethod
-    def _door_nodes(graph: nx.Graph, target: Hashable | None):
+    def _is_position(value: object) -> bool:
+        """True when ``value`` looks like a world position (a 2-number tuple)."""
+        return (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and all(isinstance(component, (int, float)) for component in value)
+        )
+
+    def _is_target_door(
+        self,
+        node: Hashable,
+        data: dict,
+        target: Hashable | None,
+        target_door: Hashable | Point | None,
+    ) -> bool:
+        """Whether a door node is the one we are deliberately entering.
+
+        Whitelisted (never a threat, never vetoed, never a wedge) when it is
+        the resolved leg ``target`` OR matches ``target_door`` — the latter
+        given either as a node id or as a world position within
+        ``target_door_match_distance`` of the door.
+        """
+        if node == target:
+            return True
+        if target_door is None:
+            return False
+        if self._is_position(target_door):
+            return (
+                distance(tuple(data["pos"]), target_door)
+                <= self.target_door_match_distance
+            )
+        return node == target_door
+
+    def _door_nodes(
+        self,
+        graph: nx.Graph,
+        target: Hashable | None,
+        target_door: Hashable | Point | None,
+    ):
         for node, data in graph.nodes(data=True):
-            if node == target:
+            if data.get("type", "waypoint") != "door":
                 continue
-            if data.get("type", "waypoint") == "door":
-                yield node, data
+            if self._is_target_door(node, data, target, target_door):
+                continue
+            yield node, data
 
     def _door_geometry(
         self, position: Point, reference: float, door_position: Point
@@ -276,6 +322,7 @@ class DoorGuard:
         self,
         graph: nx.Graph,
         target: Hashable | None,
+        target_door: Hashable | Point | None,
         position: Point,
         reference: float,
         threats: list[DoorThreat],
@@ -286,7 +333,12 @@ class DoorGuard:
             # cone (both with hysteresis margins) — or stops being a
             # hazard at all (became the target / left the graph).
             node = self._block_node
-            if node == target or node not in graph:
+            if (
+                node not in graph
+                or self._is_target_door(
+                    node, graph.nodes[node], target, target_door
+                )
+            ):
                 self._block_node = None
             else:
                 door_distance, bearing = self._door_geometry(
@@ -327,6 +379,7 @@ class DoorGuard:
         heading: float,
         *,
         target: Hashable | None = None,
+        target_door: Hashable | Point | None = None,
     ) -> DoorGuardState:
         """Assess every non-target door against the toon's smoothed pose.
 
@@ -335,12 +388,20 @@ class DoorGuard:
         guard has no meaning on stale or missing pose data). ``target`` is
         the resolved current leg target node — exempt because a mission
         may legitimately walk into its target door.
+
+        ``target_door`` is the door the toon is deliberately entering, given
+        as a node id or a world position. It is whitelisted exactly like
+        ``target`` (never a threat, never vetoed, never a wedge — since the
+        gap planner's door wedges are built from ``threats``), so a mission
+        that separates its abstract leg target from the concrete door being
+        walked into can whitelist the latter explicitly. Every OTHER door is
+        still assessed and hard-avoided.
         """
         reference, from_track = self._reference_direction(position, heading)
         self._positions.append(position)
 
         threats: list[DoorThreat] = []
-        for node, data in self._door_nodes(graph, target):
+        for node, data in self._door_nodes(graph, target, target_door):
             door_position = tuple(data["pos"])
             door_distance, bearing = self._door_geometry(
                 position, reference, door_position
@@ -374,7 +435,7 @@ class DoorGuard:
             for threat in threats
         )
 
-        self._update_block(graph, target, position, reference, threats)
+        self._update_block(graph, target, target_door, position, reference, threats)
         blocked = self._block_node is not None
 
         return DoorGuardState(

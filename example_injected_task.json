@@ -1,0 +1,22 @@
+{
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Bloodsucker",
+            "count": 6,
+            "progress": [0, 6],
+            "location": {
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "npc": "Flippy",
+            "location": {
+                "street": "Loopy Lane",
+                "building": "Jest for Laughs"
+            }
+        }
+    ]
+}

@@ -1,0 +1,610 @@
+"""Contract tests for the wave-2 integration seam.
+
+Exercises the MissionRunner FSM extensions (IDLE / BATTLE / RECOVER_DOOR /
+RESET), the anomaly-detector and state-handler protocols, the TaskProvider
+protocol, controls gating, and BotStatus -- all with fake detectors/handlers.
+The existing pure-state-machine tests in test_navigate_mission.py cover
+byte-for-byte backward compatibility; here we add the new machinery and a
+guard proving detectors stay dormant without a snapshot.
+"""
+
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from navigation import ControlCommand
+from mission_contracts import (
+    AnomalyEvent,
+    AnomalyKind,
+    ANOMALY_TARGET_STATE,
+    BaseStateHandler,
+    BotStatus,
+    EscalateHandler,
+    HandlerResult,
+    StopHandler,
+    TickSnapshot,
+    summarize_task,
+)
+from task_provider import NullTaskProvider, StaticTaskProvider
+from task_reader import Task
+from navigate_mission import (
+    Leg,
+    LabelTarget,
+    AdjacentTarget,
+    Mission,
+    MissionRunner,
+    Observation,
+    loopylane_loop,
+)
+from street_runtime import KeyController
+
+
+def obs(
+    now: float,
+    *,
+    ready: bool = False,
+    arrived: bool = False,
+    distance: float | None = None,
+    black: bool = False,
+    battle: bool = False,
+) -> Observation:
+    return Observation(
+        now=now,
+        coordinates_ready=ready,
+        arrived=arrived,
+        distance_to_target=distance,
+        black_screen=black,
+        battle=battle,
+    )
+
+
+def snap(
+    now: float,
+    *,
+    state: str = "DRIVING",
+    ready: bool = False,
+    black: bool = False,
+    battle: bool = False,
+) -> TickSnapshot:
+    return TickSnapshot(
+        now=now,
+        state=state,
+        leg_index=0,
+        leg_description="leg",
+        coordinates_ready=ready,
+        black_screen=black,
+        battle=battle,
+    )
+
+
+def two_leg_mission() -> Mission:
+    return Mission(
+        name="street-only",
+        legs=(
+            Leg("loopylane", AdjacentTarget("mml-tunnel")),
+            Leg("loopylane", AdjacentTarget("ttc-tunnel")),
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+class OneShotDetector:
+    """Fires a single AnomalyEvent the first time it is polled."""
+
+    def __init__(self, kind: AnomalyKind) -> None:
+        self.kind = kind
+        self.calls = 0
+        self._fired = False
+
+    def check(self, snapshot: TickSnapshot):
+        self.calls += 1
+        if self._fired:
+            return None
+        self._fired = True
+        return AnomalyEvent(self.kind, detail=f"test:{self.kind.value}")
+
+
+class ScriptedHandler(BaseStateHandler):
+    """Returns a scripted sequence of HandlerResults; records lifecycle."""
+
+    def __init__(self, results: list[HandlerResult]) -> None:
+        self.results = list(results)
+        self.entered = 0
+        self.exited = 0
+        self.steps = 0
+
+    def enter(self, snapshot: TickSnapshot) -> None:
+        self.entered += 1
+
+    def step(self, snapshot: TickSnapshot) -> HandlerResult:
+        self.steps += 1
+        if self.results:
+            return self.results.pop(0)
+        return HandlerResult.busy()
+
+    def exit(self, snapshot: TickSnapshot) -> None:
+        self.exited += 1
+
+
+# ---------------------------------------------------------------------------
+# Contract shape tests
+# ---------------------------------------------------------------------------
+
+class ContractShapeTests(unittest.TestCase):
+    def test_anomaly_target_state_mapping_is_complete(self) -> None:
+        for kind in AnomalyKind:
+            self.assertIn(kind, ANOMALY_TARGET_STATE)
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.BATTLE_ENTERED],
+            MissionRunner.BATTLE,
+        )
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.WRONG_INTERIOR],
+            MissionRunner.RECOVER_DOOR,
+        )
+        for kind in (
+            AnomalyKind.STALLED,
+            AnomalyKind.COORDS_LOST,
+            AnomalyKind.LOW_LAFF,
+        ):
+            self.assertEqual(ANOMALY_TARGET_STATE[kind], MissionRunner.RESET)
+
+    def test_anomaly_event_target_state_property(self) -> None:
+        event = AnomalyEvent(AnomalyKind.STALLED)
+        self.assertEqual(event.target_state, MissionRunner.RESET)
+
+    def test_handler_result_constructors(self) -> None:
+        self.assertEqual(HandlerResult.busy().status, HandlerResult.BUSY)
+        self.assertEqual(HandlerResult.done().status, HandlerResult.DONE)
+        self.assertEqual(
+            HandlerResult.escalate().status, HandlerResult.ESCALATE
+        )
+
+    def test_default_stub_handlers(self) -> None:
+        s = snap(0.0)
+        self.assertEqual(EscalateHandler().step(s).status, HandlerResult.ESCALATE)
+        self.assertEqual(StopHandler().step(s).status, HandlerResult.DONE)
+
+    def test_summarize_task(self) -> None:
+        self.assertIsNone(summarize_task(None))
+        task = Task(kind="DEFEAT_COG", cog="Cold Caller", count=5)
+        summary = summarize_task(task)
+        self.assertIn("DEFEAT_COG", summary)
+        self.assertIn("5", summary)
+        self.assertIn("Cold Caller", summary)
+
+
+# ---------------------------------------------------------------------------
+# Backward compatibility: no snapshot => detectors dormant
+# ---------------------------------------------------------------------------
+
+class BackwardCompatibilityTests(unittest.TestCase):
+    def test_new_directive_fields_default_safely(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        directive = runner.update(obs(0.0, ready=True))
+        self.assertTrue(directive.controls_enabled)
+        self.assertIsNone(directive.handler_command)
+
+    def test_detectors_not_polled_without_a_snapshot(self) -> None:
+        detector = OneShotDetector(AnomalyKind.STALLED)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True))  # DRIVING, no snapshot
+        runner.update(obs(1.0, ready=True, distance=50.0))
+        self.assertEqual(detector.calls, 0)
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
+
+# ---------------------------------------------------------------------------
+# DRIVING -> BATTLE (via handler) -> resume
+# ---------------------------------------------------------------------------
+
+class BattleHandlerTests(unittest.TestCase):
+    def driving(self, handler) -> MissionRunner:
+        runner = MissionRunner(
+            loopylane_loop(), handlers={MissionRunner.BATTLE: handler}
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def test_battle_delegates_then_resumes_the_leg(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.busy(release_keys=True), HandlerResult.done()]
+        )
+        runner = self.driving(handler)
+        runner.update(obs(1.0), snap(1.0))  # coordinates lost
+        runner.update(obs(2.6, battle=True), snap(2.6, battle=True))
+        directive = runner.update(obs(2.7, battle=True), snap(2.7, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        self.assertEqual(handler.entered, 1)
+        self.assertEqual(handler.steps, 0)  # enter tick does not step
+        self.assertTrue(directive.release_keys)
+
+        # Busy tick: stays in BATTLE, handler stepped once.
+        directive = runner.update(
+            obs(2.8, battle=True), snap(2.8, state="BATTLE", battle=True)
+        )
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        self.assertEqual(handler.steps, 1)
+
+        # Done tick: resume the leg via ACQUIRING + replan.
+        directive = runner.update(obs(2.9), snap(2.9, state="BATTLE"))
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        self.assertEqual(handler.exited, 1)
+        self.assertTrue(directive.needs_replan)
+        self.assertEqual(directive.leg_index, 0)
+
+    def test_no_battle_handler_keeps_inline_behavior(self) -> None:
+        # With nothing registered the built-in inline BATTLE runs: relock
+        # without the panel returns to ACQUIRING (as the legacy tests assert).
+        runner = MissionRunner(loopylane_loop())
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0), snap(1.0))
+        runner.update(obs(2.6, battle=True), snap(2.6, battle=True))
+        runner.update(obs(2.7, battle=True), snap(2.7, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        directive = runner.update(obs(3.0, ready=True), snap(3.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.ACQUIRING)
+
+
+# ---------------------------------------------------------------------------
+# DRIVING -> RECOVER_DOOR -> escalate -> RESET -> IDLE
+# ---------------------------------------------------------------------------
+
+class DoorRecoveryEscalationTests(unittest.TestCase):
+    def test_wrong_interior_escalates_through_reset_to_idle(self) -> None:
+        detector = OneShotDetector(AnomalyKind.WRONG_INTERIOR)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
+        # Detector fires -> RECOVER_DOOR (default EscalateHandler).
+        directive = runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RECOVER_DOOR)
+        self.assertTrue(directive.release_keys)
+        self.assertEqual(runner._last_anomaly.kind, AnomalyKind.WRONG_INTERIOR)
+
+        # RECOVER_DOOR default handler escalates -> RESET.
+        runner.update(obs(2.0), snap(2.0, state="RECOVER DOOR"))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+
+        # RESET default StopHandler -> DONE -> IDLE with controls off.
+        directive = runner.update(obs(3.0), snap(3.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+    def test_detector_polled_once_per_driving_tick(self) -> None:
+        detector = OneShotDetector(AnomalyKind.STALLED)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        # Tick 0 enters DRIVING from ACQUIRING (branch dispatched while still
+        # ACQUIRING), so the detector is first polled on tick 1.
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))  # fires
+        self.assertEqual(detector.calls, 1)
+        self.assertEqual(runner.state, MissionRunner.RESET)
+
+
+# ---------------------------------------------------------------------------
+# RESET handler outcomes
+# ---------------------------------------------------------------------------
+
+class ResetHandlerTests(unittest.TestCase):
+    def _reach_reset(self, handler) -> MissionRunner:
+        detector = OneShotDetector(AnomalyKind.STALLED)
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[detector],
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        return runner
+
+    def test_reset_escalation_fails_the_mission(self) -> None:
+        handler = ScriptedHandler([HandlerResult.escalate("book missing")])
+        runner = self._reach_reset(handler)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        self.assertTrue(directive.release_keys)
+        self.assertIn("reset failed", directive.failure)
+
+    def test_reset_busy_command_steers_and_suppresses_loss(self) -> None:
+        cmd = ControlCommand(
+            forward=True,
+            left=True,
+            right=False,
+            arrived=False,
+            heading_error=180.0,
+            lookahead_point=(0.0, 0.0),
+            distance_to_target=0.0,
+            segment_index=0,
+        )
+        handler = ScriptedHandler(
+            [HandlerResult.busy(release_keys=False, hold_forward=True, command=cmd)]
+        )
+        runner = self._reach_reset(handler)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertIs(directive.handler_command, cmd)
+        self.assertTrue(directive.hold_forward)
+        self.assertTrue(directive.suppress_coordinate_loss)
+        self.assertFalse(directive.release_keys)
+
+
+# ---------------------------------------------------------------------------
+# LOW_LAFF -> RESET -> IDLE-with-controls-off
+# ---------------------------------------------------------------------------
+
+class LowLaffFlowTests(unittest.TestCase):
+    def test_low_laff_resets_then_parks_idle_controls_off(self) -> None:
+        detector = OneShotDetector(AnomalyKind.LOW_LAFF)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))  # -> RESET
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+
+# ---------------------------------------------------------------------------
+# FM-10: a completed reset swaps the active leg onto the playground graph
+# ---------------------------------------------------------------------------
+
+class PlaygroundResetLocalizationTests(unittest.TestCase):
+    """A book reset returns to the playground; the runner must re-localize
+    against the playground graph, not the stale street graph it was driving."""
+
+    def _reset_from_a_street_leg(self, handler) -> MissionRunner:
+        # loopylane_loop: leg 0 is the ttc playground approach; legs 1-2 are
+        # loopylane street legs. The live failure resets from a street leg.
+        detector = OneShotDetector(AnomalyKind.STALLED)
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[detector],
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))  # -> DRIVING
+        runner.leg_index = 1                       # now on a loopylane leg
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))  # -> RESET
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertEqual(runner.leg_index, 1)
+        return runner
+
+    def test_reset_switches_active_leg_to_the_playground_graph(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.done("returned", reset_graph="ttc")]
+        )
+        runner = self._reset_from_a_street_leg(handler)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        # Still parks in IDLE with controls off (unchanged) and never fails.
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+        self.assertIsNone(directive.failure)
+        # ...but the active leg is now the ttc playground leg, and the same
+        # transition edges a tunnel raises are set so the live loop reloads the
+        # graph and drops the stale street-frame samples.
+        self.assertEqual(runner.leg_index, 0)
+        self.assertEqual(runner.leg.graph_name, "ttc")
+        self.assertTrue(directive.graph_changed)
+        self.assertTrue(directive.reset_coordinates)
+        self.assertTrue(directive.needs_replan)
+
+    def test_playground_position_is_accepted_by_the_swapped_graph(self) -> None:
+        # The concrete FM-10 symptom: a playground-frame position reads as far
+        # off the street graph (the ~200-unit false MISSION FAILED) yet sits on
+        # the playground graph the reset swaps to.
+        from pathlib import Path
+
+        from graph_io import load_graph
+        from navigation import GraphPlanner
+
+        graphs_path = Path(__file__).resolve().parent / "graphs.json"
+        ttc = load_graph(graphs_path, "ttc")
+        street = load_graph(graphs_path, "loopylane")
+        ttc_node = next(iter(ttc.nodes))
+        street_node = next(iter(street.nodes))
+        pg_pos = tuple(ttc.nodes[ttc_node]["pos"])
+        # Stale street graph rejects it (this is the false failure)...
+        with self.assertRaises(ValueError) as caught:
+            GraphPlanner(street).plan(pg_pos, target_id=street_node)
+        self.assertIn("from the navigation graph", str(caught.exception))
+        # ...but the swapped-to playground graph accepts it.
+        route = GraphPlanner(ttc).plan(pg_pos, target_id=ttc_node)
+        self.assertLessEqual(route.start_distance, 45.0)
+
+    def test_missing_playground_graph_parks_idle_without_swapping(self) -> None:
+        # The reset handler could not resolve a graph (ungraphed playground or
+        # no location reading): reset_graph=None. The bot parks in IDLE with
+        # controls off, leaves the leg pointer alone, and does NOT fail.
+        handler = ScriptedHandler([HandlerResult.done("returned", reset_graph=None)])
+        runner = self._reset_from_a_street_leg(handler)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+        self.assertIsNone(directive.failure)
+        self.assertEqual(runner.leg_index, 1)      # unchanged
+        self.assertFalse(directive.graph_changed)
+
+    def test_reset_graph_not_in_mission_parks_idle_without_swapping(self) -> None:
+        # A resolvable-but-absent graph (no leg in this mission drives it, e.g.
+        # a pure street shuttle) is treated the same: park, don't swap, no fail.
+        handler = ScriptedHandler(
+            [HandlerResult.done("returned", reset_graph="daisygardens")]
+        )
+        runner = self._reset_from_a_street_leg(handler)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertIsNone(directive.failure)
+        self.assertEqual(runner.leg_index, 1)
+        self.assertFalse(directive.graph_changed)
+
+    def test_street_to_street_tunnel_transition_is_unaffected(self) -> None:
+        # A normal street<->street cycle transition must not raise the graph
+        # edge (both legs are loopylane) and must not touch the reset path.
+        runner = MissionRunner(loopylane_loop())
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))  # DRIVING leg0
+        runner.leg_index = 1                       # loopylane leg 1
+        runner._enter(MissionRunner.DRIVING, 1.0)
+        # Arrive at leg 1's normal (non-drive-through) target -> advance to
+        # leg 2, still loopylane: no graph change, no coordinate reset.
+        directive = runner.update(
+            obs(2.0, ready=True, arrived=True), snap(2.0, ready=True)
+        )
+        self.assertEqual(runner.leg_index, 2)
+        self.assertEqual(runner.leg.graph_name, "loopylane")
+        self.assertFalse(directive.graph_changed)
+        self.assertFalse(directive.reset_coordinates)
+
+
+# ---------------------------------------------------------------------------
+# IDLE / start / stop / controls gating
+# ---------------------------------------------------------------------------
+
+class IdleStartStopTests(unittest.TestCase):
+    def test_start_idle_parks_with_controls_off(self) -> None:
+        runner = MissionRunner(loopylane_loop(), start_idle=True)
+        directive = runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+        self.assertTrue(directive.release_keys)
+
+    def test_start_begins_the_mission(self) -> None:
+        runner = MissionRunner(loopylane_loop(), start_idle=True)
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.start()
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        self.assertTrue(runner._controls_enabled)
+        directive = runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertTrue(directive.controls_enabled)
+
+    def test_stop_parks_from_driving(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        runner.stop()
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        directive = runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(directive.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+    def test_default_runner_starts_driving_not_idle(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        self.assertTrue(runner._controls_enabled)
+
+
+# ---------------------------------------------------------------------------
+# TaskProvider polling
+# ---------------------------------------------------------------------------
+
+class TaskProviderTests(unittest.TestCase):
+    def test_null_provider_yields_nothing(self) -> None:
+        provider = NullTaskProvider()
+        self.assertIsNone(provider.poll())
+
+    def test_static_provider_poll_and_ack(self) -> None:
+        a = Task(kind="VISIT", npc="Flippy")
+        b = Task(kind="RECOVER", item="Jellybeans")
+        provider = StaticTaskProvider([a, b])
+        self.assertIs(provider.poll(), a)
+        self.assertIs(provider.poll(), a)  # idempotent until acked
+        provider.ack(a)
+        self.assertIs(provider.poll(), b)
+        provider.ack(b)
+        self.assertIsNone(provider.poll())
+
+    def test_idle_polls_and_stores_the_task(self) -> None:
+        task = Task(kind="VISIT", npc="Flippy")
+        provider = StaticTaskProvider([task])
+        runner = MissionRunner(
+            loopylane_loop(), start_idle=True, task_provider=provider
+        )
+        runner.update(obs(0.0), snap(0.0, state="IDLE"))
+        self.assertIs(runner.current_task, task)
+        # Not acked: resolution is wave-1, so the provider still holds it.
+        self.assertEqual(len(provider), 1)
+
+
+# ---------------------------------------------------------------------------
+# BotStatus
+# ---------------------------------------------------------------------------
+
+class BotStatusTests(unittest.TestCase):
+    def test_status_while_driving(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        status = runner.status()
+        self.assertIsInstance(status, BotStatus)
+        self.assertEqual(status.state, MissionRunner.DRIVING)
+        self.assertTrue(status.controls_enabled)
+        self.assertIsNone(status.task_summary)
+        self.assertIsNotNone(status.target_description)
+        self.assertIsNone(status.laff)
+        self.assertEqual(status.leg_count, 3)
+
+    def test_status_in_idle_with_a_task(self) -> None:
+        task = Task(kind="VISIT", npc="Flippy")
+        provider = StaticTaskProvider([task])
+        runner = MissionRunner(
+            loopylane_loop(), start_idle=True, task_provider=provider
+        )
+        runner.update(obs(0.0), snap(0.0, state="IDLE"))
+        status = runner.status()
+        self.assertEqual(status.state, MissionRunner.IDLE)
+        self.assertFalse(status.controls_enabled)
+        self.assertIsNotNone(status.task_summary)
+        self.assertIsNone(status.target_description)
+
+    def test_status_reports_last_anomaly(self) -> None:
+        detector = OneShotDetector(AnomalyKind.WRONG_INTERIOR)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(
+            runner.status().last_anomaly, AnomalyKind.WRONG_INTERIOR.value
+        )
+
+
+# ---------------------------------------------------------------------------
+# KeyController controls gating
+# ---------------------------------------------------------------------------
+
+class KeyControllerGatingTests(unittest.TestCase):
+    def test_set_enabled_releases_on_disable(self) -> None:
+        with mock.patch("street_runtime.pg") as pg:
+            controller = KeyController(enabled=True)
+            controller.apply(
+                ControlCommand(
+                    forward=True,
+                    left=False,
+                    right=False,
+                    arrived=False,
+                    heading_error=0.0,
+                    lookahead_point=(0.0, 0.0),
+                    distance_to_target=0.0,
+                    segment_index=0,
+                )
+            )
+            self.assertTrue(controller.state["up"])
+            controller.set_enabled(False)
+            self.assertFalse(controller.enabled)
+            self.assertFalse(controller.state["up"])
+            pg.keyUp.assert_any_call("up")
+
+    def test_set_enabled_is_idempotent(self) -> None:
+        controller = KeyController(enabled=False)
+        controller.set_enabled(False)
+        self.assertFalse(controller.enabled)
+        controller.set_enabled(True)
+        self.assertTrue(controller.enabled)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,219 @@
+# Shticker-book primitive (`book_reset.py`)
+
+One robust vision-driven flow that does double duty:
+
+1. **Universal reset** — the terminal escalation for every recovery failure:
+   open the Shticker book → map page → click **Back to Playground** → confirm
+   the zone teleport blackout.
+2. **Location sensor** — ground truth for lost-position recovery: open the
+   book → map page → read the "You are in: `<playground>` / `<street>`" text,
+   then close the book without teleporting.
+
+Everything is read off the screen and driven by synthetic clicks. Nothing
+heavy is imported at module load — PaddleOCR (location text) and pyautogui
+(real clicks) are both lazy, so `import book_reset` never pulls
+paddle/torch/cv2/pyautogui into the process.
+
+## Flow
+
+```
+detect_book_state(frame)          # open? which page?
+  ├─ open_book()                  # click bottom-right toggle, verify open
+  ├─ goto_map_page()              # click the 3rd page-tab, verify map page
+  ├─ read_location(frame)         # OCR "You are in:" → (playground, street)
+  ├─ click_back_to_playground()   # click button, verify black-screen teleport
+  └─ close_book()                 # click toggle again, verify closed
+
+run_book_reset()        = open → map → read → Back to Playground
+read_location_via_book() = open → map → read → close   (no teleport)
+```
+
+Each action verifies the expected screen state via the detectors, with
+retries and a per-step timeout (`step_timeout`, `poll_interval`, `retries`).
+`BookResetActions` is fully dependency-injected (`capture_fn`, `click_fn`,
+`ocr`, `sleep_fn`, `time_fn`) and `dry_run`-able, mirroring
+`combat_actions.py`.
+
+### Explicit MAP page-tab click stage (live bug, Part B1)
+
+The book does **not** reliably open on the map page — the game reopens it on
+whatever tab was last viewed. So `goto_map_page()` (and the machine's `MAP_TAB`
+stage) always clicks the **3rd tab down the right edge** (`MAP_TAB_FRAC`) as its
+own step, *then* verifies `detect_book_state(frame).is_map`. Page detection
+makes the click idempotent: if the book already opened on the map page the click
+is skipped, and if a page never reads as map after the click, retries exhaust
+and the reset escalates. Before this, the reader assumed the map page and read
+the "You are in:" box off a non-map page (garbage OCR, wrong-frame teleport).
+
+### Tick-based `BookResetMachine` (the structural core)
+
+`BookResetMachine.advance()` does **one unit of work per call** — one click OR
+one capture-check — and returns `BUSY`/`DONE`, mirroring
+`combat_controller.BattleMachine`. Stages, each with a per-stage `time_fn`
+deadline (never a `sleep`): `OPEN` → `MAP_TAB` (the explicit tab click above)
+→ `READ` (the "You are in:" OCR) → `BACK` (click Back to Playground, confirm the
+teleport blackout). `run_book_reset()` remains the equivalent blocking flow for
+the CLI and its direct tests; both share the same primitives and produce the
+same `BookResetResult`.
+
+`BookResetHandler` implements the `StateHandler` protocol from
+`mission_contracts.py`. Its `step()` advances a `BookResetMachine` **one
+stage-step per mission tick** (tick-based — the structural fix that mirrors
+`BattleHandler`), returning `HandlerResult.busy(...)` until the reset resolves
+so the mission loop never freezes on the open/click/read/confirm sequence. It
+returns `HandlerResult.done(..., reset_graph=...)` on a confirmed teleport
+(runner parks in IDLE, localizing to the playground graph — FM-10) or
+`HandlerResult.escalate(...)` on failure (from RESET → FAILED). It is wired as
+the RESET handler in `navigate_mission.main` under `--watchdogs`
+(INTEGRATION.md §7: book-reset supplies the primitive, watchdogs owns the
+wiring).
+
+### Graph localization on a completed reset (FM-10)
+
+The book's "You are in:" reading is not just logged — it decides which
+navigation graph the runner localizes against after the teleport. The toon
+lands in the **playground's** coordinate frame, but the mission's active leg
+still names the **street** graph it was driving; without a swap the next plan
+projects the playground-frame position onto the street graph and reads it as
+~100–200 units off-graph, a false "MISSION FAILED" (FM-10).
+
+On a confirmed teleport `BookResetHandler`:
+
+1. maps the read playground name to a graphs.json key via `PLAYGROUND_GRAPHS`
+   (`{"Toontown Central": "ttc"}` — only TTC is graphed today), then
+2. filters that key against the graphs actually present (injected
+   `available_graphs`, or `graph_path`'s graphs.json — `navigate_mission`
+   passes `graph_path=args.graph`), and
+3. returns the surviving key on `HandlerResult.done(..., reset_graph=<key>)`
+   (the additive `reset_graph` field).
+
+`MissionRunner._localize_to_playground` then points the active leg at the
+mission's leg on that graph (the playground approach leg) and raises the
+graph/reset/replan edges — the same mechanism a tunnel transition uses — so the
+live loop reloads the playground graph and drops the stale street-frame samples
+**before** the runner parks in IDLE (controls off). When the playground is
+unknown, ungraphed, or has no leg in the current mission (e.g. a pure street
+shuttle), `reset_graph` is `None` / the swap is a no-op: the bot still parks in
+IDLE with a warning, never a spurious failure. Resume-after-reset itself is
+still future work — the bot parks in IDLE; the swap only makes the *later*
+localization target the playground graph.
+
+## The close affordance (finding)
+
+The bottom-right **corner icon toggles** the book. When the book is **closed**
+it shows a green closed-book with a "?" (click to open); when **open** it
+shows an open-book icon (click to close). Same screen position either way —
+there is no separate X button. `close_book()` therefore clicks the same
+`BOOK_TOGGLE_FRAC` as `open_book()` and just verifies the opposite state.
+
+## The map page-tab (finding)
+
+Eleven page tabs run down the right edge of the book at a **25.5 px pitch
+starting at y=73** (x=682), all 1-based via `book_reset._tab_frac(n)`:
+
+| 1 | 2 | **3** | **4** | **5** | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| box | globe | **MAP** (red arrow) | **GAGS** (cupcake) | **TASKS** | film | gear | fish | building | barrel | kite |
+
+The MAP index is confirmed by `reference_ui/return_to_pg/map_button_highlighted.png`,
+which caught the hover tooltip reading "Map" pinned to the 3rd tab. Note the
+bot reads tasks with the **End key**, not the tasks tab; `TASKS_TAB_FRAC`
+exists for completeness.
+
+## Calibration provenance
+
+Both reference PNGs are **800×600 Toontown Realms** captures; the user
+confirms Realms graphics are pixel-identical to TTR, so the constants are
+trusted (same basis as the combat/task calibration).
+
+| Constant (fraction of frame) | Value | Source pixels (800×600) | From capture |
+|---|---|---|---|
+| `MAP_TAB_FRAC` | (0.853, 0.205) | (682, 123) red-arrow tab centre | Jul-24 map |
+| `GO_HOME_FRAC` | (0.554, 0.765) | (443, 459) button centre | Jul-24 map |
+| `BACK_TO_PLAYGROUND_FRAC` | (0.700, 0.765) | (560, 459) button centre | Jul-24 map |
+| `BOOK_TOGGLE_FRAC` | (0.953, 0.933) | (762, 560) corner icon | both |
+| `LOCATION_ROI_FRAC` | (0.198, 0.737, 0.30, 0.06) | x 158–398, y 442–478 | Jul-24 map |
+| `LEFT_BORDER_FRAC` / `RIGHT_BORDER_FRAC` | rails x 95–120 / 690–715, y 80–470 | green frame rails | Jul-24 map |
+| `BUTTON_BAND_FRAC` | x 490–640, y 445–475 | Back-to-Playground button only | Jul-24 map |
+| `GAG_TAB_FRAC` | (0.853, 0.249) | (682, 150) cupcake tab centre | gag captures |
+| `TASKS_TAB_FRAC` | (0.853, 0.292) | (682, 175) tasks tab centre | gag captures |
+
+**Detector thresholds** (measured separation, min of the two rails / yellow
+fraction in the button band):
+
+| Feature | MAP capture | GAG page | STREET capture | Threshold |
+|---|---|---|---|---|
+| border-green `min(L,R)` | 0.069 | 0.061 | 0.005 | `BORDER_OPEN_THRESHOLD` 0.03 |
+| button-yellow fraction | 0.571 | 0.053 | 0.000 | `BUTTON_YELLOW_THRESHOLD` 0.15 |
+
+### The gag-page false positive (fixed 2026-07-26)
+
+`BUTTON_BAND_FRAC` originally started at x=405 so it covered **Go Home** as
+well. That band overlaps the **gag page's yellow sticky note** (x 382–478,
+y 372–476), which scored **0.313** — twice the 0.15 threshold — so a gag page
+classified as `PAGE_MAP`.
+
+That was not cosmetic. The Shticker book *remembers its last page*, and
+`_click_until` returns immediately when its predicate already passes. So
+whenever the book had last been left on Gags, `goto_map_page()` **never
+clicked the MAP tab at all**: it believed it was already there, OCR'd the gag
+page for "You are in:", found nothing, and clicked Back-to-Playground on empty
+space. The universal reset — the bot's last line of defence — silently
+depended on which page you last left the book on.
+
+The fix narrows the band to the **Back-to-Playground button only** (x 490–640),
+which the sticky note cannot reach. Separation goes from 1.8× (and failing) to
+**11×**. Regression: `test_book_reset.GagPageIsNotTheMapPage`, including an
+end-to-end case that starts on the gag page and asserts the MAP tab is clicked.
+
+Colour gates compare the green channel against the max/min of the other two,
+so they are **channel-order independent** — a frame may be RGB (PIL) or the
+pipeline's raw BGR (dxcam). Black-screen/teleport detection uses the same
+trick as `navigate_mission` (fraction of near-black pixels), thresholds
+`BLACK_LEVEL` 12 / `BLACK_FRACTION_THRESHOLD` 0.85.
+
+Location OCR reuses `task_reader`'s PaddleOCR approach (lazy, paddle-imported
+before torch is blocked) and `task_vocab`'s closed vocabulary
+(`PLAYGROUNDS`, `STREETS`, `ALL_STREETS`) with fuzzy snapping. On the Jul-24
+capture it reads "You are in: Toontown Central" / "Punchline Place" at 0.97+
+confidence and snaps to `('Toontown Central', 'Punchline Place')`.
+
+## What the Jul-16 capture turned out to show
+
+`ttr-screenshot-Thu-Jul-16-...png` is **not** a book page — it is a street
+scene (Punch… Pet Shop) with the F1 coordinate bubble open and the book
+**closed**. It serves as the negative "book-not-open" golden and as the
+source of the closed-book toggle icon in the bottom-right corner.
+
+## CLI
+
+```
+.\venv\Scripts\python.exe book_reset.py <image> [--no-ocr]
+```
+
+Prints book state (open?, page, border/button scores, black fraction) and,
+on a map page, the OCR'd location. A calibration aid — offline only.
+
+## Open gaps (states with no reference capture)
+
+- **Non-map book pages** (`PAGE_OTHER`). We have no capture of the book open
+  on a different tab, so `goto_map_page()`'s "click the 3rd tab from a
+  non-map page" path and the `PAGE_OTHER` classification are validated only
+  synthetically. The map-tab pixel is trusted; the *other* pages' look is
+  unverified.
+- **Closed-icon hover / pressed states.** The toggle icon may change on
+  hover; only the resting states (open-book, closed green "?" book) are
+  captured.
+- **Book hotkey.** Toontown may open the book with a keypress; this is an
+  intentional **unknown** — clicking the corner icon is the safe, verified
+  path. If a hotkey is later confirmed, it can replace the `open_book` click.
+- **Post-teleport landing frame.** We confirm the teleport *starts* (black
+  screen); reacquiring the destination playground afterwards is the caller's
+  job (the runner re-enters ACQUIRING / parks in IDLE).
+- **"Go Home" button.** Calibrated (`GO_HOME_FRAC`) but unused — Back to
+  Playground is the reset primitive. Left available for a future "go to
+  estate" flow.
+- **Non-800×600 live resolution.** Geometry is fractional and scales, but the
+  yellow/green thresholds are fraction-of-area and were only measured at
+  800×600; a quick live sanity check at the bot's real resolution is
+  advisable (same caveat as task_reader).

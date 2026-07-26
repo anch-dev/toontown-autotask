@@ -32,17 +32,43 @@ from __future__ import annotations
 import argparse
 import time
 from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 from combat_vision import (
     BattleState, CombatVision, CHOOSING, IN_BATTLE_WAITING, NOT_IN_BATTLE,
+    toon_panels_present,
 )
 from combat_actions import CombatActions
-from combat_policy import CombatAction, CombatPolicy, SimpleTTCPolicy
+from combat_policy import CombatAction, CombatPolicy, SimpleTTCPolicy, THROW
 
 
 def _default_escape_pressed() -> bool:
     from street_runtime import escape_pressed      # lazy: pulls in win32
     return escape_pressed()
+
+
+def _default_coords_probe() -> Callable[[object], bool]:
+    """Build the authoritative battle-exit probe: F1 coordinate panel readable.
+
+    The F1 coordinate panel is hidden by the game during a battle and only
+    becomes readable again while roaming the street, so a successful position
+    read is a zero-false-positive "battle is over" signal (measured
+    2026-07-24: 0 reads across 656 recorded battle frames; 60-100% on street
+    frames).  Lazy so ``import combat_controller`` never drags in the OCR
+    filter stack; one CoordinateReader is built and reused per battle.
+    """
+    from street_runtime import CoordinateReader
+    reader = CoordinateReader()
+
+    def probe(frame) -> bool:
+        try:
+            _, result = reader.read(frame)
+        except Exception:
+            return False
+        coords = result.coordinates
+        return "x" in coords and "y" in coords
+
+    return probe
 
 
 class PhaseTracker:
@@ -67,11 +93,355 @@ class PhaseTracker:
 
 
 @dataclass
+class BattleDebugState:
+    """Per-tick battle telemetry for the dashboard (published by run_battle).
+
+    A cheap, read-only snapshot the dashboard agent can surface without
+    re-reading anything: the latest parsed :class:`BattleState`, where the
+    round loop is, what track/level it chose this round, and the state of the
+    coordinate-based exit probe.  ``run_battle`` rebuilds one every loop
+    iteration and hands it to its ``debug_sink`` (BattleHandler stores the
+    latest on ``BattleHandler.debug_state``).  Additive fields only.
+    """
+
+    timestamp: float = 0.0
+    phase: str = NOT_IN_BATTLE
+    round: int = 0                        # rounds acted so far
+    chosen_track: int | None = None       # gag track index acted this round
+    chosen_slot: int | None = None        # gag column acted this round
+    chosen_level: int | None = None       # cog level the round targeted
+    coords_readable: bool = False         # F1 panel read this tick?
+    coords_consecutive: int = 0           # consecutive readable ticks
+    coords_reads_needed: int = 0          # threshold to declare exit
+    toon_panels_present: bool = False     # legacy evidence (telemetry only)
+    grid_retries: int = 0                 # consecutive unreadable-grid ticks
+    # Throw-twice diagnosis (FM-13): why the alternation deviated this round
+    # (desired track depleted), and how many times the last gag click had to be
+    # re-issued because the phase never left CHOOSING (a click that did not
+    # register).  Both surface on the dashboard.  Additive/None-safe.
+    fallback_reason: str | None = None
+    click_retries: int = 0
+    outcome: str = "unknown"
+    last_state: BattleState | None = None
+    # Sticky last-known roster: the most recent BattleState that actually
+    # parsed a cog roster (non-empty ``cogs``), so the dashboard can keep the
+    # detected cog(s) on screen through an attack movie when the current tick's
+    # plates (and gag grid) momentarily vanish. ``last_parsed_ts`` is its
+    # wall-clock (``time.time()``); the panel derives the staleness cue from
+    # ``timestamp - last_parsed_ts``. Live parses on ``last_state`` always take
+    # precedence; this is memory, shown dimmed. Additive/None-safe.
+    last_parsed: BattleState | None = None
+    last_parsed_ts: float = 0.0
+
+
+@dataclass
 class BattleSummary:
     rounds: int = 0
     actions: list[str] = field(default_factory=list)
     outcome: str = "unknown"       # "exited" | "escape" | "max-rounds"
     last_state: BattleState | None = None
+    debug: BattleDebugState | None = None
+
+
+class BattleMachine:
+    """Tick-based battle driver: one capture-analyze-act cycle per ``advance``.
+
+    This is the structural replacement for the old ``run_battle`` while-loop.
+    ``BattleHandler.step`` advances one of these ONCE per mission tick and
+    returns BUSY until it resolves, so the live loop (and the dashboard) never
+    freezes for the whole fight -- the giant-tick bug class (Windows "not
+    responding", the frozen Start/Stop button, the FM-12 stale reacquire clock)
+    is deleted by construction.  ``run_battle`` (below) is now a thin wrapper
+    that spins a machine to completion for the standalone CLI and the
+    controller tests.
+
+    ``advance()`` returns :data:`BUSY` or a terminal outcome
+    (``exited`` | ``escape`` | ``stalled`` | ``max-rounds``).  Cadence is
+    TIME-based, never call-count based: after a cycle the next one is due
+    ``tick`` seconds later (via ``time_fn``); an ``advance`` before then is a
+    cheap no-op returning BUSY without capturing or clicking.  The per-round
+    click-confirm retry deadline is likewise ``time_fn``-based.
+
+    Behaviour is preserved exactly from the old loop: multi-frame phase
+    agreement, the coordinate-based exit debounce (``exit_coords_reads``
+    consecutive reads), the grid-unreadable retry -> best-guess (never a silent
+    PASS), the sticky ``last_parsed`` roster, ``BattleDebugState`` publishing,
+    and the low-timer act-without-agreement override.  New (FM-13): the
+    alternation parity is committed to the policy only once the phase leaves
+    CHOOSING (the gag actually registered), and a click that leaves the phase
+    stuck in CHOOSING is re-issued on the SAME track (logged + recorded).
+    """
+
+    BUSY = "BUSY"
+
+    def __init__(
+        self,
+        capture,
+        policy: CombatPolicy | None = None,
+        actions: CombatActions | None = None,
+        *,
+        vision: CombatVision | None = None,
+        dry_run: bool = True,
+        agreement: int = 2,
+        tick: float = 0.4,
+        exit_stable_s: float = 4.0,
+        act_below_timer: int = 6,
+        max_rounds: int = 60,
+        max_wait_ticks: int = 150,
+        coords_probe: Optional[Callable[[object], bool]] = None,
+        exit_coords_reads: int = 3,
+        grid_retry_ticks: int = 8,
+        debug_sink: Optional[Callable[["BattleDebugState"], None]] = None,
+        escape_fn=None,
+        log=print,
+        time_fn: Optional[Callable[[], float]] = None,
+        click_confirm_s: float = 3.0,
+        max_click_retries: int = 2,
+    ) -> None:
+        self._capture = capture
+        self._policy = policy or SimpleTTCPolicy()
+        self._vision = vision or CombatVision()
+        if actions is None:
+            frame = capture.get_screenshot()
+            fh, fw = frame.shape[:2]
+            offset = (getattr(capture, "offset_x", 0),
+                      getattr(capture, "offset_y", 0))
+            actions = CombatActions(frame_size=(fw, fh), offset=offset,
+                                    dry_run=dry_run, log=log)
+        self._actions = actions
+        self._dry_run = dry_run
+        self._tick = tick
+        self._exit_stable_s = exit_stable_s
+        self._act_below_timer = act_below_timer
+        self._max_rounds = max_rounds
+        self._max_wait_ticks = max_wait_ticks
+        self._coords_probe = coords_probe or _default_coords_probe()
+        self._exit_coords_reads = exit_coords_reads
+        self._grid_retry_ticks = grid_retry_ticks
+        self._debug_sink = debug_sink
+        self._escape_fn = escape_fn or _default_escape_pressed
+        self._log = log
+        self._time_fn = time_fn or time.monotonic
+        self._click_confirm_s = click_confirm_s
+        self._max_click_retries = max_click_retries
+
+        self.summary = BattleSummary()
+        self._tracker = PhaseTracker(agreement)
+        self._waiting_for_phase_change = False
+        self._idle_ticks = 0
+        self._coords_reads = 0
+        self._grid_retries = 0
+        self._last_gag_action: CombatAction | None = None
+        # Sticky last-known roster for the dashboard (see BattleDebugState).
+        self._last_parsed_state: BattleState | None = None
+        self._last_parsed_ts = 0.0
+        # Parity/commit + failed-click retry (throw-twice fix, FM-13).
+        self._pending_commit = False
+        self._pending_action: CombatAction | None = None
+        self._click_deadline: float | None = None
+        self._click_retries = 0
+        self._fallback_reason: str | None = None
+        # Time-based cadence gate + terminal latch.
+        self._next_cycle_due: float | None = None
+        self._finished = False
+
+    @property
+    def outcome(self) -> str:
+        return self.summary.outcome
+
+    # -- publishing / debug ------------------------------------------------
+
+    def _publish(self, dbg: BattleDebugState) -> None:
+        self.summary.debug = dbg
+        if self._debug_sink is not None:
+            try:
+                self._debug_sink(dbg)
+            except Exception:       # pragma: no cover - dashboard is best-effort
+                pass
+
+    def _debug(self, phase, *, panels: bool = False) -> BattleDebugState:
+        last = self._last_gag_action
+        return BattleDebugState(
+            timestamp=time.time(),
+            phase=phase,
+            round=self.summary.rounds,
+            chosen_track=last.track if last else None,
+            chosen_slot=last.slot if last else None,
+            coords_readable=self._coords_reads > 0,
+            coords_consecutive=self._coords_reads,
+            coords_reads_needed=self._exit_coords_reads,
+            toon_panels_present=panels,
+            grid_retries=self._grid_retries,
+            fallback_reason=self._fallback_reason,
+            click_retries=self._click_retries,
+            outcome=self.summary.outcome,
+            last_state=self.summary.last_state,
+            last_parsed=self._last_parsed_state,
+            last_parsed_ts=self._last_parsed_ts,
+        )
+
+    def _maybe_commit(self) -> None:
+        commit = getattr(self._policy, "commit", None)
+        if callable(commit):
+            commit()
+
+    # -- the per-tick engine ----------------------------------------------
+
+    def advance(self) -> str:
+        """Do at most one capture-analyze-act cycle; BUSY or a terminal outcome."""
+        if self._finished:
+            return self.summary.outcome
+        now = self._time_fn()
+        if self._next_cycle_due is not None and now < self._next_cycle_due:
+            # Not yet due: a cheap no-op tick (no capture, no click) so the
+            # caller's loop stays responsive without acting faster than ``tick``.
+            return self.BUSY
+        result = self._cycle()
+        self._next_cycle_due = self._time_fn() + self._tick
+        if result != self.BUSY:
+            self._finished = True
+        return result
+
+    def _cycle(self) -> str:
+        if self._escape_fn():
+            self._log("combat: escape pressed, stopping")
+            self.summary.outcome = "escape"
+            self._publish(self._debug(NOT_IN_BATTLE))
+            return "escape"
+
+        frame = self._capture.get_screenshot()
+        state = self._vision.analyze(frame)
+        self.summary.last_state = state
+        # Remember the most recent tick that actually read a cog roster; the
+        # dashboard shows it (dimmed) while the current tick has none (attack
+        # movie). Live parses always win -- this is only fallback memory.
+        if state.cogs:
+            self._last_parsed_state = state
+            self._last_parsed_ts = time.time()
+        stable = self._tracker.update(state.phase)
+
+        # --- battle exit: F1 coordinate panel readable again (authoritative).
+        coords_ok = bool(self._coords_probe(frame))
+        self._coords_reads = self._coords_reads + 1 if coords_ok else 0
+        # Legacy no-evidence signal kept for the debug snapshot only.
+        panels = toon_panels_present(frame)
+
+        dbg = self._debug(state.phase, panels=panels)
+        self._publish(dbg)
+
+        if self._coords_reads >= self._exit_coords_reads:
+            self.summary.outcome = "exited"
+            self._log(f"combat: battle over after {self.summary.rounds} "
+                      f"round(s) (coordinates readable x{self._coords_reads})")
+            dbg.outcome = "exited"
+            return "exited"
+
+        # --- act?
+        timer_urgent = (
+            state.phase == CHOOSING
+            and state.timer_seconds is not None
+            and state.timer_confidence >= 0.6
+            and state.timer_seconds <= self._act_below_timer)
+        if state.phase == CHOOSING and (stable == CHOOSING or timer_urgent):
+            if not self._waiting_for_phase_change:
+                terminal = self._choose_and_act(state, stable, timer_urgent, dbg)
+                if terminal is not None:
+                    return terminal
+            else:
+                # Still CHOOSING after a click: if the gag never registered
+                # (phase never left CHOOSING within click_confirm_s), re-issue
+                # the SAME track -- the parity has NOT advanced, so this cannot
+                # skip to the other track (FM-13).
+                self._maybe_retry_click(dbg)
+        elif state.phase != CHOOSING:
+            # The gag movie played (phase left CHOOSING) -> the click DID
+            # register.  Only NOW confirm the alternation parity (commit).
+            if self._pending_commit:
+                self._maybe_commit()
+                self._pending_commit = False
+                self._pending_action = None
+            self._waiting_for_phase_change = False
+            self._grid_retries = 0
+
+        self._idle_ticks += 1
+        if self._idle_ticks > self._max_wait_ticks:
+            self._log("combat: no phase progress, giving up")
+            self.summary.outcome = "stalled"
+            return "stalled"
+        return self.BUSY
+
+    def _choose_and_act(self, state, stable, timer_urgent, dbg) -> Optional[str]:
+        """Choose + click one action; return a terminal outcome or None."""
+        if timer_urgent and stable != CHOOSING:
+            self._log(f"combat: timer at {state.timer_seconds}s -- acting "
+                      "without full phase agreement")
+        self._actions.set_panel_bbox(state.panel_bbox)
+        action = self._policy.choose(state)
+        committed = True
+        if getattr(action, "kind", None) == "retry":
+            # The gag grid could not be read this round.  Retry the read across
+            # a few ticks rather than silently passing.
+            self._grid_retries += 1
+            if self._grid_retries < self._grid_retry_ticks:
+                if self._grid_retries == 1:
+                    self._log("combat: gag grid unreadable -- retrying the read")
+                committed = False       # re-read next tick
+            else:
+                action = _best_guess(self._last_gag_action, state, self._log)
+                self._log("combat: gag grid still unreadable after "
+                          f"{self._grid_retries} ticks -- acting on best "
+                          f"guess: {action.describe()}")
+                self._grid_retries = 0
+        else:
+            self._grid_retries = 0
+
+        if not committed:
+            return None
+
+        cog_level = state.cogs[0].level if state.cogs else None
+        self._fallback_reason = getattr(action, "fallback_reason", None)
+        if self._fallback_reason:
+            self._log(f"combat: {self._fallback_reason}")
+        self._log(f"combat: round {self.summary.rounds + 1}: "
+                  f"{action.describe()}")
+        _execute(action, state, self._actions, self._capture, self._vision)
+        if getattr(action, "kind", None) == "gag":
+            self._last_gag_action = action
+            # Defer the parity advance until the phase actually leaves CHOOSING;
+            # arm the click-confirm retry in case the click did not register.
+            self._pending_commit = True
+            self._pending_action = action
+            self._click_retries = 0
+            self._click_deadline = self._time_fn() + self._click_confirm_s
+        self.summary.rounds += 1
+        self.summary.actions.append(action.describe())
+        dbg.chosen_track = action.track
+        dbg.chosen_slot = action.slot
+        dbg.chosen_level = cog_level
+        dbg.round = self.summary.rounds
+        dbg.fallback_reason = self._fallback_reason
+        self._waiting_for_phase_change = True
+        self._idle_ticks = 0
+        if self.summary.rounds >= self._max_rounds:
+            self.summary.outcome = "max-rounds"
+            return "max-rounds"
+        return None
+
+    def _maybe_retry_click(self, dbg) -> None:
+        if not (self._pending_commit and self._pending_action is not None):
+            return
+        if self._click_deadline is None or self._time_fn() < self._click_deadline:
+            return
+        if self._click_retries >= self._max_click_retries:
+            return
+        self._click_retries += 1
+        self._log("combat: gag click did not register (phase still CHOOSING) "
+                  f"-- retrying same track {self._pending_action.describe()} "
+                  f"(retry {self._click_retries})")
+        _execute(self._pending_action, self.summary.last_state or BattleState(),
+                 self._actions, self._capture, self._vision)
+        self._click_deadline = self._time_fn() + self._click_confirm_s
+        dbg.click_retries = self._click_retries
 
 
 def run_battle(
@@ -83,94 +453,62 @@ def run_battle(
     dry_run: bool = True,
     agreement: int = 2,
     tick: float = 0.4,
-    exit_stable_s: float = 2.0,
+    exit_stable_s: float = 4.0,
     act_below_timer: int = 6,
     max_rounds: int = 60,
     max_wait_ticks: int = 150,
+    coords_probe: Optional[Callable[[object], bool]] = None,
+    exit_coords_reads: int = 3,
+    grid_retry_ticks: int = 8,
+    debug_sink: Optional[Callable[["BattleDebugState"], None]] = None,
     escape_fn=None,
     log=print,
+    sleep_fn=None,
+    time_fn=None,
+    click_confirm_s: float = 3.0,
+    max_click_retries: int = 2,
 ) -> BattleSummary:
-    """Run one battle to completion.  Returns a :class:`BattleSummary`.
+    """Drive a :class:`BattleMachine` to completion (compatibility wrapper).
 
-    ``capture`` needs ``get_screenshot() -> BGR ndarray`` (DXCamCapture
-    compatible).  All collaborators are injectable for tests.
+    ``BattleHandler`` advances the machine itself, one cycle per mission tick,
+    so the live loop never blocks for the whole fight.  This wrapper keeps the
+    old blocking call for the standalone CLI and the controller tests: it spins
+    the machine and sleeps ``tick`` between cycles.  Every parameter is
+    forwarded unchanged; see :class:`BattleMachine` for the battle-exit rule and
+    the round loop.
     """
-    policy = policy or SimpleTTCPolicy()
-    vision = vision or CombatVision()
-    if actions is None:
-        frame = capture.get_screenshot()
-        fh, fw = frame.shape[:2]
-        offset = (getattr(capture, "offset_x", 0),
-                  getattr(capture, "offset_y", 0))
-        actions = CombatActions(frame_size=(fw, fh), offset=offset,
-                                dry_run=dry_run, log=log)
-    escape_fn = escape_fn or _default_escape_pressed
-
-    summary = BattleSummary()
-    tracker = PhaseTracker(agreement)
-    not_in_battle_since: float | None = None
-    waiting_for_phase_change = False
-    idle_ticks = 0
-
+    sleep_fn = sleep_fn or time.sleep
+    machine = BattleMachine(
+        capture, policy, actions, vision=vision, dry_run=dry_run,
+        agreement=agreement, tick=tick, exit_stable_s=exit_stable_s,
+        act_below_timer=act_below_timer, max_rounds=max_rounds,
+        max_wait_ticks=max_wait_ticks, coords_probe=coords_probe,
+        exit_coords_reads=exit_coords_reads, grid_retry_ticks=grid_retry_ticks,
+        debug_sink=debug_sink, escape_fn=escape_fn, log=log, time_fn=time_fn,
+        click_confirm_s=click_confirm_s, max_click_retries=max_click_retries)
     while True:
-        if escape_fn():
-            log("combat: escape pressed, stopping")
-            summary.outcome = "escape"
-            return summary
-
-        frame = capture.get_screenshot()
-        state = vision.analyze(frame)
-        summary.last_state = state
-        stable = tracker.update(state.phase)
-
-        # --- battle exit: NOT_IN_BATTLE stable for a couple of seconds
-        if stable == NOT_IN_BATTLE and state.phase == NOT_IN_BATTLE:
-            if not_in_battle_since is None:
-                not_in_battle_since = time.monotonic()
-            elif time.monotonic() - not_in_battle_since >= exit_stable_s:
-                summary.outcome = "exited"
-                log(f"combat: battle over after {summary.rounds} round(s)")
-                return summary
-        else:
-            not_in_battle_since = None
-
-        # --- act?
-        timer_urgent = (
-            state.phase == CHOOSING
-            and state.timer_seconds is not None
-            and state.timer_confidence >= 0.6
-            and state.timer_seconds <= act_below_timer)
-        if state.phase == CHOOSING and (stable == CHOOSING or timer_urgent):
-            if not waiting_for_phase_change:
-                if timer_urgent and stable != CHOOSING:
-                    log(f"combat: timer at {state.timer_seconds}s -- acting "
-                        "without full phase agreement")
-                actions.set_panel_bbox(state.panel_bbox)
-                action = policy.choose(state)
-                log(f"combat: round {summary.rounds + 1}: "
-                    f"{action.describe()}")
-                _execute(action, state, actions)
-                summary.rounds += 1
-                summary.actions.append(action.describe())
-                waiting_for_phase_change = True
-                idle_ticks = 0
-                if summary.rounds >= max_rounds:
-                    summary.outcome = "max-rounds"
-                    return summary
-        elif state.phase != CHOOSING:
-            waiting_for_phase_change = False
-
-        idle_ticks += 1
-        if idle_ticks > max_wait_ticks:
-            log("combat: no phase progress, giving up")
-            summary.outcome = "stalled"
-            return summary
+        outcome = machine.advance()
+        if outcome != BattleMachine.BUSY:
+            return machine.summary
         if tick > 0:
-            time.sleep(tick)
+            sleep_fn(tick)
+
+
+def _best_guess(last_gag_action: CombatAction | None, state: BattleState,
+                log) -> CombatAction:
+    """A non-PASS action for an unreadable gag grid.
+
+    Prefers replaying the last gag position that DID click (still stocked a
+    moment ago); otherwise blindly targets the lowest THROW column, which is
+    stocked from the very first street cog.  Never a silent PASS.
+    """
+    if last_gag_action is not None:
+        return last_gag_action
+    return CombatAction(kind="gag", track=THROW, slot=0, target=None)
 
 
 def _execute(action: CombatAction, state: BattleState,
-             actions: CombatActions) -> None:
+             actions: CombatActions, capture=None, vision=None) -> None:
     if action.kind == "gag":
         actions.click_gag(action.track, action.slot)
         if action.target is not None:
@@ -182,9 +520,13 @@ def _execute(action: CombatAction, state: BattleState,
     elif action.kind == "pass":
         actions.click_pass()
     elif action.kind == "run":
-        actions.click_run()
-    elif action.kind == "sos":
-        actions.click_sos()
+        # RUN -> confirmation dialog -> OK.  Verify the dialog appeared with
+        # combat_vision.detect_run_confirmation when a capture is available.
+        detect = grab = None
+        if capture is not None and hasattr(capture, "get_screenshot"):
+            from combat_vision import detect_run_confirmation
+            detect, grab = detect_run_confirmation, capture.get_screenshot
+        actions.run_away(detect=detect, grab=grab)
     else:
         raise ValueError(f"unknown action kind {action.kind!r}")
 

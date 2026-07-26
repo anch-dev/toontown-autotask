@@ -1,0 +1,40 @@
+{
+    "source": "Toontown Rewritten Wiki (toontownrewritten.wiki / toontownrewritten.fandom.com) street pages, cross-checked against the classic Toontown Online street suit distributions and StrategyWiki Toontown Central Info.",
+    "source_urls": [
+        "https://toontownrewritten.wiki/Loopy_Lane",
+        "https://toontownrewritten.wiki/Silly_Street",
+        "https://toontownrewritten.wiki/Punchline_Place",
+        "https://strategywiki.org/wiki/Disney's_Toontown_Online/Toontown_Central_Info"
+    ],
+    "date": "2026-07-24",
+    "notes": [
+        "suit_split values are percentages of roaming cogs by department and sum to 100 per street.",
+        "Loopy Lane is Lawbot-heavy (70%). The TASK_READER task prompt's '=~40% Lawbot' was an approximation; the sourced TTR value is 70%. The qualitative TTR wiki text ('high percentage of Lawbots, equally low percentage of the others') is consistent with 70/10/10/10.",
+        "Silly Street is an even 25% split across all four departments.",
+        "Punchline Place is Sellbot/Cashbot-heavy (40%/40%), Lawbot/Bossbot low (10%/10%).",
+        "level_range is the normal roaming cog level band for all three Toontown Central streets (1-3); a Sellbot field office can push a stray Sellbot to level 4, and cog invasions raise the whole street to levels 1-8. These extremes are NOT reflected in level_range.",
+        "Only Loopy Lane is currently graphed (graphs.json key 'loopylane'); Silly Street and Punchline Place have no graph yet (graph: null) so the resolver marks DEFEAT/RECOVER tasks routed to them as not-yet-navigable."
+    ],
+    "conflict_note": "One qualitative TTR source described Loopy Lane only as 'high Lawbot / equally low others' without numbers; a numeric source gave 70/10/10/10. Numeric TTR-specific value preferred. No source conflict on Silly Street (25 each) or Punchline Place (40/40/10/10).",
+    "playground": "Toontown Central",
+    "streets": {
+        "Loopy Lane": {
+            "graph": "loopylane",
+            "connects_to": "Minnie's Melodyland",
+            "suit_split": {"Sellbot": 10, "Cashbot": 10, "Lawbot": 70, "Bossbot": 10},
+            "level_range": [1, 3]
+        },
+        "Silly Street": {
+            "graph": null,
+            "connects_to": "Daisy Gardens",
+            "suit_split": {"Sellbot": 25, "Cashbot": 25, "Lawbot": 25, "Bossbot": 25},
+            "level_range": [1, 3]
+        },
+        "Punchline Place": {
+            "graph": null,
+            "connects_to": "Donald's Dock",
+            "suit_split": {"Sellbot": 40, "Cashbot": 40, "Lawbot": 10, "Bossbot": 10},
+            "level_range": [1, 3]
+        }
+    }
+}

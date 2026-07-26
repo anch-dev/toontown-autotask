@@ -92,8 +92,12 @@ def location_line_candidates() -> list[str]:
 
 # ---------------------------------------------------------------- buildings
 # nameless3, door0, HQdoor1 ... single-token editor placeholders; real
-# building names contain spaces (or at least never end in a bare index)
-_PLACEHOLDER = re.compile(r'^(?:[a-z]+\d*|[A-Za-z]+\d+)$')
+# building names contain spaces (or at least never end in a bare index).
+# 'Nameless' (capitalised, no trailing index) slipped through and reached the
+# vocabulary as a real building -- five Silly Street doors carry it. A short,
+# generic entry like that is a magnet for fuzzy matching, so any garbled OCR
+# snaps onto it instead of failing cleanly.
+_PLACEHOLDER = re.compile(r'^(?:[a-z]+\d*|[A-Za-z]+\d+|[Nn]ameless)$')
 _GRAPHS_JSON = Path(__file__).with_name('graphs.json')
 
 

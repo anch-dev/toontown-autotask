@@ -1,0 +1,151 @@
+"""Tests for scripted_tasks: JSON round-trip + file-watching provider."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import scripted_tasks as st
+from task_reader import Location, Task
+
+
+def _write(path: Path, obj, mtime_ns: int) -> None:
+    Path(path).write_text(json.dumps(obj), encoding="utf-8")
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+# ---------------------------------------------------------------------------
+# Round-trip
+# ---------------------------------------------------------------------------
+
+class TestRoundTrip(unittest.TestCase):
+    def test_full_task_round_trips(self):
+        task = Task(
+            kind="DEFEAT_COG", cog="Bloodsucker", count=6, min_level=4,
+            progress=(2, 6),
+            location=Location(street="Loopy Lane", any_street=False),
+            slot=1, supported=True, confidence=0.87,
+            field_confidence={"target": 0.9, "location": 0.8},
+            raw_lines=["6 Bloodsuckers", "Loopy Lane"],
+            raw_fields={"building"},
+        )
+        doc = st.task_to_json(task)
+        # survives a real JSON serialise/parse
+        again = st.task_from_json(json.loads(json.dumps(doc)))
+        self.assertEqual(again, task)
+
+    def test_minimal_task_round_trips(self):
+        task = Task(kind="COMPLETE")
+        again = st.task_from_json(json.loads(json.dumps(st.task_to_json(task))))
+        self.assertEqual(again, task)
+
+    def test_location_flags_round_trip(self):
+        task = Task(kind="DEFEAT_COG", cog="Cogs",
+                    location=Location(any_street=True, toon_hq=True))
+        again = st.task_from_json(st.task_to_json(task))
+        self.assertTrue(again.location.any_street)
+        self.assertTrue(again.location.toon_hq)
+        self.assertFalse(again.location.anywhere)
+
+    def test_from_json_requires_kind(self):
+        with self.assertRaises(ValueError):
+            st.task_from_json({"cog": "Flunky"})
+
+    def test_example_file_parses(self):
+        doc = json.loads((Path(__file__).with_name(
+            "example_injected_task.json")).read_text())
+        tasks = st.tasks_from_document(doc)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0].kind, "DEFEAT_COG")
+        self.assertEqual(tasks[0].cog, "Bloodsucker")
+        self.assertEqual(tasks[1].kind, "VISIT")
+        self.assertEqual(tasks[1].location.building, "Jest for Laughs")
+
+    def test_document_shapes(self):
+        one = {"kind": "VISIT"}
+        self.assertEqual(len(st.tasks_from_document(one)), 1)
+        self.assertEqual(len(st.tasks_from_document([one, one])), 2)
+        self.assertEqual(len(st.tasks_from_document({"tasks": [one]})), 1)
+
+
+# ---------------------------------------------------------------------------
+# File-watching provider
+# ---------------------------------------------------------------------------
+
+class TestScriptedProvider(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+
+    def tearDown(self):
+        for p in self.dir.glob("*"):
+            p.unlink()
+        self.dir.rmdir()
+
+    def test_absent_file_polls_none(self):
+        p = st.ScriptedTaskProvider(self.path)
+        self.assertIsNone(p.poll())
+
+    def test_poll_is_idempotent_until_ack(self):
+        _write(self.path, [{"kind": "DEFEAT_COG", "cog": "Flunky"},
+                           {"kind": "VISIT", "npc": "x"}], 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        a = p.poll()
+        self.assertIs(p.poll(), a)          # same object, no advance
+        self.assertEqual(len(p), 2)
+        self.assertEqual(a.cog, "Flunky")
+
+    def test_ack_advances_then_consumes_file(self):
+        _write(self.path, [{"kind": "DEFEAT_COG", "cog": "Flunky"},
+                           {"kind": "VISIT", "npc": "x"}], 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        a = p.poll()
+        p.ack(a)
+        b = p.poll()
+        self.assertEqual(b.kind, "VISIT")
+        self.assertEqual(len(p), 1)
+        p.ack(b)
+        self.assertEqual(len(p), 0)
+        self.assertIsNone(p.poll())
+        # file retired so it is not reloaded
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.dir / "inject.json.consumed").exists())
+
+    def test_stale_ack_is_noop(self):
+        _write(self.path, {"kind": "VISIT"}, 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        p.poll()
+        p.ack(Task(kind="RECOVER"))          # not the head
+        self.assertEqual(len(p), 1)
+
+    def test_new_file_after_consume_is_picked_up(self):
+        _write(self.path, {"kind": "VISIT"}, 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        p.ack(p.poll())
+        self.assertIsNone(p.poll())
+        _write(self.path, {"kind": "DEFEAT_COG", "cog": "Yesman"}, 2_000)
+        got = p.poll()
+        self.assertIsNotNone(got)
+        self.assertEqual(got.cog, "Yesman")
+
+    def test_rewrite_replaces_queue(self):
+        _write(self.path, {"kind": "VISIT", "npc": "a"}, 1_000)
+        p = st.ScriptedTaskProvider(self.path)
+        self.assertEqual(p.poll().kind, "VISIT")
+        _write(self.path, {"kind": "DEFEAT_COG", "cog": "Tightwad"}, 2_000)
+        self.assertEqual(p.poll().cog, "Tightwad")
+
+    def test_invalid_file_quarantined(self):
+        self.path.write_text("{ this is not json", encoding="utf-8")
+        os.utime(self.path, ns=(1_000, 1_000))
+        p = st.ScriptedTaskProvider(self.path)
+        self.assertIsNone(p.poll())
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.dir / "inject.json.invalid").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

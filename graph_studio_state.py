@@ -28,6 +28,18 @@ UNDO_DEPTH = 200
 DEFAULT_AUTO_SPACING = 20.0
 TEXT_FIELDS = ("label", "building")
 
+# Square side length stamped on a node created under each create mode.
+# waypoint/door match the type's effective default (so area_size stays None
+# and untouched graphs remain diff-clean); tunnel is deliberately smaller than
+# the waypoint default, so it is persisted explicitly.
+CREATE_AREA_SIZE = {"waypoint": 40.0, "tunnel": 10.0, "door": 0.0}
+DEFAULT_CREATE_MODE = "waypoint"
+
+
+def default_area_for_type(node_type: str) -> float:
+    """Square side length used when a node carries no explicit area_size."""
+    return 0.0 if node_type == "door" else DEFAULT_NODE_AREA_SIZE
+
 
 class StudioState:
     """All graph mutations behind the studio, independent of the web layer.
@@ -46,6 +58,7 @@ class StudioState:
         self.dirty = False
         self.auto_record_enabled = False
         self.auto_record_spacing = DEFAULT_AUTO_SPACING
+        self.create_mode = DEFAULT_CREATE_MODE
         self._undo: list[tuple] = []
         self._redo: list[tuple] = []
         self._coalesce_tag: object = None
@@ -230,17 +243,38 @@ class StudioState:
             ),
         )
 
+    def set_create_mode(self, mode: str) -> None:
+        """Set the node type (and per-type size) new nodes are created with.
+
+        This is a persistent editor setting, not a graph mutation: it is not
+        snapshotted, so it survives undo/redo unchanged and stays active
+        across placements until the user picks another mode.
+        """
+        if mode not in NODE_TYPES:
+            raise ValueError(f'Unknown node type "{mode}"')
+        self.create_mode = mode
+
     def add_node(self, x: float, y: float, *, connect: bool = False) -> int:
         self._snapshot()
         node = self._next_id()
+        node_type = self.create_mode
+        create_size = CREATE_AREA_SIZE.get(node_type, DEFAULT_NODE_AREA_SIZE)
+        # Keep area_size omitted (None) when the mode's create size already
+        # equals the type's effective default, so waypoints/doors stay
+        # diff-clean; only tunnels persist an explicit smaller square.
+        area_size = (
+            None
+            if create_size == default_area_for_type(node_type)
+            else create_size
+        )
         self.graph.add_node(
             node,
             pos=(float(x), float(y)),
             label=None,
-            type="waypoint",
+            type=node_type,
             building=None,
             avoid=False,
-            area_size=None,
+            area_size=area_size,
         )
         if connect and self.selected is not None and self.selected in self.graph:
             self._add_edge(self.selected, node)
@@ -402,11 +436,7 @@ class StudioState:
         """JSON-safe snapshot of everything the browser needs to render."""
         entry = serialise_graph(self.graph)
         for node in entry["nodes"]:
-            default_area = (
-                0.0
-                if node.get("type") == "door"
-                else DEFAULT_NODE_AREA_SIZE
-            )
+            default_area = default_area_for_type(node.get("type", "waypoint"))
             node["effective_area_size"] = float(
                 node.get("area_size", default_area)
             )
@@ -430,6 +460,7 @@ class StudioState:
                 "enabled": self.auto_record_enabled,
                 "spacing": self.auto_record_spacing,
             },
+            "create_mode": self.create_mode,
             "can_undo": self.can_undo,
             "can_redo": self.can_redo,
         }

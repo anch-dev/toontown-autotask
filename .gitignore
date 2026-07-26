@@ -12,3 +12,5 @@ datasets/
 runs/
 # Raw run recordings (frames + telemetry): gigabytes, regenerated per run.
 recordings/
+# Classifier-eval contact sheets / scratch outputs (evaluate_nametag_classifier.py).
+eval_out/

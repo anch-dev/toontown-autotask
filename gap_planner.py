@@ -66,6 +66,11 @@ class BearingThreat(Protocol):
     proximity: float  # 0..1 closeness weight (tag height ramp)
     threat: float  # scalar threat weight (ghosts arrive pre-decayed)
     blocking: bool  # close-and-central: always a hard wedge
+    # Optional (read via getattr, default False): when True this detection is
+    # the HOMING target — the planner paints no wedge for it and pulls the
+    # steering target toward its bearing instead of the route. Duck-typed so
+    # threats that predate homing (e.g. test fakes) are treated as non-targets.
+    # is_home_target: bool
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,12 @@ class GapDecision:
     ``gaps`` lists the free intervals in degrees for telemetry/HUD.
     ``context_used`` records whether corridor/door geometry participated
     (False = cogs-only degraded mode).
+
+    ``homing_locked`` is True while a HOMING target is present in the threats
+    (the planner painted no wedge for it and pulled toward it instead of the
+    route); ``homing_target_bearing`` is that target's bearing (signed
+    degrees, positive = left) or ``None`` when not homing. Both default so
+    every pre-homing construction / recording stays valid.
     """
 
     target_bearing: float
@@ -120,6 +131,8 @@ class GapDecision:
     turn_direction: float
     gaps: tuple[tuple[float, float], ...]
     context_used: bool
+    homing_locked: bool = False
+    homing_target_bearing: float | None = None
 
 
 class GapPlanner:
@@ -271,6 +284,13 @@ class GapPlanner:
         threats: Sequence[BearingThreat],
     ) -> None:
         for threat in threats:
+            if getattr(threat, "is_home_target", False):
+                # The homing target is what we WANT to walk into: never paint
+                # its wedge (no cost, no hard, no forward veto). Other cogs,
+                # walls and doors still paint, so obstacles on the way in are
+                # avoided and only the target's own dead-ahead block is
+                # relaxed.
+                continue
             if threat.threat <= 0.0 and not threat.blocking:
                 continue
             center = -threat.offset * self.horizontal_fov_degrees
@@ -380,6 +400,7 @@ class GapPlanner:
         forward_blocked: bool,
         context_used: bool,
         raw_target: float,
+        home_bearing: float | None = None,
     ) -> GapDecision:
         """No admissible gap: command a definite rotation, never a freeze.
 
@@ -430,6 +451,8 @@ class GapPlanner:
             turn_direction=direction,
             gaps=(),
             context_used=context_used,
+            homing_locked=home_bearing is not None,
+            homing_target_bearing=home_bearing,
         )
 
     def plan(
@@ -443,6 +466,13 @@ class GapPlanner:
         hard = [False] * count
         veto = [False] * count
         self._paint_cogs(cost, hard, veto, threats)
+        # Homing: if a threat is flagged the target, its wedge was skipped
+        # above and its bearing becomes the pull, overriding the route.
+        home_bearing: float | None = None
+        for threat in threats:
+            if getattr(threat, "is_home_target", False):
+                home_bearing = -threat.offset * self.horizontal_fov_degrees
+                break
         context_used = False
         route_bearing = 0.0
         if context is not None:
@@ -455,6 +485,10 @@ class GapPlanner:
             route_bearing = min(
                 self.span_degrees, max(-self.span_degrees, context.route_heading_error)
             )
+        if home_bearing is not None:
+            route_bearing = min(
+                self.span_degrees, max(-self.span_degrees, home_bearing)
+            )
         forward_blocked = veto[self._center_index]
 
         blocked = [
@@ -465,7 +499,8 @@ class GapPlanner:
         if not gaps:
             raw_target = route_bearing
             return self._blocked_decision(
-                blocked, cost, forward_blocked, context_used, raw_target
+                blocked, cost, forward_blocked, context_used, raw_target,
+                home_bearing,
             )
 
         def sweep_cost(target: float) -> float:
@@ -515,4 +550,6 @@ class GapPlanner:
             turn_direction=0.0,
             gaps=tuple(gaps),
             context_used=context_used,
+            homing_locked=home_bearing is not None,
+            homing_target_bearing=home_bearing,
         )

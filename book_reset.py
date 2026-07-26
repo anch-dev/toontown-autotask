@@ -1,0 +1,1085 @@
+"""Shticker-book primitive: universal reset AND location sensor.
+
+One robust flow, read off the screen and driven by synthetic clicks (no
+memory reading): open the Shticker book -> go to its MAP page -> then either
+(a) READ the current location ("You are in: <playground> / <street>") or
+(b) click "Back to Playground" and confirm the zone teleport happened.
+
+This is the terminal escalation for every recovery failure ("return to
+playground") and a ground-truth location sensor for lost-position recovery.
+
+Design mirrors :mod:`combat_actions`: pure geometry + a thin, dependency
+injected click layer with a ``dry_run`` mode, so everything is exercisable
+offline.  Nothing heavy is imported at module load -- PaddleOCR (for the
+location text) and pyautogui (for real clicks) are both lazy, so importing
+this module never pulls paddle/torch/cv2 into the process.
+
+Calibration provenance (both 800x600 Toontown Realms captures, which the
+user confirms are pixel-identical to TTR -- see BOOK_RESET.md):
+
+  * ``reference_ui/return_to_pg/ttr-screenshot-Fri-Jul-24-...png`` -- the
+    open book on the MAP page.  Source of every open-book / map-page anchor:
+    the green book border, the map page-tab (3rd from the top, selected),
+    the "Go Home" / "Back to Playground" yellow buttons, and the
+    "You are in:" location text box.
+  * ``reference_ui/return_to_pg/ttr-screenshot-Thu-Jul-16-...png`` -- a
+    STREET scene (Pet Shop) with the F1 coordinate bubble open and the book
+    CLOSED.  A negative golden (book not open) and the source of the
+    closed-book toggle icon in the bottom-right corner.
+
+All geometry is stored as FRACTIONS of the frame so other window sizes scale
+automatically.  Colour gates are written to be channel-order independent
+(they only ever compare the green channel against the max/min of the other
+two), so a frame may be RGB or the pipeline's raw BGR -- both work.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Sequence
+
+import numpy as np
+
+from mission_contracts import BaseStateHandler, HandlerResult, TickSnapshot
+import task_vocab as vocab
+
+# ---------------------------------------------------------------------------
+# Geometry -- fractions of the frame (calibrated on the 800x600 captures).
+# ---------------------------------------------------------------------------
+
+# Page-tab column on the right edge of the book.  Eleven tabs run top-to-bottom
+# at a ~25.5 px pitch starting at y=73, measured on the 800x600 captures:
+#   1 box   2 globe   3 MAP   4 GAGS (cupcake)   5 TASKS   6 film
+#   7 gear  8 fish    9 building  10 barrel  11 kite
+# The MAP index is confirmed by reference_ui/return_to_pg/map_button_highlighted.png,
+# which caught the hover tooltip reading "Map" pinned to the 3rd tab.
+_TAB_X_FRAC = 682 / 800
+_TAB_Y0, _TAB_PITCH = 73.0, 25.5
+
+
+def _tab_frac(index: int) -> tuple[float, float]:
+    """Centre of the 1-based page tab ``index`` as (x, y) fractions."""
+    return (_TAB_X_FRAC, (_TAB_Y0 + _TAB_PITCH * (index - 1)) / 600)
+
+
+MAP_TAB_FRAC = _tab_frac(3)                    # (0.8525, 0.2050)
+GAG_TAB_FRAC = _tab_frac(4)                    # cupcake icon
+TASKS_TAB_FRAC = _tab_frac(5)                  # (the bot reads tasks via End)
+# The two yellow buttons at the bottom-right of the map page (centres).
+GO_HOME_FRAC = (443 / 800, 459 / 600)          # (0.5538, 0.7650)
+BACK_TO_PLAYGROUND_FRAC = (560 / 800, 459 / 600)   # (0.7000, 0.7650)
+# The closed/open book toggle icon in the bottom-right CORNER of the screen.
+# Same corner opens the book (closed -> green "?" book icon) and closes it
+# (open -> open-book icon); clicking it toggles.
+BOOK_TOGGLE_FRAC = (762 / 800, 560 / 600)      # (0.9525, 0.9333)
+
+# "You are in:" location text box (x, y, w, h) as fractions.
+LOCATION_ROI_FRAC = (158 / 800, 442 / 600, 240 / 800, 36 / 600)
+
+# Vertical book-border sample strips (x0, y0, x1, y1) fractions -- both the
+# left and right green frame rails.  Both must be green for "book open".
+LEFT_BORDER_FRAC = (95 / 800, 80 / 600, 120 / 800, 470 / 600)
+RIGHT_BORDER_FRAC = (690 / 800, 80 / 600, 715 / 800, 470 / 600)
+# Bottom button band, wide enough to catch EITHER button layout.
+#
+# The map page shows two buttons on a street ("Go Home" + "Back to Playground")
+# but only ONE in the playground ("Go Home") -- you cannot go back to where you
+# already are. Measured yellow fractions in this band:
+#
+#     map (street) 0.571 | map (playground) 0.200 | GAG page 0.313 | street 0.000
+#
+# Note the ordering: the gag page's yellow STICKY NOTE (x 382..478, y 372..476)
+# outscores a legitimate in-playground map page. So yellow alone cannot identify
+# the map page in either direction -- narrowing the band to the
+# Back-to-Playground button rejects the gag page but also rejects every
+# in-playground map page, and widening it accepts both. The page test therefore
+# needs a SECOND, independent signal: see LOCATION_TEXT_THRESHOLD.
+BUTTON_BAND_FRAC = (405 / 800, 445 / 600, 640 / 800, 475 / 600)
+
+# Detection thresholds (see BOOK_RESET.md for the measured separation:
+# border-green min(L,R) MAP 0.068 vs STREET 0.005; button-yellow MAP 0.57
+# vs GAG PAGE 0.05 vs STREET 0.00).
+BORDER_OPEN_THRESHOLD = 0.03
+# Any yellow button present at all (0.10 clears the one-button in-playground
+# map page at 0.200 and rejects a page with no buttons at 0.000).
+BUTTON_YELLOW_THRESHOLD = 0.10
+# Black text in the "You are in:" box. THIS is what actually identifies the map
+# page -- it is the only page that states your location, which is precisely
+# what the reset reads it for. Ink = ALL THREE channels dark (same trick as the
+# black-screen detector), which keeps the gate channel-order independent and
+# rejects the merely-cream sticky note. Measured ink fraction:
+#     map (street) 0.120 | map (playground) 0.120 | GAG page 0.0014
+# ~87x separation; 0.05 sits ~36x above the gag page and ~2.4x below the maps.
+LOCATION_TEXT_THRESHOLD = 0.05
+# A pixel is ink only when every channel is at or below this level.
+LOCATION_INK_LEVEL = 100
+# Black/zone-transition detection (same trick navigate_mission uses: the
+# teleport blanks the screen while the destination playground loads).
+BLACK_LEVEL = 12
+BLACK_FRACTION_THRESHOLD = 0.85
+
+# Page identifiers.
+PAGE_NONE = "none"      # book is closed
+PAGE_MAP = "map"        # book open on the map page
+PAGE_OTHER = "other"    # book open on some other page (no reference capture)
+
+# Playground display name (as the "You are in:" box reads it, task_vocab
+# closed vocabulary) -> graphs.json graph key.  Only Toontown Central is
+# graphed today; every other playground stays absent (an ungraphed reset
+# destination parks the bot in IDLE, it does not fail -- see FM-10).
+PLAYGROUND_GRAPHS = {"Toontown Central": "ttc"}
+
+# The word the book prints on line 2 when the toon is in the playground hub
+# rather than on one of its streets.
+PLAYGROUND_WORD = "Playground"
+
+
+# ---------------------------------------------------------------------------
+# Colour gates (channel-order independent: green is channel 1 either way).
+# ---------------------------------------------------------------------------
+
+def _channels(frame: np.ndarray):
+    a = frame.astype(np.int16)
+    c0, g, c2 = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+    outer_max = np.maximum(c0, c2)
+    outer_min = np.minimum(c0, c2)
+    return g, outer_max, outer_min
+
+
+def _book_green_mask(frame: np.ndarray) -> np.ndarray:
+    """The book's desaturated sage-green frame rail (~(134,164,130))."""
+    g, omax, omin = _channels(frame)
+    return ((g >= 140) & (g <= 190) & (omin >= 105) & (omax <= 165)
+            & (g - omax >= 4))
+
+
+def _button_yellow_mask(frame: np.ndarray) -> np.ndarray:
+    """Bright button yellow: green high, one outer channel high (red), the
+    other low (blue) -- true for yellow regardless of RGB/BGR order."""
+    g, omax, omin = _channels(frame)
+    return (g > 160) & (omax > 190) & (omin < 110)
+
+
+def _crop_frac(frame: np.ndarray, frac) -> np.ndarray:
+    """Crop a rail region given as (x0, y0, x1, y1) fractions."""
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = frac
+    return frame[round(y0 * h):round(y1 * h), round(x0 * w):round(x1 * w)]
+
+
+def _roi_xywh(frame: np.ndarray, frac) -> np.ndarray:
+    h, w = frame.shape[:2]
+    x0, y0, fw, fh = frac
+    x, y = round(x0 * w), round(y0 * h)
+    return frame[y:y + round(fh * h), x:x + round(fw * w)]
+
+
+# ---------------------------------------------------------------------------
+# State + location dataclasses
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BookState:
+    """What the Shticker book is doing this frame."""
+
+    is_open: bool
+    page: str                 # PAGE_NONE / PAGE_MAP / PAGE_OTHER
+    border_score: float       # min(left, right) green rail fraction
+    button_score: float       # yellow fraction in the button band
+    location_score: float = 0.0   # dark-text fraction in the "You are in:" box
+
+    @property
+    def is_map(self) -> bool:
+        return self.page == PAGE_MAP
+
+
+@dataclass
+class LocationReading:
+    """Parsed "You are in:" text, snapped onto the closed vocabulary."""
+
+    playground: Optional[str]
+    street: Optional[str]
+    raw_text: str = ""
+    confidence: float = 0.0
+    # True when the book's second line literally reads "Playground" -- i.e. the
+    # toon is in the playground hub itself, not on one of its streets. Without
+    # this the two cases are indistinguishable downstream: both leave ``street``
+    # None (the word "Playground" snaps onto no street vocabulary), so the
+    # dashboard could only ever say "Toontown Central" and never say WHERE in
+    # Toontown Central.
+    in_playground: bool = False
+
+    @property
+    def resolved(self) -> bool:
+        return self.playground is not None
+
+    @property
+    def where(self) -> Optional[str]:
+        """'Toontown Central / Playground' or '... / Loopy Lane'."""
+        if self.playground is None:
+            return None
+        if self.street:
+            return f"{self.playground} / {self.street}"
+        if self.in_playground:
+            return f"{self.playground} / {PLAYGROUND_WORD}"
+        return self.playground
+
+
+@dataclass
+class BookResetResult:
+    """Outcome of a full return-to-playground reset."""
+
+    success: bool
+    teleport_initiated: bool
+    book_opened: bool
+    location: Optional[LocationReading] = None
+    detail: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Detectors (pure, frame-in)
+# ---------------------------------------------------------------------------
+
+def _location_text_score(frame: np.ndarray) -> float:
+    """Black-ink fraction inside the "You are in:" box.
+
+    Ink means EVERY channel is dark, not "the average is dark": a luminance
+    grey would weight R and B differently and so depend on channel order, and
+    a channel mean rates the cream sticky note nearly as inky as real text
+    (0.089 vs 0.130 -- unusably close). Requiring all three channels dark
+    separates them ~87x (0.0014 vs 0.120).
+    """
+    roi = _roi_xywh(frame, LOCATION_ROI_FRAC)
+    if roi.size == 0:
+        return 0.0
+    return float(
+        np.all(roi.astype(np.int16) <= LOCATION_INK_LEVEL, axis=-1).mean()
+    )
+
+
+def detect_book_state(frame: Optional[np.ndarray]) -> BookState:
+    """Is the book open, and on which page?
+
+    Open-ness anchors on the green book frame rails (both must be green).
+
+    The MAP page needs TWO independent signals, because neither suffices:
+
+      * a yellow button in the bottom band -- but the gag page's sticky note
+        is yellow too, and outscores an in-playground map page (which has only
+        the "Go Home" button, no "Back to Playground"); and
+      * dark text in the "You are in:" box -- the map page is the only page
+        that states your location.
+
+    Requiring both accepts the map page whether the toon is on a street or in
+    the playground, and rejects the gag page.  Robust to channel order.
+    """
+    if frame is None or frame.size == 0:
+        return BookState(False, PAGE_NONE, 0.0, 0.0, 0.0)
+    left = _book_green_mask(_crop_frac(frame, LEFT_BORDER_FRAC)).mean()
+    right = _book_green_mask(_crop_frac(frame, RIGHT_BORDER_FRAC)).mean()
+    border_score = float(min(left, right))
+    is_open = border_score >= BORDER_OPEN_THRESHOLD
+    if not is_open:
+        return BookState(False, PAGE_NONE, border_score, 0.0, 0.0)
+    button_score = float(_button_yellow_mask(
+        _crop_frac(frame, BUTTON_BAND_FRAC)).mean())
+    location_score = _location_text_score(frame)
+    page = (
+        PAGE_MAP
+        if button_score >= BUTTON_YELLOW_THRESHOLD
+        and location_score >= LOCATION_TEXT_THRESHOLD
+        else PAGE_OTHER
+    )
+    return BookState(True, page, border_score, button_score, location_score)
+
+
+def black_screen_fraction(frame: Optional[np.ndarray]) -> float:
+    """Fraction of near-black pixels -- the zone-loading blackout signal."""
+    if frame is None or frame.size == 0:
+        return 0.0
+    dark = np.all(frame.astype(np.int16) <= BLACK_LEVEL, axis=-1)
+    return float(dark.mean())
+
+
+def is_black_screen(frame: Optional[np.ndarray],
+                    threshold: float = BLACK_FRACTION_THRESHOLD) -> bool:
+    """A teleport (to the playground) blanks the screen while it loads."""
+    return black_screen_fraction(frame) > threshold
+
+
+# ---------------------------------------------------------------------------
+# Location text OCR (lazy PaddleOCR; closed-vocabulary snapping)
+# ---------------------------------------------------------------------------
+
+_YOU_ARE_IN = re.compile(r"(?i)\byou\s*are\s*in\b\s*:?\s*")
+
+
+def _snap(text: str, candidates: Sequence[str],
+          cutoff: float = 72.0) -> tuple[Optional[str], float]:
+    """Fuzzy-snap free OCR text onto a closed vocabulary (rapidfuzz, with a
+    difflib fallback).  Mirrors task_reader._snap so behaviour matches the
+    task pipeline."""
+    if not text or not candidates:
+        return None, 0.0
+    try:
+        from rapidfuzz import fuzz, process
+        got = process.extractOne(text, list(candidates), scorer=fuzz.ratio,
+                                  score_cutoff=cutoff)
+        if got is None:
+            return None, 0.0
+        return got[0], got[1] / 100.0
+    except ImportError:
+        import difflib
+        got = difflib.get_close_matches(text, list(candidates), n=1,
+                                        cutoff=cutoff / 100.0)
+        if not got:
+            return None, 0.0
+        ratio = difflib.SequenceMatcher(None, text, got[0]).ratio()
+        return got[0], ratio
+
+
+class PaddleLocationOcr:
+    """Lazy PaddleOCR wrapper that reads the location text lines.
+
+    The import is deferred and follows task_reader's paddle-before-torch
+    dance so the two incompatible cuDNN builds never collide.  Construct only
+    after :meth:`available` returns True; the module imports fine without it.
+    """
+
+    _engine = None
+
+    @staticmethod
+    def _import_paddle_first() -> None:
+        import sys
+        import paddle  # noqa: F401  (must precede paddleocr/torch)
+        if "torch" not in sys.modules:
+            sys.modules["torch"] = None
+
+    @classmethod
+    def available(cls) -> bool:
+        try:
+            cls._import_paddle_first()
+            import paddleocr  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _get_engine(cls):
+        if cls._engine is None:
+            cls._import_paddle_first()
+            from paddleocr import PaddleOCR
+            cls._engine = PaddleOCR(
+                use_textline_orientation=False,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                lang="en",
+                # Same oneDNN opt-out as task_reader.PaddleOcrReader: the CPU
+                # paddle build cannot run PP-OCRv5 detection through oneDNN and
+                # fails to empty text rather than to an error.
+                enable_mkldnn=False,
+            )
+        return cls._engine
+
+    def read_lines(self, roi: np.ndarray) -> List[str]:
+        import cv2 as cv
+        gray = roi.astype(np.float32).mean(axis=2).astype(np.uint8)
+        scale = 3
+        gray = cv.resize(gray, (gray.shape[1] * scale, gray.shape[0] * scale),
+                         interpolation=cv.INTER_LANCZOS4)
+        gray = cv.copyMakeBorder(gray, 16, 16, 24, 24, cv.BORDER_CONSTANT,
+                                 value=int(np.median(gray)))
+        bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR)
+        try:
+            results = self._get_engine().predict(bgr)
+        except Exception:
+            return []
+        rows: list[tuple[float, str]] = []
+        for res in results:
+            texts = res.get("rec_texts") or []
+            boxes = res.get("rec_boxes")
+            for i, text in enumerate(texts):
+                y = float(boxes[i][1]) if boxes is not None and len(boxes) > i \
+                    else float(i)
+                if text.strip():
+                    rows.append((y, text.strip()))
+        rows.sort()
+        return [t for _, t in rows]
+
+
+_DEFAULT_OCR: Optional[PaddleLocationOcr] = None
+_DEFAULT_OCR_TRIED = False
+
+
+def get_default_ocr() -> Optional[PaddleLocationOcr]:
+    """Return a shared PaddleLocationOcr, or None if paddle is unavailable."""
+    global _DEFAULT_OCR, _DEFAULT_OCR_TRIED
+    if not _DEFAULT_OCR_TRIED:
+        _DEFAULT_OCR_TRIED = True
+        if PaddleLocationOcr.available():
+            _DEFAULT_OCR = PaddleLocationOcr()
+    return _DEFAULT_OCR
+
+
+def parse_location_lines(lines: Sequence[str]) -> LocationReading:
+    """Snap OCR text lines onto (playground, street).
+
+    Format is "You are in: <Playground>" on line 1 and "<Street>" on line 2,
+    but we tolerate any order / a single joined line by scoring every line
+    against both vocabularies and taking the best assignment.
+    """
+    cleaned = [_YOU_ARE_IN.sub("", ln).strip() for ln in lines]
+    cleaned = [c for c in cleaned if c]
+    raw = " / ".join(cleaned)
+    best_pg = (None, 0.0, -1)     # (name, score, line_index)
+    best_st = (None, 0.0, -1)
+    for i, line in enumerate(cleaned):
+        pg, pscore = _snap(line, vocab.PLAYGROUNDS, cutoff=60.0)
+        if pg and pscore > best_pg[1]:
+            best_pg = (pg, pscore, i)
+        st, sscore = _snap(line, vocab.ALL_STREETS, cutoff=60.0)
+        if st and sscore > best_st[1]:
+            best_st = (st, sscore, i)
+    playground = best_pg[0]
+    # Prefer streets belonging to the resolved playground for the street line.
+    if playground and best_st[2] != best_pg[2]:
+        pg_streets = vocab.STREETS.get(playground, [])
+        if pg_streets and best_st[2] >= 0:
+            st2, sc2 = _snap(cleaned[best_st[2]], pg_streets, cutoff=60.0)
+            if st2:
+                best_st = (st2, sc2, best_st[2])
+    # If the same line won both (single-line case), drop the weaker claim.
+    if best_pg[2] == best_st[2] and best_pg[2] >= 0:
+        if best_pg[1] >= best_st[1]:
+            best_st = (None, 0.0, -1)
+        else:
+            best_pg = (None, 0.0, -1)
+    scores = [s for s in (best_pg[1], best_st[1]) if s > 0]
+    conf = float(sum(scores) / len(scores)) if scores else 0.0
+    # "Playground" as the second line means the hub itself. It snaps onto no
+    # street vocabulary, so without this it silently vanished and a playground
+    # was indistinguishable from "street unreadable".
+    in_pg = False
+    if best_st[0] is None:
+        for i, line in enumerate(cleaned):
+            if i == best_pg[2]:
+                continue
+            word, score = _snap(line, [PLAYGROUND_WORD], cutoff=70.0)
+            if word:
+                in_pg = True
+                break
+    return LocationReading(best_pg[0], best_st[0], raw, conf, in_playground=in_pg)
+
+
+def read_location(frame: Optional[np.ndarray],
+                  ocr: Optional[PaddleLocationOcr] = None
+                  ) -> Optional[LocationReading]:
+    """Read the "You are in:" box off a map-page frame.
+
+    Returns None if no OCR backend is available (paddle not installed) or the
+    frame is empty; otherwise a :class:`LocationReading` (possibly with
+    unresolved fields if the text could not be snapped).
+    """
+    if frame is None or frame.size == 0:
+        return None
+    if ocr is None:
+        ocr = get_default_ocr()
+    if ocr is None:
+        return None
+    roi = _roi_xywh(frame, LOCATION_ROI_FRAC)
+    lines = ocr.read_lines(roi)
+    if not lines:
+        return LocationReading(None, None, "", 0.0)
+    return parse_location_lines(lines)
+
+
+# ---------------------------------------------------------------------------
+# Action layer (dependency-injected clicks, dry-run-able)
+# ---------------------------------------------------------------------------
+
+class BookResetActions:
+    """Open the book, drive the map page, read the location, teleport home.
+
+    Everything is injected for testability:
+      * ``capture_fn`` -- ``() -> frame`` (BGR or RGB), used to verify screen
+        state between clicks.
+      * ``click_fn`` -- ``(screen_x, screen_y) -> None``; defaults to a lazy
+        pyautogui click.  Never imported unless a real click is issued.
+      * ``ocr`` -- a location OCR backend (defaults to the shared paddle one).
+      * ``sleep_fn`` / ``time_fn`` -- injectable clocks for polling.
+
+    ``dry_run`` logs clicks instead of issuing them and treats every
+    verification wait as instantly satisfied, so a full sequence can be
+    exercised with a static ``capture_fn``.
+    """
+
+    def __init__(self, *, capture_fn: Callable[[], np.ndarray],
+                 click_fn: Optional[Callable[[int, int], None]] = None,
+                 frame_size=(800, 600), offset=(0, 0),
+                 ocr: Optional[PaddleLocationOcr] = None,
+                 dry_run: bool = False, click_delay: float = 0.3,
+                 step_timeout: float = 6.0, poll_interval: float = 0.25,
+                 retries: int = 3, log=print,
+                 sleep_fn: Callable[[float], None] = time.sleep,
+                 time_fn: Callable[[], float] = time.monotonic) -> None:
+        self.capture_fn = capture_fn
+        self._click_fn = click_fn
+        self.frame_size = frame_size
+        self.offset = offset
+        self.ocr = ocr
+        self.dry_run = dry_run
+        self.click_delay = click_delay
+        self.step_timeout = step_timeout
+        self.poll_interval = poll_interval
+        self.retries = retries
+        self.log = log
+        self.sleep_fn = sleep_fn
+        self.time_fn = time_fn
+
+    # -- clicking ----------------------------------------------------------
+
+    def _click(self, frac, label: str) -> None:
+        fw, fh = self.frame_size
+        px, py = round(frac[0] * fw), round(frac[1] * fh)
+        sx, sy = px + self.offset[0], py + self.offset[1]
+        if self.dry_run:
+            self.log(f"[dry-run] click {label} at frame=({px},{py}) "
+                     f"screen=({sx},{sy})")
+            return
+        if self._click_fn is not None:
+            self.log(f"click {label} at screen=({sx},{sy})")
+            self._click_fn(sx, sy)
+        else:
+            import pyautogui                    # deferred: game-only dependency
+            self.log(f"click {label} at screen=({sx},{sy})")
+            pyautogui.click(sx, sy)
+        if self.click_delay > 0:
+            self.sleep_fn(self.click_delay)
+
+    # -- polling -----------------------------------------------------------
+
+    def _wait_until(self, predicate: Callable[[np.ndarray], bool],
+                    label: str) -> bool:
+        """Poll capture_fn until predicate holds or step_timeout elapses.
+
+        In dry-run there is no live game to change state, so the wait is
+        treated as instantly satisfied (the sequence is what's under test).
+        """
+        if self.dry_run:
+            self.log(f"[dry-run] assume {label}")
+            return True
+        deadline = self.time_fn() + self.step_timeout
+        while self.time_fn() < deadline:
+            frame = self.capture_fn()
+            if predicate(frame):
+                return True
+            self.sleep_fn(self.poll_interval)
+        return False
+
+    def _click_until(self, frac, label: str,
+                     predicate: Callable[[np.ndarray], bool]) -> bool:
+        if predicate(self.capture_fn()):
+            return True
+        for attempt in range(1, self.retries + 1):
+            self._click(frac, f"{label} (try {attempt})")
+            if self._wait_until(predicate, f"{label} settled"):
+                return True
+        self.log(f"FAILED: {label} did not take after {self.retries} tries")
+        return False
+
+    # -- steps -------------------------------------------------------------
+
+    def open_book(self) -> bool:
+        return self._click_until(
+            BOOK_TOGGLE_FRAC, "open book",
+            lambda f: detect_book_state(f).is_open)
+
+    def goto_map_page(self) -> bool:
+        if not self.open_book():
+            return False
+        return self._click_until(
+            MAP_TAB_FRAC, "goto map page",
+            lambda f: detect_book_state(f).is_map)
+
+    def close_book(self) -> bool:
+        return self._click_until(
+            BOOK_TOGGLE_FRAC, "close book",
+            lambda f: not detect_book_state(f).is_open)
+
+    def click_back_to_playground(self) -> bool:
+        """Click the button and confirm the teleport blackout begins."""
+        self._click(BACK_TO_PLAYGROUND_FRAC, "Back to Playground")
+        return self._wait_until(is_black_screen, "teleport blackout")
+
+    # -- composites --------------------------------------------------------
+
+    def read_location_via_book(self) -> Optional[LocationReading]:
+        """Open -> map page -> read location -> close, WITHOUT teleporting."""
+        if not self.goto_map_page():
+            return None
+        loc = read_location(self.capture_fn(), self.ocr)
+        self.close_book()
+        return loc
+
+    def run_book_reset(self) -> BookResetResult:
+        """Open -> map page -> (read location) -> Back to Playground."""
+        opened = self.open_book()
+        if not opened:
+            return BookResetResult(False, False, False, None,
+                                   "could not open book")
+        if not self.goto_map_page():
+            return BookResetResult(False, False, True, None,
+                                   "could not reach map page")
+        location = read_location(self.capture_fn(), self.ocr)
+        teleport = self.click_back_to_playground()
+        detail = ("teleport initiated" if teleport
+                  else "clicked Back to Playground; blackout not confirmed")
+        return BookResetResult(teleport, teleport, True, location, detail)
+
+
+# ---------------------------------------------------------------------------
+# Tick-based reset machine (one stage-step per advance)
+# ---------------------------------------------------------------------------
+
+class BookResetMachine:
+    """Tick-based return-to-playground reset: one unit of work per ``advance``.
+
+    This is the structural replacement for the blocking ``run_book_reset``
+    loop, mirroring :class:`combat_controller.BattleMachine`.  ``advance()``
+    does at most one click OR one capture-check and returns :data:`BUSY` until
+    the whole open -> MAP TAB -> read -> Back-to-Playground sequence resolves,
+    so :class:`BookResetHandler` never freezes the mission loop for the reset.
+    ``run_book_reset`` remains the equivalent blocking flow for the CLI and its
+    direct tests; both share the same primitives (``_click``,
+    ``detect_book_state``, ``read_location``, ``is_black_screen``) and produce
+    the same :class:`BookResetResult`.
+
+    Stages, each with per-stage deadlines from ``actions.time_fn`` (never a
+    sleep): OPEN the book, click the **MAP page-tab** (the 3rd tab down -- an
+    EXPLICIT stage; the book does not necessarily open on the map page, and the
+    click is skipped when already on the map, verified by page detection),
+    READ the "You are in:" location, then click **Back to Playground** and
+    confirm the teleport blackout.  In ``dry_run`` (no live game to change
+    state) each wait is treated as instantly satisfied, exactly as
+    ``BookResetActions._wait_until`` does.
+    """
+
+    BUSY = "BUSY"
+    DONE = "DONE"
+
+    OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
+
+    def __init__(self, actions: "BookResetActions", *, time_fn=None) -> None:
+        self.a = actions
+        self._time_fn = time_fn or actions.time_fn
+        self._stage = self.OPEN
+        self._attempts = 0
+        self._deadline: Optional[float] = None
+        self._clicked_back = False
+        # Outputs (mirror run_book_reset's BookResetResult fields).
+        self.book_opened = False
+        self.location: Optional[LocationReading] = None
+        self.teleport_initiated = False
+        self.result: Optional[BookResetResult] = None
+
+    # -- stage helpers -----------------------------------------------------
+
+    def _reset_stage(self) -> None:
+        self._attempts = 0
+        self._deadline = None
+        self._clicked_back = False
+
+    def _finish(self, result: BookResetResult) -> str:
+        self.result = result
+        return self.DONE
+
+    def _click_until_step(self, frac, label, predicate, now) -> str:
+        """One tick of "click ``frac`` until ``predicate`` holds": ``"next"``
+        (stage satisfied), ``"failed"`` (retries exhausted), or ``BUSY``."""
+        if predicate(self.a.capture_fn()):
+            return "next"
+        if self.a.dry_run:
+            # No live game to change state -> click once and assume it took
+            # (mirrors BookResetActions._wait_until's dry-run shortcut).
+            if self._attempts >= self.a.retries:
+                return "failed"
+            self._attempts += 1
+            self.a._click(frac, f"{label} (try {self._attempts})")
+            return "next"
+        if self._deadline is not None and now < self._deadline:
+            return self.BUSY                # let the last click settle
+        if self._attempts >= self.a.retries:
+            return "failed"                 # settle window elapsed, give up
+        self._attempts += 1
+        self.a._click(frac, f"{label} (try {self._attempts})")
+        self._deadline = now + self.a.step_timeout
+        return self.BUSY
+
+    # -- the engine --------------------------------------------------------
+
+    def advance(self) -> str:
+        if self.result is not None:
+            return self.DONE
+        now = self._time_fn()
+
+        if self._stage == self.OPEN:
+            step = self._click_until_step(
+                BOOK_TOGGLE_FRAC, "open book",
+                lambda f: detect_book_state(f).is_open, now)
+            if step == "failed":
+                return self._finish(BookResetResult(
+                    False, False, False, None, "could not open book"))
+            if step == "next":
+                self.book_opened = True
+                self._stage = self.MAP_TAB
+                self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.MAP_TAB:
+            # EXPLICIT map page-tab click (Part B1): the book may open on
+            # another page.  Page detection skips the click when already on the
+            # map and verifies the tab landed; a page that never reads as map
+            # exhausts retries -> escalate, per existing semantics.
+            step = self._click_until_step(
+                MAP_TAB_FRAC, "goto map page",
+                lambda f: detect_book_state(f).is_map, now)
+            if step == "failed":
+                return self._finish(BookResetResult(
+                    False, False, True, None, "could not reach map page"))
+            if step == "next":
+                self._stage = self.READ
+                self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.READ:
+            self.location = read_location(self.a.capture_fn(), self.a.ocr)
+            self._stage = self.BACK
+            self._reset_stage()
+            return self.BUSY
+
+        # BACK: click Back to Playground once, then confirm the teleport blackout.
+        if not self._clicked_back:
+            self.a._click(BACK_TO_PLAYGROUND_FRAC, "Back to Playground")
+            self._clicked_back = True
+            self._deadline = now + self.a.step_timeout
+            if self.a.dry_run:
+                # No live blackout to observe -> assume the teleport started.
+                self.teleport_initiated = True
+                return self._finish_back()
+            return self.BUSY
+        if is_black_screen(self.a.capture_fn()):
+            self.teleport_initiated = True
+            return self._finish_back()
+        if now >= (self._deadline or now):
+            self.teleport_initiated = False
+            return self._finish_back()
+        return self.BUSY
+
+    def _finish_back(self) -> str:
+        detail = ("teleport initiated" if self.teleport_initiated
+                  else "clicked Back to Playground; blackout not confirmed")
+        return self._finish(BookResetResult(
+            self.teleport_initiated, self.teleport_initiated, True,
+            self.location, detail))
+
+
+# ---------------------------------------------------------------------------
+# MissionRunner RESET-state handler (StateHandler protocol)
+# ---------------------------------------------------------------------------
+
+class BookResetHandler(BaseStateHandler):
+    """RESET-state body: run a return-to-playground reset, then park.
+
+    Drives a :class:`BookResetMachine` ONE stage-step per ``step`` (tick-based,
+    the structural fix -- mirrors :class:`battle_handler.BattleHandler`),
+    returning BUSY until the reset resolves so the mission loop never freezes on
+    the open/click/read/confirm sequence.  On a confirmed teleport it reports
+    DONE (the runner parks in IDLE with controls off, localizing to the
+    playground graph -- FM-10) or ESCALATE on failure, which from RESET means
+    the runner goes to FAILED.
+
+    NOTE: this class does NOT register itself.  Wiring it as the RESET handler
+    in ``navigate_mission.main`` is a later agent's job (see INTEGRATION.md
+    section 7 -- book-reset vs watchdogs coordination).
+    """
+
+    def __init__(
+        self,
+        actions: BookResetActions,
+        *,
+        log=print,
+        graph_path=None,
+        playground_graphs: Optional[dict] = None,
+        available_graphs=None,
+    ) -> None:
+        self.actions = actions
+        self.log = log
+        # Where the return lands, resolved so the runner can localize against
+        # the playground graph instead of the stale street graph (FM-10):
+        #  * ``playground_graphs`` maps the read "You are in:" playground name
+        #    to a graphs.json key (defaults to PLAYGROUND_GRAPHS -- TTC only);
+        #  * ``available_graphs`` (a set or a zero-arg callable) or, failing
+        #    that, ``graph_path`` (graphs.json) says which keys actually exist,
+        #    so an ungraphed playground yields no swap (and no failure).
+        self.graph_path = graph_path
+        self.playground_graphs = dict(
+            playground_graphs if playground_graphs is not None
+            else PLAYGROUND_GRAPHS
+        )
+        self._available_graphs = available_graphs
+        self._done = False
+        self._machine: Optional[BookResetMachine] = None
+        self.last_result: Optional[BookResetResult] = None
+
+    def enter(self, snapshot: TickSnapshot) -> None:
+        self._done = False
+        self._machine = None
+        self.last_result = None
+
+    def _available_graph_names(self) -> Optional[set]:
+        """The set of graphs.json keys, or None if it cannot be determined.
+
+        None means "don't filter" (assume the mapped graph exists); a set
+        enables the ungraphed-playground guard.
+        """
+        src = self._available_graphs
+        if callable(src):
+            try:
+                return set(src())
+            except Exception:                     # pragma: no cover - defensive
+                return None
+        if src is not None:
+            return set(src)
+        if self.graph_path is not None:
+            try:
+                import json
+                from pathlib import Path
+                return set(json.loads(Path(self.graph_path).read_text()))
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def _resolve_playground_graph(
+        self, location: Optional[LocationReading]
+    ) -> tuple[Optional[str], str]:
+        """(graph_key, why) for the playground the reset landed in.
+
+        Returns (None, reason) -- park in IDLE without a graph swap -- when the
+        location could not be read, has no graph mapping, or maps to a graph
+        that is not in graphs.json.
+        """
+        if location is None or not location.playground:
+            return None, "playground unknown (no location reading)"
+        graph = self.playground_graphs.get(location.playground)
+        if graph is None:
+            return None, f"no graph for playground {location.playground!r}"
+        available = self._available_graph_names()
+        if available is not None and graph not in available:
+            return None, f"playground graph {graph!r} is not in graphs.json"
+        return graph, f"playground {location.playground!r} -> graph {graph!r}"
+
+    def step(self, snapshot: TickSnapshot) -> HandlerResult:
+        if self._done:
+            # Defensive: already ran; ask to finish.
+            return HandlerResult.done("reset already completed")
+        try:
+            if self._machine is None:
+                self._machine = BookResetMachine(self.actions)
+            status = self._machine.advance()
+        except Exception as exc:                  # pragma: no cover - safety
+            self._done = True
+            self.log(f"book reset raised: {exc!r}")
+            return HandlerResult.escalate(f"book reset error: {exc!r}")
+        if status == BookResetMachine.BUSY:
+            # Reset still in progress: hold position, resume next tick.
+            return HandlerResult.busy(release_keys=True)
+        self._done = True
+        result = self._machine.result
+        self.last_result = result
+        loc = result.location
+        where = ""
+        if loc and loc.playground:
+            where = f" (was in {loc.playground}"
+            where += f" / {loc.street})" if loc.street else ")"
+        if result.teleport_initiated:
+            graph, why = self._resolve_playground_graph(loc)
+            if graph is None:
+                self.log(f"reset: parking in IDLE, no graph swap ({why})")
+            else:
+                self.log(f"reset: localizing to {why}")
+            # The playground NAME is the ground-truth CurrentArea label and is
+            # reported even when ``graph`` is None (an ungraphed playground still
+            # has a readable name), so the dashboard can show it rather than lie.
+            # `where` not `playground`: keeps the sub-location ("/ Playground")
+            # so the dashboard's AREA row stays as specific after a reset as it
+            # is after INIT.
+            reset_area = loc.where if loc else None
+            return HandlerResult.done(
+                f"returned to playground{where}",
+                reset_graph=graph,
+                reset_area=reset_area,
+            )
+        return HandlerResult.escalate(f"book reset failed: {result.detail}")
+
+
+# ---------------------------------------------------------------------------
+# CLI -- single-frame calibration aid
+# ---------------------------------------------------------------------------
+
+def _load_frame(path: str) -> np.ndarray:
+    """Load an image as a BGR frame (matching the live capture convention)."""
+    try:
+        import cv2 as cv
+        img = cv.imread(path)
+        if img is not None:
+            return img
+    except Exception:
+        pass
+    from PIL import Image
+    rgb = np.array(Image.open(path).convert("RGB"))
+    return rgb[:, :, ::-1].copy()               # RGB -> BGR
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Inspect the Shticker book state + location in one frame.")
+    parser.add_argument("image", help="path to an 800x600-ish screenshot")
+    parser.add_argument("--no-ocr", action="store_true",
+                        help="skip the location OCR (state only)")
+    args = parser.parse_args(argv)
+
+    frame = _load_frame(args.image)
+    state = detect_book_state(frame)
+    print(f"book open : {state.is_open}")
+    print(f"page      : {state.page}")
+    print(f"border    : {state.border_score:.4f} "
+          f"(threshold {BORDER_OPEN_THRESHOLD})")
+    print(f"buttons   : {state.button_score:.4f} "
+          f"(threshold {BUTTON_YELLOW_THRESHOLD})")
+    print(f"black     : {black_screen_fraction(frame):.4f}")
+    if not args.no_ocr and state.is_map:
+        loc = read_location(frame)
+        if loc is None:
+            print("location  : <no OCR backend available>")
+        else:
+            print(f"location  : playground={loc.playground!r} "
+                  f"street={loc.street!r} conf={loc.confidence:.2f}")
+            print(f"raw       : {loc.raw_text!r}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+# ---------------------------------------------------------------------------
+# One-pass book survey (INIT)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BookSurvey:
+    """Everything one trip into the Shticker book can answer."""
+
+    location: Optional[LocationReading] = None
+    gags: Any = None
+    task_slots: list = field(default_factory=list)
+    pages_reached: tuple = ()
+    errors: list = field(default_factory=list)
+
+
+def survey_book(
+    *,
+    capture_fn,
+    frame_size=None,
+    offset=(0, 0),
+    dry_run: bool = False,
+    want_location: bool = True,
+    want_gags: bool = True,
+    want_tasks: bool = True,
+    log=print,
+) -> BookSurvey:
+    """Open the book ONCE, visit each page in tab order, then close.
+
+    INIT used to call three independent readers, each of which opened and
+    closed the book -- three open/close cycles and three tab hunts for data
+    that all lives in the same book. This walks the tabs in their strip order
+    (MAP 3rd -> GAGS 4th -> TASKS 5th) inside a single open/close.
+
+    Each page is independently fault-isolated: a page that cannot be reached
+    records an error and leaves its field empty rather than aborting the rest,
+    so a failed gag read still costs you nothing but the gags.
+    """
+    from live_task_reader import is_tasks_page
+    from task_reader import read_task_page
+    import gag_reader
+
+    import os
+
+    survey = BookSurvey()
+    debug_dir = os.environ.get("BOT_BOOK_DEBUG")
+
+    def grab(page: str):
+        """Capture a page, saving it when BOT_BOOK_DEBUG names a directory.
+
+        A misread page is invisible after the fact -- the book is closed and
+        the frame is gone -- so this is the only way to tell "the reader is
+        wrong" apart from "the frame was".
+        """
+        frame = capture_fn()
+        if debug_dir:
+            try:
+                import cv2 as cv
+
+                os.makedirs(debug_dir, exist_ok=True)
+                cv.imwrite(os.path.join(debug_dir, f"book_{page}.png"), frame)
+            except Exception:                   # debugging must never break INIT
+                pass
+        return frame
+
+    actions = BookResetActions(
+        capture_fn=capture_fn,
+        frame_size=frame_size,
+        offset=offset,
+        dry_run=dry_run,
+    )
+    if not actions.open_book():
+        survey.errors.append("could not open the Shticker book")
+        return survey
+
+    reached = []
+    try:
+        # Tab order matches the strip so the book is paged forward, never back.
+        if want_location:
+            if actions._click_until(MAP_TAB_FRAC, "goto map page",
+                                    lambda f: detect_book_state(f).is_map):
+                survey.location = read_location(grab("map"))
+                reached.append("map")
+            else:
+                survey.errors.append("could not reach the map page")
+        if want_gags:
+            if actions._click_until(GAG_TAB_FRAC, "goto gag page",
+                                    gag_reader.is_gag_page):
+                survey.gags = gag_reader.read_gag_stock_from_frame(grab("gags"))
+                reached.append("gags")
+            else:
+                survey.errors.append("could not reach the gag page")
+        if want_tasks:
+            if actions._click_until(TASKS_TAB_FRAC, "goto tasks page",
+                                    is_tasks_page):
+                survey.task_slots = read_task_page(grab("tasks"))
+                reached.append("tasks")
+            else:
+                # A toon with NO tasks shows no posters, so the predicate can
+                # never pass -- indistinguishable from a failed tab click. Not
+                # an error: an empty task list is the correct answer either way.
+                reached.append("tasks (none visible)")
+    except Exception as exc:                    # pragma: no cover - defensive
+        survey.errors.append(f"book survey error: {exc!r}")
+    finally:
+        actions.close_book()
+    survey.pages_reached = tuple(reached)
+    log(f"book survey: visited {', '.join(reached) or 'nothing'}")
+    return survey

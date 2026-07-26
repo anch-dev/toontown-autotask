@@ -70,56 +70,71 @@ NOT_IN_BATTLE = "NOT_IN_BATTLE"
 # assumes 800x600.
 
 _ACC_W, _ACC_H = 800.0, 600.0
-# Red panel assembly bbox as detected by the red mask on the accurate shot.
-_ACC_PANEL = (94.0, 144.0, 615.0, 259.0)
+# Red panel assembly bbox as detected by the red mask on the TTR shot
+# (ttr_screenshot_accurate.png); the panel now spans the gag grid AND the
+# yellow Shticky-Notes sticky note on the right, so it is wider/lower-aspect
+# than the retired Realms panel (was (94,144,615,259), aspect 2.36 -> now
+# (54,133,694,312), aspect 2.22).
+_ACC_PANEL = (54.0, 133.0, 694.0, 312.0)
 
 def _panel_frac(x, y, w, h):
     px, py, pw, ph = _ACC_PANEL
     return ((x - px) / pw, (y - py) / ph, w / pw, h / ph)
 
-# Gag grid: 7 columns x 7 rows of 44x29 cells, verified by overlay on the
-# accurate shot and re-verified via panel-relative probes on both widescreen
-# reference images.
-GRID_X0, GRID_Y0 = (207.0 - 94.0) / 615.0, (161.0 - 144.0) / 259.0
-GRID_DX, GRID_DY = 48.5 / 615.0, 32.33 / 259.0
-CELL_W, CELL_H = 44.0 / 615.0, 29.0 / 259.0
-# Track label area (name on top, XP bar underneath), panel-relative.
-LABEL_X0, LABEL_W = (110.0 - 94.0) / 615.0, (205.0 - 110.0) / 615.0
-XP_DY, XP_H = 12.0 / 259.0, 17.0 / 259.0        # XP sub-band within a row
-# Buttons, panel-relative (FIRE/PASS top row, RUN/SOS bottom row).
-BTN_FIRE = _panel_frac(574, 321, 47, 28)
-BTN_PASS = _panel_frac(636, 321, 47, 28)
-BTN_RUN = _panel_frac(574, 364, 47, 28)
-BTN_SOS = _panel_frac(636, 364, 47, 28)
+# Gag grid: 7 columns x 7 rows of ~47x31 cells, measured on the TTR shot by
+# contour-detecting every cell (column lefts 183/237/291/345/400/454/508,
+# row centers 168.5/210/249.5/290.8/330.4/370.4/411 at 800x600).
+#   old Realms -> new TTR:  X0 0.184->0.186  DX 0.0789->0.0781
+#                           Y0 0.0656->0.0641  DY 0.1248->0.1293
+#                           CELL_W 0.0715->0.0677  CELL_H 0.112->0.0994
+GRID_X0, GRID_Y0 = (183.0 - 54.0) / 694.0, (153.0 - 133.0) / 312.0
+GRID_DX, GRID_DY = 54.17 / 694.0, 40.33 / 312.0
+CELL_W, CELL_H = 47.0 / 694.0, 31.0 / 312.0
+# Track label area (name on top, XP bar underneath), panel-relative.  The XP
+# bar "n / m" sits at x=[87,169], y just below the track name.
+LABEL_X0, LABEL_W = (87.0 - 54.0) / 694.0, (169.0 - 87.0) / 694.0
+XP_DY, XP_H = 0.037, 0.060        # XP sub-band within a row (below the name)
+# Buttons.  TTR's gag menu has only PASS (circle-slash) and RUN (paw); there
+# is no FIRE or SOS button in this state (gags fire on click), so those
+# legacy fields are always reported absent.  panel-relative.
+BTN_PASS = _panel_frac(600, 315, 47, 31)
+BTN_RUN = _panel_frac(670, 315, 48, 31)
 
 # The XP bar under each track name is drawn with a two-line 3D border whose
 # vertical edges template-match '1' perfectly; digit reading must stay inside
 # the bar interior (fractions of the label-band width).
-XP_BAR_INNER_X0, XP_BAR_INNER_X1 = 0.13, 0.93
+XP_BAR_INNER_X0, XP_BAR_INNER_X1 = 0.10, 0.95
 
 # Text ink heights (fractions of the panel height / frame height).
-BADGE_H_FRAC = 9.5 / 259.0        # count-badge digits, of panel h
-XP_INK_FRAC = 9.0 / 259.0         # track XP digits, of panel h
-LAFF_INK_FRAC = 12.0 / 600.0      # bottom "N/M" digits, of frame h
+BADGE_H_FRAC = 10.5 / 312.0       # count-badge digits, of panel h
+XP_INK_FRAC = 10.0 / 312.0        # track XP digits, of panel h
+LAFF_INK_FRAC = 13.0 / 600.0      # bottom "N/M" digits, of frame h
 TIMER_INK_FRAC = 26.0 / 600.0     # turn-timer digits, of frame h
 
 # Bottom strip where toon panels with "N/M" live, frame fractions.
-LAFF_STRIP_Y0 = 0.915
-# Turn timer (alarm clock) search box, frame fractions.
-TIMER_BOX = (0.87, 0.0, 0.13, 0.16)
+LAFF_STRIP_Y0 = 0.93
+# Turn timer (alarm clock) search box, frame fractions.  On TTR the clock is
+# BOTTOM-right (was top-right on Realms).
+TIMER_BOX = (0.85, 0.85, 0.15, 0.15)
+# Sticky-note "Total gags N / M" digits, frame fractions (yellow note, right
+# of the gag grid; digits at ~x[620,705] y[258,285] on the 800x600 shot).
+TOTAL_GAGS_BOX = (0.77, 0.42, 0.12, 0.055)
 
-# Health light: high-sat circular blob on a cog status plate.  Diameter as a
-# fraction of frame height (accurate 24/600, widescreen ~33/1035).
-LIGHT_D_MIN, LIGHT_D_MAX = 0.022, 0.062
-# "Level N" plate text: ink height ~= 0.5 x light diameter (both refs).
-LEVEL_INK_PER_LIGHT_D = 0.5
+# Cog health BAR (TTR replaced the Realms round status light with a
+# rectangular health bar on the cog's metal plate): a saturated coloured
+# horizontal rectangle above the gag panel.  Width as a fraction of frame
+# width (accurate 42/800 = 0.053) and aspect band.
+HEALTH_BAR_W_MIN, HEALTH_BAR_W_MAX = 0.035, 0.11
+HEALTH_BAR_ASPECT_MIN, HEALTH_BAR_ASPECT_MAX = 2.2, 6.5
+# "Level N" plate text ink height ~= the health-bar height (both ~11px).
+LEVEL_INK_PER_BAR_H = 1.0
 
-# Standard Toontown health-light semantics.  VERIFY-ON-TTR: the exact
-# hue thresholds and the blink states have not been verified against live
-# TTR captures yet; green (healthy) is the only state present in the
-# reference images.
+# Standard Toontown health-bar semantics.  VERIFY-ON-TTR: only GREEN (full
+# health) appears in the reference set; the yellow/orange/red hue bands and
+# the partial-fill fractions are encoded from standard Toontown behaviour and
+# need live confirmation.
 HEALTH_HUE_BANDS = (
-    ("green", 41, 80),
+    ("green", 41, 85),
     ("yellow", 25, 40),
     ("orange", 9, 24),
     ("red", 0, 8),        # also wraps 175..180
@@ -155,17 +170,41 @@ class CogState:
     level: int | None = None
     level_confidence: float = 0.0
     health_color: str | None = None         # green/yellow/orange/red
+    health_fraction: float | None = None    # remaining health, 0..1
     plate_bbox: tuple[int, int, int, int] | None = None
-    light_center: tuple[int, int] | None = None
+    bar_bbox: tuple[int, int, int, int] | None = None    # coloured health bar
+    light_center: tuple[int, int] | None = None          # health-bar center
 
 
 @dataclass
 class ButtonsState:
-    fire_visible: bool = False
-    fire_active: bool = False
+    # TTR's gag menu only has PASS and RUN; FIRE/SOS are legacy fields kept
+    # for API compatibility and are never populated (always absent).
     pass_visible: bool = False
     run_visible: bool = False
+    fire_visible: bool = False
+    fire_active: bool = False
     sos_visible: bool = False
+
+
+@dataclass
+class CogInfoPanel:
+    """The optional top-right identity panel opened by clicking a cog's face.
+
+    Read WITHOUT any clicking is impossible -- the panel only exists after the
+    click -- so this is the identity-confirmation path: open it, read it,
+    close it.  See ``read_cog_info_panel`` and ``CombatActions``.
+    """
+
+    present: bool = False
+    name: str | None = None                 # snapped to task_vocab cog names
+    name_confidence: float = 0.0
+    level: int | None = None
+    department: str | None = None            # Sellbot/Cashbot/Lawbot/Bossbot
+    health_color: str | None = None
+    health_fraction: float | None = None
+    panel_bbox: tuple[int, int, int, int] | None = None
+    close_button: tuple[int, int] | None = None    # red X, frame pixels
 
 
 @dataclass
@@ -180,6 +219,7 @@ class BattleState:
     buttons: ButtonsState = field(default_factory=ButtonsState)
     timer_seconds: int | None = None
     timer_confidence: float = 0.0
+    total_gags: tuple[int, int] | None = None    # sticky-note "N / M"
 
     def track(self, name: str) -> TrackState | None:
         for t in self.tracks:
@@ -202,19 +242,20 @@ class BattleState:
             lock = "" if t.unlocked else " (locked)"
             lines.append(f"{t.name:8s}{lock}{xp}  {slots}")
         for c in self.cogs:
+            frac = "" if c.health_fraction is None else f" {c.health_fraction:.0%}"
             lines.append(
                 f"cog {c.index}: level={c.level} "
-                f"(conf {c.level_confidence:.2f}) light={c.health_color} "
+                f"(conf {c.level_confidence:.2f}) health={c.health_color}{frac} "
                 f"plate={c.plate_bbox}")
         lines.append(
             f"own_laff={self.own_laff} (conf {self.own_laff_confidence:.2f}) "
             f"party={self.party_laff}")
         b = self.buttons
-        lines.append(
-            f"buttons: FIRE={'ACTIVE' if b.fire_active else ('greyed' if b.fire_visible else '-')}"
-            f" PASS={b.pass_visible} RUN={b.run_visible} SOS={b.sos_visible}")
+        lines.append(f"buttons: PASS={b.pass_visible} RUN={b.run_visible}")
         lines.append(
             f"timer: {self.timer_seconds} (conf {self.timer_confidence:.2f})")
+        if self.total_gags is not None:
+            lines.append(f"total_gags: {self.total_gags[0]}/{self.total_gags[1]}")
         return "\n".join(lines)
 
 
@@ -524,6 +565,21 @@ class GlyphReader:
         return text, min(scores)
 
 
+def _parse_level(text: str) -> int | None:
+    """Cog level (1..20) from a possibly junk-suffixed digit read.
+
+    The metal plate's right-edge rivet occasionally reads as a trailing
+    stray digit ("Level 2" -> "24"); accept the longest leading run that
+    lands in the valid level range.
+    """
+    if not text or not text.isdigit():
+        return None
+    for cand in (text, text[:2], text[:1]):
+        if cand.isdigit() and 1 <= int(cand) <= 20:
+            return int(cand)
+    return None
+
+
 def parse_n_of_m(text: str) -> tuple[int, int] | None:
     if text.count("/") == 1:
         a, b = text.split("/")
@@ -620,17 +676,68 @@ def find_panel(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     return best[0] if best else None
 
 
-def find_health_lights(frame: np.ndarray) -> list[tuple[int, int, int, str]]:
-    """Cog health lights in the upper 60%% of the frame.
+def _bar_color(bgr: np.ndarray) -> str | None:
+    """Dominant health-bar colour of a filled bar crop, or None."""
+    if bgr.size == 0:
+        return None
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    sat = (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 120)
+    if sat.mean() < 0.15:
+        return None
+    hh = hsv[:, :, 0][sat]
+    if hh.size == 0:
+        return None
+    best, best_frac = None, 0.0
+    for color, lo, hi in HEALTH_HUE_BANDS:
+        m = (hh >= lo) & (hh <= hi)
+        if color == "red":
+            m = m | (hh >= 175)
+        frac = float(m.mean())
+        if frac > best_frac:
+            best, best_frac = color, frac
+    return best if best_frac >= 0.4 else None
 
-    Returns [(cx, cy, diameter, color)] sorted left to right.
+
+def _health_fraction(frame: np.ndarray, bar_bbox) -> float:
+    """Filled fraction of a health bar: coloured fill / (fill + empty slot).
+
+    The depleted part of a TTR health bar is near-black inside the same dark
+    frame.  Measuring the contiguous dark-empty run immediately right of the
+    colour fill (past the ~3px frame border) gives the remaining fraction.
+    Only full-health (green) bars appear in the reference set, so this reads
+    ~1.0 there; the depleted path is encoded from standard behaviour --
+    VERIFY-ON-TTR.
+    """
+    bx, by, bw, bh = bar_bbox
+    fh, fw = frame.shape[:2]
+    y0 = by + bh // 4; y1 = max(y0 + 1, by + (3 * bh) // 4)
+    x0 = bx + bw + 3                       # skip the fill's right frame border
+    x1 = min(fw, bx + 3 * bw)
+    if x0 >= x1:
+        return 1.0
+    strip = frame[y0:y1, x0:x1]
+    value = strip.max(axis=2)              # brightness per pixel
+    col_dark = (value < 70).mean(axis=0) > 0.5    # a column that is empty slot
+    empty_w = 0
+    for is_dark in col_dark:
+        if not is_dark:
+            break
+        empty_w += 1
+    return float(min(1.0, bw / (bw + empty_w)))
+
+
+def find_health_bars(frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Cog health bars (coloured horizontal rectangles) in the upper frame.
+
+    Returns [((x, y, w, h), color)] sorted left to right.  Filters out the
+    wide coloured gag-track rows by width and aspect.
     """
     fh, fw = frame.shape[:2]
-    top = frame[: int(fh * 0.6)]
+    top = frame[: int(fh * 0.5)]
     hsv = cv2.cvtColor(top, cv2.COLOR_BGR2HSV)
     h_, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    sat = (s >= 170) & (v >= 140)
-    out = []
+    sat = (s >= 150) & (v >= 120)
+    out: list[tuple[tuple[int, int, int, int], str]] = []
     for color, lo, hi in HEALTH_HUE_BANDS:
         m = (sat & (h_ >= lo) & (h_ <= hi))
         if color == "red":
@@ -639,83 +746,157 @@ def find_health_lights(frame: np.ndarray) -> list[tuple[int, int, int, str]]:
         n, _labels, stats, cent = cv2.connectedComponentsWithStats(mask)
         for i in range(1, n):
             x, y, w, hh, area = (int(v_) for v_ in stats[i])
-            d = (w + hh) / 2.0
-            if not (LIGHT_D_MIN * fh <= d <= LIGHT_D_MAX * fh):
+            if not (HEALTH_BAR_W_MIN * fw <= w <= HEALTH_BAR_W_MAX * fw):
                 continue
-            if not 0.75 <= w / max(hh, 1) <= 1.33:       # roundish
+            aspect = w / max(hh, 1)
+            if not (HEALTH_BAR_ASPECT_MIN <= aspect <= HEALTH_BAR_ASPECT_MAX):
                 continue
-            if area < 0.55 * (np.pi / 4) * w * hh:       # filled circle
+            if area < 0.45 * w * hh:              # reasonably filled rectangle
                 continue
-            out.append((int(cent[i][0]), int(cent[i][1]), int(round(d)), color))
-    out.sort(key=lambda t: t[0])
+            out.append(((x, y, w, hh), color))
+    out.sort(key=lambda t: t[0][0])
     return out
+
+
+def find_toon_panels(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Toon battle panels (bottom-center pale-green laff panels).
+
+    The panels are screen-fixed UI, so unlike the cog plates (world-attached,
+    they leave the frame during attack-movie camera swings) they persist
+    through every battle phase — which makes them the anchor for battle-exit
+    detection.  Discriminator vs street/playground grass (which defeated a
+    pure green-geometry check): the panel green is PALE while grass is vivid
+    — measured 2026-07-24 on the TTR references vs recorded playground
+    frames: panel median S≈70–80, H≈50–52; grass median S≈153, H≈38.  A
+    dialog overlay dims the scene (panel medV drops to ~96), so the V gate
+    stays loose.  Returns panel bounding boxes in frame coordinates.
+    """
+    fh, fw = frame.shape[:2]
+    y0 = int(fh * 0.80)
+    x0, x1 = int(fw * 0.20), int(fw * 0.80)
+    roi = frame[y0:, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    pale_green = (
+        (h_ >= 40) & (h_ <= 64) & (s >= 30) & (s <= 120) & (v >= 55)
+    )
+    mask = pale_green.astype(np.uint8)
+    n, _labels, stats, _cent = cv2.connectedComponentsWithStats(mask)
+    out: list[tuple[int, int, int, int]] = []
+    for i in range(1, n):
+        x, y, w, hh, area = (int(v_) for v_ in stats[i])
+        # One panel head ≈ 0.07–0.16 of frame width, roughly round.
+        if not (0.05 * fw <= w <= 0.22 * fw):
+            continue
+        if not (0.05 * fh <= hh <= 0.22 * fh):
+            continue
+        aspect = w / max(hh, 1)
+        if not (0.55 <= aspect <= 2.2):
+            continue
+        if area < 0.35 * w * hh:
+            continue
+        # Laff-badge check: other toons' pale-green CHAT BUBBLES / nametags
+        # in the bottom band pass every gate above (measured FP source,
+        # 2026-07-24).  The panel's laff badge is white-on-DARK — a large
+        # contiguous dark blob (~"18/18" rounded rect) — while bubble text
+        # is thin dark strokes on light.  Require the largest connected
+        # dark component inside the box to be badge-sized.
+        box = roi[y:y + hh, x:x + w]
+        # V<=110: the badge/head navy sits at V~87-110 in daylight scenes
+        # (measured on the reference), well below the pale panel green.
+        dark = (
+            cv2.cvtColor(box, cv2.COLOR_BGR2HSV)[:, :, 2] <= 110
+        ).astype(np.uint8)
+        n_d, _l, d_stats, _c = cv2.connectedComponentsWithStats(dark)
+        biggest_dark = max(
+            (int(d_stats[j][4]) for j in range(1, n_d)), default=0
+        )
+        if biggest_dark < 0.015 * w * hh:
+            continue
+        out.append((x + x0, y + y0, w, hh))
+    out.sort(key=lambda box: box[0])
+    return out
+
+
+def toon_panels_present(frame: np.ndarray) -> bool:
+    """Cheap positive "battle UI on screen" cue (see find_toon_panels)."""
+    return bool(find_toon_panels(frame))
 
 
 def read_cogs(frame: np.ndarray, suit_reader: GlyphReader,
               ui_reader: GlyphReader | None = None) -> list[CogState]:
-    """Cog roster from health lights + confirmed "Level N" text below.
+    """Cog roster from the metal-plate health bars + "Level N" text.
 
-    A saturated round blob alone is not proof of a status plate (alarm-clock
-    bells, scenery); the "Level" word underneath is the confirming anchor.
-    Two plate renderings exist across the reference set and both are tried:
-
-    * accurate 800x600 shot: WHITE outlined text in the SUIT font
-      (vtRemingtonPortable; "Level" word 0.66 vs 0.50 for Impress BT)
-    * widescreen structure shots: DARK text in the bold UI font
-
-    Overhead cog nametags also say "Level" but in black-on-white-panel
-    Remington, which neither map+font combination anchors on within the
-    plate band.  VERIFY-ON-TTR: which rendering the live client uses.
+    TTR draws a grey metal status plate above each cog with a portrait, dark
+    "Level N" text (bold UI font) and a coloured rectangular health bar
+    (green full).  The bar is the anchor; the "Level" word just above/right
+    of it is the confirmation that this coloured rectangle really is a plate
+    (not a stray UI element).  Designed for 1-4 cogs -- plates line up
+    horizontally, so this is a per-bar scan, not fixed slots.
     """
     fh, fw = frame.shape[:2]
-    white = _whiteness(frame)
     dark = _blackness(frame)
     ui_reader = ui_reader or suit_reader
     cogs: list[CogState] = []
-    for cx, cy, d, color in find_health_lights(frame):
-        # Level text sits below the light, roughly centered on the plate.
-        x0 = max(0, int(cx - 4.5 * d)); x1 = min(fw, int(cx + 4.5 * d))
-        y0 = int(cy + 0.45 * d); y1 = min(fh, int(cy + 2.6 * d))
-        ink_h = max(6, int(round(LEVEL_INK_PER_LIGHT_D * d)))
-        word_score, word_box, band, level_reader = 0.0, None, None, None
-        for reader_, map_ in ((suit_reader, white), (ui_reader, dark)):
-            band_ = map_[y0:y1, x0:x1]
-            s_, b_ = reader_.match_word(
-                band_, "Level", bright_ink=True, ink_height=ink_h)
-            if s_ > word_score:
-                word_score, word_box = s_, b_
-                band, level_reader = band_, reader_
+    for (bx, by, bw, bh), color in find_health_bars(frame):
+        # "Level N" text sits just above the bar, left-aligned with it.
+        ink_h = max(7, int(round(LEVEL_INK_PER_BAR_H * bh)))
+        x0 = max(0, int(bx - 0.4 * bw)); x1 = min(fw, int(bx + 1.8 * bw))
+        y0 = max(0, int(by - 3.6 * bh)); y1 = max(0, int(by - 1.1 * bh))
+        band = dark[y0:y1, x0:x1]
+        word_score, word_box = 0.0, None
+        if band.size:
+            word_score, word_box = ui_reader.match_word(
+                band, "Level", bright_ink=True, ink_height=ink_h)
         if word_score < 0.5 or word_box is None:
-            continue        # light without a Level plate -> not a cog
-        # Read the digits right of the word from isolated ink components
-        # ("Level N" whole-string enumeration is too blunt: the digit is a
-        # small share of the template so all N score within noise of each
-        # other over the plate texture).
+            continue        # coloured bar without a Level plate -> not a cog
         wx, wy, ww, wh = word_box
         dx0 = wx + ww
         dband = band[max(0, wy - 2):wy + wh + 3,
-                     dx0:min(band.shape[1], dx0 + int(2.6 * ink_h))]
-        # plate text brightness varies with the translucent grey behind it;
-        # adapt the ink-core threshold to the band's own maximum
-        core_thresh = int(max(120, 0.72 * float(dband.max() or 0)))
-        text, conf = level_reader.read_outlined_digits(
+                     dx0:min(band.shape[1], dx0 + int(2.0 * ink_h))]
+        if dband.size == 0:
+            continue        # "Level" hugs the frame edge; no room for digits
+        core_thresh = int(max(120, 0.72 * float(dband.max())))
+        text, conf = ui_reader.read_outlined_digits(
             dband, ink_h, min_score=0.4, core_thresh=core_thresh,
             require_dark_ring=False)
-        level = None
-        if text.isdigit() and text and 1 <= int(text) <= 20:
-            level = int(text)
-        else:
+        level = _parse_level(text)
+        if level is None:
             conf = 0.0
-        # Approximate plate bbox from light geometry (structure refs).
-        plate = (int(cx - 1.6 * d), int(cy - 1.0 * d),
-                 int(4.9 * d), int(3.4 * d))
+        frac = _health_fraction(frame, (bx, by, bw, bh))
+        # Plate bbox from bar geometry: bar is the bottom-right of the plate.
+        plate = (int(bx - 1.3 * bw), int(by - 3.6 * bh),
+                 int(2.6 * bw), int(5.3 * bh))
         cogs.append(CogState(
             index=len(cogs), level=level,
             level_confidence=conf if level is not None else 0.0,
-            health_color=color, plate_bbox=plate, light_center=(cx, cy)))
+            health_color=color, health_fraction=frac,
+            plate_bbox=plate, bar_bbox=(bx, by, bw, bh),
+            light_center=(int(bx + bw / 2), int(by + bh / 2))))
     for i, c in enumerate(cogs):
         c.index = i
     return cogs
+
+
+def _read_badge_count(reader: GlyphReader, badge: np.ndarray, badge_h: int,
+                      ) -> tuple[str, float]:
+    """Read a gag count badge, voting across white-core thresholds.
+
+    A low badge threshold with a dark-ring guard rejects icon speckle; higher
+    thresholds thin the glyph to its clean white core (no ring guard needed --
+    speckle is already gone) and disambiguate low-res digits ('2' vs '4' on a
+    coloured cell).  Highest-confidence digit read wins.
+    """
+    best: tuple[str, float] = ("", 0.0)
+    mx = float(badge.max() or 0)
+    for factor, dark_ring in ((0.62, True), (0.72, False), (0.80, False)):
+        core = min(185, int(max(140, factor * mx)))
+        text, conf = reader.read_outlined_digits(
+            badge, badge_h, bottom_frac=0.40, core_thresh=core,
+            require_dark_ring=dark_ring)
+        if text and text.isdigit() and conf > best[1]:
+            best = (text, conf)
+    return best
 
 
 def read_grid(frame: np.ndarray, panel: tuple[int, int, int, int],
@@ -842,11 +1023,7 @@ def read_grid(frame: np.ndarray, panel: tuple[int, int, int, int],
                                 row_y + 0.40 * CELL_H,
                                 0.76 * CELL_W, 0.78 * CELL_H))
             badge = _whiteness(badge_rect)
-            # adapt to the softer, dimmer digits of scaled-down clients
-            badge_core = int(max(140, 0.62 * float(badge.max() or 0)))
-            btext, bconf = reader.read_outlined_digits(
-                badge, badge_h, bottom_frac=0.55,
-                core_thresh=min(160, badge_core))
+            btext, bconf = _read_badge_count(reader, badge, badge_h)
             if btext.isdigit() and btext:
                 slot.count = int(btext[-2:]) if len(btext) > 2 else int(btext)
                 slot.occupied = True
@@ -877,22 +1054,12 @@ def read_grid(frame: np.ndarray, panel: tuple[int, int, int, int],
 
 
 def read_buttons(frame: np.ndarray, panel: tuple[int, int, int, int]) -> ButtonsState:
+    """PASS (circle-slash) and RUN (paw) -- the only two gag-menu buttons on
+    TTR.  Both are bright-blue round buttons."""
     origin = panel
     b = ButtonsState()
-    fire = _rect(frame, origin, BTN_FIRE)
-    fire_blue = _blue_frac(fire)
-    b.fire_active = fire_blue > 0.25
-    if b.fire_active:
-        b.fire_visible = True
-    else:
-        # greyed FIRE: flat grey button with white text
-        hsv = cv2.cvtColor(fire, cv2.COLOR_BGR2HSV)
-        grey = (hsv[:, :, 1] < 50) & (hsv[:, :, 2] > 70) & (hsv[:, :, 2] < 180)
-        white = _whiteness(fire) > 190
-        b.fire_visible = grey.mean() > 0.3 and white.mean() > 0.02
-    b.pass_visible = _blue_frac(_rect(frame, origin, BTN_PASS)) > 0.25
-    b.run_visible = _blue_frac(_rect(frame, origin, BTN_RUN)) > 0.25
-    b.sos_visible = _blue_frac(_rect(frame, origin, BTN_SOS)) > 0.25
+    b.pass_visible = _blue_frac(_rect(frame, origin, BTN_PASS)) > 0.20
+    b.run_visible = _blue_frac(_rect(frame, origin, BTN_RUN)) > 0.20
     return b
 
 
@@ -969,11 +1136,11 @@ def read_laff(frame: np.ndarray, reader: GlyphReader
 
 
 def read_timer(frame: np.ndarray, reader: GlyphReader) -> tuple[int | None, float]:
-    """Turn-timer seconds from the alarm clock, top-right.
+    """Turn-timer seconds from the alarm clock, BOTTOM-right on TTR.
 
-    UNVERIFIED-FONT: the clock digits look like Impress BT and "22" reads
-    correctly on the accurate screenshot, but this has not been verified on
-    live TTR across all values; treat None as "unknown".
+    UNVERIFIED-FONT: the clock digits look like Impress BT and "27" reads
+    correctly on the TTR screenshot, but this has not been verified on live
+    TTR across all values; treat None as "unknown".
     """
     fh, fw = frame.shape[:2]
     box = _rect(frame, (0, 0, fw, fh), TIMER_BOX)
@@ -1005,6 +1172,253 @@ def read_timer(frame: np.ndarray, reader: GlyphReader) -> tuple[int | None, floa
     return None, 0.0
 
 
+def _read_n_of_m(band_gray: np.ndarray, reader: GlyphReader, ink_h: int,
+                 *, hi: int = 999) -> tuple[int, int] | None:
+    """Read a small "n / m" string from an ink-bright band."""
+    hits = reader.detect_glyphs(
+        band_gray, bright_ink=True, ink_height=ink_h, thresh=0.6, align_y=True)
+    chars = [h[1] for h in hits]
+    if chars.count("/") != 1:
+        return None
+    i = chars.index("/")
+    left = "".join(c for c in chars[:i] if c.isdigit())
+    right = "".join(c for c in chars[i + 1:] if c.isdigit())
+    if not (left and right):
+        return None
+    n, m = int(left), int(right)
+    vscore, _b = reader.match_word(
+        band_gray, f"{n}/{m}", bright_ink=True, ink_height=ink_h)
+    if vscore < 0.55 or not (0 <= n <= m <= hi):
+        return None
+    return n, m
+
+
+def read_total_gags(frame: np.ndarray, reader: GlyphReader) -> tuple[int, int] | None:
+    """Sticky-note "Total gags  N / M" (dark ink on the yellow note)."""
+    fh, fw = frame.shape[:2]
+    band = _blackness(_rect(frame, (0, 0, fw, fh), TOTAL_GAGS_BOX))
+    ink_h = max(6, int(round(XP_INK_FRAC * _ACC_PANEL[3] / _ACC_H * fh)))
+    return _read_n_of_m(band, reader, ink_h, hi=99)
+
+
+# ---------------------------------------------------------------------------
+# Cog info panel (optional identity-confirmation path)
+
+
+def find_info_panel(frame: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Locate the grey metal cog-info panel in the top-right quadrant.
+
+    Appears only after clicking a cog's face/plate; identified by a large
+    low-saturation grey region top-right that contains a coloured health bar.
+    """
+    fh, fw = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    grey = ((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 110)
+            & (hsv[:, :, 2] < 240)).astype(np.uint8)
+    grey[:, : int(fw * 0.72)] = 0            # top-right quadrant only
+    grey[int(fh * 0.6):, :] = 0
+    grey = cv2.morphologyEx(grey, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(grey)
+    best = None
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if area < 0.02 * fw * fh:
+            continue
+        if h < w:                            # panel is taller than wide
+            continue
+        if best is None or area > best[1]:
+            best = ((x, y, w, h), area)
+    if best is None:
+        return None
+    bbox = best[0]
+    # confirm: a coloured health bar somewhere inside
+    if not _find_bar_in(frame, bbox):
+        return None
+    return bbox
+
+
+def _find_bar_in(frame, bbox):
+    x, y, w, h = bbox
+    sub = frame[y:y + h, x:x + w]
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    sat = (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 120)
+    for _color, lo, hi in HEALTH_HUE_BANDS:
+        m = (sat & (hsv[:, :, 0] >= lo) & (hsv[:, :, 0] <= hi)).astype(np.uint8)
+        nn, _l, st, _c = cv2.connectedComponentsWithStats(m)
+        for i in range(1, nn):
+            bw, bh = int(st[i][2]), int(st[i][3])
+            if bw > 0.25 * w and 2.0 <= bw / max(bh, 1) <= 6.5:
+                return (x + int(st[i][0]), y + int(st[i][1]), bw, bh)
+    return None
+
+
+def read_cog_info_panel(frame: np.ndarray, vision: "CombatVision | None" = None,
+                        ) -> CogInfoPanel:
+    """Read the top-right cog-info panel: name, level, department, health.
+
+    Optional identity-confirmation path.  Name and department are snapped to
+    the closed cog vocabulary (``task_vocab``) by whole-word template match in
+    the suit font.  Returns ``CogInfoPanel(present=False)`` when the panel is
+    not on screen.
+    """
+    vision = vision or CombatVision()
+    bbox = find_info_panel(frame)
+    if bbox is None:
+        return CogInfoPanel(present=False)
+    x, y, w, h = bbox
+    dark = _blackness(frame)
+    suit = vision.suit_reader
+    ui = vision.ui_reader
+    # name band: top ~8-22% of panel height
+    name_band = dark[y + int(0.06 * h):y + int(0.20 * h), x + int(0.06 * w):x + int(0.96 * w)]
+    ink_h = max(7, int(round(0.045 * h)))
+    name, name_conf = _match_vocab_word(name_band, suit, ink_h, _cog_names())
+    # department band: bottom ~ 82-92%
+    dept_band = dark[y + int(0.80 * h):y + int(0.93 * h), x + int(0.06 * w):x + int(0.96 * w)]
+    dept, _dc = _match_vocab_word(dept_band, suit, ink_h, _cog_depts())
+    if dept is None and name is not None:
+        dept = _dept_of(name)
+    # level band: "Level: N" ~ 58-72% (suit font -- pick the reader that
+    # anchors the word best, then read the digit right of it)
+    lvl_band = dark[y + int(0.58 * h):y + int(0.72 * h), x + int(0.06 * w):x + int(0.96 * w)]
+    level = None
+    lvl_reader, ls, lb = suit, 0.0, None
+    for rd in (suit, ui):
+        s, b = rd.match_word(lvl_band, "Level:", bright_ink=True, ink_height=ink_h)
+        if s > ls:
+            lvl_reader, ls, lb = rd, s, b
+    if lb is not None and ls >= 0.5:
+        dx0 = lb[0] + lb[2]
+        dband = lvl_band[max(0, lb[1] - 2):lb[1] + lb[3] + 3,
+                         dx0:min(lvl_band.shape[1], dx0 + int(2.5 * ink_h))]
+        core = int(max(120, 0.72 * float(dband.max() or 0)))
+        txt, _c = lvl_reader.read_outlined_digits(
+            dband, ink_h, min_score=0.4, core_thresh=core, require_dark_ring=False)
+        level = _parse_level(txt)
+    bar = _find_bar_in(frame, bbox)
+    color = _bar_color(frame[bar[1]:bar[1] + bar[3], bar[0]:bar[0] + bar[2]]) if bar else None
+    frac = _health_fraction(frame, bar) if bar else None
+    # red X close button: bottom-right corner of the panel
+    close = (int(x + 0.94 * w), int(y + 0.96 * h))
+    return CogInfoPanel(
+        present=True, name=name, name_confidence=name_conf, level=level,
+        department=dept, health_color=color, health_fraction=frac,
+        panel_bbox=bbox, close_button=close)
+
+
+def _match_vocab_word(band, reader, ink_h, vocab):
+    """Best whole-word template match of ``band`` against a word list."""
+    best, best_word = 0.0, None
+    for word in vocab:
+        s, _b = reader.match_word(band, word, bright_ink=True, ink_height=ink_h)
+        if s > best:
+            best, best_word = s, word
+    if best < 0.42:
+        return None, best
+    return best_word, best
+
+
+_VOCAB_CACHE: dict = {}
+
+
+def _cog_names():
+    if "names" not in _VOCAB_CACHE:
+        _load_vocab()
+    return _VOCAB_CACHE["names"]
+
+
+def _cog_depts():
+    if "depts" not in _VOCAB_CACHE:
+        _load_vocab()
+    return _VOCAB_CACHE["depts"]
+
+
+def _dept_of(name):
+    if "dept_of" not in _VOCAB_CACHE:
+        _load_vocab()
+    return _VOCAB_CACHE["dept_of"].get(name)
+
+
+def _load_vocab():
+    # lazy: task_vocab must stay torch-free, so only imported on demand
+    try:
+        import task_vocab as tv
+        names = list(tv.COG_NAMES)
+        depts = list(tv.COG_DEPTS)
+        dept_of = {n: d for d, ns in tv.COGS.items() for n in ns}
+    except Exception:
+        names, depts, dept_of = [], [], {}
+    _VOCAB_CACHE.update(names=names, depts=depts, dept_of=dept_of)
+
+
+# ---------------------------------------------------------------------------
+# Run-away confirmation dialog
+
+
+@dataclass
+class RunConfirmation:
+    present: bool = False
+    box_bbox: tuple[int, int, int, int] | None = None
+    ok_button: tuple[int, int] | None = None
+    cancel_button: tuple[int, int] | None = None
+
+
+def detect_run_confirmation(frame: np.ndarray) -> RunConfirmation:
+    """Detect the "Run all the way back to the playground?" dialog.
+
+    The dialog is a large cream/light-yellow rounded box (green border),
+    centered, with an OK (blue check) and Cancel (red X) button.  Detection
+    keys on the centered cream box plus both buttons so the sticky note (also
+    yellow, but small and top-right) cannot trigger it.
+    """
+    fh, fw = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    cream = ((hsv[:, :, 0] >= 24) & (hsv[:, :, 0] <= 42)
+             & (hsv[:, :, 1] >= 35) & (hsv[:, :, 1] <= 150)
+             & (hsv[:, :, 2] >= 195)).astype(np.uint8)
+    cream = cv2.morphologyEx(cream, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _lab, stats, cent = cv2.connectedComponentsWithStats(cream)
+    box = None
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if area < 0.04 * fw * fh:
+            continue
+        cx = x + w / 2.0
+        if not (0.3 * fw <= cx <= 0.7 * fw):        # centered horizontally
+            continue
+        if not (1.2 <= w / max(h, 1) <= 2.4):
+            continue
+        box = (x, y, w, h)
+        break
+    if box is None:
+        return RunConfirmation(present=False)
+    x, y, w, h = box
+    # OK (blue) and Cancel (red) in the lower half of the box
+    lo = frame[y + int(0.55 * h):y + h, x:x + w]
+    lhsv = cv2.cvtColor(lo, cv2.COLOR_BGR2HSV)
+    blue = ((lhsv[:, :, 0] >= 100) & (lhsv[:, :, 0] <= 120)
+            & (lhsv[:, :, 1] >= 80) & (lhsv[:, :, 2] >= 90)).astype(np.uint8)
+    red = (((lhsv[:, :, 0] <= 10) | (lhsv[:, :, 0] >= 170))
+           & (lhsv[:, :, 1] >= 120) & (lhsv[:, :, 2] >= 100)).astype(np.uint8)
+    ok = _biggest_center(blue, x, y + int(0.55 * h))
+    cancel = _biggest_center(red, x, y + int(0.55 * h))
+    if ok is None or cancel is None:
+        return RunConfirmation(present=False)
+    return RunConfirmation(present=True, box_bbox=box,
+                           ok_button=ok, cancel_button=cancel)
+
+
+def _biggest_center(mask, ox, oy, min_area=120):
+    n, _l, stats, cent = cv2.connectedComponentsWithStats(mask)
+    best = None
+    for i in range(1, n):
+        if int(stats[i][4]) < min_area:
+            continue
+        if best is None or int(stats[i][4]) > best[0]:
+            best = (int(stats[i][4]), (int(cent[i][0]) + ox, int(cent[i][1]) + oy))
+    return best[1] if best else None
+
+
 # ---------------------------------------------------------------------------
 # Top level
 
@@ -1031,6 +1445,7 @@ def analyze(frame: np.ndarray, vision: CombatVision | None = None) -> BattleStat
         state.phase = CHOOSING
         state.tracks = read_grid(frame, state.panel_bbox, reader)
         state.buttons = read_buttons(frame, state.panel_bbox)
+        state.total_gags = read_total_gags(frame, reader)
     elif state.cogs:
         state.phase = IN_BATTLE_WAITING
     else:
@@ -1071,10 +1486,8 @@ def draw_debug(frame: np.ndarray, state: BattleState) -> np.ndarray:
                          int(py + (GRID_Y0 + GRID_DY * r) * ph) - 2),
                         cv2.FONT_HERSHEY_PLAIN, 0.9, (255, 255, 255), 1)
         for name, frac, on in (
-                ("FIRE", BTN_FIRE, state.buttons.fire_active),
                 ("PASS", BTN_PASS, state.buttons.pass_visible),
-                ("RUN", BTN_RUN, state.buttons.run_visible),
-                ("SOS", BTN_SOS, state.buttons.sos_visible)):
+                ("RUN", BTN_RUN, state.buttons.run_visible)):
             x0 = int(px + frac[0] * pw); y0 = int(py + frac[1] * ph)
             x1 = int(x0 + frac[2] * pw); y1 = int(y0 + frac[3] * ph)
             cv2.rectangle(vis, (x0, y0), (x1, y1),

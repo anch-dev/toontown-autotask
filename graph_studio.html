@@ -42,6 +42,11 @@
   }
   button.primary { background: #2a5b8f; border-color: var(--accent); }
   button.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
+  .segLabel { color: var(--dim); }
+  .segmented { display: inline-flex; }
+  .segmented .seg { border-radius: 0; border-left-width: 0; }
+  .segmented .seg:first-child { border-radius: 4px 0 0 4px; border-left-width: 1px; }
+  .segmented .seg:last-child { border-radius: 0 4px 4px 0; }
   .sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
   main { display: flex; flex: 1; min-height: 0; }
   #canvasWrap { position: relative; flex: 1; min-width: 0; }
@@ -99,6 +104,14 @@
     <label class="chk" title="Connect newly added/recorded nodes to the selection">
       <input type="checkbox" id="chainChk" checked> chain</label>
     <button id="btnEdge" title="Edge mode: click a node to toggle an edge with the selection (or hold E)">Edge (E)</button>
+    <span class="sep"></span>
+    <span class="segLabel">new:</span>
+    <span class="segmented" id="createMode"
+          title="Type and default square size applied to every node you create (click-placed, recorded, or auto-recorded) until you change it">
+      <button type="button" class="seg" data-mode="waypoint" title="Waypoint (40-unit square)">Waypoint</button>
+      <button type="button" class="seg" data-mode="tunnel" title="Tunnel (10-unit square)">Tunnel</button>
+      <button type="button" class="seg" data-mode="door" title="Door (zero-size target)">Door</button>
+    </span>
     <span class="sep"></span>
     <button id="btnRecord" title="Record a node at the toon's position">&#9679; Record</button>
     <label class="chk" title="Automatically record a chained node every N walked units">
@@ -247,6 +260,7 @@ function applyState(m) {
     $("autoChk").checked = m.auto_record.enabled;
   if (document.activeElement !== $("autoSpacing"))
     $("autoSpacing").value = m.auto_record.spacing;
+  if (m.create_mode) updateCreateMode(m.create_mode);
   updateInspector();
   updateWarnings();
   updateRecStatus();
@@ -288,6 +302,11 @@ function updateStatus() {
   let win = pos ? pos.window : "--";
   if (pos && pos.window === "found" && !pos.foreground) win = "found (unfocused)";
   $("stWindow").textContent = `window: ${win}`;
+}
+
+function updateCreateMode(mode) {
+  for (const button of document.querySelectorAll("#createMode .seg"))
+    button.classList.toggle("toggled", button.dataset.mode === mode);
 }
 
 function updateRecStatus() {
@@ -831,6 +850,14 @@ $("btnEdge").onclick = () => {
   $("btnEdge").blur();
   draw();
 };
+
+for (const button of document.querySelectorAll("#createMode .seg")) {
+  button.onclick = () => {
+    updateCreateMode(button.dataset.mode);   // optimistic; server echoes it back
+    send({ cmd: "set_create_mode", mode: button.dataset.mode });
+    button.blur();   // keep canvas hotkeys alive after clicking
+  };
+}
 
 $("edgeDelete").onclick = () => {
   if (S && S.selected_edge)

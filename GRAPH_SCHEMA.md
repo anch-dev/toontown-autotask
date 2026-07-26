@@ -6,12 +6,21 @@ default, so untouched graphs stay diff-clean.
 
 ## Node fields
 
-| Field      | Default      | Meaning |
-|------------|--------------|---------|
-| `label`    | `null`       | Machine name used as a `--target` (e.g. `mml-tunnel`). |
-| `type`     | `"waypoint"` | `waypoint`, `tunnel`, or `door`. |
-| `building` | `null`       | Human-readable building name on `door` nodes; task OCR text is matched against it (e.g. `Toon HQ`). |
-| `avoid`    | `false`      | Hazard position (e.g. a cog building door). Never routed through, never a target. Avoid nodes may be isolated — no edges needed. |
+| Field       | Default      | Meaning |
+|-------------|--------------|---------|
+| `label`     | `null`       | Machine name used as a `--target` (e.g. `mml-tunnel`). |
+| `type`      | `"waypoint"` | `waypoint`, `tunnel`, or `door`. |
+| `building`  | `null`       | Human-readable building name on `door` nodes; task OCR text is matched against it (e.g. `Toon HQ`). |
+| `avoid`     | `false`      | Hazard position (e.g. a cog building door). Never routed through, never a target. Avoid nodes may be isolated — no edges needed. |
+| `area_size` | `null`       | Full side length of the node's navigation square, in world units. When omitted, the effective size is `0` for `door` nodes (a point target) and `40` (`DEFAULT_NODE_AREA_SIZE`) for everything else. |
+
+`area_size` is consumed at planning time by `navigation.route_geometry`, which
+turns it into a `NodeArea` of radius `area_size / 2` (falling back to the same
+per-type default when unset) for the gap planner's corridor/node-area machinery
+built by `street_runtime`. Graph Studio's **new:** mode selector stamps a
+per-type default on creation (waypoint `40`, tunnel `10`, door `0`); waypoint and
+door match their built-in default and so stay unset, while a new tunnel node
+persists `area_size: 10` (see GRAPH_STUDIO.md).
 
 ## Planner semantics
 
@@ -21,6 +30,20 @@ default, so untouched graphs stay diff-clean.
   as the **final target**. Leaf entrances stay in the graph (the toon starts
   on the tunnel edge it just exited); entrances with ≥2 edges are removed
   unless targeted, so no route can cut through one.
+- **Edgeless door targets** (a `door` node authored on a corridor boundary
+  with no edges) are routable as a target via *virtual attachment*: for that
+  route only, `GraphPlanner._attach_target_door` splices a temporary
+  attachment node onto the corridor whose rectangle contains the door (or the
+  nearest corridor otherwise) and adds a short final-approach edge out to the
+  doormat. The base graph is never mutated, so other routes in the same
+  session still see the door as unconnected and no route can transit through
+  it. A door that already carries an edge is routed through that edge as
+  before. When walking into a target door, the DoorGuard's `target_door`
+  whitelist exempts it from the keep-out veto and from the gap planner's door
+  wedges, while every OTHER door is still hard-avoided. `navigate_street
+  --target-door <node_id>` drives a single street to a door and holds forward
+  briefly on arrival (`--door-walk-in` seconds) so the toon steps onto the
+  mat; transition detection is the mission layer's job.
 
 ## Building graphs
 

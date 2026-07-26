@@ -61,6 +61,22 @@ Two mitigations, both handled by lightweight in-avoider tracking when
 
 Ghost threats appear in ``AvoidanceState.threats`` with ``ghost=True`` so
 the visualizer and offline replay can render them distinctly.
+
+Homing mode (opt-in) — deliberately steer INTO a cog
+----------------------------------------------------
+:meth:`CogAvoider.set_home_target` arms the inverse of avoidance: instead of
+routing around cogs the toon drives into a chosen one to start a battle (for
+defeat-cog tasks). Target selection needs N-consecutive-frame agreement with
+the spec (name or ``"any"``, optional min level) before locking — the
+classifier is unreliable — then tracks the locked cog by detection
+association, unlocking after M frames without a sighting. While a target is
+locked and live its wedge is NOT painted and its bearing becomes the steering
+pull (overriding the route), so the planner walks toward it while STILL
+avoiding every other cog, wall and door on the way in; only the target's own
+dead-ahead forward-veto is relaxed. Battle entry (the collision transition
+itself) is the mission FSM's job — homing ends at "steer into it, hold
+forward". Homing state surfaces additively on :class:`AvoidanceState` via
+``homing_locked`` / ``homing_target_bearing``.
 """
 
 from __future__ import annotations
@@ -150,6 +166,15 @@ class DetectionThreat:
     threat: float  # proximity * centrality
     blocking: bool  # meets the close-and-central forward-block criteria
     ghost: bool = False  # retained memory of a vanished detection
+    # Optional classifier identity (from the tracker's classify path), used
+    # only by homing target selection; None when classification isn't plumbed
+    # or the classifier abstained (the common case — see NAMETAG_YOLO.md).
+    name: str | None = None
+    level: int | None = None
+    # Set on the single live detection the avoider is homing INTO this frame;
+    # the gap planner reads it (duck-typed) to exempt the target's wedge and
+    # pull toward it. Never set on ghosts.
+    is_home_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,6 +223,13 @@ class AvoidanceState:
     gaps: tuple[tuple[float, float], ...] = ()
     target_bearing: float = 0.0
     context_used: bool = False
+    # Homing (opt-in via CogAvoider.set_home_target): ``homing_locked`` is
+    # True while a target cog is locked AND live this frame (the planner is
+    # pulling toward it instead of the route); ``homing_target_bearing`` is
+    # that target's bearing (signed degrees, positive = left) or None.
+    # Defaults keep every hand-built state / old recording valid.
+    homing_locked: bool = False
+    homing_target_bearing: float | None = None
 
 
 @dataclass
@@ -217,6 +249,8 @@ class _TrackedTag:
     ghost_since: float | None = None  # None while live; else vanish time
     ghost_lifetime: float = 0.0  # seconds this ghost survives
     ghost_blocking: bool = False  # latched forward-block while a ghost
+    track_id: int = -1  # stable id for homing lock association
+    home_streak: int = 0  # consecutive LIVE frames matching the home spec
 
     @property
     def is_ghost(self) -> bool:
@@ -373,6 +407,8 @@ class CogAvoider:
         ghost_match_distance_fraction: float = 0.15,
         planner: GapPlanner | None = None,
         ghost_memory: bool = False,
+        home_lock_frames: int = 3,
+        home_unlock_frames: int = 5,
     ) -> None:
         if not far_height_fraction < near_height_fraction:
             raise ValueError("far_height_fraction must be below near_height_fraction")
@@ -411,12 +447,80 @@ class CogAvoider:
         self.ghost_match_distance_fraction = ghost_match_distance_fraction
         self.planner = planner if planner is not None else GapPlanner()
         self.ghost_memory = ghost_memory
+        if home_lock_frames < 1 or home_unlock_frames < 1:
+            raise ValueError("home_lock/unlock_frames must be >= 1")
+        self.home_lock_frames = home_lock_frames
+        self.home_unlock_frames = home_unlock_frames
+        # Homing spec (set via set_home_target): None = homing OFF. Persists
+        # across reset(); only the per-track lock is cleared on reset.
+        self._home_name: str | None = None
+        self._home_min_level: int | None = None
         self.reset()
 
     def reset(self) -> None:
-        """Forget detection tracks and the planner's committed maneuver."""
+        """Forget detection tracks and the planner's committed maneuver.
+
+        The homing *spec* (set_home_target) survives a reset — it is an
+        intent, not per-frame state — but the per-track lock cannot: track
+        ids are gone, so the lock and its missing-frame counter clear.
+        """
         self._tracks: list[_TrackedTag] = []
+        self._next_track_id = 0
+        self._home_lock_id: int | None = None
+        self._home_missing = 0
         self.planner.reset()
+
+    # ------------------------------------------------------------------
+    # Homing (opt-in): deliberately steer INTO a chosen cog to start a battle
+    # ------------------------------------------------------------------
+
+    def set_home_target(
+        self, name: str | None = "any", *, min_level: int | None = None
+    ) -> None:
+        """Arm homing: steer into a cog matching ``name`` (or ``"any"``).
+
+        ``name`` is a TTC cog name (e.g. ``"Flunky"``) matched case-
+        insensitively against the classifier identity, or ``"any"`` to home
+        on whichever matching cog is largest/nearest regardless of type
+        (needs no classification). ``min_level`` optionally requires the read
+        level to be at least this — but the level read is unreliable (see
+        NAMETAG_YOLO.md), so a level gate will reject most detections; prefer
+        ``None`` unless you specifically want that.
+
+        Changing the spec clears any existing lock so the next lock respects
+        the new spec. ``None`` is equivalent to :meth:`clear_home_target`.
+        """
+        if name is None:
+            self.clear_home_target()
+            return
+        self._home_name = name
+        self._home_min_level = min_level
+        self._home_lock_id = None
+        self._home_missing = 0
+
+    def clear_home_target(self) -> None:
+        """Disarm homing and drop any lock; plain avoidance resumes."""
+        self._home_name = None
+        self._home_min_level = None
+        self._home_lock_id = None
+        self._home_missing = 0
+
+    @property
+    def homing(self) -> bool:
+        """True while a homing spec is armed (locked or still searching)."""
+        return self._home_name is not None
+
+    def _spec_match(self, threat: DetectionThreat) -> bool:
+        """Does this detection satisfy the armed homing spec?"""
+        if self._home_name is None:
+            return False
+        if self._home_name != "any":
+            if threat.name is None or threat.name.lower() != self._home_name.lower():
+                return False
+        if self._home_min_level is not None:
+            if threat.level is None or threat.level < self._home_min_level:
+                return False
+        return True
 
     def _lane_widening(self, height_fraction: float) -> float:
         """Proximity widening ramp: 0 at/below ``lane_widen_start_height``,
@@ -449,7 +553,13 @@ class CogAvoider:
         )
 
     def _assess(
-        self, box: Box, confidence: float, width: float, height: float
+        self,
+        box: Box,
+        confidence: float,
+        width: float,
+        height: float,
+        name: str | None = None,
+        level: int | None = None,
     ) -> DetectionThreat:
         x0, y0, x1, y1 = box
         height_fraction = max(0.0, y1 - y0) / height
@@ -475,6 +585,8 @@ class CogAvoider:
                 height_fraction >= self.block_height_fraction
                 and abs(offset) <= self._block_lane_offset(height_fraction)
             ),
+            name=name,
+            level=level,
         )
 
     # ------------------------------------------------------------------
@@ -570,12 +682,60 @@ class CogAvoider:
             ghosts.append(replace(track.threat, threat=track.threat.threat * decay))
         return ghosts
 
+    def _update_home_lock(self) -> _TrackedTag | None:
+        """Advance the homing lock over the freshly-updated tracks.
+
+        Returns the ``_TrackedTag`` the avoider is homing INTO this frame (a
+        live, spec-matching, locked track) or ``None`` — homing off, still
+        searching, or the locked target is missing this frame. Must run after
+        ``self._tracks`` is rebuilt so streaks and ghost/live status are
+        current.
+        """
+        if self._home_name is None:
+            self._home_lock_id = None
+            self._home_missing = 0
+            return None
+
+        home_target: _TrackedTag | None = None
+        if self._home_lock_id is not None:
+            locked = next(
+                (t for t in self._tracks if t.track_id == self._home_lock_id), None
+            )
+            if locked is not None and not locked.is_ghost:
+                self._home_missing = 0
+                home_target = locked
+            else:
+                # Locked track absent (dropped) or only a ghost this frame:
+                # tolerate up to home_unlock_frames of flicker before letting
+                # go, so a briefly-lost target isn't abandoned.
+                self._home_missing += 1
+                if self._home_missing >= self.home_unlock_frames:
+                    self._home_lock_id = None
+                    self._home_missing = 0
+
+        if self._home_lock_id is None:
+            candidates = [
+                t
+                for t in self._tracks
+                if not t.is_ghost
+                and t.home_streak >= self.home_lock_frames
+                and self._spec_match(t.threat)
+            ]
+            if candidates:
+                # Largest tag == nearest cog is the best thing to walk into.
+                best = max(candidates, key=lambda t: t.threat.height_fraction)
+                self._home_lock_id = best.track_id
+                self._home_missing = 0
+                home_target = best
+        return home_target
+
     def update(
         self,
         detections: Sequence[tuple[Box, float]],
         frame_size: tuple[int, int],
         now: float | None = None,
         context: SteeringContext | None = None,
+        identities: Sequence[object] | None = None,
     ) -> AvoidanceState:
         """Fold one frame of detections into the avoidance state.
 
@@ -588,13 +748,30 @@ class CogAvoider:
         ``context`` supplies the toon's pose, route pull, corridor geometry,
         and nearby doors; without it the planner runs cogs-only with a
         straight-ahead route pull (dashboards, degraded replay).
+
+        ``identities`` (optional, parallel to ``detections``) carries the
+        classifier result per detection — any object with ``.name`` /
+        ``.level`` (e.g. ``NametagIdentity``), or ``None`` where classification
+        was skipped/abstained. Only homing consumes it; plain avoidance
+        ignores it entirely.
         """
         if now is None:
             now = time.monotonic()
         width, height = frame_size
+
+        def identity_of(index: int) -> tuple[str | None, int | None]:
+            if identities is None or index >= len(identities):
+                return None, None
+            ident = identities[index]
+            if ident is None:
+                return None, None
+            return getattr(ident, "name", None), getattr(ident, "level", None)
+
         threats = [
-            self._assess(box, confidence, float(width), float(height))
-            for box, confidence in detections
+            self._assess(
+                box, confidence, float(width), float(height), *identity_of(index)
+            )
+            for index, (box, confidence) in enumerate(detections)
         ]
 
         # -- track bookkeeping: match, supersede ghosts, spawn, expire ------
@@ -620,6 +797,11 @@ class CogAvoider:
                 track.live_box = fresh.box
                 track.ghost_since = None
                 track.ghost_blocking = False
+                # Homing agreement streak: consecutive LIVE frames this track
+                # matched the spec (reset on a live miss; frozen while ghost).
+                track.home_streak = (
+                    track.home_streak + 1 if self._spec_match(fresh) else 0
+                )
                 survivors.append(track)
             elif track.is_ghost:
                 if now - track.ghost_since < track.ghost_lifetime:
@@ -632,11 +814,34 @@ class CogAvoider:
             # qualify) — the track is simply dropped, no ghost retained.
         for threat_index, threat in enumerate(threats):
             if threat_index not in matched_threats:
-                survivors.append(_TrackedTag(threat=threat, live_box=threat.box))
+                new_track = _TrackedTag(
+                    threat=threat,
+                    live_box=threat.box,
+                    track_id=self._next_track_id,
+                    home_streak=1 if self._spec_match(threat) else 0,
+                )
+                self._next_track_id += 1
+                survivors.append(new_track)
         self._tracks = survivors
 
         ghosts = self._ghost_threats(now)
         combined = threats + ghosts
+
+        # -- homing target lock: pick/keep the cog to steer INTO -------------
+        # A track locks once it has matched the spec for home_lock_frames
+        # consecutive live frames (the classifier is unreliable, so agreement
+        # must persist). Once locked we track it by detection association and
+        # unlock only after home_unlock_frames without a live sighting. The
+        # locked track's live threat is flagged so the planner exempts its
+        # wedge and pulls toward it.
+        home_target = self._update_home_lock()
+        if home_target is not None:
+            combined = [
+                replace(item, is_home_target=True)
+                if item is home_target.threat
+                else item
+                for item in combined
+            ]
 
         # -- steering: delegate to the gap planner --------------------------
         # Live + ghost threats paint blocked wedges; with context the
@@ -672,4 +877,6 @@ class CogAvoider:
             gaps=decision.gaps,
             target_bearing=decision.target_bearing,
             context_used=decision.context_used,
+            homing_locked=decision.homing_locked,
+            homing_target_bearing=decision.homing_target_bearing,
         )

@@ -792,13 +792,16 @@ class PaddleOcrReader:
         if 'torch' not in sys.modules:
             sys.modules['torch'] = None   # 'import torch' -> ImportError
 
+    unavailable_reason: str | None = None
+
     @classmethod
     def available(cls) -> bool:
         try:
             cls._import_paddle_first()
             import paddleocr  # noqa: F401
             return True
-        except Exception:
+        except Exception as exc:
+            cls.unavailable_reason = f"{type(exc).__name__}: {exc}"
             return False
 
     @classmethod
@@ -811,6 +814,12 @@ class PaddleOcrReader:
                 use_doc_orientation_classify=False,
                 use_doc_unwarping=False,
                 lang='en',
+                # oneDNN off: the CPU paddle build cannot run PP-OCRv5
+                # detection through its oneDNN kernels (NotImplementedError
+                # on ConvertPirAttribute2RuntimeAttribute) and the failure
+                # surfaces as EMPTY TEXT, not as an error. Harmless on a GPU
+                # build -- oneDNN is a CPU-only backend either way.
+                enable_mkldnn=False,
             )
         return cls._engine
 
@@ -926,7 +935,29 @@ def default_reader(backend: str = 'auto'):
         return CompositeReader(PaddleOcrReader())
     if PaddleOcrReader.available():
         return CompositeReader(PaddleOcrReader(), RenderedLineReader())
+    # The rendered-line fallback cannot read free text (NPC and building
+    # names): it returns whatever vocabulary entry is nearest, so a card comes
+    # back looking read rather than unread. Say so ONCE and loudly -- silence
+    # here is what turned a broken paddle import into "the task parser is
+    # wrong". See _import_paddle_first: importing torch first (cog detection
+    # does) makes paddle's cuDNN load fail, and this is where that surfaces.
+    _warn_no_ocr(PaddleOcrReader.unavailable_reason)
     return CompositeReader(RenderedLineReader())
+
+
+_warned_no_ocr = False
+
+
+def _warn_no_ocr(reason: str | None) -> None:
+    global _warned_no_ocr
+    if _warned_no_ocr:
+        return
+    _warned_no_ocr = True
+    print(
+        "WARNING: PaddleOCR is unavailable -- task/book text will be guessed "
+        "from the closed vocabulary and is NOT trustworthy."
+        + (f"\n         reason: {reason}" if reason else "")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1574,3 +1605,86 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
+
+# ---------------------------------------------------------------------------
+# Shticker-book ToonTasks page (the live source; the End key does nothing)
+# ---------------------------------------------------------------------------
+#
+# The End-key overlay this module was originally written against does not exist
+# in TTR -- pressing End was verified live to do nothing at all.  Tasks live on
+# the Shticker book's ToonTasks page (the 5th tab).  Its cards are the same
+# parchment posters, so `normalize_card` / `parse_card` work unchanged; only
+# LOCATING them differs.
+#
+# `detect_slot_markers` cannot find them: it keys on a red circled digit which
+# is the *item quantity* badge, present on RECOVER-style tasks and absent from
+# VISIT ones.  So we locate the parchment poster itself, which is task-kind
+# independent, and hand the card's TRUE bounding box to the parser.  Using the
+# true box matters: deriving one from CARD_SIZE (240x186) against a real 244x172
+# card shifted every internal strip and made the header read "DEFEAT" on a
+# "VISIT" card.
+
+# Parchment poster: warm cream, moderately saturated, bright, on a white page.
+CARD_HUE = (12, 40)
+CARD_SAT = (30, 140)
+CARD_VAL_MIN = 140
+# A real card is ~244x172 at 800x600; accept a generous band around that so a
+# different task kind (or a slightly different page) still matches.
+CARD_MIN_AREA_FRAC = 0.030            # of the whole frame
+CARD_ASPECT = (0.9, 2.2)              # w/h
+
+
+def detect_task_cards(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Find ToonTasks parchment cards -> [(x0, y0, x1, y1), ...].
+
+    Task-kind independent (it keys on the poster, not on any badge), and
+    ordered top-to-bottom then left-to-right so the first card is slot 1.
+    """
+    if frame is None or frame.size == 0:
+        return []
+    h, w = frame.shape[:2]
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+    mask = (
+        (hsv[:, :, 0] > CARD_HUE[0]) & (hsv[:, :, 0] < CARD_HUE[1])
+        & (hsv[:, :, 1] > CARD_SAT[0]) & (hsv[:, :, 1] < CARD_SAT[1])
+        & (hsv[:, :, 2] > CARD_VAL_MIN)
+    ).astype(np.uint8)
+    mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    count, _, stats, _ = cv.connectedComponentsWithStats(mask)
+    min_area = CARD_MIN_AREA_FRAC * w * h
+    boxes = []
+    for i in range(1, count):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if area < min_area or bh == 0:
+            continue
+        if not (CARD_ASPECT[0] <= bw / bh <= CARD_ASPECT[1]):
+            continue
+        boxes.append((x, y, x + bw, y + bh))
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+
+def read_task_page(frame: np.ndarray, reader=None) -> list[SlotReading]:
+    """Read the book's ToonTasks page -> one SlotReading per visible card.
+
+    SINGLE-TASK SUPPORT ONLY for now: slots are numbered in reading order, but
+    the page's multi-card slot grid has never been captured, so with more than
+    one card the numbering is positional rather than the game's own slot index.
+    See MILESTONE.md ("multi-task carrying").
+    """
+    reader = reader or default_reader()
+    out: list[SlotReading] = []
+    for index, box in enumerate(detect_task_cards(frame), start=1):
+        crop = frame[box[1]:box[3], box[0]:box[2]]
+        if crop.size == 0:
+            continue
+        card = normalize_card(crop)
+        occupied = (bool(card.icon_boxes)
+                    or card.green_frac >= GREEN_CARD_FRAC
+                    or card.bar_box is not None)
+        task = parse_card(card, reader, slot=index) if occupied else None
+        if task is not None and not task.raw_lines:
+            occupied, task = False, None
+        out.append(SlotReading(index, occupied, task, box))
+    return out

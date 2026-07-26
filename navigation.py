@@ -162,14 +162,18 @@ class GraphPlanner:
     """Plan from an arbitrary world coordinate without mutating the base graph."""
 
     START_NODE = "__route_start__"
+    # Temporary node spliced onto a corridor when the requested target is a
+    # door that carries no persisted edges (see ``_attach_target_door``).
+    DOOR_ATTACH_NODE = "__door_attach__"
 
     def __init__(self, graph: nx.Graph, *, maximum_start_distance: float = 45.0):
         if graph is None or graph.number_of_nodes() == 0:
             raise ValueError("A non-empty graph is required")
         # Doors may sit geometrically on corridor boundaries without persisted
         # edges. They are not part of the street backbone and therefore must
-        # not make an otherwise valid graph look disconnected. Targeting an
-        # isolated door is intentionally deferred; see MILESTONE.md.
+        # not make an otherwise valid graph look disconnected. An edgeless
+        # door can still be *targeted*: ``_attach_target_door`` wires it into
+        # a per-plan graph copy for that route only (see plan()).
         routable = graph.subgraph(
             node
             for node, data in graph.nodes(data=True)
@@ -242,6 +246,88 @@ class GraphPlanner:
         )
         return graph
 
+    def _attach_target_door(self, graph: nx.Graph, target: Hashable) -> None:
+        """Virtually connect an edgeless target door to the nearest corridor.
+
+        Doors are commonly authored on a corridor boundary with no persisted
+        edge (GRAPH_SCHEMA.md), so they are unreachable by ordinary routing.
+        When such a door is the requested target we splice a temporary
+        attachment node onto the corridor whose rectangle contains the door
+        (or, failing that, the nearest corridor), then run a short final
+        approach edge from that attachment point out to the doormat. The
+        route therefore reaches the corridor normally and walks the last few
+        units into the door.
+
+        Only ``graph`` — a per-plan copy produced by ``_planning_graph`` — is
+        touched; ``self.graph`` is never mutated, so other routes planned in
+        the same session still see the door as unconnected. Doors that
+        already carry an edge (the common degree-1 leaf door) are left alone
+        and routed through their authored edge.
+        """
+        data = self.graph.nodes[target]
+        if data.get("type", "waypoint") != "door":
+            return
+        if self.graph.degree(target) > 0:
+            return
+        door_position = tuple(data["pos"])
+        # (not_contained, gap) orders containing corridors first, then the
+        # smallest perpendicular distance — "the corridor whose area contains
+        # or is nearest the door position".
+        best: tuple[bool, float, Hashable, Hashable, Point, float] | None = None
+        for left, right in graph.edges:
+            left_pos = tuple(graph.nodes[left]["pos"])
+            right_pos = tuple(graph.nodes[right]["pos"])
+            projected, t = project_to_segment(door_position, left_pos, right_pos)
+            gap = distance(door_position, projected)
+            contains = corridor_area(
+                left_pos, right_pos, dict(graph.edges[left, right])
+            ).contains(door_position)
+            candidate = (not contains, gap, left, right, projected, t)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+        if best is None:
+            raise ValueError(
+                f"Cannot attach door {target}: the graph has no corridor edges"
+            )
+        _, _, left, right, projected, t = best
+        edge_data = dict(graph.edges[left, right])
+        original_weight = float(
+            edge_data.get(
+                "weight",
+                distance(
+                    tuple(graph.nodes[left]["pos"]),
+                    tuple(graph.nodes[right]["pos"]),
+                ),
+            )
+        )
+        split_data = {
+            key: value for key, value in edge_data.items() if key != "weight"
+        }
+        graph.remove_edge(left, right)
+        graph.add_node(
+            self.DOOR_ATTACH_NODE, pos=projected, label=None, virtual=True
+        )
+        graph.add_edge(
+            left, self.DOOR_ATTACH_NODE, weight=original_weight * t, **split_data
+        )
+        graph.add_edge(
+            self.DOOR_ATTACH_NODE,
+            right,
+            weight=original_weight * (1.0 - t),
+            **split_data,
+        )
+        # Final-approach edge out to the doormat. It inherits the corridor's
+        # width so the walkable rectangle covers the perpendicular hop and the
+        # follower's soft-zone / cruise-gate geometry stays sane; the approach
+        # is short and falls inside the cruise hold-off range, so precise aim
+        # (not the progress gate) drives the last few units into the door.
+        graph.add_edge(
+            self.DOOR_ATTACH_NODE,
+            target,
+            weight=distance(projected, door_position),
+            **split_data,
+        )
+
     def plan(
         self,
         start: Point,
@@ -251,6 +337,7 @@ class GraphPlanner:
     ) -> Route:
         target = self.resolve_target(target_label=target_label, target_id=target_id)
         graph = self._planning_graph(target)
+        self._attach_target_door(graph, target)
 
         closest: tuple[float, Hashable, Hashable, Point, float] | None = None
         for left, right in graph.edges:
@@ -320,6 +407,13 @@ class ControlCommand:
     lookahead_point: Point
     distance_to_target: float
     segment_index: int
+    # Remaining distance ALONG the route (projection -> ... -> final point).
+    # ``distance_to_target`` is the straight-line distance to the final
+    # point, which is the wrong progress metric on routes with detours: on
+    # the danger loops it plateaus or grows for 100+ units of honest driving
+    # and used to trip the mission's no-progress fail-stop. Additive with a
+    # None default so hand-built commands and old telemetry stay valid.
+    route_distance_remaining: float | None = None
 
 
 class PathFollower:
@@ -441,6 +535,18 @@ class PathFollower:
             self.points[self.segment_index + 1],
         )
         return projected, self.segment_index
+
+    def _route_remaining(self, projected: Point, segment_index: int) -> float:
+        """Distance left along the route: projection -> segment end -> final.
+
+        Monotonically decreasing under forward progress even where the route
+        detours, unlike the straight-line ``distance_to_target`` (which is
+        the wrong stall metric on detour routes — see ControlCommand).
+        """
+        remaining = distance(projected, self.points[segment_index + 1])
+        for index in range(segment_index + 1, len(self.points) - 1):
+            remaining += distance(self.points[index], self.points[index + 1])
+        return remaining
 
     def _lookahead(self, projected: Point, segment_index: int) -> tuple[Point, int]:
         remaining = self.lookahead_distance
@@ -588,9 +694,11 @@ class PathFollower:
                 self.points[-1],
                 target_distance,
                 self.segment_index,
+                route_distance_remaining=target_distance,
             )
 
         projected, segment_index = self._progress_projection(position)
+        route_remaining = self._route_remaining(projected, segment_index)
         lookahead, lookahead_segment = self._lookahead(projected, segment_index)
         lookahead = self._soften_centerline_pull(
             position, lookahead, segment_index, lookahead_segment
@@ -623,6 +731,7 @@ class PathFollower:
             lookahead,
             target_distance,
             segment_index,
+            route_distance_remaining=route_remaining,
         )
 
 

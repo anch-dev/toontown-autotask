@@ -615,6 +615,47 @@ class WiggleRecoveryTests(unittest.TestCase):
         self.assertFalse(directive.wiggle_forward)
         self.assertTrue(directive.release_keys)
 
+    # -- cosine left/right sweep (Part B2) ---------------------------------
+
+    def test_wiggle_turn_is_zero_when_not_wiggling(self) -> None:
+        # Gating intact: no forward pulse -> no sweep direction carried.
+        runner = self.driving_runner()
+        directive = runner.update(observation(1.0))   # lost, before the delay
+        self.assertFalse(directive.wiggle_forward)
+        self.assertEqual(directive.wiggle_turn, 0)
+
+    def test_wiggle_turn_sign_follows_cosine_and_is_deterministic(self) -> None:
+        # Turn direction = sign(cos(2*pi*t/period)) over observation.now, period
+        # 3.0 s: +1 (LEFT) at t=0, -1 (RIGHT) at t=1.5, +1 at t=3.0, -1 at t=4.5.
+        runner = self.driving_runner()
+        self.assertEqual(
+            [runner._wiggle_turn(observation(t)) for t in (0.0, 1.5, 3.0, 4.5)],
+            [1, -1, 1, -1],
+        )
+        # Deterministic: the same clock yields the same direction every time.
+        self.assertEqual(
+            runner._wiggle_turn(observation(2.2)),
+            runner._wiggle_turn(observation(2.2)),
+        )
+
+    def test_wiggle_turn_alternates_across_the_on_pulses(self) -> None:
+        # Over a simulated timeline the direction flips sides (it is not stuck
+        # steering one way): sample the cosine across successive half-periods.
+        runner = self.driving_runner()
+        turns = [runner._wiggle_turn(observation(t))
+                 for t in (2.6, 4.1, 5.6, 7.1)]   # ~1.5 s (half-period) apart
+        self.assertEqual(turns, [1, -1, 1, -1])
+
+    def test_wiggle_turn_reaches_the_directive_on_an_on_pulse(self) -> None:
+        # On a real wiggle-on tick the sweep direction is carried through the
+        # directive (never zero), matching the pure cosine for that clock.
+        runner = self.driving_runner()
+        runner.update(observation(1.0))               # loss starts at t=1.0
+        on_tick = runner.update(observation(2.6))     # inside a wiggle-on pulse
+        self.assertTrue(on_tick.wiggle_forward)
+        self.assertIn(on_tick.wiggle_turn, (-1, 1))
+        self.assertEqual(on_tick.wiggle_turn, runner._wiggle_turn(observation(2.6)))
+
 
 class CoordinateLossTimerTests(unittest.TestCase):
     """The stuck clock must not run while coordinate-blind (recording
@@ -1051,6 +1092,71 @@ class BattleFrameFixtureTests(unittest.TestCase):
 
     def test_empty_frame_is_not_a_battle(self) -> None:
         self.assertFalse(is_battle_frame(np.zeros((60, 80, 3), np.uint8)))
+
+
+class RuntimeMissionSwapTests(unittest.TestCase):
+    """load_mission / park -- the primitives the task executor drives."""
+
+    def _driving_runner(self) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop())
+        # ACQUIRING -> DRIVING on the first coordinate lock.
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def test_load_mission_resets_to_acquiring_leg_zero(self) -> None:
+        from navigate_mission import HomeTarget, Leg, LabelTarget, Mission
+
+        runner = self._driving_runner()
+        runner.leg_index = 1
+        new = Mission(
+            name="swapped",
+            legs=(
+                Leg("loopylane", LabelTarget("mml-tunnel"),
+                    home_target=HomeTarget("Bloodsucker")),
+            ),
+        )
+        runner.load_mission(new)
+        self.assertIs(runner.mission, new)
+        self.assertEqual(runner.leg_index, 0)
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        self.assertIsNone(runner.failure)
+        # Re-arms the driving/replan edges for the live loop.
+        directive = runner.update(observation(1.0, ready=False))
+        self.assertTrue(directive.needs_replan)
+        self.assertTrue(directive.reset_coordinates)
+        self.assertTrue(directive.graph_changed)
+
+    def test_load_mission_recovers_from_failed(self) -> None:
+        runner = self._driving_runner()
+        runner._fail("boom", 5.0)
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        runner.load_mission(loopylane_shuttle())
+        self.assertEqual(runner.state, MissionRunner.ACQUIRING)
+        self.assertIsNone(runner.failure)
+
+    def test_park_forces_idle_from_any_state(self) -> None:
+        runner = self._driving_runner()
+        runner.park()
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(runner.status().controls_enabled)
+        # Even from a terminal state (stop() refuses this; park() does not).
+        runner._enter(MissionRunner.DONE, 9.0)
+        runner.park()
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
+
+class LegHomeTargetTests(unittest.TestCase):
+    def test_home_target_defaults_none_and_is_additive(self) -> None:
+        from navigate_mission import HomeTarget, Leg, NodeTarget
+
+        plain = Leg("loopylane", NodeTarget(32, "Bottled Cans"))
+        self.assertIsNone(plain.home_target)
+        self.assertEqual(plain.target.resolve(nx.Graph()), 32)
+        self.assertIn("Bottled Cans", plain.description)
+
+        homed = Leg("loopylane", NodeTarget(1), home_target=HomeTarget("Cog", 5))
+        self.assertEqual(homed.home_target, HomeTarget("Cog", 5))
 
 
 if __name__ == "__main__":

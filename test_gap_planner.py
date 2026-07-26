@@ -14,6 +14,7 @@ class FakeThreat:
     proximity: float
     threat: float
     blocking: bool
+    is_home_target: bool = False
 
 
 def corridor_context(
@@ -283,6 +284,63 @@ class DoorWedgeTests(unittest.TestCase):
         far = planner.plan([], corridor_context(doors=[(80.0, 6.0)]))
         self.assertEqual(far.target_bearing, 0.0)
         self.assertEqual(near.target_bearing, 0.0)  # route straight is still free
+
+
+class HomingTests(unittest.TestCase):
+    def test_home_target_wedge_exempt_and_pull_overridden(self) -> None:
+        # A close, central, blocking cog would normally veto forward and be
+        # steered around. Flagged as the home target it paints NO wedge and
+        # its bearing becomes the pull, so the target aims at it.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=0.2, proximity=0.9, threat=0.8, blocking=True, is_home_target=True
+        )
+        decision = planner.plan([target], corridor_context(route_heading_error=0.0))
+        self.assertTrue(decision.homing_locked)
+        # Cog at offset +0.2 => bearing -14 deg; target should aim there, not
+        # steer away to a positive bearing as avoidance would.
+        self.assertIsNotNone(decision.homing_target_bearing)
+        self.assertLess(decision.homing_target_bearing, 0.0)
+        self.assertLess(decision.target_bearing, 0.0)
+        self.assertFalse(decision.forward_blocked)
+
+    def test_only_target_wedge_exempt_other_cogs_still_block(self) -> None:
+        # Target far left; a non-target close central cog still vetoes forward.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=-0.35, proximity=0.4, threat=0.3, blocking=False,
+            is_home_target=True,
+        )
+        blocker = FakeThreat(offset=0.0, proximity=0.9, threat=0.8, blocking=True)
+        decision = planner.plan([target, blocker], corridor_context())
+        self.assertTrue(decision.homing_locked)
+        self.assertTrue(decision.forward_blocked)  # blocker still vetoes
+
+    def test_homing_seam_identity_preserved(self) -> None:
+        # heading_bias := target_bearing - route_heading_error must still hold
+        # so the follower merge reproduces the planner target exactly.
+        planner = GapPlanner()
+        route_error = 12.0
+        target = FakeThreat(
+            offset=-0.25, proximity=0.7, threat=0.5, blocking=False,
+            is_home_target=True,
+        )
+        decision = planner.plan(
+            [target], corridor_context(route_heading_error=route_error)
+        )
+        heading_bias = decision.target_bearing - route_error
+        self.assertAlmostEqual(
+            route_error + heading_bias, decision.target_bearing
+        )
+
+    def test_no_homing_flag_leaves_fields_default(self) -> None:
+        planner = GapPlanner()
+        decision = planner.plan(
+            [FakeThreat(offset=0.2, proximity=0.5, threat=0.4, blocking=True)],
+            None,
+        )
+        self.assertFalse(decision.homing_locked)
+        self.assertIsNone(decision.homing_target_bearing)
 
 
 if __name__ == "__main__":

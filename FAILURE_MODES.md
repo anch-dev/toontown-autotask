@@ -16,6 +16,266 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-13: "throw twice in a row" instead of alternating throw→squirt — MITIGATED
+
+**Symptom (live):** `ThrowSquirtPolicy` is supposed to alternate THROW round 1,
+SQUIRT round 2, THROW round 3, … but the toon threw twice in a row.
+
+**Two distinct mechanisms, both fixed:**
+
+- **(a) A squirt click that didn't register + parity already advanced.** The
+  old policy advanced its alternation parity (`_round`) *inside* `choose()`. If
+  the round-2 SQUIRT click failed to register (the phase never left CHOOSING),
+  the controller re-chose — but the parity had already ticked past SQUIRT, so
+  the re-choose returned THROW → a second throw. **Fix — commit semantics:** a
+  round only counts as committed once the phase *actually changes* after the
+  click. `choose()` is now a pure read; the controller (`BattleMachine`) calls
+  `policy.commit()` only when the phase leaves CHOOSING. A click that leaves the
+  phase in CHOOSING is re-issued on the **same** track (bounded by
+  `max_click_retries`), visibly logged and recorded on
+  `BattleDebugState.click_retries`. The squirt-row click fraction was
+  sanity-checked against `reference_ui/combat/ttr_screenshot_accurate.png`
+  (`test_squirt_row_click_lands_below_throw_row_on_ttr`): the SQUIRT row is one
+  grid pitch below THROW, same column, inside the panel — squirt and throw are
+  genuinely distinct targets.
+- **(b) A silent cross-track fallback.** When the round's desired track was
+  depleted the policy quietly fell back to the other track, so a legitimate
+  THROW→THROW (because SQUIRT was empty) looked like the bug with no
+  explanation. **Fix:** the fallback is kept (it is correct) but now stamps
+  `CombatAction.fallback_reason` with a human-readable why, logged loudly and
+  surfaced on `BattleDebugState.fallback_reason`.
+
+**Verified:** `test_combat.ThrowSquirtPolicyTests` (parity advances only on
+`commit`, survives a retry round, records `fallback_reason`),
+`test_combat.ClickRetryTests` (a never-registering click re-issues the SAME
+track and never SQUIRT), and the squirt-row geometry test above. Live
+confirmation pending.
+
+## FM-12: coordinate detection never resumes after a won battle — MITIGATED
+
+> **2026-07-24 — structural follow-up (tick-based handlers).** The root cause
+> below — the fight running to completion *inside one* `runner.update()` tick
+> and blocking the loop for a minute+ — is now **eliminated by construction**:
+> `BattleHandler`/`BookResetHandler` advance tick-based state machines
+> (`BattleMachine`/`BookResetMachine`) one capture-analyze-act cycle per tick
+> and return BUSY, so the loop keeps ticking (and rendering) throughout and
+> `observation.now` advances normally between ticks. The re-audit of the "F1 not
+> reactivated after a fight" report (a *second* live sighting) found **no new
+> bug**: the resume chain is sound (per-tick `perception.read()` keeps running
+> through BATTLE; the DONE path raises the `reset` edge → `perception.reset()`;
+> ACQUIRING re-fills the 5-sample smoother on a fresh clock). The wall-clock
+> rebase and watchdog gap-reset below are **kept as defense-in-depth** (a single
+> handler tick can still legitimately span a couple of seconds — a book-reset
+> teleport blackout, a slow OCR read). New instrumentation: the live loop now
+> logs the per-tick raw-coordinate read outcome and smoother sample count during
+> ACQUIRING/TRANSITION, so a wedged re-lock is diagnosable from the console.
+
+**Symptom (live, 2026-07-24):** the toon bumps a cog, fights and *wins* the
+battle (the coordinate-based exit fires, so the F1 panel is provably readable
+again — FM-11), the `BattleHandler` returns DONE, but the mission's own
+coordinate acquisition "never reactivates" and the run dies with **MISSION
+FAILED** moments later. The game-side panel is fine; the failure is entirely
+mission-side resume state.
+
+**Mechanism — a stale wall clock across the one blocking tick.** The fight
+(`run_battle`) runs to completion *inside a single* `runner.update()` tick and
+**blocks the whole live loop for the entire battle (a minute+)**. But the live
+loop samples `now = time.monotonic()` *once*, at the top of the tick, *before*
+calling `update()` — so the `observation.now` the FSM sees on the
+battle-completion tick predates the fight by ~60 s. When
+`MissionRunner._apply_handler_result` resumed the leg it did
+`_enter(ACQUIRING, now)` with that stale `now`, stamping `state_entered` ~60 s
+in the past. On the *very next* (real-time) tick, ACQUIRING's reacquire check
+`now - state_entered >= reacquire_timeout` (15 s) evaluated to ~60 s ≥ 15 s and
+**fired immediately**, failing the run before the smoother — freshly reset by
+the resume tick's `reset_coordinates` — could read a single sample: *"no
+coordinate lock within 15s"*. Coordinate detection therefore "never resumed".
+A secondary risk from the same frozen span: the pose/coord watchdogs
+(`StallDetector`, `CoordsLostDetector`, `LowLaffDetector`) are only polled in
+DRIVING, so they never observe the intervening BATTLE ticks and cannot
+self-reset via their `state != DRIVING` guard; an accumulator armed just
+before the fight (the lost lock that *started* the battle; a stall the fight
+extended) could then trip the instant the FSM resumed DRIVING and spuriously
+escalate a just-won battle into a RESET.
+
+**Fix (landed 2026-07-24, offline-validated):**
+
+- *Re-base the reacquire clock on handler completion.* The BATTLE/RECOVER_DOOR
+  DONE→ACQUIRING branch of `_apply_handler_result` now nulls the wall-clock
+  baselines (`state_entered`, `_last_progress`, `_coords_lost_since`) after
+  `_enter(ACQUIRING, now)`, so the next tick re-stamps them from a *fresh*
+  `now` (update()'s existing `state_entered`/`_last_progress` re-stamp plus the
+  `_coords_lost_since` re-stamp) — the same rebase `start()` already does on
+  IDLE→ACQUIRING. The reacquire timeout thus measures from the real post-fight
+  time, giving the smoother its full window to re-lock.
+- *Re-base the watchdogs across a blocking-handler gap.* Each of the three
+  watchdogs now tracks the wall-clock of its last DRIVING poll and, on the next
+  poll, resets its accumulator if the gap exceeds `_STALE_GAP_S` (5 s) — far
+  larger than any real inter-tick delta (a cog-inference tick is well under a
+  second) but always crossed by a battle/reset freeze or a zone transition, so
+  the reset is only ever correct. A stale pre-fight baseline can no longer trip
+  a watchdog the instant the loop resumes.
+
+**FM-3 note:** the reported failure is deterministically the stale-clock bug
+(the exit probe proved the panel readable at battle end), not the FM-3 camera
+squish. The resume path still hardens against FM-3 anyway — the ACQUIRING
+wiggle-forward recovery runs as before once the fresh reacquire window is
+counting, so an oversized post-battle info bubble is pulsed back into the OCR
+ROI rather than starving acquisition.
+
+**Verified:** `test_battle_handler.BattleFsmEndToEndTests`
+(`test_long_blocking_battle_reacquires_instead_of_failing` — a battle tick at a
+stale `now`, then a resume tick 60 s later reacquires instead of failing, then
+locks and drives) and `test_watchdogs` (per-detector blocking-handler-gap
+re-base for stall / coords-lost / low-laff). Full suite green (723 tests). Live
+confirmation pending.
+
+## FM-11: false "battle over" mid-fight + round-2 PASS — MITIGATED
+
+**Symptom (live, 2026-07-24):** the toon bumps a cog, the engine throws in
+round 1, and **during the round-1 attack movie the controller logs "battle
+over"** (false). The mission resumes, hunts for coordinates it cannot read
+mid-battle, and cascades into a book-reset that shows the playground on the
+dashboard. When the battle UI returns for round 2 the engine then just
+**PASSes**, wasting the turn.
+
+**Mechanism — two independent bugs:**
+
+1. *False exit.* `combat_controller.run_battle`'s exit rule was "sustained
+   4 s absence of ALL battle evidence" — phase `NOT_IN_BATTLE` **and** no
+   toon panels (`find_toon_panels`, the pale-green screen-fixed laff panels).
+   The premise was that the toon panels survive attack-movie camera swings;
+   the offline measurement backed a worst-case 1-frame blind window. Live,
+   under a specific gag animation / full-screen movie effect the pale-green
+   panel detector went blind past the 4 s threshold while the world-attached
+   cog plates were also off-frame, so all-evidence-absent held long enough to
+   declare exit mid-fight. It is a coverage gap of a *presence* detector, and
+   any presence detector shares the risk.
+
+2. *Round-2 PASS.* `ThrowSquirtPolicy` was stateless and fell through to a
+   **silent PASS** whenever `state.cogs` was empty (cog plate momentarily not
+   parsed after the movie) or no THROW/SQUIRT slot read as clickable. There
+   was no read-retry and (despite the docs) no throw/squirt alternation — it
+   always preferred THROW.
+
+**Fix (landed 2026-07-24, offline-validated):**
+
+- *Coordinate-based exit (authoritative).* The battle is over when the **F1
+  coordinate panel is readable again** — hidden by the game during battle,
+  back only while roaming. `run_battle` now takes a `coords_probe`
+  (`frame -> bool`) and exits after `exit_coords_reads` (3) **consecutive**
+  successful reads (~1 s debounce vs an OCR fluke). Measured on the 9 local
+  battle recordings: **0 of 656 battle frames** read a position, vs 60–100%
+  on genuine street frames — a zero-false-positive signal. The old
+  toon-panel/phase evidence is downgraded to telemetry on the debug
+  snapshot; it no longer triggers exit. `battle_handler._exit_confirmed`
+  keys on the same probe, and because exit now *implies* readable
+  coordinates, the resume tick immediately has a valid position — the
+  coordinate-hunt → book-reset cascade cannot recur.
+
+- *Multi-round alternation + no silent PASS.* `ThrowSquirtPolicy` alternates
+  THROW/SQUIRT each round (parity persists across the attack movie via the
+  per-battle policy instance) at the cog's level or the nearest stocked
+  level, falling back to the other track when the desired one is depleted.
+  When it cannot read a stocked attack gag it returns
+  `CombatAction(kind="retry")`; the controller re-reads for up to
+  `grid_retry_ticks` (8) and then loudly logs and best-guess clicks the
+  remembered gag position — **PASS is never the silent fallback for a failed
+  read**.
+
+**Verified:** `test_combat.py` (coord-debounce, no-exit-while-unreadable,
+alternation incl. parity-survives-retry, closest-level, retry→best-guess,
+delayed-read-acted) and `test_battle_handler.py` (coords exit confirmation,
+debug snapshot). Full suite green (707 tests). Live confirmation pending.
+**Open coverage:** the coordinate premise rests on the game hiding the F1
+panel for the whole battle (holds across all 9 recordings); a battle sub-UI
+that somehow exposed a readable panel would need the AND-with-absence
+fallback the task called out (not needed at 0/656).
+
+## FM-10: false "MISSION FAILED" from a stale graph after a playground reset — MITIGATED
+
+**Symptom (live, 2026-07-24):** a recovery (stall / coords-lost / laff<10
+watchdog, or a 2+-cog run-away / wrong-door escalation) triggers a book reset
+("Back to Playground"). The toon lands in the playground, but the run then
+dies with **"MISSION FAILED — Position is 200.9 units from the navigation
+graph"**.
+
+**Mechanism:** a completed RESET parked the runner in IDLE **without
+switching graphs** — the active leg still named the *street* graph it had been
+driving. The F1 panel reports positions in each area's own coordinate frame,
+so after the teleport the toon's position is in the *playground* frame. On the
+next plan (on resume / START), `GraphPlanner.plan` projected that
+playground-frame point onto the stale street graph, measured it ~100–200 units
+away, and raised past `maximum_start_distance` (45) — caught by the live loop's
+planning `try/except` (navigate_mission.py) as a MISSION FAILED. The FSM
+already swaps graphs + re-localizes for street↔street tunnel transitions
+(`_advance` via_transition); the reset path simply never mirrored that.
+
+**Fix (landed 2026-07-24):** a completed reset is now treated like a zone
+transition. `BookResetHandler` maps the book's ground-truth "You are in:"
+playground name to a graphs.json key (`PLAYGROUND_GRAPHS`, TTC→`ttc` today;
+filtered against graphs.json availability) and returns it on the DONE result
+(`HandlerResult.reset_graph`, additive). `MissionRunner._localize_to_playground`
+then points the active leg at the mission's leg on that graph (the playground
+approach leg) and raises the graph/reset/replan edges, so the live loop reloads
+the playground graph and drops the stale street-frame samples before parking in
+IDLE (controls off, unchanged). When the destination playground is unknown,
+ungraphed, or absent from the current mission (e.g. a pure street shuttle),
+`reset_graph` is None / the swap is a no-op — the bot still parks in IDLE with a
+warning, **never a spurious failure**. All reset entry points funnel through the
+same RESET→DONE rule, so watchdog, battle-escalation and door-escalation resets
+are all covered. Verified by `test_mission_integration.PlaygroundResetLocalizationTests`
+(graph swap + the concrete 97.9-units-off-street vs on-ttc contrast, missing/
+absent-graph park-not-fail, and street↔street transitions unaffected) and
+`test_book_reset.TestBookResetHandler` (playground→graph resolution). Full suite
+green (707 tests). **Resume-after-reset stays future work** — the bot still parks
+in IDLE; the fix only guarantees the *later* localization targets the playground
+graph rather than the street graph.
+
+**Generalized (2026-07-24, `CurrentArea`):** the reset-only leg-search was
+promoted to a ground-truth **`CurrentArea`** owner on `MissionRunner` — "where
+the toon IS" decoupled from which leg is active (INTEGRATION.md §8). A completed
+reset sets `CurrentArea` to the playground the book read **regardless of mission
+legs** (the book reading now also returns the human name via the additive
+`HandlerResult.reset_area`), tunnel transitions move it to the next leg's graph,
+and mission start seeds it from leg 0. Planning now reconciles the active leg
+against `CurrentArea` at ACQUIRING (`_reconcile_leg_with_area`, sharing
+`_switch_active_leg_to` with `_localize_to_playground`): a mismatch moves the leg
+pointer onto the toon's actual graph when the mission has such a leg, or parks in
+IDLE when it does not — so an off-graph plan is never even attempted, not just
+caught. This also fixes the *sibling* complaint that after a reset the dashboard
+kept showing the street graph: the displayed graph now **follows `CurrentArea`**,
+so it shows the playground even when the mission has no leg there (and flags
+ungraphed areas rather than lying). Covered by `test_current_area.py`.
+
+## FM-9: false "no progress" fail-stop on detour routes — MITIGATED
+
+**Symptom (live, 2026-07-24):** on `loopylane-danger-loop`, after reaching
+the waypoint beside the mml tunnel and turning back, the run sometimes died
+with "no progress for 20s on leg 3/3" while the toon was visibly driving
+the route.
+
+**Mechanism:** the runner's stall clock counted progress only when
+`ControlCommand.distance_to_target` shrank — and that field is the
+STRAIGHT-LINE distance to the final route point. The danger return leg is
+1,048 units long with detours; measured on the real route, the euclidean
+distance to the target *rises* from 418 to 428 across ~142 units of honest
+driving (plus two more ~100-unit plateaus). Any cog slowdown stretched a
+plateau past the 20 s `stuck_timeout` and the fail-stop killed a good run.
+
+**Mitigation (2026-07-24):** `PathFollower.update` now also reports
+`route_distance_remaining` — the distance left ALONG the route (projection
+→ segment end → final point), monotonically decreasing under forward
+progress regardless of route shape. Additive field (None default; old
+telemetry and hand-built commands unaffected; the bias merge passes it
+through `replace()`). The mission loop's Observation prefers it for the
+stall clock, falling back to straight-line only when the follower didn't
+supply it (tunnel-entry walk). Verified by
+`test_navigation.RouteDistanceRemainingTests` (euclidean grows while the
+route metric shrinks on a U-route; monotone along the whole route). The
+watchdog StallDetector (position-history based) is unaffected — it never
+had this bug.
+
 ## FM-8: doormat capture — doors are sticky traps — MITIGATED
 
 **Seen:** 2026-07-22, recording 20260722-110407 (post-FM-7 live run,
