@@ -308,6 +308,16 @@ class Leg:
     active one -- the live loop calls ``CogPipeline.set_home_target`` on entry
     and ``clear_home_target`` when it ends. It is additive: pre-existing
     missions leave it None and behave exactly as before.
+
+    ``teleport_to`` (default None) is a SHORTCUT HINT, not a second kind of leg:
+    it names the playground graph this leg ends in, when that playground can be
+    reached with the Shticker book's "Back to Playground" button instead of by
+    walking the length of the street to its tunnel. The runner takes the
+    shortcut (state RETURNING, driven by the registered RESET handler) whenever
+    one is available, and otherwise drives the leg exactly as written -- so the
+    ``target`` must always be the walkable equivalent (the tunnel back to that
+    playground) and every consumer that resolves targets keeps working
+    unchanged. See :meth:`MissionRunner._teleport_ready`.
     """
 
     graph_name: str
@@ -315,12 +325,15 @@ class Leg:
     drive_through: bool = False
     avoidance: bool = True
     home_target: HomeTarget | None = None
+    teleport_to: str | None = None
 
     @property
     def description(self) -> str:
         text = f"{self.graph_name} -> {self.target.describe()}"
         if self.drive_through:
             text += " (drive through)"
+        if self.teleport_to is not None:
+            text += " (book teleport)"
         return text
 
 
@@ -341,6 +354,21 @@ class Mission:
             raise ValueError(
                 f"cycle_from {self.cycle_from} is outside 0..{len(self.legs) - 1}"
             )
+        # A taken teleport shortcut advances the leg pointer exactly as arriving
+        # through the tunnel would, so the leg AFTER it must be the one that
+        # plans in the playground's coordinate frame. Checking it here makes the
+        # invariant executable at build time rather than at 30 Hz in the wrong
+        # frame: a teleport leg followed by another street leg would drop the
+        # toon in the playground and immediately plan a street route from it.
+        for index, leg in enumerate(self.legs):
+            if leg.teleport_to is None:
+                continue
+            following = self.legs[index + 1] if index + 1 < len(self.legs) else None
+            if following is None or following.graph_name != leg.teleport_to:
+                raise ValueError(
+                    f"leg {index} teleports to {leg.teleport_to!r} but the next "
+                    "leg does not run on that graph"
+                )
 
 
 # Friendly display names for known graphs.json keys. The reset path reads the
@@ -524,6 +552,12 @@ class MissionRunner:
       ENTERING_TUNNEL  holding forward into the tunnel mouth.
                        -> TRANSITION on black screen (leg advances)
                        -> FAILED after stuck_timeout without a black screen
+      RETURNING        the active leg carries a ``teleport_to`` shortcut and a
+                       book-reset handler is registered: instead of walking the
+                       street to its tunnel, drive the Shticker book's "Back to
+                       Playground" button.
+                       -> TRANSITION (leg advances) once the teleport lands
+                       -> RESET if the book could not be driven
       TRANSITION       zone loading; coordinates reset, next graph loads,
                        coordinate loss is expected during transition_grace.
                        -> DRIVING on coordinate lock in the new zone
@@ -550,11 +584,12 @@ class MissionRunner:
     BATTLE = "BATTLE"
     RECOVER_DOOR = "RECOVER DOOR"
     RESET = "RESET"
+    RETURNING = "RETURNING"
     DONE = "DONE"
     FAILED = "FAILED"
 
     # States whose per-tick body is delegated to an injected StateHandler.
-    HANDLER_STATES = (BATTLE, RECOVER_DOOR, RESET)
+    HANDLER_STATES = (BATTLE, RECOVER_DOOR, RESET, RETURNING)
 
     # States that are actively navigating the mission (as opposed to IDLE, a
     # terminal state, or a recovery handler running its own show).
@@ -569,6 +604,7 @@ class MissionRunner:
         BATTLE: "IN BATTLE",
         RECOVER_DOOR: "RECOVERING - WRONG DOOR",
         RESET: "RESETTING - RETURN TO PLAYGROUND",
+        RETURNING: "BOOK - BACK TO PLAYGROUND",
         DONE: "MISSION COMPLETE",
         FAILED: "FAILED",
     }
@@ -769,8 +805,17 @@ class MissionRunner:
             self._enter_handler(self.BATTLE, snapshot)
         elif self.state == self.BATTLE:
             release_keys = self._battle_tick(observation, snapshot, now)
-        elif self.state in (self.RECOVER_DOOR, self.RESET):
+        elif self.state in (self.RECOVER_DOOR, self.RESET, self.RETURNING):
             release_keys = self._handler_state_tick(observation, snapshot, now)
+        elif self._teleport_ready(snapshot):
+            # The active leg's only job is to get the toon off this street and
+            # into its playground, and the book does that in one click. Taken
+            # BEFORE the ACQUIRING/DRIVING branches because the shortcut needs
+            # no coordinate lock and no route: waiting for either would spend
+            # exactly the seconds this is here to save.
+            release_keys = True
+            self._enter(self.RETURNING, now)
+            self._enter_handler(self.RETURNING, snapshot)
         elif self.state in (self.ACQUIRING, self.TRANSITION):
             if observation.coordinates_ready:
                 # Before planning the active leg, reconcile it against the
@@ -1006,8 +1051,45 @@ class MissionRunner:
 
         BATTLE has no stub default (DEFAULT_HANDLERS omits it): with nothing
         registered it falls back to the built-in inline behavior instead.
+
+        RETURNING borrows the RESET handler and takes NO stub: the two states
+        drive the identical book sequence (open -> map page -> Back to
+        Playground) and differ only in what the runner does afterwards, so
+        registering the reset handler is what enables the shortcut. The stub
+        (:class:`StopHandler`) must never stand in for it -- it reports DONE
+        without touching the book, which for RETURNING would advance the leg
+        while the toon is still standing on the street.
         """
+        if state == self.RETURNING:
+            return self.handlers.get(self.RESET)
         return self.handlers.get(state) or DEFAULT_HANDLERS.get(state)
+
+    def _teleport_ready(self, snapshot: TickSnapshot | None) -> bool:
+        """Can the active leg be finished with the book instead of on foot?
+
+        True only when the leg carries a ``teleport_to`` shortcut AND a real
+        book-reset handler is registered to drive it. Both halves matter: with
+        no handler the leg is driven exactly as written (the walk to the
+        tunnel), which is what makes ``teleport_to`` a pure optimisation that
+        every existing caller can ignore. Gated on a snapshot for the same
+        reason ``_reconcile_leg_with_area`` is -- the pure state-machine tests
+        pass none and must keep their prior behaviour.
+
+        A toon the runner already believes is standing in ``teleport_to`` is
+        NOT sent to the book: the map page shows no "Back to Playground" button
+        when you are already in the playground, so the click would land on
+        nothing and time out into a mission failure. This branch runs ahead of
+        ACQUIRING, so without the check it would also skip
+        :meth:`_reconcile_leg_with_area` -- which is precisely the machinery
+        that fixes a mission whose leg 0 disagrees with where the toon is.
+        """
+        return (
+            snapshot is not None
+            and self.state in self.DRIVING_STATES
+            and self.leg.teleport_to is not None
+            and self.current_area.graph_key != self.leg.teleport_to
+            and self._active_handler(self.RETURNING) is not None
+        )
 
     def _enter_handler(
         self, state: str, snapshot: TickSnapshot | None
@@ -1063,13 +1145,17 @@ class MissionRunner:
     ) -> bool:
         """Run the current state's handler and act on its HandlerResult."""
         state = self.state
-        if snapshot is None:
-            # No perception context to run a handler against: escalate rather
-            # than silently stall (only reachable via the live loop, which
-            # always supplies a snapshot; belt-and-braces for direct callers).
-            result = HandlerResult.escalate("no snapshot")
+        handler = self._active_handler(state)
+        if snapshot is None or handler is None:
+            # No perception context (or, for RETURNING, no handler) to run
+            # against: escalate rather than silently stall. Only reachable via
+            # the live loop, which always supplies a snapshot and only enters
+            # RETURNING once _teleport_ready has found a handler;
+            # belt-and-braces for direct callers.
+            result = HandlerResult.escalate(
+                "no snapshot" if snapshot is None else "no handler registered"
+            )
         else:
-            handler = self._active_handler(state)
             result = handler.step(snapshot)
         return self._apply_handler_result(state, result, now, snapshot)
 
@@ -1106,6 +1192,29 @@ class MissionRunner:
                 )
                 self._localize_to_playground(result.reset_graph, now)
                 self._enter(self.IDLE, now)
+            elif state == self.RETURNING:
+                # The shortcut landed: the toon is in the playground the leg
+                # was walking to. That is exactly what arriving through the
+                # tunnel means, so finish the leg the way the tunnel would --
+                # advance via_transition, which drops the street-frame samples,
+                # reloads the graph and moves CurrentArea onto the next leg's
+                # (playground) graph before waiting out the load in TRANSITION.
+                # Unlike RESET this does NOT park: the teleport is a planned
+                # step of the mission, not a recovery from one.
+                self._advance(now, via_transition=True)
+                if result.reset_graph:
+                    # The handler READ the playground off the book, which beats
+                    # the leg's expectation. They normally agree; when they do
+                    # not, the mission is planned for a playground the toon is
+                    # not in, and saying so lets the ACQUIRING reconciliation
+                    # park cleanly instead of routing in the wrong frame. The
+                    # name is left to derive from the key: reset_area records
+                    # where the toon WAS (the street), not where it landed.
+                    self._set_current_area(
+                        result.reset_graph,
+                        source=CurrentArea.SOURCE_RESET,
+                        now=now,
+                    )
             else:
                 # Recovered: resume the leg from wherever the toon ended up.
                 # "reset" mirrors the tunnel path (_advance via_transition):
@@ -1141,6 +1250,11 @@ class MissionRunner:
                     "reset failed: " + (result.detail or "escalated"), now
                 )
             else:
+                # RETURNING escalates here like any other handler state, and
+                # the fallback is a good one: RESET runs the same book sequence
+                # again and, if it works, leaves the toon in the very playground
+                # the shortcut wanted -- parked in IDLE, where the executor
+                # re-plans the task from the playground.
                 self._enter(self.RESET, now)
                 self._enter_handler(self.RESET, snapshot)
             return True

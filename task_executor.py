@@ -85,11 +85,12 @@ _RESET = "RESET"
 _DONE = "DONE"
 _FAILED = "FAILED"
 _RECOVER_DOOR = "RECOVER DOOR"
+_RETURNING = "RETURNING"
 # States with a handler driving the toon. None of them can be verified through:
-# the book must not be opened while a fight, a book reset or a door walk-out is
-# in flight (the reset drives the book itself), and a read taken during one is
-# worthless anyway.
-_HANDLER_STATES = (_BATTLE, _RESET, _RECOVER_DOOR)
+# the book must not be opened while a fight, a book reset, a door walk-out or a
+# planned book teleport is in flight (both book states drive the book
+# themselves), and a read taken during one is worthless anyway.
+_HANDLER_STATES = (_BATTLE, _RESET, _RECOVER_DOOR, _RETURNING)
 
 
 @dataclass

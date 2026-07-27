@@ -526,5 +526,51 @@ class CurrentGraphApproachTests(unittest.TestCase):
         self.assertEqual(legs[1].target.node, 11)
 
 
+class BookTeleportShortcutTests(unittest.TestCase):
+    """Getting off a street and into its playground is a book click.
+
+    Walking the length of a street to reach a tunnel that leads where "Back to
+    Playground" leads in one click is pure overhead -- and it is overhead spent
+    in the one place cogs and shop doors can end the run.
+    """
+
+    def _hq_from(self, street: str):
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=DOOR, street="ttc",
+            street_name="Toontown Central", door_node=11, building="Toon HQ",
+        )
+        return build_task_mission(dest, current_graph=street)
+
+    def test_the_return_leg_offers_the_teleport(self) -> None:
+        self.assertEqual(_return_leg("loopylane", "ttc").teleport_to, "ttc")
+
+    def test_a_playground_door_from_a_street_teleports(self) -> None:
+        legs = self._hq_from("loopylane").mission.legs
+        self.assertEqual(legs[0].teleport_to, "ttc")
+        # ...and the leg stays walkable, so a runner with no book-reset handler
+        # drives it exactly as it did before.
+        self.assertTrue(legs[0].drive_through)
+        self.assertEqual(
+            legs[0].target.resolve(load_graph(Path("graphs.json"), "loopylane")),
+            0,
+        )
+
+    def test_the_sibling_street_prefix_teleports(self) -> None:
+        legs = build_task_mission(
+            _cog_dest(count=8), current_graph="sillystreet"
+        ).mission.legs
+        self.assertEqual(legs[0].teleport_to, "ttc")
+        self.assertIsNone(legs[1].teleport_to)  # already in the playground
+
+    def test_legs_that_are_not_going_home_carry_no_shortcut(self) -> None:
+        for plan in (
+            build_task_mission(_cog_dest(), current_graph="ttc"),
+            build_task_mission(_cog_dest(), current_graph="loopylane"),
+            self._hq_from("ttc"),
+        ):
+            for leg in plan.mission.legs:
+                self.assertIsNone(leg.teleport_to, leg.description)
+
+
 if __name__ == "__main__":
     unittest.main()

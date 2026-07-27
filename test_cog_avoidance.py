@@ -1099,6 +1099,77 @@ class HomingTests(unittest.TestCase):
         )
         self.assertFalse(state.homing_locked)
 
+    def test_a_late_level_read_below_the_floor_releases_the_lock(self) -> None:
+        # FM-18, the live bug: the level pass needs a ~30 px tag, so a cog
+        # locked at distance with level=None routinely resolves to a real level
+        # only as the toon closes on it. Re-checking the spec against the
+        # LOCKED track is what turns that read into a course change instead of
+        # a fight the hunt did not want.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=3)
+        cog = [tag(0.85, 0.07)]
+        locked = self._lock(avoider, cog, 3, identities=[_Ident("Flunky", None)])
+        self.assertTrue(locked.homing_locked)
+        # The classifier finally reads the level: it is a 2.
+        released = avoider.update(
+            cog, FRAME, now=1.0, identities=[_Ident("Flunky", 2)]
+        )
+        self.assertFalse(released.homing_locked)
+        self.assertIsNone(avoider._home_lock_id)
+        # And it does not come straight back: the contradicted track's
+        # agreement streak restarted from zero and can never satisfy the spec.
+        for index in range(6):
+            state = avoider.update(
+                cog, FRAME, now=1.1 + index * 0.1, identities=[_Ident("Flunky", 2)]
+            )
+            self.assertFalse(state.homing_locked)
+        # Released means avoided again, not merely un-pulled.
+        self.assertGreater(state.heading_bias, 0.0)
+
+    def test_a_late_name_read_outside_the_allow_list_releases_the_lock(self) -> None:
+        # Same rule for the name half of the spec: a department hunt that
+        # locked on an unclassified tag lets go once the tag is read as a cog
+        # the allow-list does not contain.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Lawbot", names=["Bloodsucker", "Big Wig"])
+        cog = [tag(0.85, 0.07)]
+        locked = self._lock(avoider, cog, 3, identities=[_Ident("Bloodsucker")])
+        self.assertTrue(locked.homing_locked)
+        released = avoider.update(
+            cog, FRAME, now=1.0, identities=[_Ident("Cold Caller")]
+        )
+        self.assertFalse(released.homing_locked)
+
+    def test_the_lock_survives_a_read_that_only_fails_to_confirm(self) -> None:
+        # Leniency is unchanged in the other direction: an identity that goes
+        # BACK to unread (or never had a level) contradicts nothing, so a
+        # locked target is not thrown away over it -- that would be FM-14 again.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=3)
+        cog = [tag(0.85, 0.07)]
+        self._lock(avoider, cog, 3, identities=[_Ident("Flunky", 6)])
+        still = avoider.update(cog, FRAME, now=1.0, identities=[_Ident("Flunky", None)])
+        self.assertTrue(still.homing_locked)
+
+    def test_a_contradicted_lock_hands_over_to_a_matching_cog(self) -> None:
+        # Two cogs, both locked-on-able while unread; the one we locked reads
+        # as a 2 and the other as a 6 -- the hunt must transfer, not stall.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=3)
+        detections = [tag(0.85, 0.07), tag(0.15, 0.07)]  # right (near), left
+        unread = [_Ident("Flunky", None), _Ident("Flunky", None)]
+        locked = self._lock(avoider, detections, 3, identities=unread)
+        self.assertTrue(locked.homing_locked)
+        self.assertLess(locked.homing_target_bearing, 0.0)  # the right-hand cog
+        read = [_Ident("Flunky", 2), _Ident("Flunky", 6)]
+        state = None
+        for index in range(3):
+            state = avoider.update(
+                detections, FRAME, now=1.0 + index * 0.1, identities=read
+            )
+        self.assertTrue(state.homing_locked)
+        self.assertGreater(state.homing_target_bearing, 0.0)  # the left one now
+
     def test_names_allow_list_matches_any_member(self) -> None:
         # A department spec: the label is "Lawbot", which no nametag ever says.
         avoider = CogAvoider(home_lock_frames=2)

@@ -39,6 +39,9 @@ New/changed files created by agent 1:
         └─timeout─► FAILED            STALLED         → RESET
                                      COORDS_LOST     → RESET
                                      LOW_LAFF        → RESET (→ IDLE, controls off)
+
+   (ACQUIRING|TRANSITION|DRIVING) ─leg.teleport_to─► RETURNING ─done─► TRANSITION
+                                   (+ a RESET handler)      └escalate─► RESET
 ```
 
 ### States (MissionRunner class constants)
@@ -53,10 +56,23 @@ New/changed files created by agent 1:
 | `BATTLE` | `"BATTLE"` | Cog battle. Handler-delegated (inline fallback). **NEW handler seam** |
 | `RECOVER_DOOR` | `"RECOVER DOOR"` | Wrong interior recovery. Handler-delegated. **NEW** |
 | `RESET` | `"RESET"` | Return-to-playground reset. Handler-delegated. **NEW** |
+| `RETURNING` | `"RETURNING"` | **Planned** book teleport for a `teleport_to` leg. Borrows the RESET handler. **NEW** |
 | `DONE` | `"DONE"` | Mission complete (terminal). |
 | `FAILED` | `"FAILED"` | Terminal failure; `directive.failure` explains. |
 
-`MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RESET)`.
+`MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RESET, RETURNING)`.
+
+`RETURNING` is the odd one out: it is not a recovery state and no anomaly maps
+to it. A mission leg whose only job is to get the toon off a street and back
+into its playground carries `Leg.teleport_to = "<playground graph>"`, and the
+runner finishes it with the Shticker book instead of walking the street — one
+click and a load screen rather than the length of a street past every cog and
+shop door on it. `teleport_to` is a HINT, never a leg kind: the leg's `target`
+is still the tunnel home, and with no RESET handler registered the leg is
+driven on foot exactly as before. It also takes **no stub**: `StopHandler`
+reports DONE without touching the book, which here would advance the leg with
+the toon still standing on the street, so `_active_handler(RETURNING)` returns
+`handlers.get(RESET)` and nothing else.
 
 ### Legal transitions into the new states
 
@@ -64,12 +80,21 @@ New/changed files created by agent 1:
   `AnomalyEvent(BATTLE_ENTERED)` from a detector.
 - Into `RECOVER_DOOR`: `AnomalyEvent(WRONG_INTERIOR)`.
 - Into `RESET`: `AnomalyEvent(STALLED | COORDS_LOST | LOW_LAFF)`, **or** an
-  `ESCALATE` from the BATTLE/RECOVER_DOOR handler.
+  `ESCALATE` from the BATTLE/RECOVER_DOOR/RETURNING handler.
+- Into `RETURNING`: the active leg carries `teleport_to` AND a RESET handler is
+  registered (`_teleport_ready`). Checked before the ACQUIRING/DRIVING bodies,
+  so the shortcut waits for neither a coordinate lock nor a route.
 - Out of a handler state: `HandlerResult.done()` → resume leg via `ACQUIRING`
   (a RESET that reports `done()` parks in `IDLE` with controls off instead;
   if it carries `reset_graph`, the active leg is first switched onto that
   playground graph with graph/reset/replan edges raised — FM-10);
   `HandlerResult.escalate()` → `RESET` (or `FAILED` if already in `RESET`).
+- Out of `RETURNING`: `done()` **advances** the leg via `_advance(via_transition=
+  True)` → `TRANSITION` (a landed teleport is an arrival, not a recovery: the
+  mission carries on at the next leg, which `Mission.__post_init__` requires to
+  be on the `teleport_to` graph). A `reset_graph` the handler read off the book
+  then overrides `CurrentArea`, so a teleport that lands somewhere the mission
+  does not run parks cleanly in `IDLE` instead of planning in the wrong frame.
 - `IDLE`: entered by `start_idle=True`, `stop()`, or a completed RESET; left
   only by `start()`.
 
@@ -215,7 +240,10 @@ must re-capture.
 `EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR),
 `StopHandler` (immediately DONE → IDLE — default for RESET), `NoOpHandler`
 (BUSY forever). `DEFAULT_HANDLERS = {RECOVER_DOOR: EscalateHandler(), RESET:
-StopHandler()}`. **BATTLE is intentionally absent** so it falls back to inline.
+StopHandler()}`. **BATTLE is intentionally absent** so it falls back to inline,
+and so is **RETURNING** — a stub that reports DONE without driving the book
+would advance a teleport leg with the toon still on the street, so no handler
+means no shortcut and the leg is walked.
 
 ### `BotStatus` (dataclass) + `summarize_task(task) -> str | None`
 Read-only dashboard snapshot from `MissionRunner.status()`:
@@ -249,7 +277,9 @@ Per tick, in order:
    a. reset per-tick handler outputs;
    b. IDLE short-circuit (poll TaskProvider, keys off);
    c. battle-signal preempt (unchanged);
-   d. BATTLE/RECOVER_DOOR/RESET → run the state handler;
+   d. BATTLE/RECOVER_DOOR/RESET/RETURNING → run the state handler;
+   d2. a `teleport_to` leg with a RESET handler available → enter RETURNING
+       (before ACQUIRING/DRIVING: the shortcut needs no lock and no route);
    e. **DRIVING → poll anomaly detectors first**, then the normal
       black/arrival/progress chain;
    f. build the `Directive`.

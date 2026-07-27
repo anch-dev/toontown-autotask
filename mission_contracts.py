@@ -57,6 +57,10 @@ TRANSITION = "TRANSITION"
 BATTLE = "BATTLE"
 RECOVER_DOOR = "RECOVER DOOR"
 RESET = "RESET"
+# A PLANNED book teleport: the active leg carries a ``teleport_to`` shortcut and
+# the runner drives the RESET handler to take it. No anomaly maps here and it is
+# not a recovery state -- see MissionRunner.RETURNING.
+RETURNING = "RETURNING"
 DONE = "DONE"
 FAILED = "FAILED"
 

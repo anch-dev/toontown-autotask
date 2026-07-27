@@ -37,6 +37,11 @@ Leg shapes
 ``start_on_street`` is decided by the executor (it tries to localize the toon
 on the street graph first); when True the playground prefix leg is dropped.
 
+Every approach leg that walks a toon OFF a street and back into its playground
+(:func:`_return_leg`) is marked ``teleport_to``: the Shticker book's "Back to
+Playground" button goes to the same place in one click, so the runner takes it
+and only walks the street when no book-reset handler is registered.
+
 Imports stay light: only :mod:`navigate_mission` (for the Leg/target/Mission
 dataclasses) and :mod:`task_resolver` constants.  No cv2/torch/paddle.
 """
@@ -158,14 +163,24 @@ def _playground_leg(street: str, graphs_path: Path | str = GRAPHS_JSON) -> Leg:
 
 
 def _return_leg(street: str, playground: str) -> Leg:
-    """Walk off ``street`` back into its playground through the tunnel.
+    """Get off ``street`` and back into its playground.
 
-    The label is ambiguous by history -- Silly Street calls the tunnel ``ttc``,
-    Loopy Lane ``ttc-tunnel`` -- so ask for either (AnyLabelTarget).  Avoidance
-    is on: this leg runs on a street, where cogs live.
+    Preferably by the Shticker book: ``teleport_to`` tells the runner that
+    "Back to Playground" ends this leg, which is one click and a load screen
+    instead of the whole length of a street -- past every cog and shop door on
+    it -- to reach a tunnel that goes to the same place.  Anything the toon
+    wants in the playground (a Toon HQ visit, the gag shop, the tunnel to a
+    SIBLING street) is on the far side of this leg, so the walk is pure
+    overhead.
+
+    It remains a walkable leg, and is driven as one whenever no book-reset
+    handler is registered (``--no-watchdogs``): the target is still the tunnel
+    home.  The label is ambiguous by history -- Silly Street calls the tunnel
+    ``ttc``, Loopy Lane ``ttc-tunnel`` -- so ask for either (AnyLabelTarget).
+    Avoidance is on: this leg runs on a street, where cogs live.
     """
     return Leg(street, AnyLabelTarget((playground, f"{playground}-tunnel")),
-               drive_through=True, avoidance=True)
+               drive_through=True, avoidance=True, teleport_to=playground)
 
 
 def home_target_for(spec: Any) -> HomeTarget:
@@ -273,8 +288,9 @@ def build_task_mission(
     if dest.target_kind == tr.DOOR and street in PLAYGROUND_GRAPHS:
         if dest.door_node is None:
             raise UnsupportedTaskError("door task resolved without a door node")
-        # A toon out on a street still has to walk back in through the tunnel
-        # before a playground door leg means anything.
+        # A toon out on a street still has to get back into the playground
+        # before a playground door leg means anything -- by the book where it
+        # can (see _return_leg), on foot otherwise.
         approach: tuple[Leg, ...] = ()
         if current_graph is not None and current_graph != street:
             if _playground_of(current_graph, graphs_path) == street:

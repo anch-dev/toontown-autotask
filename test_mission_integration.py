@@ -337,6 +337,137 @@ class ResetHandlerTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# RETURNING: the planned book teleport (Leg.teleport_to)
+# ---------------------------------------------------------------------------
+
+def going_home_mission() -> Mission:
+    """Off a street into the playground, then to a door in the playground."""
+    return Mission(
+        name="hq-visit",
+        legs=(
+            Leg("loopylane", AdjacentTarget("ttc-tunnel"),
+                drive_through=True, teleport_to="ttc"),
+            Leg("ttc", LabelTarget("hq"), drive_through=True),
+        ),
+    )
+
+
+class TeleportLegTests(unittest.TestCase):
+    """A leg whose whole job is "get back to the playground" is one click."""
+
+    def _runner(self, handler=None, mission=None) -> MissionRunner:
+        handlers = {} if handler is None else {MissionRunner.RESET: handler}
+        return MissionRunner(mission or going_home_mission(), handlers=handlers)
+
+    def test_a_teleport_leg_needs_no_coordinates_to_start(self) -> None:
+        handler = ScriptedHandler([HandlerResult.busy()])
+        runner = self._runner(handler)
+        directive = runner.update(obs(0.0), snap(0.0, state="ACQUIRING"))
+        self.assertEqual(runner.state, MissionRunner.RETURNING)
+        self.assertEqual(handler.entered, 1)
+        self.assertTrue(directive.release_keys)
+
+    def test_the_landed_teleport_advances_the_leg_like_a_tunnel(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.busy(), HandlerResult.done(reset_graph="ttc")]
+        )
+        runner = self._runner(handler)
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))   # -> RETURNING
+        runner.update(obs(1.0), snap(1.0, state="RETURNING"))        # busy
+        self.assertEqual(runner.state, MissionRunner.RETURNING)
+        directive = runner.update(obs(2.0), snap(2.0, state="RETURNING"))
+        # A landed teleport is an arrival, not a recovery: the mission carries
+        # on at the next leg (in the playground's own coordinate frame).
+        self.assertEqual(runner.state, MissionRunner.TRANSITION)
+        self.assertEqual(runner.leg_index, 1)
+        self.assertTrue(directive.reset_coordinates)
+        self.assertTrue(directive.graph_changed)
+        self.assertTrue(directive.needs_replan)
+        self.assertTrue(directive.controls_enabled)
+        self.assertEqual(runner.current_area.graph_key, "ttc")
+        self.assertEqual(handler.exited, 1)
+
+    def test_it_drives_the_next_leg_once_coordinates_relock(self) -> None:
+        handler = ScriptedHandler([HandlerResult.done(reset_graph="ttc")])
+        runner = self._runner(handler)
+        runner.update(obs(0.0), snap(0.0))                     # -> RETURNING
+        runner.update(obs(1.0), snap(1.0, state="RETURNING"))  # -> TRANSITION
+        runner.update(obs(2.0, ready=True), snap(2.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        self.assertEqual(runner.leg_index, 1)
+
+    def test_the_book_reading_beats_the_leg_when_they_disagree(self) -> None:
+        # A teleport that lands somewhere the mission does not run must be
+        # believed: the ACQUIRING reconciliation then parks cleanly instead of
+        # planning ttc routes against another playground's coordinates.
+        handler = ScriptedHandler([HandlerResult.done(reset_graph="dd")])
+        runner = self._runner(handler)
+        runner.update(obs(0.0), snap(0.0))
+        runner.update(obs(1.0), snap(1.0, state="RETURNING"))
+        self.assertEqual(runner.current_area.graph_key, "dd")
+        directive = runner.update(obs(2.0, ready=True), snap(2.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+    def test_a_failed_teleport_escalates_to_reset(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.escalate("book would not open"),
+             HandlerResult.done(reset_graph="ttc")]
+        )
+        runner = self._runner(handler)
+        runner.update(obs(0.0), snap(0.0))                     # -> RETURNING
+        runner.update(obs(1.0), snap(1.0, state="RETURNING"))  # -> RESET
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        # ...and the RESET goes on to park in IDLE, from the playground, where
+        # the executor re-plans the task.
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+    def test_without_a_handler_the_leg_is_driven_on_foot(self) -> None:
+        runner = self._runner()          # nothing registered for RESET
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        self.assertEqual(runner.leg_index, 0)
+        # The stub RESET handler must NOT stand in: it reports DONE without
+        # touching the book, which would advance the leg with the toon still
+        # standing on the street.
+        self.assertIsNone(runner._active_handler(MissionRunner.RETURNING))
+
+    def test_a_toon_already_in_the_playground_is_not_sent_to_the_book(self) -> None:
+        # The map page has no "Back to Playground" button when you are already
+        # there, so the click would land on nothing and time out. Skipping the
+        # shortcut also hands the tick back to ACQUIRING, whose reconciliation
+        # moves the leg pointer onto the playground leg.
+        handler = ScriptedHandler([HandlerResult.busy()])
+        runner = self._runner(handler)
+        runner.adopt_area("ttc", "Toontown Central")
+        directive = runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(handler.entered, 0)
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        self.assertEqual(directive.leg_index, 1)     # the playground door leg
+
+    def test_a_teleport_leg_must_be_followed_by_its_playground(self) -> None:
+        with self.assertRaises(ValueError):
+            Mission(
+                name="nowhere",
+                legs=(
+                    Leg("loopylane", AdjacentTarget("ttc-tunnel"),
+                        teleport_to="ttc"),
+                    Leg("loopylane", AdjacentTarget("mml-tunnel")),
+                ),
+            )
+        with self.assertRaises(ValueError):
+            Mission(
+                name="dangling",
+                legs=(
+                    Leg("loopylane", AdjacentTarget("ttc-tunnel"),
+                        teleport_to="ttc"),
+                ),
+            )
+
+
+# ---------------------------------------------------------------------------
 # LOW_LAFF -> RESET -> IDLE-with-controls-off
 # ---------------------------------------------------------------------------
 

@@ -350,7 +350,34 @@ Remaining gaps:
    has NO screenshot. `CombatActions.click_cog_target` is a clearly-marked
    UNVERIFIED stub and there is no vision hook. `ThrowSquirtPolicy` sidesteps
    this by running away from multi-cog battles; capture + calibrate to fight
-   them.
+   them. **The same missing capture blocks item 1b below**, which is the more
+   valuable half.
+
+1b. **In-battle identity confirmation → the task handler** (user-requested
+   2026-07-27, FAILURE_MODES.md FM-20). Today a cog hunt counts a defeat for
+   *any* battle that ends: `task_executor._step_run` increments on the
+   `BATTLE -> ACQUIRING` edge and nothing in between ever reads which cog was
+   fought — so a joined battle, an accidental bump, or a wrong-level cog homed
+   into all bank progress the task did not earn.
+
+   The reader for this **already exists and is TTR-verified**:
+   `read_cog_info_panel` returns name / level / department / health off the
+   top-right panel, snapped to the closed `task_vocab` vocabulary by whole-word
+   suit-font template match. It is a much stronger identity source than the
+   nametag classifier the homing path uses — rendered UI text at full size, not
+   a 30 px world-space tag whose level digits sit at the noise floor
+   (NAMETAG_YOLO.md). What is missing is everything around it:
+
+   * **the click that raises the panel** — clicking the cog (nametag? model?
+     status plate?) is unverified, and is exactly the capture item 1 needs;
+     the panel's close button is already in the region map, so it can be
+     opened and dismissed without disturbing the round;
+   * **a hook in the battle loop** — read it at the first CHOOSING phase,
+     before any gag click, while RUN is still an option;
+   * **a structured verdict on the handler result** — `BattleHandler` reports a
+     prose `last_battle_summary`; the executor needs name/level/dept as data so
+     `_step_run` can count a defeat only when it matches the plan's `CogSpec`,
+     fight-but-don't-count an accident, and RUN from a deliberate mismatch.
 2. ~~**Non-green health bars**~~ — **CONFIRMED AND FIXED 2026-07-27**, and it
    was not a cosmetic gap: it made the bot blind in every fight from round 2
    onward. `find_health_bars` gated the bar on the width of its *coloured

@@ -604,6 +604,88 @@ catalogued with full mechanism in FAILURE_MODES.md; neither is fixed.
   a sprint gesture on the coordinate-loss ladder, and a captured frame of the
   shifted camera (we have none).
 
+## Live validation log — 2026-07-27 (cog hunt, second session)
+
+Four user reports from a live cog hunt. All four are catalogued with full
+mechanism in FAILURE_MODES.md; one is fixed.
+
+- **FM-17 — a successful RUN still walks all the way back to the playground.**
+  The bot clicks Run, the run works, and it then does the whole book "Back to
+  Playground" sequence anyway while its graph looks stale. `BattleHandler`
+  escalates on `ran_away` unconditionally, on the premise (in a code comment)
+  that running "ran to the playground" and the street leg is invalid. In TTR a
+  run from a street battle leaves the toon **on that street**, same frame, same
+  graph — nothing needs updating, and nothing does, which is exactly why the
+  graph looks stale. Since `ThrowSquirtPolicy` RUNs from every 2+-cog battle,
+  this is the common exit on a busy street and each one costs a teleport plus a
+  resume instead of "turn around and keep hunting". Fix direction: a run
+  confirmed by the coordinate probe should return `done` and resume on the
+  current graph, escalating only when the run cannot be confirmed. Wants to land
+  together with FM-20, since resuming makes the miscount reachable.
+- **FM-18 — homing walks into a level 2 while hunting level 3+. FIXED 2026-07-27
+  (offline).** The level pass needs a ~30 px tag and the identity log only
+  re-reads a track once it has grown 25%, so a cog locked at distance is locked
+  on `level=None` — admitted by FM-14's deliberately lenient level rule — and
+  its real level arrives seconds later, as the toon closes. `_update_home_lock`
+  re-validated the lock only for *presence* and never re-ran the spec against
+  it, so the late read changed nothing. The lock is now re-checked every frame
+  and released immediately when the track **contradicts** the spec (level read
+  below the floor, name read outside the allow-list), with no flicker tolerance
+  — this is new information, not a missing frame — and a fresh candidate is
+  picked in the same frame, so the hunt transfers to a matching cog rather than
+  stalling. An identity that regresses to *unread* keeps its lock, which is what
+  keeps FM-14 closed. Residual: a level never read at all still passes; the
+  honest cure is FM-20's info-panel read. **Wants live confirmation.**
+- **FM-19 — a door's forward-block leaves the toon standing still.** A cog that
+  blocks forward makes the bot turn and carry on; a door makes it freeze.
+  `blocked` (no gap anywhere) sets `hold_turn` and therefore guarantees a
+  rotation key; `forward_blocked` (dead-ahead veto wedge) does not, so the turn
+  keys fall back to the 7° deadband — and a door wedge is narrow and short-range
+  enough that the free gap beside it often sits at 3-6°, producing a tick with
+  forward vetoed and *no key at all*. Nothing then changes, so the next tick is
+  identical. A second path reaches the same freeze: `apply_door_guard` runs last
+  and, outside the inner radius, only drops turn keys — never substitutes one.
+  Fix direction: extend FM-4's "a blocked tick never releases every key"
+  invariant from `blocked` to `forward_blocked`, in both places.
+- **FM-20 — nothing confirms WHICH cog was fought.** `task_executor._step_run`
+  banks a defeat on the `BATTLE -> ACQUIRING` edge, so accidental fights, joined
+  battles and wrong-level cogs all count; the book VERIFY phase catches only the
+  consequence, after the fact. The user's fix, and the right one: click the cog
+  in the battle, read the top-right info panel, and hand name/level/dept to the
+  task handler. `combat_vision.read_cog_info_panel` already does the reading and
+  is TTR-verified — full-size rendered UI text, far better evidence than a 30 px
+  nametag — so what is missing is the click that raises the panel (the same
+  unverified capture that blocks multi-cog fighting), a hook at the first
+  CHOOSING phase, and a structured verdict on the handler result. See COMBAT.md
+  TODO 1b.
+
+## Routing — the walk home is a book click (2026-07-27, offline)
+
+Anything the toon wants in the playground — a Toon HQ visit, the gag shop, the
+tunnel to a sibling street — used to begin by walking the whole street back to
+its tunnel, past every cog and shop door on it. The Shticker book's **Back to
+Playground** goes to the same place in one click, and the bot already drives
+that exact sequence for its universal reset.
+
+`task_missions._return_leg` now marks that leg `teleport_to=<playground graph>`
+and `MissionRunner` finishes it in the new **RETURNING** state (borrowing the
+registered RESET handler, taken before ACQUIRING so it waits for neither a
+coordinate lock nor a route). A landed teleport is an *arrival*: the leg
+advances `via_transition` exactly as the tunnel would, so the next leg plans in
+the playground's own frame — unlike a RESET, nothing parks.
+
+`teleport_to` is a hint, never a leg kind. The target is still the tunnel home,
+so with no book-reset handler registered (`--no-watchdogs`) the leg is walked
+exactly as before, and every consumer that resolves leg targets is unchanged.
+Two guards earn their keep: RETURNING takes **no stub handler** (`StopHandler`
+reports DONE without touching the book, which would advance the leg with the
+toon still on the street), and a toon the runner already believes is *in* the
+destination playground is not sent to the book at all — the map page has no
+Back-to-Playground button when you are already there, and skipping the shortcut
+hands the tick back to ACQUIRING's leg/area reconciliation. **Wants live
+confirmation** (offline: 19 new tests in test_mission_integration.py /
+test_task_missions.py).
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.

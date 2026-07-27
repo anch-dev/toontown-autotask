@@ -505,7 +505,10 @@ class CogAvoider:
         (NAMETAG_YOLO.md), so requiring a positive read rejected nearly every
         detection and homing simply never locked (FM-14). An unread level is
         therefore a maybe, not a no — but a *confirmed* match still outranks it
-        when both are on screen (:meth:`_spec_confirmed`).
+        when both are on screen (:meth:`_spec_confirmed`), and a maybe that
+        later reads as a NO releases the lock: the spec is re-checked against
+        the locked track every frame, because the level typically arrives after
+        the lock was taken (FM-18).
 
         Changing the spec clears any existing lock so the next lock respects
         the new spec. ``None`` is equivalent to :meth:`clear_home_target`.
@@ -750,8 +753,23 @@ class CogAvoider:
                 (t for t in self._tracks if t.track_id == self._home_lock_id), None
             )
             if locked is not None and not locked.is_ghost:
-                self._home_missing = 0
-                home_target = locked
+                if self._spec_match(locked.threat):
+                    self._home_missing = 0
+                    home_target = locked
+                else:
+                    # The lock is CONTRADICTED, not missing: the identity log
+                    # re-reads a tag as it grows, so the level a distant cog
+                    # never showed usually arrives AFTER the lock was taken
+                    # (the level pass needs a ~30 px tag). Locking leniently and
+                    # then never re-checking is how a "level 3+" hunt walked
+                    # into a level 2 it had by then correctly read (FM-18).
+                    # Drop it at once -- no flicker tolerance, this is new
+                    # information rather than a gap -- and let the search below
+                    # pick a fresh candidate in the same frame. The rejected
+                    # track's streak is already 0, so it cannot immediately
+                    # re-lock.
+                    self._home_lock_id = None
+                    self._home_missing = 0
             else:
                 # Locked track absent (dropped) or only a ghost this frame:
                 # tolerate up to home_unlock_frames of flicker before letting

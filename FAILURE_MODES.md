@@ -16,6 +16,219 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-20: nothing confirms WHICH cog was fought — every battle counts toward the task — OPEN
+
+**Symptom (user, 2026-07-27):** a cog hunt banks a defeat for any battle that
+ends, including fights the bot did not choose — a joined battle (FM-15), a cog
+bumped by accident on the way somewhere, a wrong-level cog homed into (FM-18).
+The tally is therefore a count of *fights*, not of *the task's* cogs.
+
+**Mechanism — the count is a state transition, not an observation.**
+`task_executor._step_run` (`task_executor.py:379`) increments `self.defeats` on
+every `BATTLE -> ACQUIRING` edge while the plan kind is `COG`. Nothing between
+those two states reads the cog's name or level. The VERIFY phase does catch the
+*consequence* — it reads the ToonTasks page and lets the book's N/M override the
+bot's own count — but that is an after-the-fact correction that costs a book
+open and a return to hunting, and it cannot tell the bot *why* it disagreed.
+
+**The fix the user wants (nothing landed): read the cog's info panel in the
+battle, before committing.** Clicking a cog in a battle opens the top-right
+info panel with its **name, level and department**, and that panel is already
+readable: `combat_vision.read_cog_info_panel` (`combat_vision.py:1446`) snaps the
+name and department to the closed `task_vocab` vocabulary by whole-word template
+match in the suit font, and reads "Level: N" — TTR-verified against
+`reference_ui/combat/` (COMBAT.md "Calibration provenance"). This is a
+*fundamentally better* identity source than the nametag classifier the homing
+path uses: rendered UI text at full size instead of a 30 px world-space tag, so
+it does not sit at the noise floor the way `nametag_classifier`'s level digits do
+(NAMETAG_YOLO.md).
+
+Three pieces are missing:
+
+1. **The click that opens it.** `combat_actions.click_cog_target`
+   (`combat_actions.py:211`) assumes clicking the status plate selects a cog and
+   is a clearly-marked UNVERIFIED stub — the same missing capture that blocks
+   multi-cog fighting (COMBAT.md TODO 1). Whether the plate click, the cog model
+   click, or the nametag click is what raises the panel needs one live capture to
+   settle. Note `read_cog_info_panel` also has a **close button** in its region
+   map, so the panel can be opened and dismissed without disturbing the round.
+2. **A place in the battle loop to do it.** Naturally at the start of the first
+   CHOOSING phase, before any gag click: identity is only useful while the fight
+   can still be abandoned via RUN.
+3. **A channel to the task handler.** `BattleHandler` already summarizes the
+   fight (`last_battle_summary`); the executor needs the *structured* verdict —
+   name/level/dept — on the result, and `_step_run` needs to count a defeat only
+   when it matches the plan's `CogSpec`. With that, an accidental fight is fought
+   and simply not counted, and a *deliberate* mismatch (homed into the wrong cog)
+   can RUN instead of wasting gags.
+
+Related: FM-18 (homing into a wrong-level cog) is the *upstream* half of the same
+problem — this panel read is what would catch it at the last possible moment, and
+is the answer to the residual FM-18 leaves open (a cog whose level was never
+read at all).
+
+## FM-19: a door's forward-block leaves the toon standing still — OPEN
+
+**Symptom (user, 2026-07-27):** when forward is blocked by a **door**, the toon
+stops and stays stopped. When forward is blocked by a **cog** it turns and
+carries on, which is what the door case should do too.
+
+**Mechanism — "forward is vetoed" and "hold a turn" are two different flags, and
+only the second guarantees a key.** The gap planner distinguishes
+`blocked` (no admissible gap anywhere) from `forward_blocked` (the DEAD-AHEAD bin
+is painted by a veto source — blocking cog, corridor wall, or door). Both clear
+`forward_allowed`, but only `blocked` sets `hold_turn`
+(`cog_avoidance.py:915`-`932`). In `street_runtime.apply_heading_bias`
+(`street_runtime.py:129`-`137`) the turn keys for a merely `forward_blocked` tick
+come from the deadband alone:
+
+```
+forward = forward_allowed and |error| <= stop_to_turn_angle   # False
+left    = error >  steering_deadband   # 7.0
+right   = error < -steering_deadband
+```
+
+so if the chosen bearing lands **inside ±7°** the tick emits *no key at all* —
+forward vetoed, neither turn armed — and since nothing moves, the next tick is
+identical. That is the freeze. A cog rarely produces it because a cog wedge
+widens with proximity (`cog_wedge_base_degrees` 8 → +22 point-blank), which
+pushes the nearest free gap well past the deadband; a **door** wedge is narrow
+and close-range (`door_wedge_max_distance` 13 units), so the free gap beside it
+routinely sits at 3-6° and the bot vetoes forward while commanding nothing.
+
+**A second, independent path to the same freeze.** `door_avoidance.apply_door_guard`
+runs LAST and, outside the inner radius, only *drops* keys: `veto_left` /
+`veto_right` remove a turn toward a coned door and the function "never ADDS
+forward or re-enables anything the cog layer vetoed" (`door_avoidance.py:465`-`479`).
+So when the planner has already vetoed forward and the guard vetoes the very turn
+the planner chose, every key is off again — this time with a perfectly large
+bias. Only the inner-radius `block_forward` branch substitutes a definite
+away-turn.
+
+**Fix direction (nothing landed):** make *forward vetoed* imply a definite
+rotation, exactly as *no gap at all* already does. FM-4 established the invariant
+"a blocked tick never releases every key" and pinned it for `blocked`; it was
+simply never extended to `forward_blocked`.
+
+- In `apply_heading_bias`: when `forward_allowed` is False and neither turn key
+  survived the deadband, hold a turn toward the sign of `target_bearing`, falling
+  back to `away_direction`. Cheap and local.
+- In `apply_door_guard`: if a veto removes the last surviving turn key while
+  forward is already False, command `away_direction` rather than returning a
+  key-free command. The guard may still never grant forward — that part is the
+  irreversibility rule (FM-8) and must not be relaxed.
+- Test invariant to pin, mirroring the existing `--rerun` counter: **no tick may
+  emit zero keys while forward is vetoed**, doors included.
+
+## FM-18: homing locks before the level is ever read, and never re-checks — MITIGATED
+
+**Symptom (user, live 2026-07-27):** on a hunt that needs level 3+ cogs, the bot
+detects a **level 2** cog and homes into it anyway.
+
+**Mechanism — the lock is taken leniently and then treated as final.** Two
+correct-in-isolation pieces:
+
+1. *The level arrives late, by design.* `CogIdentityLog` classifies a track once
+   when it first appears and re-reads it only after the tag has grown 25%
+   (`growth_reclassify`), while `nametag_classifier` skips the level pass
+   entirely on tags under `min_level_height` (30 px). A cog first seen down the
+   street is therefore read as `name=…, level=None`, and its real level lands
+   several seconds later, as the toon closes on it.
+2. *The lenient level rule (FM-14's fix) then admits it.* `_spec_match` rejects a
+   level only when one was actually READ and is below the floor — an unread level
+   is a maybe. That is deliberate and still correct: requiring a positive read is
+   what made level-gated hunts never lock at all.
+
+The bug is the seam. `_update_home_lock` re-validated the lock only for
+*presence* — "is the locked track still live?" — and never re-ran `_spec_match`
+against it. So the ordinary sequence is: lock at distance on `level=None`
+(legitimately), read the level at close range, get a 2, and **keep walking into
+it** because nothing ever asks the question again. `home_streak` resetting to 0
+does not help: streaks gate *acquiring* a lock, not keeping one. The `_spec_confirmed`
+ranking does not help either — it only runs at lock time, when nothing is
+confirmed yet.
+
+**Fix (landed 2026-07-27, offline-validated).** `_update_home_lock` now re-checks
+the spec against the locked track every frame and releases the lock the moment
+the track *contradicts* it — a level read below the floor, or a name read outside
+the allow-list. The release is immediate, with no flicker tolerance, because this
+is **new information rather than a missing frame** (the `home_unlock_frames`
+grace period continues to cover the missing-frame case). The search for a fresh
+candidate then runs in the same frame, so a hunt with a second, matching cog on
+screen transfers to it instead of stalling. Leniency is untouched in the other
+direction: an identity that goes back to unread contradicts nothing and keeps its
+lock, which is what stops this from re-opening FM-14.
+
+**Verified:** four new `test_cog_avoidance.HomingTests` — late low level releases
+the lock and cannot re-lock (the streak restarted) and avoidance resumes; a late
+out-of-allow-list name releases it; an identity regressing to unread does NOT;
+and a contradicted lock hands over to the matching cog on the other side of the
+screen. Suite: 1196 tests, the same 4 unrelated failures (a WIP test module, and
+graph assertions against a locally-edited graphs.json).
+
+**Residual — this fixes the late read, not the absent one.** A cog whose level is
+*never* read still passes the floor leniently and still gets homed into. That is
+the deliberate FM-14 trade (a wasted fight is cheaper than a hunt that never
+starts), and the honest cure is not on the nametag path at all: it is FM-20's
+in-battle info-panel read, which sees the level as rendered UI text and can RUN
+from a mismatch before a gag is spent.
+
+## FM-17: a successful RUN from a battle still walks all the way back to the playground — OPEN
+
+**Symptom (user, live 2026-07-27):** the bot clicks **Run** in a battle and the
+run succeeds — yet it does not update its graph, and it then goes through the
+whole "Back to Playground" sequence anyway, as if the fight had never been
+resolved.
+
+**Mechanism — the run-away path is hardcoded to escalate, on a premise that is
+wrong for TTR.** `BattleHandler.advance` (`battle_handler.py:520`):
+
+```python
+if ran_away:
+    # Ran to the playground (multi-cog policy or the live-timeout last
+    # resort): the street leg is invalid; escalate so the RESET chain
+    # parks safely in IDLE (see module docstring).
+    return HandlerResult.escalate(...)
+```
+
+Running from a street battle in Toontown does **not** move the toon to the
+playground — it leaves it standing on the same street, a few units from where the
+fight started, in the same coordinate frame, on the same graph. The comment's
+premise is the bug: because the code believes the leg is invalid, a *successful*
+run is escalated into `RESET`, which opens the book and clicks Back to
+Playground. Only when THAT completes does anything update the area/graph
+(`HandlerResult.reset_graph` / `reset_area` → `CurrentArea`, FM-10) — which is
+why the graph looks stale in the meantime: **nothing on the run-away path updates
+it, because nothing needs to.** The toon never left.
+
+The cost is not cosmetic. `ThrowSquirtPolicy` RUNs from every 2+-cog battle, so
+on a busy street this is the common exit; each one now costs a book reset, a
+teleport, and the executor's resume-from-playground — minutes — instead of "turn
+around and keep hunting". It also routes a perfectly healthy situation through
+the RESET machinery that FM-15 shows is the dangerous one.
+
+**Fix direction (nothing landed):** treat a *confirmed* run-away as an ordinary
+resumption. The exit condition is already available and already trusted — the
+coordinate probe (`_exit_confirmed`, FM-11: the F1 panel is readable only while
+roaming, 0 of 656 battle frames read a position) — so a run that resolves with
+readable coordinates should return `HandlerResult.done(...)` and let ACQUIRING
+re-lock and re-plan on the **current** graph, exactly as a won battle does.
+
+Two guards worth keeping:
+
+- Escalate only when the run cannot be confirmed (still in the battle UI, or no
+  coordinates) — that is the case the current code is accidentally right about.
+- If a run ever DOES change zone, the bot has no sensor for it: `CurrentArea`
+  would still say the street and planning would land the FM-10 shape (a position
+  hundreds of units off the graph → MISSION FAILED). Gating the `done` path on
+  the fresh position actually being near the active graph keeps the safe failure
+  and needs no new perception.
+
+Note the interaction with FM-20: a run-away must NOT count toward a cog hunt, and
+today the `BATTLE -> ACQUIRING` edge is exactly what increments the tally — so
+resuming instead of escalating makes the miscount reachable on a path that
+currently avoids it by accident. The two want landing together.
+
 ## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — GAME BUG, recovery known
 
 **Symptom (user, 2026-07-27):** the toon is queued to join a battle already in

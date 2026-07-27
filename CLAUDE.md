@@ -65,7 +65,13 @@ Perception → planning → keys, one tick at a time:
   actually read below it rejects. Both because the task's word and the
   classifier's word are different vocabularies — arming the card's literal
   `"Cogs"` is FM-14, where a generic hunt avoided every cog on the street.
-  `task_resolver.homing_spec` is the one translation between them.
+  `task_resolver.homing_spec` is the one translation between them. Leniency is
+  what makes the **lock re-check** load-bearing: the level pass needs a ~30 px
+  tag, so a cog locked at distance is locked on `level=None` and its real level
+  lands seconds later — `_update_home_lock` re-runs the spec against the locked
+  track every frame and drops it the moment a READ contradicts it (FM-18, the
+  live "homes into a level 2 while hunting 3+"). A regression to *unread*
+  contradicts nothing and keeps the lock; that asymmetry is the whole design.
   `door_avoidance.py` is the key-level door veto, with a `target_door`
   whitelist for deliberate entry (`navigate_street --target-door <id>`).
 - **Mission FSM / integration seams**: `mission_contracts.py`
@@ -73,8 +79,16 @@ Perception → planning → keys, one tick at a time:
   BotStatus, AnomalyKind→state map) — the contract layer, documented in
   **INTEGRATION.md** (read it before touching the FSM). `navigate_mission.py`
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
-  + IDLE/BATTLE/RECOVER_DOOR/RESET; recovery modules register detectors +
-  handlers ONLY in the marked `wave-2 registrations` seam in `main()`.
+  + IDLE/BATTLE/RECOVER_DOOR/RESET/RETURNING; recovery modules register
+  detectors + handlers ONLY in the marked `wave-2 registrations` seam in
+  `main()`. **RETURNING** is the one non-recovery handler state: a leg carrying
+  `teleport_to` (built by `task_missions._return_leg`) is finished with the
+  Shticker book's *Back to Playground* instead of by walking the street to its
+  tunnel, since everything the toon wants in the playground — Toon HQ, the gag
+  shop, the tunnel to a sibling street — is on the far side of that walk. It
+  borrows the RESET handler and takes NO stub (`StopHandler` would report DONE
+  without touching the book), so with no handler registered the leg is simply
+  driven on foot as before.
 - **Where the toon is** is `runner.current_area.graph_key` (CurrentArea):
   seeded by the INIT book read, then by every zone transition. It is the
   STREET graph when the toon is on a graphed street, NOT the playground —
@@ -232,11 +246,17 @@ lost toon, escalates to a book reset that cannot run mid-battle, and the click
 opens Settings — joined battles are inevitable and fine to fight; the fix is to
 wait out an *unexplained* coords loss ~30 s instead of escalating through the
 blind window, and FM-16's shifted camera needs a sprint double-tap the wiggle
-recovery cannot produce), cog-hunt identity (any won
+recovery cannot produce), cog-hunt identity (**FM-20**: any won
 battle still counts toward the tally — the executor's VERIFY phase now catches
 the *consequence* by trusting the book's count over its own, and gives up after
 `max_verify_rounds` disagreements, but nothing yet checks WHICH cog was
-fought). Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
+fought; the plan is to click the cog in the battle and read the top-right info
+panel — `combat_vision.read_cog_info_panel` is TTR-verified already, so what is
+missing is the click, a hook at the first CHOOSING phase, and a structured
+verdict the executor can gate the tally on, COMBAT.md TODO 1b), a **successful
+RUN escalating into a full playground reset** (FM-17) and a **door forward-block
+freezing the toon** where a cog would make it turn (FM-19).
+Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
 what remains there is recall on tags the F1 info bubble covers — the bot's own
 coordinate readout eats a third of the remaining abstentions — and the
 detector's own false positives on street geometry, which is a YOLO issue, not
