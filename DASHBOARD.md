@@ -3,49 +3,73 @@
 The window `navigate_mission.py` opens is the bot's cockpit: it shows what the
 FSM is doing, surveys the toon, and lets you pick a task and start it.
 
-**The shell is Tk** (`dashboard_ui.py`), not OpenCV. The rendered view is still
-produced by `navigation_visualizer.py` — `GraphVisualizer.render()` returns the
-same BGR ndarray it always did — but it is displayed inside a Tk `Label` via
-`PIL.ImageTk`, with **native widgets in a side panel beside it**. Two reasons
-for the change:
+## Two shells, one interface
 
-1. An OpenCV window cannot host a real dropdown, and the task picker needed to
-   be a genuine `ttk.Combobox` rather than pixels drawn on the frame.
-2. The old status panel was drawn **on top of** the graph column. Every field
-   it carried now lives in the side panel, so nothing covers the graph.
+`--dashboard-backend` picks the shell. Both present the **same interface** —
+same constructor keywords, same methods — so `navigate_mission` swaps one class
+name and every `window.*` call site is identical:
 
-It was **not** cheaper, and the claim here that it was cost a fifth of the
-street frame rate for two commits. The original reasoning was that
-`cv.waitKey(1)` costs 15.3 ms/tick on Windows' default 15.6 ms timer
+| backend | module | class | how it displays |
+|---|---|---|---|
+| **`cv`** (default) | `dashboard_cv.py` | `CvBotWindow` | control panel drawn into a column composited beside the render, shown with `cv.imshow`; clicks via `setMouseCallback` |
+| `tk` | `dashboard_ui.py` | `BotWindow` | render blitted into a Tk `Label` via `PIL.ImageTk`, native widgets in a side panel |
+
+**The default is `cv` because Tk was measurably slower live.** Measured by the
+user 2026-07-27 on the same build: **26 fps** in a playground and **20 fps** on
+a street with the Tk shell, against **30 fps** on a street with
+`--no-visualization` — and 30 was also what the pre-tkinter OpenCV dashboard
+delivered. `imshow` hands a fixed-size image to the window manager, which does
+any scaling itself; Tk's `paste` + redraw is paid on the control thread, and
+live it cost more than the offline harness ever predicted (PERF_HANDOFF.md §1
+— DWM is near saturation while a duplication session is active, which offline
+replay does not model).
+
+The Tk migration was justified by a benchmark that was wrong, and the claim
+cost a fifth of the street frame rate for several commits. The reasoning was
+that `cv.waitKey(1)` costs 15.3 ms/tick on Windows' default 15.6 ms timer
 granularity while `BotWindow.pump()` costs 0.03 ms. `waitKey(1)` really does
 block a full timer tick — but only when called with nothing to do, which is what
 a tight measurement loop does. In the mission loop there is ~28 ms of perception
 and planning between paints, so its queue is never empty and it returns
 immediately: measured in the real pipeline, `cv.imshow(1840x720)` + `waitKey(1)`
 is **1.8 ms**, and the pre-tkinter recordings confirm it (they ran 29–31 fps,
-which a 15 ms `waitKey` could not have allowed).
+which a 15 ms `waitKey` could not have allowed). **Do not re-benchmark a UI call
+in a tight loop** — that is the trap this paragraph fell into.
 
-The Tk paint that replaced it cost **22 ms** per painted frame, which is why the
-repaint was rate-limited to 15 fps. After the 2026-07-26 fixes (paste-based
-`_blit`, cached corridor layer, cheaper cog thumbnail) it is **13 ms** and the
-repaint is back at the loop's 30 fps. See MILESTONE.md, "The tkinter frame-rate
-regression", for the per-stage measurements — and do not re-benchmark a UI call
-in a tight loop, because that is the trap this paragraph fell into.
+The two things the Tk shell got right are both kept in the cv backend:
+
+1. **Nothing is drawn over the graph.** `render()` is still called with
+   `bot_status=None`; the control panel is its own composited column, not an
+   overlay. (This is enforced by a test: the composite's left half must be
+   byte-identical to the frame `render()` returned.)
+2. **A real task picker.** An OpenCV window cannot host a `ttk.Combobox`, so
+   the dropdown became a **clickable list** — every task visible at once,
+   one click to select instead of two. For the 1–4 tasks a toon can hold that
+   is a better control, not a compromise.
+
+`dashboard_ui.py` is kept, tested and reachable via `--dashboard-backend tk` so
+the two can be compared on one build. If a future measurement ever favours it
+again, flipping the default is a one-line change.
 
 ## Layout
 
 ```
 ┌─ Toontown Autotask ───────────────────────────────────────────────┐
 │ ┌───────────────────────────────────────┐ ┌────────────────────┐  │
-│ │  graph  │  coordinates  │  cogs       │ │ [ INIT ]           │  │
-│ │  (render() — never overlaid)          │ │ Task  [        v ] │  │
+│ │  graph  │  coordinates  │  cogs       │ │ [     INIT      ]  │  │
+│ │  (render() — never overlaid)          │ │ TASK               │  │
+│ │                                       │ │ ▍VISIT: Laughin'…  │  │
+│ │                                       │ │   DEFEAT: 3 Blood… │  │
 │ │                                       │ │  Where / Target /  │  │
 │ │                                       │ │  Progress          │  │
+│ │                                       │ │ ─────────────────  │  │
 │ │                                       │ │  Laff / Gags /     │  │
 │ │                                       │ │  Area / State /    │  │
 │ │                                       │ │  Phase             │  │
+│ │                                       │ │  message           │  │
 │ │                                       │ │ [     START     ]  │  │
 │ └───────────────────────────────────────┘ └────────────────────┘  │
+│ \________ GraphVisualizer.render() ____/ \___ dashboard_cv ____/   │
 └───────────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,18 +77,37 @@ in a tight loop, because that is the trap this paragraph fell into.
   is currently IN (see "Graph follows CurrentArea"), the coordinate-detector
   panel, and the cog-detector panel. During a fight the cog column is swapped
   for the battle perception panel.
-- **Control panel** (right) — INIT, the task dropdown, and the readout rows.
+- **Control panel** (right, `PANEL_WIDTH` = 360 px) — INIT, the task list, the
+  readout rows, the message line and START/STOP. On the `cv` backend this is a
+  drawn column `np.empty`-allocated once and written in place; the render is
+  copied into the left slice untouched.
 
 **Sizing.** The window opens filling `--screen-fraction` (default 0.92) of the
-screen and is freely resizable. The view **scales with the window**: it fits
-the pane in *both* dimensions preserving aspect ratio, so growing the window
-grows the render rather than the grey border. `--view-width N` pins it to a
-fixed width instead.
+largest screen gap that **clears the game window** (`place_beside`) and is
+freely resizable. This matters more than it looks: dxcam captures the game's
+screen region, so a dashboard covering the game means every reader sees
+dashboard pixels and every synthetic click lands on the dashboard. The cv
+backend's `MIN_WINDOW_SIZE` is only (700, 460) — much smaller than Tk's
+(900, 760) — precisely because `imshow` scales the composite to whatever size
+the window has, so a cramped gap yields a small-but-complete dashboard instead
+of Tk's "grow past the gap and cover the game" failure.
 
-The process opts into **per-monitor DPI awareness** on Windows. Without it a
-2560×1440 panel at 150% scaling reports 1707×1067 and Windows bitmap-upscales
-the whole window, so the 1840 px render arrives blurry and smaller than the
-panel can show.
+`--view-pixels` is **Tk-only**. It capped the *displayed* area because Tk's
+blit scaled with displayed pixels on the control thread; `imshow` does its
+scaling in the window manager, so there is nothing to cap and the flag is
+ignored on the cv backend.
+
+The process opts into **per-monitor DPI awareness** on Windows (shared one-shot
+guard in `dashboard_ui._enable_dpi_awareness`, called before the window is
+created on either backend). Without it a 2560×1440 panel at 150% scaling
+reports 1707×1067, `place_beside` fits the window to a screen that is not the
+real one, and Windows bitmap-upscales the result.
+
+**Text is ASCII-folded** on the cv backend (`dashboard_cv.ascii_text`). Hershey
+fonts have no glyph for the em-dashes and middle dots the shared status
+formatters use, and `cv.putText` draws a literal `???` for each one. The fold
+happens at the drawing edge, not in the formatters, because the same formatters
+feed the Tk shell where the dashes are correct.
 
 ## INIT — survey the toon before doing anything
 
@@ -85,13 +128,20 @@ The survey runs on a **worker thread** (`bot_init.InitRunner`): opening the book
 and OCR'ing the task panel takes seconds, and doing it inline would freeze the
 loop and the window (the FM-12 lesson). The loop keeps ticking and pumping; the
 finished report is applied on the mission thread, which is the only thread that
-ever touches Tk widgets. This is safe because INIT only runs while parked in
+ever touches the dashboard. This is safe because INIT only runs while parked in
 IDLE — no keys held, no steering in flight, no watchdog accumulator armed.
 
 Every reader is fault-isolated: a failed laff read costs you the laff row, not
 the task list.
 
-## The task dropdown
+## The task list
+
+On the `cv` backend the picker is a **clickable list**: one row per task, the
+selected row marked with a green bar and a lighter background, click a row to
+select it. Beyond `dashboard_cv.MAX_TASK_ROWS` (6) the list truncates with a
+`+N more (not shown)` line — a drawn list cannot scroll, and real task counts
+are 1–4. On the `tk` backend it is a `ttk.Combobox`. Either way the contents
+and the selection semantics are identical.
 
 `bot_init.build_task_options` assembles it in a fixed order:
 
@@ -105,7 +155,8 @@ the task list.
 
 Selecting one fills the Where / Target / Progress rows. An option that cannot
 be resolved is still listed, labelled `UNRESOLVED`/`UNAVAILABLE`, with the
-resolver's reason shown underneath — the dropdown never silently hides a task.
+resolver's reason shown in the message line — the picker never silently hides a
+task.
 
 ## START — the preflight gate
 
@@ -182,15 +233,16 @@ python navigate_mission.py --idle
 ```
 
 1. `--idle` parks the runner in `IDLE` (controls disabled, window up).
-2. Press **INIT**. The toon is surveyed; the dropdown fills; Area, Laff and
+2. Press **INIT**. The toon is surveyed; the task list fills; Area, Laff and
    Gags populate.
-3. Pick a task from the dropdown. Where / Target / Progress show what was
+3. Click a task in the list. Where / Target / Progress show what was
    resolved — confirm it is what you expected.
 4. Press **START**. The preflight gate decides GO / GAG_SHOP / REFUSE and the
    reason is shown either way.
 
-Add `--inject-task <file.json>` to have JSON tasks join the dropdown, and
-`--no-gag-check` to skip the gag preflight.
+Add `--inject-task <file.json>` to have JSON tasks join the list, and
+`--no-gag-check` to skip the gag preflight. Add `--dashboard-backend tk` to run
+the same workflow on the Tk shell (slower live — see "Two shells").
 
 ## The battle perception panel
 
@@ -278,6 +330,30 @@ afterward (via `MissionRunner.status().battle_info`).
 - **`leg_progress`** is `None` today (rendered without a percentage) — the
   runner has no per-tick route-distance in `status()`.
 
+## Testable control-panel API (`dashboard_cv.py`)
+
+All pure, all headless — no window, no display (see `test_dashboard_cv.py`,
+54 tests). `CvBotWindow(create_window=False)` builds the entire state machine
+with no HighGUI window, which is how the click and repaint behaviour is tested.
+
+- `panel_layout(width, height, task_count) -> PanelLayout` — every hit-box in
+  panel-local pixels, deterministic from those three numbers, so the mouse
+  callback can hit-test without waiting for a draw pass (the same contract
+  `start_button_rect` has always had)
+- `hit_test(layout, point) -> 'init' | 'start' | ('task', i) | None`
+- `draw_control_panel(canvas, state) -> PanelLayout` — draws into the panel
+  region only; `canvas` may be a view into the composite
+- `ascii_text(text) -> str` — Hershey-safe fold (see "Text is ASCII-folded")
+- `hex_to_bgr('#rrggbb') -> (b, g, r)` — lets the shared Tk palette drive the
+  drawn panel
+- `screen_size() -> (w, h)`, `PanelState`, `PANEL_WIDTH`, `MAX_TASK_ROWS`
+
+The **text** of every row still comes from `dashboard_ui`'s pure formatters
+(`state_line`, `area_line`, `laff_line`, `gags_line`, `progress_line`) — one
+source of truth for both shells. `dashboard_ui` imports tkinter lazily inside
+`BotWindow.__init__`, so importing those formatters from the cv backend loads
+no Tk.
+
 ## Testable render API (all in `navigation_visualizer.py`)
 
 Pure functions, no cv2 window needed (see `test_dashboard.py`):
@@ -295,6 +371,13 @@ Pure functions, no cv2 window needed (see `test_dashboard.py`):
   `start_button_label(running)`
 - `runner_is_running(runner)`, `toggle_runner(runner)`,
   `dashboard_click_toggles(runner, rect, event, x, y) -> handled`
+
+`draw_status_panel` and `dashboard_click_toggles` are the **legacy overlay**
+path — the status panel that used to be drawn on top of the graph column and
+its click handler. They are still exported and still tested, but the live
+dashboard does not use them: `render()` is called with `bot_status=None` and
+the readouts live in the control panel column instead. `point_in_rect` is
+shared with `dashboard_cv`.
 
 `GraphVisualizer.render(...)` gained additive keyword args
 (`bot_status`, `resolved_text`, `homing_text`, `door_target`,

@@ -87,10 +87,17 @@ Perception → planning → keys, one tick at a time:
   `scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
   task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
   graphs.json doors + `street_cog_spawns.json` suit splits).
-- **Dashboard / tooling**: `navigation_visualizer.py` (dashboard: gap
-  strip, status panel with current target + Start/Stop button, battle
-  panel; DASHBOARD.md — the `--idle --inject-task` two-stage confirm
-  workflow); `graph_studio.py` (GRAPH_STUDIO.md); `replay_recording.py`.
+- **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
+  strip, coordinate crop, cog/battle panel) as a BGR ndarray and knows nothing
+  about windows. The **shell** is picked by `--dashboard-backend`: `dashboard_cv.py`
+  (`CvBotWindow`, the **default** — control panel drawn as a composited column,
+  `cv.imshow` + `setMouseCallback`) or `dashboard_ui.py` (`BotWindow`, Tk). They
+  share one interface, so navigate_mission swaps a class name and nothing else.
+  **cv is the default because Tk measured slower live**: 20 fps on a street vs
+  30 with `--no-visualization` (2026-07-27). Nothing is drawn over the graph on
+  either — `render(bot_status=None)`, readouts live in the panel column.
+  DASHBOARD.md has the `--idle --inject-task` two-stage confirm workflow.
+  `graph_studio.py` (GRAPH_STUDIO.md); `replay_recording.py`.
 
 Docs index: MILESTONE.md (**the goal tracker — keep it updated**),
 INTEGRATION.md (FSM contracts + file ownership), FAILURE_MODES.md,
@@ -138,17 +145,17 @@ Next, in order:
    return-to-playground reset (the executor now resumes rather than giving up,
    but the run still loses a minute). Wants a bounded back-up-and-turn nudge
    at the `mission_contracts` seam before escalating.
-2. **The live lag is STILL OPEN — read PERF_HANDOFF.md first.** Four real
-   regressions were found and fixed offline (paint path, corridor cache,
-   capture staleness, and the coordinate smoother's centred heading estimate;
-   all in MILESTONE.md), and the offline tick is now faster than the
-   pre-tkinter baseline — but live the user still reports it worse than before
-   `b0ab3d1`. So the remaining cause is something the replay harness does not
-   model. The handoff carries the ranked hypotheses; the top one is that
-   `--f1-settle 0` reads the panel from *before* the F1 press. Three one-run
-   live experiments (`--f1-settle 0.02`, `--no-visualization`, `--cog-every 2`)
-   discriminate between them — do those before writing code. The `perf:` line
-   now reports **`frame age`**; loop fps alone never showed this.
+2. **The live lag was the Tk shell — largely RESOLVED 2026-07-27.** The
+   `--no-visualization` experiment settled it: 20 fps on a street with the Tk
+   dashboard, 26 in a playground, **30 with the dashboard off** — and 30 was
+   what the pre-tkinter OpenCV dashboard gave. So the dashboard *was* the
+   regression, and the offline harness simply never modelled Tk's live repaint
+   cost under a saturated DWM (PERF_HANDOFF.md §1). The fix is `dashboard_cv.py`,
+   now the default backend. **Verify the fps on a live street leg** — the render
+   itself (~7 ms with live args) is still on the loop thread and has grown since
+   `0e985dc`; if it lands under 30, `--dashboard-fps 15` is the knob. Still
+   worth doing: the `--f1-settle 0` vs `0.02` vs `auto` A/B (handoff §2 — it is
+   about steering *staleness*, not frame rate, and fps cannot show it).
 3. Missing captures: battle target-selection UI (blocks 2+-cog fighting),
    non-green health bars, sad state, book non-map pages.
 4. Door targeting (`navigate_street --target-door <id>`) and homing

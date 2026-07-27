@@ -364,6 +364,67 @@ implemented and unit-tested but NOT default; the `perf:` line prints
 present rate during a live run. Suite: 964 tests, `OK (skipped=2)`. The three
 discriminating live experiments in PERF_HANDOFF §4 are still the next move.
 
+### The live lag SOLVED: it was the Tk shell (2026-07-27)
+
+The `--no-visualization` experiment (PERF_HANDOFF §4.2) settled a week of
+contradictory measurement in one run. Live, on one build:
+
+| configuration | street | playground |
+|---|---|---|
+| Tk dashboard | **20 fps** | 26 fps |
+| `--no-visualization` | **30 fps** | — |
+| pre-tkinter OpenCV dashboard (`0e985dc`) | **30 fps** | — |
+
+The Tk shell cost ~17 ms/tick live — more than the 13 ms the offline harness
+attributed to a painted frame, and the harness could never see it because it
+replays PNGs with no compositor under load. The dashboard that preceded it
+never had the problem, so the migration, not the tick, was the regression.
+
+**Fix: `dashboard_cv.py` — `CvBotWindow`, now the default backend.** A drop-in
+for `BotWindow` (identical constructor keywords and methods), so
+`navigate_mission` swaps one class name and all ~30 `window.*` call sites are
+untouched. The control panel — INIT, a clickable task list, Where/Target/
+Progress, Laff/Gags/Area/State/Phase, the message line and START/STOP — is
+drawn into a **column composited beside the render**, never over it: the
+composite's left slice is a byte-identical copy of what `render()` returned,
+and there is a test asserting exactly that. Clicks arrive through
+`setMouseCallback` and are hit-tested against a pure `panel_layout()`, so the
+callback needs no draw pass to know where the buttons are.
+
+Details worth remembering:
+
+- **Both shells share one interface**, and the Tk one is kept, tested and
+  reachable via `--dashboard-backend tk` — flipping the default back is one
+  line if a future measurement ever favours it.
+- **The row *text* still comes from `dashboard_ui`'s pure formatters**
+  (`state_line`, `area_line`, ...), one source of truth for both. That import
+  is free: `dashboard_ui` imports tkinter lazily inside `BotWindow.__init__`.
+- **Hershey fonts are ASCII-only.** The shared formatters use em-dashes and
+  middle dots, and `cv.putText` draws a literal `???` per unmappable glyph —
+  caught in the first preview render. `ascii_text` folds at the drawing edge,
+  not in the formatters, because the dashes are correct on the Tk side.
+- **`--view-pixels` is now Tk-only** and documented as ignored on cv: it
+  capped *displayed* pixels because Tk's blit scaled with them on the control
+  thread. `imshow` scales in the window manager, so there is nothing to cap.
+- **`MIN_WINDOW_SIZE` dropped to (700, 460)** from Tk's (900, 760). Because
+  `imshow` scales the composite to any window size, a cramped screen gap now
+  yields a small-but-complete dashboard instead of Tk's "grow past the gap and
+  cover the game" failure — which matters because dxcam captures the game's
+  screen region.
+- **DPI awareness is set before the window is created** on either backend
+  (shared one-shot guard in `dashboard_ui._enable_dpi_awareness`); it is
+  process-wide and only applies to windows made after it.
+
+Suite: **1019 tests, `OK (skipped=2)`** (+54 in `test_dashboard_cv.py`, all
+headless via `CvBotWindow(create_window=False)`).
+
+Not yet verified live: that the cv backend actually restores 30 fps on a
+street. The render itself (~7 ms with live args) is still on the loop thread
+and has grown since `0e985dc` (battle panel, cog thumbnail, corridor shading).
+If it lands short, `--dashboard-fps 15` is the knob — it gates the render, not
+just the blit. PERF_HANDOFF §2's `--f1-settle` A/B is untouched by any of this
+and remains the top suspect for steering wobble.
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.

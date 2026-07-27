@@ -1,4 +1,4 @@
-# Perf / lag handoff — UNRESOLVED
+# Perf / lag handoff — RESOLVED 2026-07-27 (the dashboard shell)
 
 **User's verdict after the fixes below (2026-07-26): "a mild improvement during
 live runs but still worse than before the latest commit."**
@@ -6,6 +6,47 @@ live runs but still worse than before the latest commit."**
 That sentence is the ground truth for this document. Everything else here is
 measurement, and where measurement disagrees with it, the measurement is wrong
 or incomplete — not the user.
+
+## 0. The answer (added 2026-07-27) — read this before §1
+
+Step 2 of "next steps" (`--no-visualization`) was run and settled it. Measured
+live by the user on one build:
+
+| configuration | street | playground |
+|---|---|---|
+| Tk dashboard | **20 fps** | 26 fps |
+| `--no-visualization` | **30 fps** | — |
+| pre-tkinter OpenCV dashboard (`0e985dc`) | **30 fps** | — |
+
+So the Tk shell cost ~17 ms/tick live — *more* than the 13 ms the offline
+harness attributed to a painted frame, and the harness never saw the
+difference because it replays PNGs with no compositor under load (§1.1/§1.5).
+Removing the entire Tk surface recovered the whole gap, and the OpenCV
+dashboard that preceded it had never had the problem.
+
+**Fix: `dashboard_cv.py` (`CvBotWindow`), now the default `--dashboard-backend cv`.**
+The control panel is drawn into a column composited beside the render and shown
+with `cv.imshow`; clicks come from `setMouseCallback`. `imshow` hands a
+fixed-size image to the window manager, which does any scaling itself, so
+window size costs the control thread nothing. The Tk shell is kept and still
+tested behind `--dashboard-backend tk` so the two can be A/B'd on one build.
+See DASHBOARD.md, "Two shells, one interface".
+
+**What is still open**, and worth doing on the next live run:
+
+- **Confirm the fps on a street leg.** The render (~7 ms with live args) is
+  still on the loop thread and has grown since `0e985dc` (battle panel, cog
+  thumbnail, corridor shading). If it lands under 30, `--dashboard-fps 15` is
+  the knob — it gates the *render*, not just the blit.
+- **§2's `--f1-settle` A/B is unaffected by any of this.** It is about how
+  *stale* the steering inputs are, not about frame rate, and fps cannot show
+  it. Still the top suspect for wobble.
+- **§1.1 (GPU contention) is untested.** `--cog-every 2` was never run. It
+  matters for the *game's* smoothness rather than the bot's tick rate.
+
+Everything below is the investigation as it stood on 2026-07-26. It is kept
+because the measurements and the traps in §5 are still correct and still worth
+reading — but §1's "central contradiction" is now explained.
 
 ## 1. The central contradiction — read this first
 
@@ -200,12 +241,9 @@ hypotheses that offline work cannot separate. Do them before writing any code.
 1. **`--f1-settle 0` vs `0.02` vs `auto`** on the same street leg. Tests §2;
    `auto` is implemented and ready. If a non-zero variant is visibly better,
    make `auto` the default and re-budget the tick.
-2. **`--no-visualization`** on a street leg. This is the cleanest single
-   experiment in the whole investigation: it removes the entire Tk surface
-   (paint, pump, compositing) while leaving perception and control untouched.
-   If the toon drives well, the problem is the dashboard and §1.1/§1.5 are
-   where to look. If it still feels laggy, the dashboard is exonerated and the
-   perception→action chain is the target.
+2. ~~**`--no-visualization`** on a street leg.~~ **DONE 2026-07-27 — this was
+   the answer; see §0.** 30 fps with the dashboard off against 20 with Tk on a
+   street. The dashboard was the regression, and the fix is the cv backend.
 3. **`--cog-every 2`** on a street leg. Halves YOLO's GPU duty cycle. If the
    game smooths out, §1.1 (GPU contention on the NVIDIA card, which also
    renders the game) is confirmed and the fix is budgeting GPU work, not CPU.

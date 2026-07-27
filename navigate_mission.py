@@ -1632,19 +1632,31 @@ def main() -> None:
         "--dashboard-fps",
         type=float,
         default=30.0,
-        help="dashboard repaint rate (default: %(default)s). A street-leg "
-        "repaint costs ~13 ms (render ~2 + blit ~11) and is paid on the "
-        "control thread, so it fits once per tick at the 30 fps cap. Drop it "
-        "to 20 if the perf line shows the loop under its --fps cap",
+        help="dashboard repaint rate (default: %(default)s). Gates the RENDER, "
+        "not just the blit, so it is the main dashboard cost knob on either "
+        "backend; pump() still runs every tick to keep the buttons live. Drop "
+        "it to 15 if the perf line shows the loop under its --fps cap",
+    )
+    parser.add_argument(
+        "--dashboard-backend",
+        choices=("cv", "tk"),
+        default="cv",
+        help="which dashboard shell to use (default: %(default)s). 'cv' draws "
+        "the control panel as a column beside the render and shows it with "
+        "cv.imshow; 'tk' is the native-widget shell, which measured 20 fps on "
+        "a street against 30 with --no-visualization. Kept so the two can be "
+        "compared on one build",
     )
     parser.add_argument(
         "--view-pixels",
         type=int,
         default=dashboard_ui.MAX_VIEW_PIXELS,
         help="ceiling on the rendered view's AREA in pixels (default: "
-        "%(default)s). The blit is paid on the control thread and scales with "
-        "displayed pixels, so this is what stops a MAXIMISED window slowing "
-        "the bot; beside an 800x600 game the view is already under the cap",
+        "%(default)s). Tk BACKEND ONLY: the Tk blit is paid on the control "
+        "thread and scales with displayed pixels, so this is what stops a "
+        "MAXIMISED window slowing the bot. The cv backend hands a fixed-size "
+        "image to the window manager, which scales it off-thread, so the cap "
+        "has nothing to bite on and is ignored",
     )
     parser.add_argument(
         "--screen-fraction",
@@ -1913,7 +1925,16 @@ def main() -> None:
     shop_watcher = None
     prev_directive_state = None
     if visualizer is not None:
-        from dashboard_ui import BotWindow
+        # Two interchangeable shells behind one interface (see dashboard_cv).
+        # "cv" is the default: the Tk shell was adopted on a tight-loop waitKey
+        # benchmark that PERF_HANDOFF.md §5 later showed to be wrong, and live
+        # it measured 20 fps on a street against 30 with --no-visualization
+        # (user, 2026-07-27). --dashboard-backend tk keeps the old shell
+        # reachable so the two can be A/B'd on the same build.
+        if args.dashboard_backend == "tk":
+            from dashboard_ui import BotWindow
+        else:
+            from dashboard_cv import CvBotWindow as BotWindow
 
         def _on_init() -> None:
             start_init_survey()
