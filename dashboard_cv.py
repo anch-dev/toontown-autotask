@@ -478,10 +478,13 @@ class CvBotWindow:
         if self._closed or not self._has_window:
             return
         try:
-            if self._dirty and self._composite is not None:
-                self._paint_panel()
-                cv.imshow(self.title, self._composite)
+            self._repaint_if_dirty()
             cv.waitKey(1)
+            # AND again afterwards. Mouse callbacks are dispatched *inside*
+            # waitKey, so anything a click changed became dirty after the check
+            # above -- without this second pass the new selection would not
+            # reach the screen until the next tick's paint.
+            self._repaint_if_dirty()
         except Exception:                          # pragma: no cover - destroyed
             self._closed = True
 
@@ -495,6 +498,19 @@ class CvBotWindow:
             pass
 
     # -- input -------------------------------------------------------------
+
+    def _repaint_if_dirty(self) -> None:
+        """Redraw the panel and push it to the window, if state changed.
+
+        Cheap when clean (one bool), and when dirty it is only the panel
+        column's putText calls plus an imshow -- the rendered view is already
+        sitting in the composite and is not rebuilt.
+        """
+        if not self._dirty or self._composite is None:
+            return
+        self._paint_panel()
+        if self._has_window:                       # headless tests stop here
+            cv.imshow(self.title, self._composite)
 
     def _on_mouse(self, event, x, y, flags, param) -> None:
         if event != cv.EVENT_LBUTTONDOWN or self._layout is None:
@@ -518,6 +534,17 @@ class CvBotWindow:
                 self.set_task_detail(option)
                 if self.on_select is not None:
                     self.on_select(option)
+        else:
+            return                                 # dead space: nothing changed
+        # Paint the result of the click NOW, from inside the callback. We are
+        # being dispatched from within cv.waitKey, so deferring this to the
+        # caller costs a whole tick of "did my click land?" -- and the callbacks
+        # above (INIT's survey, START's preflight) can take far longer than a
+        # tick, during which the panel would still show the pre-click state.
+        try:
+            self._repaint_if_dirty()
+        except Exception:                          # pragma: no cover - destroyed
+            self._closed = True
 
     # -- state in ----------------------------------------------------------
 

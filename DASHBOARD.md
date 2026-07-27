@@ -109,6 +109,35 @@ formatters use, and `cv.putText` draws a literal `???` for each one. The fold
 happens at the drawing edge, not in the formatters, because the same formatters
 feed the Tk shell where the dashes are correct.
 
+### Click feedback and the repaint order (cv backend)
+
+OpenCV dispatches mouse callbacks **inside `cv.waitKey`**, which `pump()` calls
+once per tick. So a click handler that only marks state dirty has already
+missed that tick's paint, and the visible result waits for the next one — or
+longer, because `on_init` / `on_start` run the survey and the preflight gate
+*inside* the callback and can take far more than a tick. Reported live
+(2026-07-27): after clicking a task the selection registered internally but the
+green highlight did not appear until the game window was clicked again.
+
+Three things now close that gap, in order of when they fire:
+
+1. **`_on_mouse` repaints synchronously** at the end of any click that changed
+   something (`_repaint_if_dirty`), from inside the callback.
+2. **`pump()` repaints after `waitKey` as well as before it**, so anything a
+   callback dirtied lands in the same pump.
+3. The per-tick `set_image` redraws the panel from current state anyway.
+
+Repainting is cheap when clean (one bool) and, when dirty, only redraws the
+panel column's text into the existing composite — the rendered view is not
+rebuilt.
+
+**If the symptom ever returns**, the thing to check is whether the callback is
+firing at all rather than whether the paint is late: log inside `_on_mouse`. A
+callback that never fires is a message-dispatch problem (the window not owning
+the click), which is a different fault from a late repaint and needs a
+different fix. Note this was diagnosed from the code path, not reproduced —
+it needs the game running, so the live confirmation is still outstanding.
+
 ## INIT — survey the toon before doing anything
 
 `INIT` (`bot_init.run_init`) answers four questions **without moving the toon**:

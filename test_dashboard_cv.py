@@ -320,6 +320,27 @@ class MouseTests(unittest.TestCase):
         click(self.window, (x0 + x1) // 2, (y0 + y1) // 2)
         self.assertEqual(self.events, [])
 
+    def test_a_click_repaints_immediately_rather_than_next_tick(self):
+        # The callback is dispatched from inside cv.waitKey, so a click that
+        # only marked state dirty would not reach the screen until the next
+        # tick's paint -- which is what "no green highlight until you click
+        # back on the game" looks like.
+        click(self.window, *self._panel_point(self.layout.task_rows[2]))
+        self.assertFalse(self.window._dirty)
+        self.assertEqual(self.window.state.selected, 2)
+
+    def test_the_repainted_panel_shows_the_new_selection(self):
+        before = self.window._composite[:, self.window._render_width:].copy()
+        click(self.window, *self._panel_point(self.layout.task_rows[2]))
+        after = self.window._composite[:, self.window._render_width:]
+        self.assertFalse(np.array_equal(before, after))
+
+    def test_a_click_on_dead_space_leaves_the_panel_alone(self):
+        before = self.window._composite.copy()
+        click(self.window, self.window._render_width + 180,
+              self.layout.detail_top + 40)
+        np.testing.assert_array_equal(self.window._composite, before)
+
     def test_non_click_events_are_ignored(self):
         x, y = self._panel_point(self.layout.init_button)
         self.window._on_mouse(cv.EVENT_MOUSEMOVE, x, y, 0, None)
