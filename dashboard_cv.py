@@ -413,6 +413,7 @@ class CvBotWindow:
         self._dirty = True
         self._closed = False
         self._has_window = False
+        self._hwnd = 0                             # resolved lazily; see flush()
 
         self.options: list = []
         self.state = PanelState(rows={key: ("—", MUTED) for key, _ in _ROW_ORDER})
@@ -455,6 +456,52 @@ class CvBotWindow:
             keep_window_on_top(self.title)
         except Exception:                          # pragma: no cover - win32 only
             pass
+
+    def flush(self) -> None:
+        """Force the window to repaint NOW, without waiting for WM_PAINT.
+
+        This is load-bearing, not belt-and-braces. `cv.imshow` only calls
+        `InvalidateRect`; the actual redraw happens when `WM_PAINT` is
+        dispatched, and `WM_PAINT` is the *lowest priority* message Windows
+        has -- it is synthesized only when the window's queue is otherwise
+        empty. The mission loop presses F1 every tick
+        (`street_runtime.Perception.read`), and pyautogui sends it to the
+        FOCUSED window. So the moment the user clicks the dashboard, every
+        tick posts a key-down/key-up pair into *this* window's queue, the
+        queue is never empty, and the repaint is starved indefinitely -- the
+        panel (and the rendered view with it) freezes until the user tabs back
+        into the game and the queue drains. That is exactly the reported
+        symptom: "the next click still requires me to tab into toontown to
+        see".
+
+        `RedrawWindow(..., RDW_UPDATENOW)` sends `WM_PAINT` straight to the
+        window procedure, bypassing the queue entirely. `RDW_ALLCHILDREN` is
+        required because HighGUI puts the image in a child window of the
+        titled frame.
+
+        Silently degrades to today's behaviour if win32gui is unavailable or
+        the handle cannot be found -- it is an optimisation of *when* the
+        paint happens, never of what is painted.
+        """
+        if not self._has_window or self._closed:
+            return
+        try:
+            import win32con
+            import win32gui
+
+            if not self._hwnd:
+                self._hwnd = win32gui.FindWindow(None, self.title)
+            if self._hwnd:
+                win32gui.RedrawWindow(
+                    self._hwnd,
+                    None,
+                    None,
+                    win32con.RDW_INVALIDATE
+                    | win32con.RDW_UPDATENOW
+                    | win32con.RDW_ALLCHILDREN,
+                )
+        except Exception:                          # pragma: no cover - win32 only
+            self._hwnd = 0
 
     @property
     def closed(self) -> bool:
@@ -511,6 +558,7 @@ class CvBotWindow:
         self._paint_panel()
         if self._has_window:                       # headless tests stop here
             cv.imshow(self.title, self._composite)
+            self.flush()
 
     def _on_mouse(self, event, x, y, flags, param) -> None:
         if event != cv.EVENT_LBUTTONDOWN or self._layout is None:
@@ -665,6 +713,10 @@ class CvBotWindow:
         if self._has_window:
             try:
                 cv.imshow(self.title, self._composite)
+                # See flush(): without this the whole window -- graph, cog
+                # panel and all -- stops repainting while the dashboard holds
+                # focus, because the per-tick F1 press starves WM_PAINT.
+                self.flush()
             except Exception:                      # pragma: no cover - destroyed
                 self._closed = True
 

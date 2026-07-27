@@ -131,12 +131,45 @@ Repainting is cheap when clean (one bool) and, when dirty, only redraws the
 panel column's text into the existing composite — the rendered view is not
 rebuilt.
 
-**If the symptom ever returns**, the thing to check is whether the callback is
-firing at all rather than whether the paint is late: log inside `_on_mouse`. A
-callback that never fires is a message-dispatch problem (the window not owning
-the click), which is a different fault from a late repaint and needs a
-different fix. Note this was diagnosed from the code path, not reproduced —
-it needs the game running, so the live confirmation is still outstanding.
+### Why `flush()` exists — WM_PAINT starvation
+
+Those three were **not sufficient**, and the reason is the most important
+thing on this page if you ever touch the window code.
+
+`cv.imshow` does not draw anything. It copies the image into the window's
+buffer and calls `InvalidateRect`; the actual redraw happens when `WM_PAINT`
+is dispatched. **`WM_PAINT` is the lowest-priority message Windows has** — it
+is synthesized only when the window's message queue is otherwise *empty*.
+
+The mission loop presses **F1 every tick** (`street_runtime.Perception.read`,
+for the coordinate panel), and pyautogui sends it to the **focused** window.
+So the moment you click the dashboard, the game loses focus and every tick
+posts a key-down/key-up pair into the *dashboard's* queue. The queue is never
+empty, `WM_PAINT` is never synthesized, and the window stops repainting
+entirely — not just the click highlight, but the graph and cog panels too.
+Tab back into the game and the queue drains and everything appears at once.
+
+This is exactly the reported sequence: the first click after INIT painted
+correctly (the game still held focus at that instant), and every click after
+it needed a tab into Toontown.
+
+`CvBotWindow.flush()` calls
+`RedrawWindow(hwnd, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)`, which
+sends `WM_PAINT` **straight to the window procedure**, bypassing the queue.
+It runs after every `imshow`. `RDW_ALLCHILDREN` is required because HighGUI
+puts the image in a child window of the titled frame. If win32gui is
+unavailable or the handle cannot be found it degrades silently to the old
+behaviour — it changes *when* the paint happens, never what is painted.
+
+The Tk shell never had this problem: native controls repaint themselves from
+their own window procedures, so a starved queue was invisible there.
+
+**If the symptom ever returns**, check whether the callback is firing at all
+(log inside `_on_mouse`) before suspecting the paint. A callback that never
+fires is a message-dispatch fault, a different problem needing a different
+fix. Both this and the ordering fix above were diagnosed from the code path
+rather than reproduced — they need the game running — so live confirmation is
+still outstanding.
 
 ## INIT — survey the toon before doing anything
 

@@ -8,6 +8,7 @@ HighGUI window, so the suite needs no display at all.
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 
 import cv2 as cv
 import numpy as np
@@ -389,6 +390,31 @@ class DirtyTests(unittest.TestCase):
         self.assertEqual(self.window.state.rows["state"], ("DRIVING", ACCENT))
         self.window.set_status(Status(state="IDLE"))
         self.assertEqual(self.window.state.rows["state"], ("IDLE", MUTED))
+
+
+class FlushTests(unittest.TestCase):
+    """flush() forces WM_PAINT; without it the per-tick F1 press starves it."""
+
+    def test_is_a_no_op_without_a_window(self):
+        CvBotWindow(create_window=False).flush()       # must not raise
+
+    def test_is_a_no_op_once_closed(self):
+        window = CvBotWindow(create_window=False)
+        window._has_window = True
+        window._closed = True
+        window.flush()
+        self.assertEqual(window._hwnd, 0)
+
+    def test_a_repaint_flushes_the_window(self):
+        window = CvBotWindow(create_window=False)
+        window.set_image(np.zeros((80, 120, 3), np.uint8), force=True)
+        flushed = []
+        window.flush = lambda: flushed.append(True)
+        window._has_window = True
+        with unittest.mock.patch.object(cv, "imshow"):
+            window.set_message("something changed")
+            window._repaint_if_dirty()
+        self.assertEqual(flushed, [True])
 
 
 class HeadlessLifecycleTests(unittest.TestCase):
