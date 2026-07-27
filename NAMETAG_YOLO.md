@@ -117,7 +117,114 @@ The crop classifier's raw winner agreed with all 248 confident identity labels.
 With uncertainty rejection enabled, it returned 245 correct identities and
 three `Unknown` results, with no incorrect cog names in that set.
 
-## Classifier evaluation (2026-07-24)
+## In-the-wild classifier evaluation (2026-07-27) — read this first
+
+The 2026-07-24 section below concluded "the name is reliable — 0
+misclassifications, it fails by abstaining". **That conclusion was wrong**,
+and it was wrong because it was measured against `labels_out/crops`, whose
+folder labels come from the same template-matching family as the classifier.
+Circular labels cannot show a shared blind spot.
+
+144 real detections were therefore sampled from recorded telemetry (stratified
+by tag height) and **labelled by eye** — the first independent ground truth
+this classifier has ever had. It is committed as `nametag_ground_truth.json`
+and includes the detections that are *not cog tags at all*, which is what
+makes a false-identification rate measurable:
+
+| label | n | what it is |
+|---|---:|---|
+| readable cog tag | 95 | a cog name a human could read |
+| `bubble` | 39 | the F1 coordinate thought-bubble — a white panel, not a tag |
+| `toon` | 5 | a toon / NPC nametag (coloured text) |
+| `edge` | 1 | the off-screen-cog edge indicator |
+| `?` | 4 | a real tag whose name line no human could read either |
+
+### Results
+
+| | recall (of 95) | wrong | precision | false-ID (of 45) | cost |
+|---|---:|---:|---:|---:|---:|
+| before | 27 (28%) | **15** | 64% | 0 | 1.65 ms |
+| after | **61 (64%)** | **0** | **100%** | 0 | **0.90 ms** |
+
+Recall more than doubled, every error was eliminated, and it got *faster*.
+Three causes, none of them visible without the ground truth:
+
+1. **The vocabulary was missing the most common cog.** `TTC_COG_NAMES` was
+   hand-typed and omitted **Bloodsucker** (Lawbot tier 2) and Name Dropper
+   (Sellbot tier 3). Bloodsucker alone is **31 of the 95** readable tags —
+   Loopy Lane is 70% Lawbot (`street_cog_spawns.json`) — so a third of all
+   cogs were unnameable by construction. The vocabulary is now *derived* from
+   `COGS` and a `level_range`: a tier-t cog spans levels t..t+4, TTC streets
+   roam levels 1–3, so tiers 1–3 of each department = 12 cogs. It cannot
+   silently drift again (`test_nametag_classifier.py::VocabularyTest`).
+2. **Short templates won by free-sliding.** `matchTemplate` maximises over
+   every offset, so the narrow "Yesman" template got far more chances at a
+   lucky correlation than a wide one. **All 15 wrong names were "Yesman"**,
+   9 of them Bloodsuckers. A real tag is centred in its detection box, so the
+   search is now cropped to `search_tolerance` (0.25 × canonical height) of
+   the expected position *before* matching — which is also where most of the
+   speed-up comes from.
+3. **The full-tag term was underweighted.** `0.25*full + 0.75*name_band`
+   became `0.5/0.5`; the name band alone is the shortest, most confusable
+   evidence on the tag.
+
+An aspect-ratio prefilter (rendered width/height vs the detection box's) skips
+candidates that cannot match, and is never allowed to cut the field below
+`min_candidates=3` so a clipped box degrades to "less pruning", not "wrong
+answer".
+
+### Where the remaining 34 abstentions are
+
+| | named | abstained |
+|---|---:|---:|
+| tags overlapping the F1 info bubble | 8 | 10 |
+| clean tags | 53 | 24 |
+
+So recall on unoccluded tags is **69%**, and the info bubble — the bot's own
+coordinate readout — accounts for a third of what is left. By tag height,
+recall is 25% at 10–19 px, 71–85% at 20–49 px; the large bins are *worse*
+(25–50%) only because big tags in this sample are the ones the bubble covers.
+
+### Level digit
+
+Level had no ground truth at all before; it does now (92 labels). Knowing the
+name pins the tier, and a tier-t cog only exists at levels t..t+4, so
+`level_range` usually leaves 2–3 candidates instead of 5 — and for a **tier-3
+cog exactly one**, which is then deduced from the spawn table rather than read
+off pixels (reported with an infinite margin to say so). Pixels now only ever
+break a 2- or 3-way tie.
+
+Every wrong level led its runner-up by 0.010–0.015, so `level_margin` was
+raised 0.008 → **0.02**: 22 correct levels and **0 wrong**, versus 36 correct
+and 4 wrong at the old gate. Strict on purpose — the level is consumed as a
+gate (`CogAvoider.set_home_target(min_level=...)`), where a confident wrong
+answer is worse than none. Lower it if you want the recall back.
+
+**Caveat:** invasions raise a whole street to levels 1–8 and a Sellbot field
+office can push a stray Sellbot to 4. Under either, `level_range=(1, 3)` makes
+the vocabulary too small and the classifier abstains rather than misnaming —
+pass a wider `level_range` if you need those covered.
+
+### Reproduce
+
+```powershell
+.\venv\Scripts\python.exe evaluate_nametag_classifier.py labelled
+.\venv\Scripts\python.exe evaluate_nametag_classifier.py labelled --sheet
+.\venv\Scripts\python.exe evaluate_nametag_classifier.py labelled --scales 0.85 1.0 1.2 1.45
+```
+
+The 4-scale sweep buys 68% recall (still 0 wrong) for 7.2 ms/detection versus
+0.90 — not worth it on the driving path, useful offline. The ground-truth
+frames live under `recordings/`, which is local-only and never committed, so
+this only resolves on a machine that still has those runs.
+
+## Classifier evaluation (2026-07-24) — superseded, kept for context
+
+> **Superseded by the section above.** Its headline claim — "zero wrong
+> names" — was an artifact of circular labels; the true in-the-wild rate was
+> 15 wrong out of 42 names produced. The margin/separation analysis and the
+> diagnosis of *why* the level digit is weak still hold, and recommendations
+> 1–4 were all acted on.
 
 `evaluate_nametag_classifier.py` measures `nametag_classifier.TTCNametagClassifier`
 (the "which cog / what level" template stage) as honestly as the available

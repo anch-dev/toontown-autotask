@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from math import cos, radians, sin
 
@@ -100,6 +101,7 @@ _GREEN = (90, 210, 90)
 _RED = (70, 70, 235)
 _AMBER = (0, 165, 255)
 _BLUE = (235, 190, 60)
+_BLACK = (0, 0, 0)
 
 # Status/control panel geometry: a top-left overlay on the graph column. Fixed
 # so the Start/Stop button hit-box is deterministic without a prior render.
@@ -345,6 +347,157 @@ def draw_status_panel(
         )
         text_y += _ROW_STEP
     return rect
+
+
+# ---------------------------------------------------------------------------
+# Cog identity log panel: "who did we just see, and what did we call them".
+# ---------------------------------------------------------------------------
+
+# Width of the rightmost column of the rendered view. Carved OUT of the total
+# width rather than added to it: the composite is already 1840 + a 360 px
+# control panel, and imshow scales the whole thing into the window, so growing
+# it costs legibility everywhere. The cog thumbnail loses ~250 px of width
+# (688 -> 432 at the default geometry) and stays comfortably readable.
+COG_LOG_WIDTH = 260
+
+_LOG_NAMED = (120, 230, 140)     # a name the classifier committed to
+_LOG_ABSTAIN = (0, 175, 240)     # abstention: it saw a tag, it won't guess
+
+
+def cog_identity_label(threat) -> str | None:
+    """"Flunky L3?" for a classified detection, else None.
+
+    The trailing "?" on the level is not decoration: level-digit
+    classification measures at the noise floor (NAMETAG_YOLO.md), while the
+    name is reliable *because* the classifier abstains rather than guesses.
+    The dashboard must not present the two as equally trustworthy.
+
+    Accepts a :class:`~cog_avoidance.DetectionThreat` or the plain dict a
+    recording stores, so the live panel and the replay overlay label a cog
+    identically from the same code.
+    """
+    if isinstance(threat, dict):
+        name, level = threat.get("name"), threat.get("level")
+    else:
+        name = getattr(threat, "name", None)
+        level = getattr(threat, "level", None)
+    if not name:
+        return None
+    return f"{name} L{level}?" if level is not None else str(name)
+
+
+def _age_text(seconds: float) -> str:
+    """Compact "how long ago": seconds, then minutes, then "a while"."""
+    if seconds < 60.0:
+        return f"{seconds:.1f}s ago"
+    if seconds < 3600.0:
+        return f"{seconds / 60.0:.0f}m ago"
+    return "a while ago"
+
+
+def _sighting_rows(sighting, now: float) -> list[tuple[str, tuple[int, int, int]]]:
+    """The 3 text rows one logged cog occupies, with their colours."""
+    named = getattr(sighting, "name", None) is not None
+    head = getattr(sighting, "label", None) or ("? " if not named else "?")
+    reads = getattr(sighting, "reads", 0) or 0
+    frames = getattr(sighting, "frames", 0) or 0
+    score = float(getattr(sighting, "score", 0.0) or 0.0)
+    margin = float(getattr(sighting, "margin", 0.0) or 0.0)
+    height = float(getattr(sighting, "height_fraction", 0.0) or 0.0)
+    if getattr(sighting, "live", False):
+        when = "on screen now"
+    else:
+        when = _age_text(sighting.age(now) if hasattr(sighting, "age") else 0.0)
+    return [
+        (str(head), _LOG_NAMED if named else _LOG_ABSTAIN),
+        (f"  score {score:.2f}  margin {margin:+.2f}", _MUTED),
+        (f"  {reads} read{'s' if reads != 1 else ''}  {frames}f  "
+         f"h{height:.3f}  {when}", _MUTED),
+    ]
+
+
+def draw_cog_log_panel(
+    image: np.ndarray,
+    *,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    sightings=(),
+    now: float | None = None,
+    classify_ms: float | None = None,
+    classify_count: int | None = None,
+    enabled: bool = True,
+) -> None:
+    """The rightmost column: the last few cogs and how they were classified.
+
+    ``sightings`` are duck-typed :class:`cog_identity_log.CogSighting` values,
+    most recently seen first (that is what ``CogIdentityLog.recent()``
+    returns). A free function taking ``(image, data)`` like every other panel
+    here, so it renders in a unit test with no window.
+
+    The footer reports what the classification actually COST this tick, which
+    is the honest counterpart to showing the names at all: template matching a
+    tag is ~2.3 ms and the budget is deliberately small (see
+    :class:`cog_identity_log.CogIdentityLog`).
+    """
+    if now is None:
+        now = time.monotonic()
+    cv.rectangle(image, (x, y), (x + width, y + height), (26, 28, 34), -1)
+    cv.line(image, (x, y), (x, y + height), (80, 84, 94), 1)
+    panel_x = x + 12
+    text_y = max(y + 23, 61)
+    cv.putText(
+        image, "COG LOG", (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.55,
+        _WHITE, 1, cv.LINE_AA,
+    )
+    text_y += 18
+    cv.putText(
+        image, "last seen, newest first", (panel_x, text_y),
+        cv.FONT_HERSHEY_SIMPLEX, 0.34, _MUTED, 1, cv.LINE_AA,
+    )
+    text_y += 22
+
+    sightings = tuple(sightings or ())
+    if not sightings:
+        cv.putText(
+            image,
+            "no cogs classified yet" if enabled else "classification off",
+            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, _MUTED, 1,
+            cv.LINE_AA,
+        )
+    for index, sighting in enumerate(sightings):
+        if index:
+            cv.line(
+                image, (panel_x, text_y - 13), (x + width - 12, text_y - 13),
+                (52, 55, 64), 1,
+            )
+        for row, colour in _sighting_rows(sighting, now):
+            for line in _wrap(row, 33):
+                cv.putText(
+                    image, line, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX,
+                    0.38, colour, 1, cv.LINE_AA,
+                )
+                text_y += 16
+        text_y += 10
+
+    footer_y = y + height - 12
+    if not enabled:
+        footer = "classifier: OFF"
+    elif classify_count:
+        footer = f"read {classify_count} tag(s) this tick"
+        if classify_ms:
+            footer += f"  {classify_ms:.1f} ms"
+    else:
+        footer = "no re-read needed this tick"
+    cv.putText(
+        image, footer, (panel_x, footer_y), cv.FONT_HERSHEY_SIMPLEX, 0.34,
+        _MUTED, 1, cv.LINE_AA,
+    )
+    cv.putText(
+        image, "levels marked ? are unreliable", (panel_x, footer_y - 16),
+        cv.FONT_HERSHEY_SIMPLEX, 0.34, _MUTED, 1, cv.LINE_AA,
+    )
 
 
 # Gag-track names, mirrors ``combat_vision.TRACKS`` (kept local so the
@@ -679,12 +832,16 @@ class GraphVisualizer:
         margin: int = 55,
         graph_width: int = 720,
         coordinate_width: int = 400,
+        cog_log_width: int = COG_LOG_WIDTH,
     ) -> None:
         self.graph = graph
         self.width = width
         self.height = height
         self.graph_width = graph_width
         self.coordinate_width = coordinate_width
+        # The cog log is the rightmost column; the cog / battle panel between
+        # the coordinate crop and it shrinks to make room. 0 disables it.
+        self.cog_log_width = max(0, cog_log_width)
         self.margin = margin
         self._recalculate_viewport()
         self._base = self._draw_base()
@@ -1083,6 +1240,7 @@ class GraphVisualizer:
         mode: str,
     ) -> None:
         panel_left = self.graph_width + self.coordinate_width
+        panel_right = self.width - self.cog_log_width
         panel_x = panel_left + 14
         cv.line(
             image,
@@ -1119,7 +1277,7 @@ class GraphVisualizer:
             )
             return
 
-        available_width = self.width - panel_left - 28
+        available_width = panel_right - panel_left - 28
         # Leave room below the thumbnail for the gap strip + four status rows.
         available_height = self.height - 72 - 132
         scale = min(
@@ -1159,6 +1317,27 @@ class GraphVisualizer:
                 1,
                 cv.LINE_AA,
             )
+            # Who the classifier says this is, stacked above the threat number
+            # and in its own colour so identity is never confused with threat.
+            # Absent when nothing has been read yet or the classifier abstained
+            # -- silence is the honest rendering of "we do not know".
+            identity = cog_identity_label(item)
+            if identity:
+                origin = (x0, max(11, y0 - 17))
+                # Outlined: this text lands on the game frame, which is bright
+                # cartoon sky as often as not, and an un-outlined thin glyph
+                # simply disappears there.
+                for colour_, weight in ((_BLACK, 3), (_LOG_NAMED, 1)):
+                    cv.putText(
+                        thumb,
+                        identity,
+                        origin,
+                        cv.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        colour_,
+                        weight,
+                        cv.LINE_AA,
+                    )
 
         if state.blocked:
             cv.putText(
@@ -1251,6 +1430,10 @@ class GraphVisualizer:
         cog_state: AvoidanceState | None = None,
         cog_inference_ms: float | None = None,
         cog_mode: str = "OFF",
+        cog_sightings=(),
+        cog_classify_ms: float | None = None,
+        cog_classify_count: int | None = None,
+        cog_classify_enabled: bool = True,
         bot_status=None,
         resolved_text: str | None = None,
         homing_text: str | None = None,
@@ -1343,7 +1526,7 @@ class GraphVisualizer:
                 image,
                 x=panel_left,
                 y=38,
-                width=self.width - panel_left,
+                width=self.width - self.cog_log_width - panel_left,
                 height=self.height - 38,
                 summary=battle_summary,
                 debug=battle_debug,
@@ -1356,6 +1539,21 @@ class GraphVisualizer:
                 state=cog_state,
                 inference_ms=cog_inference_ms,
                 mode=cog_mode,
+            )
+        # Drawn in BOTH branches on purpose: mid-fight, "which cogs did I walk
+        # into" is exactly what the log is for, and the cog thumbnail it would
+        # otherwise sit beside is the thing that has gone stale, not this.
+        if self.cog_log_width:
+            draw_cog_log_panel(
+                image,
+                x=self.width - self.cog_log_width,
+                y=38,
+                width=self.cog_log_width,
+                height=self.height - 38,
+                sightings=cog_sightings,
+                classify_ms=cog_classify_ms,
+                classify_count=cog_classify_count,
+                enabled=cog_classify_enabled,
             )
         if bot_status is not None:
             draw_status_panel(

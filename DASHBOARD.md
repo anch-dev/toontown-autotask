@@ -56,7 +56,7 @@ again, flipping the default is a one-line change.
 ```
 ┌─ Toontown Autotask ───────────────────────────────────────────────┐
 │ ┌───────────────────────────────────────┐ ┌────────────────────┐  │
-│ │  graph  │  coordinates  │  cogs       │ │ [     INIT      ]  │  │
+│ │  graph  │ coordinates │ cogs │ COG LOG│ │ [     INIT      ]  │  │
 │ │  (render() — never overlaid)          │ │ TASK               │  │
 │ │                                       │ │ ▍VISIT: Laughin'…  │  │
 │ │                                       │ │   DEFEAT: 3 Blood… │  │
@@ -73,10 +73,10 @@ again, flipping the default is a one-line change.
 └───────────────────────────────────────────────────────────────────┘
 ```
 
-- **View pane** (left) — the three render columns unchanged: the graph the toon
-  is currently IN (see "Graph follows CurrentArea"), the coordinate-detector
-  panel, and the cog-detector panel. During a fight the cog column is swapped
-  for the battle perception panel.
+- **View pane** (left) — four render columns: the graph the toon is currently IN
+  (see "Graph follows CurrentArea"), the coordinate-detector panel, the
+  cog-detector panel, and the cog log (see "The cog log" below). During a fight
+  the cog column is swapped for the battle perception panel; the cog log stays.
 - **Control panel** (right, `PANEL_WIDTH` = 360 px) — INIT, the task list, the
   readout rows, the message line and START/STOP. On the `cv` backend this is a
   drawn column `np.empty`-allocated once and written in place; the render is
@@ -306,6 +306,60 @@ Add `--inject-task <file.json>` to have JSON tasks join the list, and
 `--no-gag-check` to skip the gag preflight. Add `--dashboard-backend tk` to run
 the same workflow on the Tk shell (slower live — see "Two shells").
 
+## The cog log — what the bot thinks each cog *is*
+
+The rightmost render column (`COG_LOG_WIDTH` = 260 px, carved out of the
+existing width so the composite does not grow). It answers a question the
+dashboard could never answer before: the YOLO nametag detector only says
+"there is a cog there", and until now `TTCNametagClassifier` ran **only** when
+a named `--home-cog` spec was armed — so the panel showed boxes and threat
+numbers and never once said *Flunky*.
+
+Two places the classification now shows up:
+
+- **On the thumbnail** — each detection box gets its identity stacked above the
+  threat number, in green and outlined (`cog_identity_label`), e.g.
+  `Flunky L3?` over `DANGER 0.71`. Identity and threat are deliberately
+  different colours: they are unrelated judgements. Nothing is drawn when the
+  cog has not been read yet or the classifier abstained — silence is the honest
+  rendering of "we do not know".
+- **In the log column** — the last 5 cogs seen, most recently seen first, each
+  with its name (or `unidentified`), `score` / `margin`, how many reads were
+  spent on it, how many frames it was tracked, its tag height fraction, and
+  `on screen now` / `3.6s ago`. Live cogs sort to the top.
+
+**Levels are rendered with a trailing `?` on purpose.** The name is reliable
+because the classifier *abstains* rather than guessing; the level digits sit at
+the noise floor (NAMETAG_YOLO.md, "Classifier evaluation"). The panel must not
+present the two as equally trustworthy.
+
+**Abstentions are logged, not hidden.** `unidentified` with `score 0.49
+margin +0.01` tells you the read just missed the 0.52/0.04 gates; `score 0.20`
+tells you it saw nothing like a nametag. That distinction is the whole
+diagnostic value, so an abstention takes a log row like any other cog.
+
+**The cost is budgeted, and shown.** Classifying one tag is ~2.3 ms (measured
+2026-07-27), so classifying every detection every frame would be 7 ms of a
+~33 ms tick just for a readout. `cog_identity_log.CogIdentityLog` instead
+tracks detections across frames (same IoU-then-distance association the avoider
+uses) and re-reads a track only when the answer could change — never read, or
+abstained and the tag has since grown 25%, or named but the read is stale *and*
+the tag grew — capped at 2 reads per tick, biggest tag first. Measured
+2026-07-27: two static cogs over 200 ticks cost **2 classifications total**
+(0.03 ms/tick amortised), a continuously closing cog **8** (0.09 ms/tick); the
+log column adds 0.06 ms to a render. The footer reports the tick's actual cost
+(`read 1 tag(s) this tick 2.4 ms`) so the price is never invisible.
+
+`--no-cog-classify` turns classification off on both `navigate_mission.py` and
+`navigate_street.py`; the panel then counts sightings without naming them. A
+named `--home-cog` forces it back on regardless — homing cannot match a name it
+never read.
+
+The identities also flow into `AvoidanceState.threats[i].name/.level` (so
+homing gets them for free) and into `telemetry.jsonl`'s threat rows as additive
+`name` / `level` keys, which is what lets `replay_recording.py` label the boxes
+in an annotated export exactly as the live panel does.
+
 ## The battle perception panel
 
 The point of this panel is to show **everything battle vision parsed**, live,
@@ -429,6 +483,13 @@ Pure functions, no cv2 window needed (see `test_dashboard.py`):
   debug=None, dry_run=False)` — `debug` is a duck-typed `BattleDebugState`
   (the rich perception view); with `debug=None` it falls back to the
   ' | '-joined `summary` line, or a "no battle yet" placeholder.
+- `draw_cog_log_panel(image, *, x, y, width, height, sightings=(), now=None,
+  classify_ms=None, classify_count=None, enabled=True)` — the cog log column;
+  `sightings` are duck-typed `cog_identity_log.CogSighting` values, newest
+  first (exactly what `CogIdentityLog.recent()` returns)
+- `cog_identity_label(threat) -> str | None` — `"Flunky L3?"` from either a
+  `DetectionThreat` or a recorded threat dict; `None` when unread/abstained.
+  Shared by the live thumbnail and `replay_recording.py`'s overlay
 - `start_button_rect(...) -> (x0, y0, x1, y1)`, `point_in_rect(point, rect)`,
   `start_button_label(running)`
 - `runner_is_running(runner)`, `toggle_runner(runner)`,
@@ -443,9 +504,12 @@ shared with `dashboard_cv`.
 
 `GraphVisualizer.render(...)` gained additive keyword args
 (`bot_status`, `resolved_text`, `homing_text`, `door_target`,
-`battle_active`, `battle_summary`, `battle_debug`, `battle_dry_run`) — all
-default to a no-op, so `navigate_street.py` / `navigate_ttc.py` and the replay
-tools are unaffected.
+`battle_active`, `battle_summary`, `battle_debug`, `battle_dry_run`,
+`cog_sightings`, `cog_classify_ms`, `cog_classify_count`,
+`cog_classify_enabled`) — all default to a no-op, so `navigate_street.py` /
+`navigate_ttc.py` and the replay tools are unaffected. The constructor takes
+`cog_log_width` (default `COG_LOG_WIDTH`); pass `0` to drop the column
+entirely and give its pixels back to the cog panel.
 
 There is no longer a blocking-fight redraw seam: the recovery handlers are
 tick-based (`BattleMachine` / `BookResetMachine`), so the ordinary per-tick

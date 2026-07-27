@@ -1571,6 +1571,13 @@ def main() -> None:
         help="detect and visualize cogs without modifying steering",
     )
     parser.add_argument(
+        "--no-cog-classify",
+        action="store_true",
+        help="do not name detected cogs on the dashboard (skips the nametag "
+        "classifier and its ~2.3 ms per tag read; the COG LOG panel then "
+        "counts sightings without identifying them)",
+    )
+    parser.add_argument(
         "--cog-every",
         type=int,
         default=1,
@@ -1714,6 +1721,7 @@ def main() -> None:
         every=args.cog_every,
         steer=not args.no_cog_avoidance,
         ghost_memory=args.ghost_danger,
+        classify=not args.no_cog_classify,
     )
 
     graphs: dict[str, nx.Graph] = {}
@@ -2530,6 +2538,10 @@ def main() -> None:
                 cog_state=avoidance,
                 cog_inference_ms=cog.inference_ms,
                 cog_mode=cog_mode,
+                cog_sightings=cog.recent_cogs,
+                cog_classify_ms=cog.identity_log.last_classify_ms,
+                cog_classify_count=cog.identity_log.last_classify_count,
+                cog_classify_enabled=cog.classify,
                 # bot_status=None on purpose: the status overlay used to be
                 # drawn ON TOP of the graph column. Every field it carried now
                 # lives in the Tk side panel, so the graph is never covered.

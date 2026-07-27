@@ -9,6 +9,7 @@ from cog_tracker import is_edge_indicator
 from gap_planner import GapPlanner, SteeringContext
 from navigation import ControlCommand, PathFollower
 from street_runtime import apply_heading_bias
+import navigation_visualizer as viz
 from navigation_visualizer import GraphVisualizer
 
 
@@ -789,6 +790,108 @@ class CogPanelRenderTests(unittest.TestCase):
         self.assertEqual(image.shape, (720, 1840, 3))
         panel = image[38:, 1120:]
         self.assertGreater(int(panel.max()), int(panel.min()))
+
+    def test_the_thumbnail_labels_a_classified_cog_by_name(self) -> None:
+        """A named detection must be readable ON the box, not just in the log."""
+        from dataclasses import replace as _replace
+
+        base = steady(CogAvoider(), [tag(0.5, 0.07)])
+        threat = base.threats[0]
+        frame = np.full((600, 800, 3), 40, np.uint8)
+        visualizer = GraphVisualizer(self._graph())
+
+        def render(**identity):
+            return visualizer.render(
+                cog_frame=frame,
+                cog_state=_replace(base, threats=(_replace(threat, **identity),)),
+                cog_mode="AVOID",
+            )
+
+        labelled = render(name="Flunky", level=3)
+        anonymous = render(name=None, level=None)
+        # The identity text is extra ink inside the cog panel, nowhere else.
+        panel = slice(1120, 1840 - viz.COG_LOG_WIDTH)
+        self.assertGreater(
+            int((labelled[38:, panel] != anonymous[38:, panel]).sum()), 0
+        )
+        self.assertEqual(viz.cog_identity_label(_replace(threat, name="Flunky",
+                                                         level=3)), "Flunky L3?")
+        self.assertIsNone(viz.cog_identity_label(threat))
+
+    def test_identity_labels_read_recorded_threat_dicts_too(self) -> None:
+        """replay_recording passes the telemetry dict straight to the labeller."""
+        self.assertEqual(
+            viz.cog_identity_label({"name": "Yesman", "level": 2}), "Yesman L2?"
+        )
+        self.assertEqual(viz.cog_identity_label({"name": "Yesman"}), "Yesman")
+        # Pre-classification recordings carry neither key.
+        self.assertIsNone(viz.cog_identity_label({"box": [0, 0, 1, 1]}))
+        self.assertIsNone(viz.cog_identity_label({"name": None, "level": None}))
+
+
+class CogLogPanelTests(unittest.TestCase):
+    """The rightmost column: the last cogs seen and how they were classified."""
+
+    @staticmethod
+    def _sightings(*names):
+        from cog_identity_log import CogSighting
+
+        return tuple(
+            CogSighting(
+                track_id=index,
+                name=name,
+                dept="s",
+                level=3 if name else None,
+                score=0.71 if name else 0.48,
+                margin=0.09 if name else 0.01,
+                first_seen=100.0,
+                last_seen=110.0 - index,
+                frames=12,
+                reads=2,
+                height_fraction=0.058,
+                live=index == 0,
+            )
+            for index, name in enumerate(names)
+        )
+
+    def _log_column(self, image):
+        return image[38:, 1840 - viz.COG_LOG_WIDTH :]
+
+    def test_the_column_is_drawn_and_names_the_cogs(self) -> None:
+        graph = CogPanelRenderTests._graph()
+        empty = GraphVisualizer(graph).render(cog_mode="OFF")
+        filled = GraphVisualizer(graph).render(
+            cog_mode="OFF",
+            cog_sightings=self._sightings("Flunky", None, "Yesman"),
+        )
+        self.assertGreater(
+            int((self._log_column(filled) != self._log_column(empty)).sum()), 0
+        )
+
+    def test_it_holds_at_most_five_rows(self) -> None:
+        image = GraphVisualizer(CogPanelRenderTests._graph()).render(
+            cog_mode="AVOID",
+            cog_sightings=self._sightings(*["Flunky"] * 5),
+        )
+        # Five entries must fit inside the column's height, not run off it.
+        column = self._log_column(image)
+        self.assertGreater(int(column.max()), int(column.min()))
+
+    def test_the_battle_panel_leaves_the_column_alone(self) -> None:
+        """Mid-fight the log is the most useful thing on screen; keep it."""
+        image = GraphVisualizer(CogPanelRenderTests._graph()).render(
+            battle_active=True,
+            battle_summary="outcome=exited | rounds=2",
+            cog_sightings=self._sightings("Flunky"),
+        )
+        self.assertEqual(image.shape, (720, 1840, 3))
+        self.assertGreater(int(self._log_column(image).max()), 0)
+
+    def test_it_says_so_when_classification_is_off(self) -> None:
+        image = GraphVisualizer(CogPanelRenderTests._graph()).render(
+            cog_mode="AVOID", cog_sightings=(), cog_classify_enabled=False
+        )
+        self.assertGreater(int(self._log_column(image).max()), 0)
 
 
 def _tracker_runtime_available() -> bool:

@@ -940,6 +940,8 @@ def render_tick(
         cv.LINE_AA,
     )
 
+    from navigation_visualizer import cog_identity_label
+
     threats = tick.get("threats")
     if threats is None and tick.get("detections") is not None:
         threats = [
@@ -978,6 +980,21 @@ def render_tick(
             1,
             cv.LINE_AA,
         )
+        # Classifier identity, in the live dashboard's language and colour.
+        # Absent from pre-classification recordings, which simply skip it.
+        identity = cog_identity_label(item)
+        if identity:
+            for colour_, weight in ((0, 0, 0), 3), ((120, 230, 140), 1):
+                cv.putText(
+                    image,
+                    identity,
+                    (bx0, max(11, by0 - 17)),
+                    cv.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    colour_,
+                    weight,
+                    cv.LINE_AA,
+                )
 
     avoidance = tick.get("avoidance") or {}
     bias = avoidance.get("heading_bias") or 0.0

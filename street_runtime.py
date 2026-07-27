@@ -38,6 +38,7 @@ import win32con
 
 from apply_filter import FilterApplier
 from cog_avoidance import AvoidanceState, CogAvoider
+from cog_identity_log import CogIdentityLog
 from cog_tracker import CogTracker, CogTrackerError
 from coordinate_detector import DetectionResult
 from door_avoidance import DoorGuardState, apply_door_guard
@@ -619,19 +620,32 @@ class CogPipeline:
     ``cog_avoidance.CogAvoider`` and the --ghost-danger flag). Construction
     failures degrade to OFF with a warning, exactly as navigate_street
     always did.
+
+    ``classify`` runs the nametag classifier over the detections so the
+    dashboard can name them (and homing can match a named spec). It is
+    budgeted per tick by :class:`cog_identity_log.CogIdentityLog`, not run
+    per detection per frame -- see that module for why. ``--no-cog-classify``
+    turns it off, which drops both the names and their cost.
     """
 
     def __init__(
-        self, *, enabled: bool, every: int, steer: bool, ghost_memory: bool = False
+        self,
+        *,
+        enabled: bool,
+        every: int,
+        steer: bool,
+        ghost_memory: bool = False,
+        classify: bool = True,
     ) -> None:
         self.steer = steer
         self.tracker = None
         self.avoider = None
-        # Homing (opt-in): a nametag classifier is built lazily only when a
-        # NAMED / min-level home target is armed (see set_home_target); "any"
-        # homing and plain avoidance never construct or run it.
+        self.classify = classify
         self._classifier = None
-        self._classifier_levels = False
+        # The log tracks sightings whether or not anything classifies them, so
+        # a --no-cog-classify run still shows "3 cogs, unidentified" instead of
+        # an empty panel.
+        self.identity_log = CogIdentityLog()
         if enabled:
             try:
                 self.tracker = CogTracker(every=every)
@@ -642,6 +656,11 @@ class CogPipeline:
                 )
             else:
                 self.avoider = CogAvoider(ghost_memory=ghost_memory)
+                if classify:
+                    # Eagerly: building it renders every nametag template
+                    # (~210 ms). That is nothing at startup and a visible tick
+                    # spike if it lands mid-run.
+                    self._ensure_classifier()
 
     @property
     def active(self) -> bool:
@@ -660,10 +679,34 @@ class CogPipeline:
     def reset(self) -> None:
         if self.avoider is not None:
             self.avoider.reset()
+        self.identity_log.reset()
+
+    @property
+    def recent_cogs(self):
+        """The last few classified cogs, newest first (dashboard COG LOG)."""
+        return self.identity_log.recent()
+
+    def _ensure_classifier(self):
+        """Build the nametag classifier once, with level reading enabled.
+
+        Levels cost nothing extra in practice -- the level pass only runs on
+        tags at least ``min_level_height`` px tall -- and the dashboard renders
+        them flagged as unreliable, so there is no reason to have two
+        differently-configured classifiers the way the homing path used to.
+        """
+        if self._classifier is None:
+            from nametag_classifier import TTCNametagClassifier
+
+            self._classifier = TTCNametagClassifier(read_levels=True)
+        return self._classifier
 
     def set_home_target(self, name: str | None = "any", *, min_level=None) -> None:
-        """Arm cog homing (pass-through to CogAvoider; builds the classifier
-        lazily only when a specific name / min level is requested)."""
+        """Arm cog homing (pass-through to CogAvoider).
+
+        A named / min-level spec needs identities, so it forces the classifier
+        on even under ``--no-cog-classify``: homing cannot match a name it
+        never read.
+        """
         if self.avoider is None:
             return
         self.avoider.set_home_target(name, min_level=min_level)
@@ -671,12 +714,7 @@ class CogPipeline:
             name is not None and str(name).lower() != "any"
         ) or min_level is not None
         if need_class:
-            want_levels = min_level is not None
-            if self._classifier is None or (want_levels and not self._classifier_levels):
-                from nametag_classifier import TTCNametagClassifier
-
-                self._classifier = TTCNametagClassifier(read_levels=want_levels)
-                self._classifier_levels = want_levels
+            self._ensure_classifier()
 
     def clear_home_target(self) -> None:
         """Disarm cog homing (pass-through to CogAvoider)."""
@@ -691,14 +729,19 @@ class CogPipeline:
         if self.tracker is None or self.avoider is None:
             return None
         detections = self.tracker.detect(frame)
-        # Classify only when a named/min-level home target needs identities;
-        # "any" homing and plain avoidance pass identities=None (no cost).
-        identities = None
-        if self._classifier is not None and detections:
-            identities = [
-                self._classifier.classify(frame, detection.box)
-                for detection in detections
-            ]
+        # The log associates detections across frames and spends a bounded
+        # classification budget on the ones whose verdict could change, then
+        # hands back the REMEMBERED identity per detection -- so a cog keeps
+        # its name on the ticks nothing was re-read. Passing classify=None
+        # still tracks sightings, it just never names them.
+        identities = self.identity_log.update(
+            frame,
+            [detection.box for detection in detections],
+            classify=(
+                self._classifier.classify if self._classifier is not None else None
+            ),
+            frame_size=(frame.shape[1], frame.shape[0]),
+        )
         return self.avoider.update(
             [(detection.box, detection.confidence) for detection in detections],
             (frame.shape[1], frame.shape[0]),
@@ -788,6 +831,12 @@ def avoidance_records(
             "threat": float(item.threat),
             "blocking": bool(item.blocking),
             "ghost": bool(getattr(item, "ghost", False)),
+            # Classifier identity (additive; absent in pre-classification
+            # recordings, and None whenever the classifier abstained).
+            "name": getattr(item, "name", None),
+            "level": (
+                int(item.level) if getattr(item, "level", None) is not None else None
+            ),
         }
         for item in state.threats
     ]

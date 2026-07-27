@@ -31,10 +31,19 @@ Perception → planning → keys, one tick at a time:
   `coordinate_detector.py` (OCR of the F1 panel → position + heading —
   works indoors too, in the interior's own coordinate frame);
   `cog_tracker.py` + `cog_detector.py` (ONNX YOLO on cog nametags);
-  `nametag_classifier.py` (name reliable — 0 misclassifications, fails by
-  abstention; level digits at the noise floor — see NAMETAG_YOLO.md
-  "Classifier evaluation"); `laff_reader.py` (overworld laff dial, cheap,
-  ~1 Hz).
+  `nametag_classifier.py` (**recalibrated 2026-07-27** against
+  `nametag_ground_truth.json`, 144 hand-read real detections — the first
+  independent ground truth it has ever had: 64% recall / 0 wrong / 0 false
+  IDs at 0.9 ms, up from 28% / 15 wrong at 1.65 ms. The old "0
+  misclassifications" claim came from `labels_out/crops`, whose labels are
+  produced by the same matcher — **never trust that set for accuracy**. The
+  cog vocabulary is now DERIVED from `COGS` × `level_range`, not hand-typed;
+  the hand-typed one silently omitted Bloodsucker, a third of all cogs seen.
+  See NAMETAG_YOLO.md "In-the-wild classifier evaluation"); `cog_identity_log.py` (pure — decides WHEN to
+  spend a ~2.3 ms classification and remembers the verdict per track, so the
+  dashboard can name cogs for ~0.03-0.09 ms/tick amortised; feeds
+  `AvoidanceState.threats[i].name/.level` and the COG LOG panel);
+  `laff_reader.py` (overworld laff dial, cheap, ~1 Hz).
 - **Navigation**: `graphs.json` + `graph_io.py` (streets graphed so far:
   loopylane, ttc, altoavenue, seaweedstreet; schema in GRAPH_SCHEMA.md);
   `navigation.py` (GraphPlanner routes — incl. virtual attachment of
@@ -88,8 +97,9 @@ Perception → planning → keys, one tick at a time:
   task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
   graphs.json doors + `street_cog_spawns.json` suit splits).
 - **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
-  strip, coordinate crop, cog/battle panel) as a BGR ndarray and knows nothing
-  about windows. The **shell** is picked by `--dashboard-backend`: `dashboard_cv.py`
+  strip, coordinate crop, cog/battle panel, and the rightmost COG LOG column —
+  the last 5 cogs and how the classifier named them) as a BGR ndarray and knows
+  nothing about windows. The **shell** is picked by `--dashboard-backend`: `dashboard_cv.py`
   (`CvBotWindow`, the **default** — control panel drawn as a composited column,
   `cv.imshow` + `setMouseCallback`) or `dashboard_ui.py` (`BotWindow`, Tk). They
   share one interface, so navigate_mission swaps a class name and nothing else.
@@ -162,8 +172,12 @@ Next, in order:
    (`--home-cog any`) as standalone street tests.
 
 Known deferred: M4 interiors + NPC dialogue, Punchline Place has a graph but
-no labelled tunnel (so no route back out of it), level-digit classification
-fixes (see NAMETAG_YOLO.md), cog-hunt identity (any won battle counts).
+no labelled tunnel (so no route back out of it), cog-hunt identity (any won
+battle counts). Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
+what remains there is recall on tags the F1 info bubble covers — the bot's own
+coordinate readout eats a third of the remaining abstentions — and the
+detector's own false positives on street geometry, which is a YOLO issue, not
+a classifier one.
 Robustness gaps: the Shticker book's page is sticky state the bot neither
 reads nor normalises — a book left open (worse, left on Options → Video) by a
 killed run derails the next INIT *and* every book reset; and `place_beside`

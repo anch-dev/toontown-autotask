@@ -8,36 +8,43 @@ fields strictly separate.
 
 Data reality (read before trusting any number here)
 ----------------------------------------------------
-There is **no independent hand-labelled ground truth** for either field.
-What exists:
+Three sources, only one of which is real ground truth:
 
+* ``nametag_ground_truth.json`` — **the one that matters.** 144 recorded
+  detections, stratified by tag height, with the cog name and level READ BY
+  EYE off rendered contact sheets (2026-07-27). Independent of the matcher,
+  and uniquely it also labels the detections that are *not cog tags at all*
+  (the F1 coordinate thought-bubble, toon nametags, the off-screen edge
+  indicator), which is the only way to measure false identification. Use
+  ``labelled`` mode. Note the frames live under ``recordings/``, which is
+  local-only and never committed.
 * ``labels_out/crops/<dept>_<name>/`` — tag crops sorted into per-cog folders
   by ``label_nametags.py``. That labeller is the SAME template-matching family
   the classifier uses, so folder == a *proxy* label: agreement with it is an
   upper bound / self-consistency check, not true accuracy. It is also the
   labeller's *accepted* set only (tag_h >= 30, high band score) — the easy,
   close, unoccluded subset. The hard cases (distant < 30 px tags, info-bubble
-  occlusion) were discarded and carry no label at all.
-* Level digits are **never** in a folder name and were only ever produced by
-  the same razor-thin template match. So level has neither ground truth nor a
-  usable proxy — only a *review sheet* for the user to label can measure it.
+  occlusion) were discarded and carry no label at all. Treat a perfect score
+  here as "no regression", never as evidence of field accuracy: the previous
+  classifier scored 246/248 on it while getting 15 of 42 in-the-wild names
+  WRONG.
+* Recorded detections with no labels — a review sheet to eyeball, nothing more.
 
-Consequently the honest deliverables are:
+Deliverables:
 
-1. NAME: agreement vs the proxy folder label, per tag-height bin, plus the
-   NAME-margin vs LEVEL-margin **signal separation** contrast (needs no
-   ground truth and is the real diagnosis of where confidence collapses).
-2. LEVEL: abstain rate + margin distribution (a signal-strength diagnostic),
-   and an HTML contact sheet for the user to eyeball / label.
-3. review mode: run over a recording's stored detections and dump a contact
-   sheet for user labelling of the in-the-wild (incl. hard) cases.
+1. labelled mode: NAME recall / wrong / precision, false-ID rate on non-cog
+   detections, and LEVEL accuracy — all against real ground truth.
+2. crops mode: agreement vs the proxy folder label per tag-height bin, plus
+   the NAME-margin vs LEVEL-margin **signal separation** contrast.
+3. review mode: contact sheet from a recording for labelling more cases.
 
 Everything runs torch-free on CPU (cv2 template matching only), so it works
 offline with no GPU / no YOLO runtime.
 
 Usage
 -----
-    python evaluate_nametag_classifier.py                 # crops mode
+    python evaluate_nametag_classifier.py                 # labelled mode
+    python evaluate_nametag_classifier.py labelled --sheet
     python evaluate_nametag_classifier.py crops --sheet
     python evaluate_nametag_classifier.py review recordings/20260722-042637
 
@@ -64,6 +71,11 @@ from nametag_classifier import TTCNametagClassifier, TTC_COG_NAMES
 
 OUT_DIR = Path("eval_out")
 CROP_PAD = 3  # label_nametags.py saves tag crops with this much border
+GROUND_TRUTH = Path("nametag_ground_truth.json")
+# Ground-truth labels that mean "this detection is not a cog nametag": naming
+# any of them is a FALSE IDENTIFICATION, and abstaining is the right answer.
+NON_COG_LABELS = {"bubble", "toon", "edge"}
+UNREADABLE = "?"  # a real tag whose name line no human could read either
 
 
 def _slug(name: str, dept: str) -> str:
@@ -155,6 +167,179 @@ def _write_sheet(path: Path, title: str, intro: str, cards: list[dict]) -> None:
 
 
 # --------------------------------------------------------------------------
+# labelled mode — the only real accuracy measurement
+# --------------------------------------------------------------------------
+
+
+def evaluate_labelled(path: Path, write_sheet: bool, **classifier_kwargs) -> None:
+    """Score the classifier against hand-read labels.
+
+    Four numbers, none of which the crops set can produce:
+
+    ``recall``    of the readable cog tags, how many got the right name.
+    ``wrong``     of the readable cog tags, how many got a DIFFERENT name.
+                  This is the number the proxy-labelled crops set reported as
+                  zero while the true value was 15/42.
+    ``false-ID``  of the detections that are not cog tags at all, how many
+                  were named anyway. Abstaining on these is correct, so they
+                  belong in precision, not in recall's denominator.
+    ``level``     accuracy over correctly-named tags whose level was legible.
+    """
+    if not path.exists():
+        raise SystemExit(f"no ground-truth file at {path}")
+    truth = json.loads(path.read_text(encoding="utf-8"))
+    classifier = TTCNametagClassifier(read_levels=True, **classifier_kwargs)
+
+    correct = wrong = abstain = 0
+    false_id = non_cog = 0
+    unreadable = missing = 0
+    level_ok = level_wrong = level_abstain = 0
+    by_bin: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])
+    mistakes: list[str] = []
+    cards: list[dict] = []
+
+    for entry in truth["detections"]:
+        frame_path = Path("recordings") / entry["recording"] / entry["frame"]
+        frame = cv.imread(str(frame_path)) if frame_path.exists() else None
+        if frame is None:
+            missing += 1
+            continue
+        box = tuple(entry["box"])
+        identity = classifier.classify(frame, box)
+        label = entry["name"]
+
+        if label in NON_COG_LABELS:
+            non_cog += 1
+            if identity.name is not None:
+                false_id += 1
+                mistakes.append(
+                    f"  #{entry['id']:>3} {label:>6} -> named "
+                    f"{identity.name} ({identity.score:.2f})"
+                )
+            verdict = ("abstained (correct)", "ok")
+            if identity.name is not None:
+                verdict = (f"FALSE ID: {identity.name}", "bad")
+        elif label == UNREADABLE:
+            unreadable += 1
+            continue
+        else:
+            bin_key = (int(entry["tag_height"]) // 10) * 10
+            by_bin[bin_key][0] += 1
+            if identity.name is None:
+                abstain += 1
+                by_bin[bin_key][2] += 1
+                verdict = ("abstain", "warn")
+            elif identity.name == label:
+                correct += 1
+                by_bin[bin_key][1] += 1
+                verdict = ("correct", "ok")
+            else:
+                wrong += 1
+                mistakes.append(
+                    f"  #{entry['id']:>3} {label} -> {identity.name} "
+                    f"({identity.score:.2f}/±{identity.margin:.2f})"
+                )
+                verdict = (f"WRONG (said {identity.name})", "bad")
+
+            if entry.get("level") is not None and identity.name == label:
+                if identity.level is None:
+                    level_abstain += 1
+                elif identity.level == entry["level"]:
+                    level_ok += 1
+                else:
+                    level_wrong += 1
+
+        if write_sheet:
+            x0, y0, x1, y1 = (int(v) for v in box)
+            crop = frame[
+                max(0, y0 - 4) : min(frame.shape[0], y1 + 4),
+                max(0, x0 - 4) : min(frame.shape[1], x1 + 4),
+            ]
+            cards.append(
+                {
+                    "img": _png_data_uri(crop, scale=2),
+                    "html": (
+                        f"<span class='k'>truth</span> {label}"
+                        f"{'' if entry.get('level') is None else ' L' + str(entry['level'])}"
+                        f"<br><span class='{verdict[1]}'>{verdict[0]}</span><br>"
+                        f"<span class='k'>level</span> "
+                        f"{identity.level if identity.level is not None else '—'}"
+                        f"<br><span class='dim'>#{entry['id']} "
+                        f"h={entry['tag_height']:.0f}px</span>"
+                    ),
+                }
+            )
+
+    print("=" * 72)
+    print("LABELLED EVAL (nametag_ground_truth.json) — real ground truth")
+    print("=" * 72)
+    if missing:
+        print(
+            f"NOTE: {missing} entries skipped — their recording frames are "
+            "not on this machine\n(recordings/ is local-only and never "
+            "committed).\n"
+        )
+    total = correct + wrong + abstain
+    if total == 0:
+        print("No labelled detections resolved. Nothing to report.")
+        return
+    print(
+        f"NAME over {total} readable cog tags: "
+        f"correct={correct} ({100 * correct / total:.0f}%) "
+        f"wrong={wrong} ({100 * wrong / total:.0f}%) "
+        f"abstain={abstain} ({100 * abstain / total:.0f}%)"
+    )
+    produced = correct + wrong
+    if produced:
+        print(
+            f"  precision (of the names it DID produce): "
+            f"{100 * correct / produced:.0f}%"
+        )
+    if non_cog:
+        print(
+            f"FALSE ID over {non_cog} non-cog detections "
+            f"(bubble / toon / edge): {false_id} "
+            f"({100 * false_id / non_cog:.0f}%) — abstaining is correct here"
+        )
+    if unreadable:
+        print(f"({unreadable} tags excluded: unreadable by a human either)")
+
+    print("\nBy tag-height bin (proximity proxy):")
+    for bin_key in sorted(by_bin):
+        n, cc, ab = by_bin[bin_key]
+        print(
+            f"  {bin_key:>3}-{bin_key + 9}px: n={n:>3} "
+            f"correct={100 * cc / n:3.0f}% abstain={100 * ab / n:3.0f}% "
+            f"wrong={100 * (n - cc - ab) / n:3.0f}%"
+        )
+
+    level_total = level_ok + level_wrong + level_abstain
+    if level_total:
+        print(
+            f"\nLEVEL over {level_total} correctly-named tags with a legible "
+            f"level:\n  correct={level_ok} ({100 * level_ok / level_total:.0f}%) "
+            f"wrong={level_wrong} abstain={level_abstain}"
+        )
+
+    if mistakes:
+        print("\nMistakes:")
+        for line in mistakes:
+            print(line)
+
+    if write_sheet:
+        sheet = OUT_DIR / "labelled_review.html"
+        _write_sheet(
+            sheet,
+            "Nametag classifier — hand-labelled ground truth",
+            "Hand-read labels vs classifier prediction. Green=correct or a "
+            "correct abstention on a non-cog detection, red=wrong name or a "
+            "false ID, magenta=abstained on a real tag.",
+            cards,
+        )
+        print(f"\nContact sheet: {sheet}  ({len(cards)} detections)")
+
+
+# --------------------------------------------------------------------------
 # crops mode
 # --------------------------------------------------------------------------
 
@@ -172,7 +357,7 @@ def evaluate_crops(crops_dir: Path, write_sheet: bool) -> None:
     by_bin: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
     name_margins: list[float] = []
     level_margins: list[float] = []
-    level_produced = level_abstain = 0
+    level_produced = level_abstain = level_deduced = 0
     cards: list[dict] = []
 
     folders = sorted(
@@ -213,7 +398,14 @@ def evaluate_crops(crops_dir: Path, write_sheet: bool) -> None:
                 level_abstain += 1
             else:
                 level_produced += 1
-                level_margins.append(identity.level_margin)
+                # An infinite margin means the level was DEDUCED from the
+                # spawn table (a tier-3 cog on a 1-3 street can only be L3),
+                # not read off pixels. Keep it out of a distribution that is
+                # meant to describe pixel evidence.
+                if identity.level_margin != float("inf"):
+                    level_margins.append(identity.level_margin)
+                else:
+                    level_deduced += 1
 
             if write_sheet:
                 cards.append(
@@ -238,8 +430,9 @@ def evaluate_crops(crops_dir: Path, write_sheet: bool) -> None:
         "CAVEAT: folder labels are template-derived (same matcher family as\n"
         "the classifier) and cover only the labeller's ACCEPTED set (close,\n"
         "unoccluded, tag_h>=30). These numbers are self-consistency / an\n"
-        "upper bound on the EASY subset, not independent accuracy. There is\n"
-        "no level ground truth at all.\n"
+        "upper bound on the EASY subset, not independent accuracy -- the\n"
+        "previous classifier scored 246/248 here while getting 15 of 42\n"
+        "in-the-wild names WRONG. For real accuracy use `labelled` mode.\n"
     )
     if total == 0:
         print("No TTC crops found.")
@@ -259,7 +452,8 @@ def evaluate_crops(crops_dir: Path, write_sheet: bool) -> None:
             f"abstain={100 * ab / n:3.0f}% wrong={100 * wr / n:3.0f}%"
         )
 
-    print("\nLEVEL (no ground truth — signal-strength diagnostic only):")
+    classifier_ref = TTCNametagClassifier()
+    print("\nLEVEL (this set has no level labels — see `labelled` mode):")
     lvl_total = level_produced + level_abstain
     print(
         f"  produced a level: {level_produced}/{lvl_total} "
@@ -267,18 +461,25 @@ def evaluate_crops(crops_dir: Path, write_sheet: bool) -> None:
         f"abstained (None): {level_abstain} "
         f"({100 * level_abstain / lvl_total:.1f}%)"
     )
+    if level_deduced:
+        print(
+            f"  of those, {level_deduced} were DEDUCED from the spawn table "
+            "rather than read:\n    a tier-3 cog on a levels-1-3 street has "
+            "only one possible level, so naming it\n    settles the level too."
+        )
 
-    print("\nSIGNAL SEPARATION — the real diagnosis (winner vs runner-up margin):")
+    print("\nSIGNAL SEPARATION — where confidence collapses (winner vs runner-up):")
     print(f"  NAME  margin: {_fmt(_stats(name_margins))}")
-    print(f"  LEVEL margin: {_fmt(_stats(level_margins))}")
+    print(f"  LEVEL margin: {_fmt(_stats(level_margins))}  (deduced levels excluded)")
     name_p50 = statistics.median(name_margins) if name_margins else 0.0
     level_p50 = statistics.median(level_margins) if level_margins else 0.0
     if level_p50 > 0:
         print(
-            f"  -> the level digit separates its 5 candidates ~"
+            f"  -> the level digit separates its <= "
+            f"{len(range(*classifier_ref.level_range)) + 1} candidates ~"
             f"{name_p50 / level_p50:.0f}x more weakly than the name separates "
-            "its 10:\n     the digit signal sits at the noise floor "
-            "(accept threshold is only 0.008)."
+            f"its {len(classifier_ref.cogs)}:\n     the digit is still the "
+            f"weak field (accept threshold {classifier_ref.level_margin})."
         )
 
     if write_sheet:
@@ -399,6 +600,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode")
 
+    labelled = sub.add_parser(
+        "labelled", help="accuracy vs hand-read ground truth (the real one)"
+    )
+    labelled.add_argument("--truth", default=GROUND_TRUTH, type=Path)
+    labelled.add_argument(
+        "--sheet", action="store_true", help="also write an HTML contact sheet"
+    )
+    labelled.add_argument(
+        "--scales",
+        type=float,
+        nargs="+",
+        default=None,
+        help="scale multipliers to sweep (default: the classifier's own)",
+    )
+
     crops = sub.add_parser("crops", help="agreement + separation on crops")
     crops.add_argument("--crops-dir", default="labels_out/crops", type=Path)
     crops.add_argument(
@@ -414,10 +630,18 @@ def main() -> None:
     args = parser.parse_args()
     if args.mode == "review":
         evaluate_review(args.recording, args.limit)
+    elif args.mode == "crops":
+        evaluate_crops(args.crops_dir, args.sheet)
     else:
-        # Default (no subcommand) == crops without a sheet.
-        crops_dir = getattr(args, "crops_dir", Path("labels_out/crops"))
-        evaluate_crops(crops_dir, getattr(args, "sheet", False))
+        # Default (no subcommand) == labelled mode: the only real accuracy.
+        kwargs = {}
+        if getattr(args, "scales", None):
+            kwargs["scales"] = tuple(args.scales)
+        evaluate_labelled(
+            getattr(args, "truth", GROUND_TRUTH),
+            getattr(args, "sheet", False),
+            **kwargs,
+        )
 
 
 if __name__ == "__main__":

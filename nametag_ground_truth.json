@@ -1,0 +1,2174 @@
+{
+ "about": "Hand-read ground truth for the TTC nametag classifier. 144 YOLO detections sampled from recorded telemetry, stratified by tag height, and labelled by eye from rendered contact sheets. This is the only independent ground truth the classifier has; the labels_out/crops folders are template-derived and therefore circular.",
+ "date": "2026-07-27",
+ "label_values": {
+  "<Cog Name>": "the tag is legible and names this cog",
+  "bubble": "the F1 coordinate thought-bubble - a white panel, not a nametag",
+  "toon": "a toon / NPC nametag (coloured text), not a cog",
+  "edge": "the off-screen-cog edge indicator",
+  "?": "a real cog tag whose NAME line is occluded or clipped past reading"
+ },
+ "note": "The recordings/ directory is local-only and never committed, so these entries only resolve on a machine that still has those runs.",
+ "detections": [
+  {
+   "id": 0,
+   "recording": "20260724-011748",
+   "frame": "rec_17745468.png",
+   "box": [
+    597,
+    180,
+    687,
+    221
+   ],
+   "confidence": 0.9595,
+   "tag_height": 41,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 1,
+   "recording": "20260724-011748",
+   "frame": "rec_17747906.png",
+   "box": [
+    524,
+    282,
+    553,
+    299
+   ],
+   "confidence": 0.2808,
+   "tag_height": 17,
+   "name": "toon",
+   "level": null
+  },
+  {
+   "id": 2,
+   "recording": "20260724-011748",
+   "frame": "rec_17720187.png",
+   "box": [
+    200,
+    155,
+    296,
+    199
+   ],
+   "confidence": 0.9458,
+   "tag_height": 44,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 3,
+   "recording": "20260722-042637",
+   "frame": "rec_21161109.png",
+   "box": [
+    203,
+    210,
+    252,
+    230
+   ],
+   "confidence": 0.5116,
+   "tag_height": 20,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 4,
+   "recording": "20260722-042637",
+   "frame": "rec_21145375.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.6158,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 5,
+   "recording": "20260722-170506",
+   "frame": "rec_66723562.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 6,
+   "recording": "20260724-011748",
+   "frame": "rec_17722828.png",
+   "box": [
+    388,
+    107,
+    487,
+    153
+   ],
+   "confidence": 0.7978,
+   "tag_height": 46,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 7,
+   "recording": "20260722-042637",
+   "frame": "rec_21144671.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.6158,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 8,
+   "recording": "20260722-170506",
+   "frame": "rec_66672843.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.5751,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 9,
+   "recording": "20260724-011748",
+   "frame": "rec_17688531.png",
+   "box": [
+    248,
+    278,
+    289,
+    296
+   ],
+   "confidence": 0.5356,
+   "tag_height": 18,
+   "name": "toon",
+   "level": null
+  },
+  {
+   "id": 10,
+   "recording": "20260722-170506",
+   "frame": "rec_66687250.png",
+   "box": [
+    68,
+    202,
+    171,
+    245
+   ],
+   "confidence": 0.9374,
+   "tag_height": 43,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 11,
+   "recording": "20260722-042637",
+   "frame": "rec_21138125.png",
+   "box": [
+    322,
+    275,
+    362,
+    294
+   ],
+   "confidence": 0.2571,
+   "tag_height": 19,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 12,
+   "recording": "20260722-170506",
+   "frame": "rec_66669296.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.7085,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 13,
+   "recording": "20260722-042637",
+   "frame": "rec_21149140.png",
+   "box": [
+    148,
+    244,
+    220,
+    277
+   ],
+   "confidence": 0.8527,
+   "tag_height": 33,
+   "name": "Short Change",
+   "level": 2
+  },
+  {
+   "id": 14,
+   "recording": "20260722-170506",
+   "frame": "rec_66691578.png",
+   "box": [
+    81,
+    252,
+    134,
+    275
+   ],
+   "confidence": 0.8278,
+   "tag_height": 23,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 15,
+   "recording": "20260722-170506",
+   "frame": "rec_66667265.png",
+   "box": [
+    473,
+    244,
+    544,
+    277
+   ],
+   "confidence": 0.9052,
+   "tag_height": 33,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 16,
+   "recording": "20260722-170506",
+   "frame": "rec_66694578.png",
+   "box": [
+    610,
+    230,
+    673,
+    260
+   ],
+   "confidence": 0.9372,
+   "tag_height": 30,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 17,
+   "recording": "20260722-170506",
+   "frame": "rec_66723390.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 18,
+   "recording": "20260722-042637",
+   "frame": "rec_21145265.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.6158,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 19,
+   "recording": "20260722-170506",
+   "frame": "rec_66734640.png",
+   "box": [
+    243,
+    247,
+    305,
+    275
+   ],
+   "confidence": 0.8676,
+   "tag_height": 28,
+   "name": "Double Talker",
+   "level": 3
+  },
+  {
+   "id": 20,
+   "recording": "20260722-042637",
+   "frame": "rec_21161421.png",
+   "box": [
+    49,
+    184,
+    96,
+    200
+   ],
+   "confidence": 0.2666,
+   "tag_height": 16,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 21,
+   "recording": "20260722-042637",
+   "frame": "rec_21155234.png",
+   "box": [
+    408,
+    277,
+    447,
+    296
+   ],
+   "confidence": 0.6725,
+   "tag_height": 19,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 22,
+   "recording": "20260722-170506",
+   "frame": "rec_66735390.png",
+   "box": [
+    169,
+    110,
+    316,
+    171
+   ],
+   "confidence": 0.9114,
+   "tag_height": 61,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 23,
+   "recording": "20260722-170506",
+   "frame": "rec_66726843.png",
+   "box": [
+    252,
+    245,
+    326,
+    277
+   ],
+   "confidence": 0.9394,
+   "tag_height": 32,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 24,
+   "recording": "20260722-042637",
+   "frame": "rec_21145265.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.4681,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 25,
+   "recording": "20260722-170506",
+   "frame": "rec_66669296.png",
+   "box": [
+    282,
+    211,
+    378,
+    252
+   ],
+   "confidence": 0.9453,
+   "tag_height": 41,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 26,
+   "recording": "20260724-011748",
+   "frame": "rec_17668046.png",
+   "box": [
+    672,
+    155,
+    796,
+    224
+   ],
+   "confidence": 0.8433,
+   "tag_height": 69,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 27,
+   "recording": "20260722-170506",
+   "frame": "rec_66726343.png",
+   "box": [
+    503,
+    239,
+    579,
+    276
+   ],
+   "confidence": 0.9346,
+   "tag_height": 37,
+   "name": "?",
+   "level": null
+  },
+  {
+   "id": 28,
+   "recording": "20260724-011748",
+   "frame": "rec_17745656.png",
+   "box": [
+    570,
+    180,
+    655,
+    222
+   ],
+   "confidence": 0.9327,
+   "tag_height": 42,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 29,
+   "recording": "20260724-011748",
+   "frame": "rec_17692453.png",
+   "box": [
+    472,
+    254,
+    538,
+    290
+   ],
+   "confidence": 0.8304,
+   "tag_height": 36,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 30,
+   "recording": "20260722-170506",
+   "frame": "rec_66674171.png",
+   "box": [
+    317,
+    230,
+    383,
+    261
+   ],
+   "confidence": 0.9423,
+   "tag_height": 31,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 31,
+   "recording": "20260724-011748",
+   "frame": "rec_17745937.png",
+   "box": [
+    146,
+    180,
+    238,
+    222
+   ],
+   "confidence": 0.9347,
+   "tag_height": 42,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 32,
+   "recording": "20260722-170506",
+   "frame": "rec_66724296.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 33,
+   "recording": "20260722-042637",
+   "frame": "rec_21155312.png",
+   "box": [
+    316,
+    276,
+    353,
+    295
+   ],
+   "confidence": 0.6692,
+   "tag_height": 19,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 34,
+   "recording": "20260722-170506",
+   "frame": "rec_66672343.png",
+   "box": [
+    531,
+    250,
+    587,
+    273
+   ],
+   "confidence": 0.9262,
+   "tag_height": 23,
+   "name": "?",
+   "level": null
+  },
+  {
+   "id": 35,
+   "recording": "20260722-042637",
+   "frame": "rec_21154578.png",
+   "box": [
+    320,
+    120,
+    419,
+    179
+   ],
+   "confidence": 0.6056,
+   "tag_height": 59,
+   "name": "Bottom Feeder",
+   "level": null
+  },
+  {
+   "id": 36,
+   "recording": "20260722-170506",
+   "frame": "rec_66695015.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.9621,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 37,
+   "recording": "20260722-170506",
+   "frame": "rec_66693515.png",
+   "box": [
+    164,
+    245,
+    221,
+    272
+   ],
+   "confidence": 0.9111,
+   "tag_height": 27,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 38,
+   "recording": "20260724-011748",
+   "frame": "rec_17687781.png",
+   "box": [
+    603,
+    287,
+    640,
+    304
+   ],
+   "confidence": 0.3002,
+   "tag_height": 17,
+   "name": "toon",
+   "level": null
+  },
+  {
+   "id": 39,
+   "recording": "20260722-170506",
+   "frame": "rec_66675359.png",
+   "box": [
+    95,
+    185,
+    178,
+    224
+   ],
+   "confidence": 0.9666,
+   "tag_height": 39,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 40,
+   "recording": "20260722-170506",
+   "frame": "rec_66723953.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 41,
+   "recording": "20260722-170506",
+   "frame": "rec_66665328.png",
+   "box": [
+    326,
+    266,
+    382,
+    290
+   ],
+   "confidence": 0.9469,
+   "tag_height": 24,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 42,
+   "recording": "20260722-170506",
+   "frame": "rec_66697203.png",
+   "box": [
+    556,
+    270,
+    591,
+    289
+   ],
+   "confidence": 0.5332,
+   "tag_height": 19,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 43,
+   "recording": "20260722-170506",
+   "frame": "rec_66706718.png",
+   "box": [
+    397,
+    268,
+    436,
+    287
+   ],
+   "confidence": 0.4367,
+   "tag_height": 19,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 44,
+   "recording": "20260722-170506",
+   "frame": "rec_66705687.png",
+   "box": [
+    392,
+    236,
+    470,
+    270
+   ],
+   "confidence": 0.923,
+   "tag_height": 34,
+   "name": "?",
+   "level": null
+  },
+  {
+   "id": 45,
+   "recording": "20260724-011748",
+   "frame": "rec_17686875.png",
+   "box": [
+    639,
+    289,
+    672,
+    305
+   ],
+   "confidence": 0.296,
+   "tag_height": 16,
+   "name": "toon",
+   "level": null
+  },
+  {
+   "id": 46,
+   "recording": "20260722-170506",
+   "frame": "rec_66722625.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "edge",
+   "level": null
+  },
+  {
+   "id": 47,
+   "recording": "20260722-042637",
+   "frame": "rec_21144671.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.4681,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 48,
+   "recording": "20260722-042637",
+   "frame": "rec_21156687.png",
+   "box": [
+    128,
+    271,
+    173,
+    294
+   ],
+   "confidence": 0.621,
+   "tag_height": 23,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 49,
+   "recording": "20260722-042637",
+   "frame": "rec_21158515.png",
+   "box": [
+    110,
+    249,
+    162,
+    286
+   ],
+   "confidence": 0.3535,
+   "tag_height": 37,
+   "name": "Flunky",
+   "level": 1
+  },
+  {
+   "id": 50,
+   "recording": "20260722-042637",
+   "frame": "rec_21157718.png",
+   "box": [
+    82,
+    258,
+    119,
+    285
+   ],
+   "confidence": 0.7247,
+   "tag_height": 27,
+   "name": "Flunky",
+   "level": 1
+  },
+  {
+   "id": 51,
+   "recording": "20260722-042637",
+   "frame": "rec_21148687.png",
+   "box": [
+    156,
+    246,
+    224,
+    279
+   ],
+   "confidence": 0.7432,
+   "tag_height": 33,
+   "name": "Short Change",
+   "level": 2
+  },
+  {
+   "id": 52,
+   "recording": "20260722-170506",
+   "frame": "rec_66696312.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.9621,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 53,
+   "recording": "20260722-042637",
+   "frame": "rec_21138031.png",
+   "box": [
+    251,
+    275,
+    286,
+    294
+   ],
+   "confidence": 0.2509,
+   "tag_height": 19,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 54,
+   "recording": "20260722-170506",
+   "frame": "rec_66723218.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 55,
+   "recording": "20260722-170506",
+   "frame": "rec_66672656.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.5751,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 56,
+   "recording": "20260722-170506",
+   "frame": "rec_66670265.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.7085,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 57,
+   "recording": "20260722-042637",
+   "frame": "rec_21154656.png",
+   "box": [
+    320,
+    120,
+    419,
+    179
+   ],
+   "confidence": 0.6056,
+   "tag_height": 59,
+   "name": "Bottom Feeder",
+   "level": 3
+  },
+  {
+   "id": 58,
+   "recording": "20260722-042637",
+   "frame": "rec_21179015.png",
+   "box": [
+    60,
+    197,
+    143,
+    237
+   ],
+   "confidence": 0.8527,
+   "tag_height": 40,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 59,
+   "recording": "20260722-042637",
+   "frame": "rec_21145187.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.4681,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 60,
+   "recording": "20260722-042637",
+   "frame": "rec_21145468.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.4681,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 61,
+   "recording": "20260722-170506",
+   "frame": "rec_66688531.png",
+   "box": [
+    303,
+    272,
+    338,
+    292
+   ],
+   "confidence": 0.9085,
+   "tag_height": 20,
+   "name": "Bottom Feeder",
+   "level": 3
+  },
+  {
+   "id": 62,
+   "recording": "20260722-170506",
+   "frame": "rec_66728609.png",
+   "box": [
+    69,
+    215,
+    161,
+    255
+   ],
+   "confidence": 0.3958,
+   "tag_height": 40,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 63,
+   "recording": "20260722-042637",
+   "frame": "rec_21155406.png",
+   "box": [
+    178,
+    276,
+    215,
+    294
+   ],
+   "confidence": 0.4333,
+   "tag_height": 18,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 64,
+   "recording": "20260722-170506",
+   "frame": "rec_66734640.png",
+   "box": [
+    52,
+    160,
+    175,
+    213
+   ],
+   "confidence": 0.9431,
+   "tag_height": 53,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 65,
+   "recording": "20260722-042637",
+   "frame": "rec_21152046.png",
+   "box": [
+    121,
+    230,
+    200,
+    265
+   ],
+   "confidence": 0.8648,
+   "tag_height": 35,
+   "name": "Short Change",
+   "level": 2
+  },
+  {
+   "id": 66,
+   "recording": "20260722-170506",
+   "frame": "rec_66673734.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.5751,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 67,
+   "recording": "20260722-170506",
+   "frame": "rec_66696140.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.9621,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 68,
+   "recording": "20260722-170506",
+   "frame": "rec_66707468.png",
+   "box": [
+    297,
+    200,
+    400,
+    244
+   ],
+   "confidence": 0.9563,
+   "tag_height": 44,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 69,
+   "recording": "20260722-170506",
+   "frame": "rec_66735187.png",
+   "box": [
+    134,
+    117,
+    278,
+    177
+   ],
+   "confidence": 0.9739,
+   "tag_height": 60,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 70,
+   "recording": "20260722-170506",
+   "frame": "rec_66734718.png",
+   "box": [
+    52,
+    160,
+    175,
+    213
+   ],
+   "confidence": 0.9431,
+   "tag_height": 53,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 71,
+   "recording": "20260722-170506",
+   "frame": "rec_66689140.png",
+   "box": [
+    406,
+    267,
+    463,
+    291
+   ],
+   "confidence": 0.9287,
+   "tag_height": 24,
+   "name": "Bottom Feeder",
+   "level": 3
+  },
+  {
+   "id": 72,
+   "recording": "20260722-170506",
+   "frame": "rec_66723312.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 73,
+   "recording": "20260722-170506",
+   "frame": "rec_66665250.png",
+   "box": [
+    227,
+    266,
+    283,
+    290
+   ],
+   "confidence": 0.9391,
+   "tag_height": 24,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 74,
+   "recording": "20260722-042637",
+   "frame": "rec_21144375.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.6158,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 75,
+   "recording": "20260722-170506",
+   "frame": "rec_66694750.png",
+   "box": [
+    610,
+    224,
+    675,
+    255
+   ],
+   "confidence": 0.9644,
+   "tag_height": 31,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 76,
+   "recording": "20260722-042637",
+   "frame": "rec_21155062.png",
+   "box": [
+    622,
+    276,
+    659,
+    294
+   ],
+   "confidence": 0.6612,
+   "tag_height": 18,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 77,
+   "recording": "20260724-011748",
+   "frame": "rec_17687687.png",
+   "box": [
+    604,
+    287,
+    638,
+    305
+   ],
+   "confidence": 0.4132,
+   "tag_height": 18,
+   "name": "toon",
+   "level": null
+  },
+  {
+   "id": 78,
+   "recording": "20260722-170506",
+   "frame": "rec_66675453.png",
+   "box": [
+    71,
+    175,
+    157,
+    216
+   ],
+   "confidence": 0.8656,
+   "tag_height": 41,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 79,
+   "recording": "20260722-170506",
+   "frame": "rec_66723859.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 80,
+   "recording": "20260722-170506",
+   "frame": "rec_66705984.png",
+   "box": [
+    91,
+    224,
+    175,
+    260
+   ],
+   "confidence": 0.7356,
+   "tag_height": 36,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 81,
+   "recording": "20260722-170506",
+   "frame": "rec_66683593.png",
+   "box": [
+    88,
+    184,
+    197,
+    230
+   ],
+   "confidence": 0.756,
+   "tag_height": 46,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 82,
+   "recording": "20260722-170506",
+   "frame": "rec_66688343.png",
+   "box": [
+    232,
+    271,
+    267,
+    290
+   ],
+   "confidence": 0.8772,
+   "tag_height": 19,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 83,
+   "recording": "20260722-170506",
+   "frame": "rec_66715000.png",
+   "box": [
+    136,
+    221,
+    201,
+    252
+   ],
+   "confidence": 0.9595,
+   "tag_height": 31,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 84,
+   "recording": "20260722-170506",
+   "frame": "rec_66715515.png",
+   "box": [
+    116,
+    201,
+    191,
+    236
+   ],
+   "confidence": 0.9445,
+   "tag_height": 35,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 85,
+   "recording": "20260722-170506",
+   "frame": "rec_66688703.png",
+   "box": [
+    636,
+    267,
+    669,
+    287
+   ],
+   "confidence": 0.9107,
+   "tag_height": 20,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 86,
+   "recording": "20260724-011748",
+   "frame": "rec_17700343.png",
+   "box": [
+    66,
+    188,
+    171,
+    234
+   ],
+   "confidence": 0.8814,
+   "tag_height": 46,
+   "name": "Short Change",
+   "level": null
+  },
+  {
+   "id": 87,
+   "recording": "20260724-011748",
+   "frame": "rec_17655218.png",
+   "box": [
+    441,
+    284,
+    477,
+    301
+   ],
+   "confidence": 0.8799,
+   "tag_height": 17,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 88,
+   "recording": "20260722-042637",
+   "frame": "rec_21161421.png",
+   "box": [
+    55,
+    182,
+    87,
+    201
+   ],
+   "confidence": 0.2806,
+   "tag_height": 19,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 89,
+   "recording": "20260722-042637",
+   "frame": "rec_21162609.png",
+   "box": [
+    80,
+    207,
+    181,
+    255
+   ],
+   "confidence": 0.9727,
+   "tag_height": 48,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 90,
+   "recording": "20260722-042637",
+   "frame": "rec_21176546.png",
+   "box": [
+    49,
+    229,
+    112,
+    260
+   ],
+   "confidence": 0.5414,
+   "tag_height": 31,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 91,
+   "recording": "20260724-011748",
+   "frame": "rec_17692265.png",
+   "box": [
+    250,
+    255,
+    329,
+    283
+   ],
+   "confidence": 0.8332,
+   "tag_height": 28,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 92,
+   "recording": "20260722-170506",
+   "frame": "rec_66735296.png",
+   "box": [
+    175,
+    118,
+    317,
+    177
+   ],
+   "confidence": 0.8524,
+   "tag_height": 59,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 93,
+   "recording": "20260722-042637",
+   "frame": "rec_21145468.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.6158,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 94,
+   "recording": "20260724-011748",
+   "frame": "rec_17745562.png",
+   "box": [
+    570,
+    180,
+    655,
+    222
+   ],
+   "confidence": 0.9327,
+   "tag_height": 42,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 95,
+   "recording": "20260722-170506",
+   "frame": "rec_66723125.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 96,
+   "recording": "20260724-011748",
+   "frame": "rec_17655140.png",
+   "box": [
+    531,
+    284,
+    561,
+    299
+   ],
+   "confidence": 0.808,
+   "tag_height": 15,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 97,
+   "recording": "20260722-170506",
+   "frame": "rec_66695875.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.9621,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 98,
+   "recording": "20260724-011748",
+   "frame": "rec_17708156.png",
+   "box": [
+    59,
+    219,
+    151,
+    258
+   ],
+   "confidence": 0.9571,
+   "tag_height": 39,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 99,
+   "recording": "20260722-042637",
+   "frame": "rec_21168656.png",
+   "box": [
+    174,
+    267,
+    226,
+    294
+   ],
+   "confidence": 0.7352,
+   "tag_height": 27,
+   "name": "Bottom Feeder",
+   "level": 2
+  },
+  {
+   "id": 100,
+   "recording": "20260722-170506",
+   "frame": "rec_66734890.png",
+   "box": [
+    296,
+    245,
+    361,
+    273
+   ],
+   "confidence": 0.9123,
+   "tag_height": 28,
+   "name": "Double Talker",
+   "level": 3
+  },
+  {
+   "id": 101,
+   "recording": "20260722-170506",
+   "frame": "rec_66726453.png",
+   "box": [
+    301,
+    252,
+    365,
+    278
+   ],
+   "confidence": 0.8085,
+   "tag_height": 26,
+   "name": "Double Talker",
+   "level": 3
+  },
+  {
+   "id": 102,
+   "recording": "20260722-042637",
+   "frame": "rec_21145578.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.4681,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 103,
+   "recording": "20260722-042637",
+   "frame": "rec_21152687.png",
+   "box": [
+    109,
+    225,
+    195,
+    262
+   ],
+   "confidence": 0.9659,
+   "tag_height": 37,
+   "name": "Short Change",
+   "level": 2
+  },
+  {
+   "id": 104,
+   "recording": "20260722-170506",
+   "frame": "rec_66724203.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 105,
+   "recording": "20260722-170506",
+   "frame": "rec_66696046.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.9621,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 106,
+   "recording": "20260722-042637",
+   "frame": "rec_21162218.png",
+   "box": [
+    45,
+    213,
+    137,
+    263
+   ],
+   "confidence": 0.7005,
+   "tag_height": 50,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 107,
+   "recording": "20260722-170506",
+   "frame": "rec_66683687.png",
+   "box": [
+    71,
+    178,
+    183,
+    225
+   ],
+   "confidence": 0.5396,
+   "tag_height": 47,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 108,
+   "recording": "20260722-170506",
+   "frame": "rec_66688421.png",
+   "box": [
+    318,
+    271,
+    355,
+    289
+   ],
+   "confidence": 0.9106,
+   "tag_height": 18,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 109,
+   "recording": "20260722-042637",
+   "frame": "rec_21178921.png",
+   "box": [
+    100,
+    200,
+    181,
+    241
+   ],
+   "confidence": 0.8299,
+   "tag_height": 41,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 110,
+   "recording": "20260722-170506",
+   "frame": "rec_66670093.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.7085,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 111,
+   "recording": "20260722-042637",
+   "frame": "rec_21162125.png",
+   "box": [
+    86,
+    224,
+    176,
+    267
+   ],
+   "confidence": 0.8828,
+   "tag_height": 43,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 112,
+   "recording": "20260722-042637",
+   "frame": "rec_21169250.png",
+   "box": [
+    123,
+    253,
+    186,
+    281
+   ],
+   "confidence": 0.4019,
+   "tag_height": 28,
+   "name": "Bottom Feeder",
+   "level": 2
+  },
+  {
+   "id": 113,
+   "recording": "20260722-042637",
+   "frame": "rec_21144093.png",
+   "box": [
+    325,
+    155,
+    417,
+    210
+   ],
+   "confidence": 0.6828,
+   "tag_height": 55,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 114,
+   "recording": "20260722-042637",
+   "frame": "rec_21138296.png",
+   "box": [
+    195,
+    273,
+    239,
+    294
+   ],
+   "confidence": 0.4034,
+   "tag_height": 21,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 115,
+   "recording": "20260724-011748",
+   "frame": "rec_17681437.png",
+   "box": [
+    117,
+    256,
+    161,
+    281
+   ],
+   "confidence": 0.7447,
+   "tag_height": 25,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 116,
+   "recording": "20260724-011748",
+   "frame": "rec_17709328.png",
+   "box": [
+    285,
+    106,
+    324,
+    124
+   ],
+   "confidence": 0.3508,
+   "tag_height": 18,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 117,
+   "recording": "20260724-011748",
+   "frame": "rec_17703171.png",
+   "box": [
+    70,
+    230,
+    145,
+    268
+   ],
+   "confidence": 0.9585,
+   "tag_height": 38,
+   "name": "Cold Caller",
+   "level": 2
+  },
+  {
+   "id": 118,
+   "recording": "20260724-011748",
+   "frame": "rec_17746031.png",
+   "box": [
+    570,
+    180,
+    655,
+    222
+   ],
+   "confidence": 0.9327,
+   "tag_height": 42,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 119,
+   "recording": "20260722-042637",
+   "frame": "rec_21139500.png",
+   "box": [
+    171,
+    263,
+    223,
+    288
+   ],
+   "confidence": 0.5271,
+   "tag_height": 25,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 120,
+   "recording": "20260722-170506",
+   "frame": "rec_66724125.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 121,
+   "recording": "20260722-170506",
+   "frame": "rec_66709750.png",
+   "box": [
+    357,
+    272,
+    384,
+    288
+   ],
+   "confidence": 0.4858,
+   "tag_height": 16,
+   "name": "?",
+   "level": null
+  },
+  {
+   "id": 122,
+   "recording": "20260722-170506",
+   "frame": "rec_66700953.png",
+   "box": [
+    185,
+    240,
+    245,
+    267
+   ],
+   "confidence": 0.9602,
+   "tag_height": 27,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 123,
+   "recording": "20260722-170506",
+   "frame": "rec_66689234.png",
+   "box": [
+    379,
+    266,
+    421,
+    286
+   ],
+   "confidence": 0.9184,
+   "tag_height": 20,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 124,
+   "recording": "20260724-011748",
+   "frame": "rec_17692078.png",
+   "box": [
+    170,
+    243,
+    228,
+    266
+   ],
+   "confidence": 0.6127,
+   "tag_height": 23,
+   "name": "Short Change",
+   "level": null
+  },
+  {
+   "id": 125,
+   "recording": "20260722-170506",
+   "frame": "rec_66721281.png",
+   "box": [
+    562,
+    228,
+    658,
+    268
+   ],
+   "confidence": 0.9476,
+   "tag_height": 40,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 126,
+   "recording": "20260722-042637",
+   "frame": "rec_21144203.png",
+   "box": [
+    315,
+    140,
+    420,
+    197
+   ],
+   "confidence": 0.6158,
+   "tag_height": 57,
+   "name": "Short Change",
+   "level": 1
+  },
+  {
+   "id": 127,
+   "recording": "20260722-042637",
+   "frame": "rec_21155890.png",
+   "box": [
+    208,
+    275,
+    246,
+    294
+   ],
+   "confidence": 0.2884,
+   "tag_height": 19,
+   "name": "Cold Caller",
+   "level": 1
+  },
+  {
+   "id": 128,
+   "recording": "20260722-170506",
+   "frame": "rec_66710812.png",
+   "box": [
+    159,
+    254,
+    213,
+    279
+   ],
+   "confidence": 0.4045,
+   "tag_height": 25,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 129,
+   "recording": "20260722-170506",
+   "frame": "rec_66723015.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 130,
+   "recording": "20260724-011748",
+   "frame": "rec_17745843.png",
+   "box": [
+    245,
+    184,
+    333,
+    224
+   ],
+   "confidence": 0.961,
+   "tag_height": 40,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 131,
+   "recording": "20260722-170506",
+   "frame": "rec_66715171.png",
+   "box": [
+    106,
+    214,
+    172,
+    246
+   ],
+   "confidence": 0.9683,
+   "tag_height": 32,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 132,
+   "recording": "20260724-011748",
+   "frame": "rec_17750062.png",
+   "box": [
+    365,
+    37,
+    435,
+    71
+   ],
+   "confidence": 0.9621,
+   "tag_height": 34,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 133,
+   "recording": "20260722-170506",
+   "frame": "rec_66724031.png",
+   "box": [
+    623,
+    187,
+    742,
+    237
+   ],
+   "confidence": 0.9588,
+   "tag_height": 50,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 134,
+   "recording": "20260724-011748",
+   "frame": "rec_17749875.png",
+   "box": [
+    365,
+    37,
+    435,
+    71
+   ],
+   "confidence": 0.9621,
+   "tag_height": 34,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 135,
+   "recording": "20260722-170506",
+   "frame": "rec_66693687.png",
+   "box": [
+    123,
+    244,
+    179,
+    268
+   ],
+   "confidence": 0.9151,
+   "tag_height": 24,
+   "name": "Bloodsucker",
+   "level": 3
+  },
+  {
+   "id": 136,
+   "recording": "20260724-011748",
+   "frame": "rec_17708062.png",
+   "box": [
+    60,
+    222,
+    147,
+    260
+   ],
+   "confidence": 0.9579,
+   "tag_height": 38,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 137,
+   "recording": "20260722-170506",
+   "frame": "rec_66707640.png",
+   "box": [
+    112,
+    192,
+    220,
+    237
+   ],
+   "confidence": 0.9642,
+   "tag_height": 45,
+   "name": "Bottom Feeder",
+   "level": 1
+  },
+  {
+   "id": 138,
+   "recording": "20260724-011748",
+   "frame": "rec_17719859.png",
+   "box": [
+    81,
+    106,
+    181,
+    152
+   ],
+   "confidence": 0.9575,
+   "tag_height": 46,
+   "name": "Bloodsucker",
+   "level": 2
+  },
+  {
+   "id": 139,
+   "recording": "20260722-042637",
+   "frame": "rec_21153156.png",
+   "box": [
+    81,
+    213,
+    172,
+    255
+   ],
+   "confidence": 0.9676,
+   "tag_height": 42,
+   "name": "Short Change",
+   "level": 2
+  },
+  {
+   "id": 140,
+   "recording": "20260722-170506",
+   "frame": "rec_66716250.png",
+   "box": [
+    390,
+    45,
+    635,
+    275
+   ],
+   "confidence": 0.8854,
+   "tag_height": 230,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 141,
+   "recording": "20260724-011748",
+   "frame": "rec_17692359.png",
+   "box": [
+    390,
+    256,
+    449,
+    287
+   ],
+   "confidence": 0.3328,
+   "tag_height": 31,
+   "name": "Pencil Pusher",
+   "level": 2
+  },
+  {
+   "id": 142,
+   "recording": "20260724-011748",
+   "frame": "rec_17745750.png",
+   "box": [
+    570,
+    180,
+    655,
+    222
+   ],
+   "confidence": 0.9327,
+   "tag_height": 42,
+   "name": "bubble",
+   "level": null
+  },
+  {
+   "id": 143,
+   "recording": "20260724-011748",
+   "frame": "rec_17667562.png",
+   "box": [
+    672,
+    155,
+    796,
+    224
+   ],
+   "confidence": 0.8433,
+   "tag_height": 69,
+   "name": "Pencil Pusher",
+   "level": 2
+  }
+ ]
+}

@@ -642,6 +642,16 @@ find-and-defeat tasks.
       of real detections). LEVEL digits sit at the template-matching noise
       floor (~9× weaker margin than names) — exactly where the user
       suspected. Review sheets for hand-labeling in local `eval_out/`.
+- [x] Make classification VISIBLE so its real-world failure rate can be
+      watched instead of inferred. Done 2026-07-27: `cog_identity_log.py` +
+      the dashboard's COG LOG column (DASHBOARD.md "The cog log"). Every
+      detection is now classified on a bounded budget — names go on the
+      thumbnail boxes and the last 5 cogs into the right-hand panel with
+      score/margin/read count, abstentions included and levels flagged `?`.
+      Identities also land in `telemetry.jsonl` (additive `name`/`level` on
+      the threat rows), so a recorded run can be scored offline against what
+      the user saw. **This is the input to the improvement work below**: the
+      abstention rate on a live street is now observable per cog.
 - [ ] Improve (better templates, a trained classifier head, or both);
       ask the user for targeted captures if needed.
 
