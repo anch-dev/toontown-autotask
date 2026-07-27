@@ -11,6 +11,7 @@ from graph_io import load_graph
 from navigation import ControlCommand, PathFollower
 from navigate_mission import (
     AdjacentTarget,
+    BookProgressProbe,
     LabelTarget,
     Leg,
     MISSIONS,
@@ -25,6 +26,7 @@ from navigate_mission import (
     is_black_screen,
     loopylane_loop,
     loopylane_shuttle,
+    slot_progress,
 )
 from street_runtime import (
     CogPipeline,
@@ -1250,6 +1252,127 @@ class LegHomeTargetTests(unittest.TestCase):
 
         homed = Leg("loopylane", NodeTarget(1), home_target=HomeTarget("Cog", 5))
         self.assertEqual(homed.home_target, HomeTarget("Cog", 5))
+
+
+class _FakeReader:
+    """InitRunner stand-in: hands a report back exactly once, like the real one."""
+
+    def __init__(self) -> None:
+        self.busy = False
+        self.starts = 0
+        self._done = None
+
+    def start(self, **kwargs) -> bool:
+        if self.busy:
+            return False
+        self.starts += 1
+        self.busy = True
+        return True
+
+    def finish(self, report=None, error=None) -> None:
+        self.busy = False
+        self._done = (report, error)
+
+    def poll(self):
+        done, self._done = self._done, None
+        return done
+
+
+class _Slot:
+    def __init__(self, task):
+        self.task = task
+
+
+class _Task:
+    def __init__(self, kind, progress=None, cog=None, npc=None):
+        self.kind = kind
+        self.progress = progress
+        self.cog = cog
+        self.npc = npc
+
+
+def _report(*tasks):
+    return type("R", (), {"slots": [_Slot(t) for t in tasks]})()
+
+
+class SlotProgressTests(unittest.TestCase):
+    def test_a_second_cog_task_cannot_hijack_the_running_ones_count(self) -> None:
+        wanted = _Task("DEFEAT_COG", cog="Bloodsucker")
+        report = _report(
+            _Task("DEFEAT_COG", progress=(4, 4), cog="Flunky"),
+            _Task("DEFEAT_COG", progress=(1, 6), cog="Bloodsucker"),
+        )
+        self.assertEqual(slot_progress(report, wanted), (1, 6))
+
+    def test_a_card_without_a_progress_bar_is_skipped(self) -> None:
+        wanted = _Task("DEFEAT_COG", cog="Flunky")
+        report = _report(_Task("DEFEAT_COG", cog="Flunky"))
+        self.assertIsNone(slot_progress(report, wanted))
+
+    def test_no_task_matches_the_first_card_with_progress(self) -> None:
+        report = _report(_Task("VISIT"), _Task("DEFEAT_COG", progress=(2, 3)))
+        self.assertEqual(slot_progress(report, None), (2, 3))
+
+
+class BookProgressProbeTests(unittest.TestCase):
+    """The probe is the executor's ProgressVerifier and the dashboard's refresh."""
+
+    def setUp(self) -> None:
+        self.reader = _FakeReader()
+        self.seen = []
+        self.probe = BookProgressProbe(
+            self.reader,
+            start_read=self.reader.start,
+            on_progress=self.seen.append,
+            verifiable=lambda task: getattr(task, "kind", None) is not None,
+            log=lambda *a, **k: None,
+        )
+
+    def test_a_finished_read_feeds_both_the_dashboard_and_the_executor(self) -> None:
+        task = _Task("DEFEAT_COG", cog="Flunky")
+        self.assertTrue(self.probe.start(task))
+        self.assertIsNone(self.probe.poll())            # still running
+        self.reader.finish(_report(_Task("DEFEAT_COG", progress=(3, 5),
+                                         cog="Flunky")))
+        self.probe.pump()
+        self.assertEqual(self.seen, [(3, 5)])
+        reading = self.probe.poll()
+        self.assertEqual(reading.progress, (3, 5))
+        self.assertIsNone(self.probe.poll())            # handed back once only
+
+    def test_a_failed_read_is_inconclusive_not_zero_progress(self) -> None:
+        self.probe.start(_Task("DEFEAT_COG"))
+        self.reader.finish(None, "book never opened")
+        self.probe.pump()
+        reading = self.probe.poll()
+        self.assertIsNone(reading.progress)
+        self.assertIn("book", reading.error)
+        self.assertEqual(self.seen, [])
+
+    def test_an_unmatched_card_is_inconclusive(self) -> None:
+        self.probe.start(_Task("DEFEAT_COG", cog="Bloodsucker"))
+        self.reader.finish(_report(_Task("VISIT", progress=(0, 1))))
+        self.probe.pump()
+        self.assertIsNone(self.probe.poll().progress)
+
+    def test_a_busy_reader_refuses_to_start_a_second_read(self) -> None:
+        self.assertTrue(self.probe.start(_Task("DEFEAT_COG")))
+        self.assertFalse(self.probe.start(_Task("DEFEAT_COG")))
+        self.assertEqual(self.reader.starts, 1)
+
+    def test_a_new_read_drops_an_abandoned_ones_answer(self) -> None:
+        # The battle-mid-check path: the first read lands with nobody waiting,
+        # and must not be handed to the NEXT verification as its answer.
+        self.probe.start(_Task("DEFEAT_COG", cog="Flunky"))
+        self.reader.finish(_report(_Task("DEFEAT_COG", progress=(1, 5),
+                                         cog="Flunky")))
+        self.probe.pump()
+        self.probe.start(_Task("DEFEAT_COG", cog="Flunky"))
+        self.assertIsNone(self.probe.poll())
+
+    def test_an_untyped_task_cannot_be_verified(self) -> None:
+        self.assertTrue(self.probe.can_verify(_Task("DEFEAT_COG")))
+        self.assertFalse(self.probe.can_verify(None))
 
 
 if __name__ == "__main__":

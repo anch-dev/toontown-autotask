@@ -139,6 +139,128 @@ OCR itself is only 2.4 ms/frame and the dxcam grab 0.3 ms. `--f1-settle 0`
 is therefore the single biggest untested lever (~+25% ticks); it is left alone
 here because the settle delay is calibration, not overhead by accident.
 
+## Live validation log — 2026-07-27 (battle handling: the round-2 blindness)
+
+Injected `DEFEAT_COG ×2 Bloodsucker / Loopy Lane`, `--battle-live --record`.
+13 minutes, **7 battles, 13 gag rounds**, recorded to
+`recordings/20260727-020833/` — now the regression fixture for battle vision.
+
+10. **The bot was blind from round 2 of every fight.** `find_health_bars` gated
+    the health bar on the width of its *coloured fill*, and only a full-health
+    fill spans the whole bar — one hit takes a level-2 cog's 42×11 px green bar
+    to a 7×9 px red sliver, failing both the width and the aspect gate. Since
+    the bar bbox is the **only** entry point into a plate (the "Level N" search
+    band, `plate_bbox` and health all derive from it), `read_cogs` returned an
+    *empty roster*, not a cog with unknown health. Every reference capture shows
+    a cog at full health, which is why the goldens never caught it.
+    Consequences, all present in the log: 8 grid-retry ticks (3.2 s) burnt per
+    round; `_best_guess` blind-replaying the last gag (it never reads `state`,
+    so it cannot know the slot still has stock); **11 of 13 rounds were THROW**
+    with three fights going `THROW[1]` three times — the throw/squirt
+    alternation is implemented correctly but `choose()` was never being asked;
+    `len(cogs) > 1 → RUN` only ever evaluable on round 1; and idle ticks
+    accruing toward the 60 s stall (the grid-retry path returns *before*
+    `_idle_ticks = 0`), whose escalation walks the toon home.
+    Fixed by keying on the bar's invariant **height** and growing the fill
+    across the depleted remainder, so the bbox is the whole bar. Measured on the
+    recording: CHOOSING frames parsing a roster **12% → 100% (650/650)**, zero
+    phantom/level-less entries, false-cog rosters on 5,345 non-battle frames
+    **down** 9.07% → 8.01%. Health fractions now land on exact game values
+    (0.17 = 2/12, 0.24 = 5/20, 0.33 = 4/12). See COMBAT.md TODO 2.
+    Direct confirmation of the alternation diagnosis: in the one battle where
+    the plate happened to still parse at round 2, the log reads
+    `round 1: gag THROW[2]` → `round 2: gag SQUIRT[1]` — correct, with no
+    policy change.
+
+11. **A COMPLETED task made the bot think it had never reached the ToonTasks
+    page.** A finished task's poster is not parchment — it turns **pale green**
+    (`H 42..55, S 61..92`), and `detect_task_cards` masked cream only, so it saw
+    nothing. `is_tasks_page` was "can I see a poster?", so the page then read as
+    unreached: `_click_until` clicked the TASKS tab until its retries ran out
+    (the repeated clicking the user saw) and handed back an empty page — for the
+    one board state the bot most needs to read. Downstream the executor's VERIFY
+    got "task page read failed", fell back to its own tally and acked anyway, so
+    the run survived on luck, not on reading.
+    Fixed in two places: `detect_task_cards` now takes the COMPLETE poster too
+    (`DONE_HUE`/`DONE_SAT`, plus a solidity gate so the book's own green border
+    and scene foliage still fall out — the card fills its bbox 0.85, the border
+    0.04), and `is_tasks_page` keys on the **page title** instead of the posters
+    (`task_reader.page_title_score`, the "ToonTasks" heading rendered in
+    impress-bt and matched over a scale sweep). Measured on every book capture:
+    tasks page 0.94, gag page 0.33, map page 0.31, battle 0.34, street 0.34;
+    2.5 ms/call. A title is on the page whatever the toon is carrying, so an
+    EMPTY task list now satisfies the predicate as well — which also retires the
+    "a toon with no tasks is indistinguishable from a failed tab click" caveat
+    in `survey_book`, where that branch now records a real error.
+    Evidence: `reference_ui/tasks_book/toontasks_1_complete.png` and the tasks
+    page frames in `recordings/20260727-020833/`.
+
+12. **A readable COMPLETE task was then a dead end.** With the card finally
+    read, the dashboard offered it as `Complete HQ Office | UNRESOLVED`:
+    `task_resolver` refused every COMPLETE task ("return to the NPC to turn in
+    (NPC-location resolution not supported)"). But a finished task is just a
+    trip to its turn-in, and the mission builder already had the shape —
+    `build_task_mission`'s playground-door branch names Toon HQ in its own
+    comment, and `bot_init.hq_pickup_option` already drives to that same door.
+    `_resolve_complete` now reads the card's "Return to:" block: a named
+    building resolves through the VISIT path, and
+    `Toon HQ / Any Street / Any Neighborhood` resolves to the playground's
+    `Toon HQ` door. From the reference card that is
+    `Toontown Central: enter 'Toon HQ' (node 11)` — one leg standing in TTC,
+    two (tunnel back in, then the door) from any graphed street. The turn-in
+    itself stays the user's, like every other DOOR task: the executor parks
+    inside with controls off and acks when the toon walks back out.
+    Open: the resolver is not told which playground the toon is in, so it takes
+    the first graphed one. Exact while `ttc` is the only one — and there is no
+    inter-playground router regardless — but it needs the current playground
+    passed in the day a second playground is graphed.
+
+Found in the same session, **not yet fixed** (each with recorded evidence):
+
+- **`BOOK_TOGGLE_FRAC` is not always the Shticker book.** At (762/800, 560/600)
+  the icon is the book in a playground, the teal **Options gadget** on Loopy
+  Lane at t=180 s and t=300 s, and the **battle round-timer** during every
+  fight. `open book` failed 3× and the session ended sitting in
+  Options → Gameplay — this is how the "book left on Options" hazard in
+  CLAUDE.md is reached. `open_book` should verify the icon before clicking.
+- **BATTLE can escalate without leaving the battle.**
+  `BattleHandler._last_resort_run_away` only fires on the 180 s
+  `battle_timeout_s`, but `stalled` fires first at `max_wait_ticks` 150 ×
+  `tick` 0.4 s = 60 s. So `stalled` / `max-rounds` / unconfirmed-exit escalate
+  straight to RESET and the book reset is attempted *mid-battle*, which cannot
+  work — the docstring at `battle_handler.py` already says RUN is the only exit
+  from inside a fight. Widen the condition to any non-`exited` outcome, or
+  better, probe the frame for battle UI before entering RESET.
+- **The coordinate-based battle exit is thinner than this file's own claim.**
+  COMBAT.md said "0 of 656 battle frames read a position"; measured here,
+  **3–7% do**, with mid-fight readable runs up to ~0.5 s (the F1 panel is a
+  balloon on the toon's head, readable whenever the battle camera shows the
+  toon). The 3-read × 0.4 s debounce held in all 7 episodes, but the margin is
+  ~1 read, not "never". Don't lean on that number as a safety argument.
+- **Every gag click freezes the loop ~0.45 s** (first one 1.2 s):
+  `pyautogui.PAUSE` 0.1 × 3 + `click_delay` 0.15, plus a first-call
+  `import pyautogui` inside `CombatActions._click`.
+- **The per-kill book re-read is what actually killed the run.** Post-battle
+  ACQUIRING is a flat 20.1 s every time — that is the progress re-read, not
+  coordinate re-lock — and once `open book` failed the run collapsed into an
+  endless `no coordinate lock within 15s → restart task` loop. For a COG task,
+  bank locally and re-read once at completion.
+  **FIXED 2026-07-27 (offline).** The loop no longer reads the book on a won
+  battle at all; the read moved into the executor as a VERIFY phase entered
+  once, when the tally reaches `defeat_count`. An 8-cog hunt goes from 8 reads
+  to 1 (~160 s → ~20 s of book time), and the read now happens with the toon
+  standing still and keys released instead of mid-drive.
+- **Cog identity still isn't checked**: the bot banked "Bloodsucker defeated"
+  for killing a **Bottom Feeder Level 1** (t≈187 s, one cupcake, `-6`) and
+  declared the 2-cog task complete twice.
+  **Mitigated 2026-07-27 (offline), not fixed.** Nothing yet checks which cog
+  was fought, but the wrong kill no longer *completes* the task: VERIFY acks
+  only when the book agrees, and otherwise overwrites the tally with the book's
+  N and the requirement with its M, so the toon goes back to hunting. Declaring
+  a 2-cog task complete off two wrong kills is now impossible; what it costs is
+  wasted fights, and after `max_verify_rounds` (6) disagreements the run parks
+  and says the defeats are not counting. **Wants live confirmation.**
+
 ### The tkinter frame-rate regression (2026-07-26)
 
 > **Status: NOT resolved live.** Everything in the next three sections is
@@ -425,6 +547,63 @@ If it lands short, `--dashboard-fps 15` is the knob — it gates the render, not
 just the blit. PERF_HANDOFF §2's `--f1-settle` A/B is untouched by any of this
 and remains the top suspect for steering wobble.
 
+## Live validation log — 2026-07-27 (generic cog hunt + joined battles)
+
+Two user reports from a live `defeat 3 cogs` run on Loopy Lane. Both are
+catalogued with full mechanism in FAILURE_MODES.md; neither is fixed.
+
+- **FM-14 — a generic cog task never homes. FIXED 2026-07-27 (offline).** The
+  shuttle route was right, but the toon avoided every cog it passed and the
+  tally never moved; the same feature worked when a specific cog was named.
+  Cause: `HomeTarget.name` was the task's cog word verbatim, so a generic task
+  armed `set_home_target("Cogs")` and `_spec_match` compared that against
+  classifier identities (`Flunky`, `Bloodsucker`, …) — never a match, so the
+  lock was never taken and plain avoidance ran while homing *reported* itself
+  armed. `"any"` is the sentinel meaning "whichever cog is nearest", and only
+  `--home-cog any` produced it. Same shape killed department tasks, and a
+  `min_level` rider rejected almost everything because the level read abstains.
+  Fixed by making the card-word → classifier-name translation explicit
+  (`task_resolver.homing_spec`: generic/unknown → `"any"`, department → its
+  eight cog names as an allow-list, specific cog → itself), giving
+  `set_home_target` an explicit `names` allow-list, and applying the level floor
+  **leniently** (reject only a level actually read below it, and prefer
+  confirmed matches when ranking lock candidates). `--home-cog` shares the
+  translation, so the CLI control is faithful and accepts a department too.
+  **A second mechanism, found from a live re-report the same day:** with the
+  target armed AND locked, the toon still avoided a cog dead ahead whenever it
+  was near a shuttle waypoint or a storefront. The route *pull* was never the
+  problem (it is correctly overridden, ±80° of shuttle turn moves the steering
+  target by 0°) — the route *geometry* was. The homing exemption skipped only
+  the target's own cog wedge, so the **corridor wall** (the graphed corridor
+  runs out at the waypoint the toon turns at; measured −47.5° off a cog dead
+  ahead) and **shop-door wedges** (a cog in front of a storefront; +42.2°) kept
+  covering it. `GapPlanner._clear_home_lane` now frees a 16° lane around the
+  locked target's bearing of every painter, after all of them. The
+  irreversible layer is untouched: `door_avoidance`'s key-level veto still owns
+  doormat capture. See FAILURE_MODES.md FM-14. **Wants live confirmation.**
+- **FM-15 — walking into another toon's battle ends in the Settings screen.**
+  Joining mid-round there is no gag panel, so `BattleEnteredDetector`'s
+  panel+plate conjunction never fires; the battle still hides the F1 panel, so
+  `CoordsLostDetector` reads it as a lost toon and escalates to RESET; and the
+  book reset's first click at `BOOK_TOGGLE_FRAC` is the battle round-timer, not
+  the book — it opened Settings and the run died there. This is the already-
+  logged "BATTLE can escalate without leaving the battle" reached through a
+  different door, and the same guard closes both: **probe the frame for battle
+  evidence before entering RESET**, and verify the icon before clicking it.
+  Per the user, joined battles are **inevitable** (the join hitbox is large) and
+  should just be fought like any other accidental fight — the failure is only
+  the blind window before the first gag panel. **First fix is patience:** raise
+  the *unexplained* coords-lost timeout to ~30 s so the join wait can finish and
+  the battle UI appear, instead of escalating through it.
+- **FM-16 — a TTR camera bug the bot cannot currently clear.** When a battle the
+  toon is queued for ends before it gets in, the game shifts the camera (a TTR
+  bug; humans hit it too) and only a **double-tap forward / sprint** resets it.
+  For the bot that means the F1 bubble sits outside the OCR ROI indefinitely,
+  and the existing wiggle recovery pulses forward 0.4 s on / 0.8 s off — not a
+  double-tap — so it cannot fix it and the run escalates to a book reset. Wants
+  a sprint gesture on the coordinate-loss ladder, and a captured frame of the
+  shifted camera (we have none).
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.
@@ -564,9 +743,11 @@ verification is about coverage only: UI states the reference set never showed.
       (5th tab). `detect_slot_markers` cannot find them either: it hunts a red
       circled digit that is the item-QUANTITY badge (present on RECOVER tasks,
       absent on VISIT), so it returned 0 even on the right page.
-      Landed instead: `task_reader.detect_task_cards()` (locates the parchment
-      poster — task-kind independent) + `read_task_page()`, driven by
-      `live_task_reader.read_tasks_via_book()`. The *parser* was never at
+      Landed instead: `task_reader.detect_task_cards()` (locates the poster —
+      task-kind independent, cream for a live task and pale green for a
+      COMPLETE one) + `read_task_page()`, driven by
+      `live_task_reader.read_tasks_via_book()`, whose page predicate reads the
+      "ToonTasks" title rather than counting posters. The *parser* was never at
       fault: feeding `parse_card` the card's true bbox reads
       `VISIT / Honey Haha / The Laughin' Place / Silly Street / Toontown
       Central` correctly. `LiveTaskProvider` (End-key) is kept but dead.
@@ -594,12 +775,28 @@ Once through a door, the toon must reach the NPC and click through dialogue.
 Gates BOTH task turn-in (visit-NPC tasks) and task pickup at Toon HQ, so it
 sits between task acquisition and combat. Note that the F1 coordinate panel works inside.
 
+**Handed to the user, cleanly, 2026-07-27.** Until M4 lands, a VISIT / Toon HQ
+task parks the bot INSIDE the building with the controls off
+(`TaskExecutor.INSIDE`) and waits for the user to do the indoor half. The visit
+is over when the *user* walks back out — one door blackout in, one out
+(`building_exit`) — and the run then parks in IDLE and re-surveys the book, so
+the picker shows whatever the NPC handed over and the user presses START again.
+The bug this replaced treated *entering* as *finishing*: the executor drove a
+`DoorRecoveryHandler` back out of the door and acked the moment the toon was
+inside, so a Toon HQ task read complete before the NPC had said a word — and the
+loop opened the Shticker book over the conversation on the same edge.
+
 - [ ] Interior navigation: interiors are small standardized rooms — per-type
       micro-graph or fixed walk-to-NPC script; NPC nametags as a beacon if
       needed.
 - [ ] Dialogue detection + click-through (speech panel region, next/exit
       buttons, task-choice selection at HQ).
 - [ ] Exit the building reliably (door back onto the street/playground).
+      Detecting the exit is done (`building_exit`); *driving* it is not.
+- [ ] "Auto" mode: chain straight into the next task instead of parking for a
+      START. The seam exists (`TaskExecutor(auto_next=...)`, on today for
+      `--task-mission` only) — what it needs is the confidence that a finished
+      task really finished, which is what the post-visit survey now reads.
 
 ## M5 — Combat module, TTC level
 
@@ -620,8 +817,53 @@ non-green health lights, target-selection UI, reward screen).
 - [ ] Laff/gag restock triggers.
       Partially landed 2026-07-24: overworld laff reader (`laff_reader.py`,
       golden-exact on all reference frames) + laff<10 → return to
-      playground + controls off (`--laff-floor`). Gag restock (Gag Shop is
-      indoors) and "chill until laff restores" remain.
+      playground + controls off (`--laff-floor`).
+      Gag restock landed 2026-07-27 as a **user-assisted** loop (the Gag Shop
+      is indoors, and indoor navigation is still the user's): START's
+      `GAG_SHOP` verdict drives to the shop door, parks, waits for the user to
+      come back out, **re-reads the gag page**, and resumes the task only if
+      the new stock passes the sufficiency rule — still short sends it back to
+      waiting. `preflight.RestockTrip` owns the phases; DASHBOARD.md has the
+      table. Two bugs fixed with it: the exit watcher used to be fed from the
+      moment START was pressed, so the tunnel back into the playground
+      "confirmed" an exit from a shop nobody had entered and the detour was
+      abandoned mid-drive; and the DONE-edge progress probe opened the book at
+      the shop door, which blacked the panel and tripped the same false exit.
+      Not done: a mid-run gag check (stock is only tested at START and after a
+      restock, so a hunt that burns its gags fights on regardless) and
+      "chill until laff restores".
+      **Fixed 2026-07-27 (second live report: "the dashboard detects low gags
+      but does not take the toon to the gag shop").** The verdict was right and
+      the trip was planned; three things downstream broke it, all in the wiring
+      rather than in `RestockTrip`:
+      1. **The executor drove the task anyway.** The detour left the task queued
+         on `runner.current_task`, so `TaskExecutor.pre_update` resolved it on
+         the very next tick and loaded the TASK's mission over the shop mission.
+         START looked like it had ignored the low gags entirely. Fixed with
+         `TaskExecutor.hold()` / `release()`.
+      2. **The exit was never watched for.** The loop chained the arrival and
+         the watcher as `if DONE ... elif trip.update(...)`, and DONE is
+         terminal — the runner reports it on *every* parked tick, so the `elif`
+         swallowed all of them.
+      3. **Walking through the shop door ended the run.** With the executor
+         dormant, the loop's terminal-state break fired on the trip's DONE
+         ("Mission complete.") and the process exited.
+      Also fixed: the watcher now counts door **blackouts** rather than
+      coordinate dropouts (shop interiors have their own readable coordinate
+      frame, so the old rule confirmed the exit seconds after walking *in*), a
+      failed drive to the shop parks instead of killing the loop, and a
+      successful re-read refreshes the dashboard's Gags row. The per-tick
+      decision is now pure (`preflight.restock_tick`) and unit-tested — the
+      wiring, not the state machine, is where this feature keeps breaking.
+      4. **And then the re-read deadlocked** (third report, same day). Confirming
+         the exit on a stable coordinate LOCK cannot work at a door: after a zone
+         change the F1 panel only comes back once the runner's wiggle-forward
+         recovery runs, and that recovery never runs while the bot is parked
+         waiting — so the bot waited for a fix that could not arrive until it
+         stopped waiting. The exit is now confirmed on the blackout ending, full
+         stop; the gag read needs no coordinates, and the resumed mission
+         re-locks by driving. The watcher moved to `building_exit.py` with no
+         coordinate input at all, so the mistake is not expressible any more.
       Also landed: `ThrowSquirtPolicy` (level-matched throw→squirt for one
       cog, RUN out of 2+) and the full run-away + cog-info-panel flows —
       the whole battle stack recalibrated on accurate TTR captures
@@ -629,6 +871,14 @@ non-green health lights, target-selection UI, reward screen).
 - [ ] Live-capture coverage pass on the COMBAT.md TODO list (geometry is
       trusted; missing are states absent from the reference set:
       target-selection UI, non-green health lights, reward screen).
+      Partially done 2026-07-27: **non-green health bars are confirmed and the
+      plate reader now handles them** — and that gap turned out to be the
+      single biggest battle bug, not a cosmetic one (the bot read an empty cog
+      roster from round 2 of every fight; see the 2026-07-27 live log and
+      COMBAT.md TODO 2). Reward screen also captured live 2026-07-26. Still
+      missing: **target-selection UI** (the blocker for fighting 2+ cogs, and
+      therefore for not running away from the common street case), sad state,
+      lure/trap markers.
 
 ## M6 — Cog nametag classification improvement (may need user help)
 

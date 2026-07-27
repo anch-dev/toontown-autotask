@@ -30,6 +30,11 @@ Phase detection:
   replaced the Realms round health *light* with a rectangular health *bar*
   on the cog's metal plate, so a plate = a coloured horizontal bar + the
   "Level N" word just above it (`find_health_bars` → `read_cogs`).
+  **The bar is the only way into a plate** — the "Level N" search band,
+  `plate_bbox` and `health_fraction` are all computed from its bbox — so
+  anything that loses the bar loses the whole cog, not just its health. That is
+  why `find_health_bars` returns the WHOLE bar (fill + depleted remainder) and
+  keys on the bar's invariant height rather than the shrinking fill; see TODO 2.
 * `NOT_IN_BATTLE` — neither.
 
 `BattleState` fields: `phase`, `panel_bbox`, `tracks` (7 × `TrackState`:
@@ -346,10 +351,32 @@ Remaining gaps:
    UNVERIFIED stub and there is no vision hook. `ThrowSquirtPolicy` sidesteps
    this by running away from multi-cog battles; capture + calibrate to fight
    them.
-2. **Non-green health bars** — only a FULL GREEN bar appears in the set. The
-   yellow/orange/red hue bands (`HEALTH_HUE_BANDS`) and the partial-fill
-   `_health_fraction` (dark-empty-slot measurement) are encoded from standard
-   behaviour and need live confirmation. VERIFY-ON-TTR.
+2. ~~**Non-green health bars**~~ — **CONFIRMED AND FIXED 2026-07-27**, and it
+   was not a cosmetic gap: it made the bot blind in every fight from round 2
+   onward. `find_health_bars` gated the bar on the width of its *coloured
+   fill*, and only a full-health bar's fill spans the whole bar — one hit takes
+   a level-2 cog's 42×11 px green bar down to a 7×9 px red sliver, which failed
+   both the width and the aspect gate. `read_cogs` then returned an **empty
+   roster**, because the bar bbox is the loop's only entry point (level text,
+   `plate_bbox` and health all derive from it). Downstream: `ThrowSquirtPolicy`
+   returned `retry`, the controller burnt 8 grid-retry ticks and blind-replayed
+   the previous gag — so no throw/squirt alternation, no level matching, a
+   depleted cell clicked forever, and idle ticks toward the 60 s stall.
+   The fill is now matched on the bar's invariant **height** and grown across
+   the depleted remainder, so `find_health_bars` returns the WHOLE bar (fill +
+   empty) and the plate geometry no longer moves as the cog is damaged.
+   `health_fraction` comes from `_bar_fill_fraction` (coloured columns / bar
+   width); `_health_fraction` is retained for `read_cog_info_panel`, whose
+   `_find_bar_in` returns a fill-only bbox.
+   Measured on `recordings/20260727-020833` (7 live battles): CHOOSING frames
+   parsing a cog roster went **12% → 100% (650/650)**, with **zero** level-less
+   or phantom entries, and false-cog rosters on 5,345 non-battle frames went
+   **down** (9.07% → 8.01%). The yellow/orange/red hue bands themselves needed
+   no change, and the fractions now land on exact game values: 0.17 for a
+   level-2 cog after one Fruit Pie Slice (true 2/12), 0.24 for a level-3 (5/20),
+   0.33 orange (4/12). Regression-tested in `DamagedHealthBarTests` off the
+   golden frame (no recording needed) — including the phantom-second-cog guard,
+   since an un-deduped hue sliver would make the policy RUN from a solo fight.
 3. **2+ cog plate goldens** — the plate reader is written to scan 1–4
    horizontally-arranged bars, but every reference shows exactly one cog.
    No multi-cog plate golden exists (level ordering, left-to-right roster).
@@ -378,10 +405,13 @@ Remaining gaps:
 
 ## Tests
 
-`test_combat.py` (78 tests): TTR gag-menu goldens (phase, panel bbox, track
+`test_combat.py` (96 tests): TTR gag-menu goldens (phase, panel bbox, track
 unlock, THROW/SQUIRT xp + hand-verified counts + clickable + active, level-2
 green cog + full health, own laff 20/20, PASS/RUN, timer 27, total gags
-9/25); cog-plate + cog-info-panel readers (name "Pencil Pusher", level 2,
+9/25); cog-plate reading through DAMAGE (`DamagedHealthBarTests`: the golden's bar
+repainted to a known remaining fraction — cog still found, level still 2, bbox
+still the whole bar, fraction tracks the fill, no phantom second cog);
+cog-plate + cog-info-panel readers (name "Pencil Pusher", level 2,
 Bossbot, close X); run-confirmation detect + OK/Cancel with sticky-note
 false-positive guards; sticky-note totals; Realms cross-resolution grid
 transfer; phase detection (plates-without-panel, empty scene); actions

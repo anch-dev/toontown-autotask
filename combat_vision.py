@@ -123,9 +123,28 @@ TOTAL_GAGS_BOX = (0.77, 0.42, 0.12, 0.055)
 # Cog health BAR (TTR replaced the Realms round status light with a
 # rectangular health bar on the cog's metal plate): a saturated coloured
 # horizontal rectangle above the gag panel.  Width as a fraction of frame
-# width (accurate 42/800 = 0.053) and aspect band.
+# width (accurate 42/800 = 0.053) and aspect band -- these describe the WHOLE
+# bar (coloured fill + depleted remainder), which is what find_health_bars
+# returns.
 HEALTH_BAR_W_MIN, HEALTH_BAR_W_MAX = 0.035, 0.11
 HEALTH_BAR_ASPECT_MIN, HEALTH_BAR_ASPECT_MAX = 2.2, 6.5
+# The bar's coloured FILL shrinks as the cog takes damage; only its HEIGHT is
+# invariant, so the fill is matched on height and then grown across the
+# depleted remainder to recover the whole bar (see find_health_bars).  Every
+# reference capture shows a cog at FULL health, where fill == bar, which is why
+# the old width-gated search passed the goldens and still went blind on every
+# real fight from round 2 onward.  Measured on recordings/20260727-020833 at
+# 800x600: bar height 9-12 px, i.e. 0.015-0.020 of frame height.
+HEALTH_BAR_H_MIN, HEALTH_BAR_H_MAX = 0.012, 0.028
+# The depleted part of the bar, as distinct from BOTH the bright fill and the
+# lighter metal plate around it.  Same recording: fill V>=182 S=255, depleted
+# interior V 60-76 S~37, plate metal / bar border V 86-190.  V alone separates
+# them cleanly; the saturation cap is a second guard.
+HEALTH_BAR_EMPTY_V_MAX = 80
+HEALTH_BAR_EMPTY_S_MAX = 90
+# Fraction of the bar's rows that must read "depleted" for a column to count as
+# empty while growing (guards against a single dark scanline).
+HEALTH_BAR_EMPTY_ROW_FRAC = 0.6
 # "Level N" plate text ink height ~= the health-bar height (both ~11px).
 LEVEL_INK_PER_BAR_H = 1.0
 
@@ -172,7 +191,9 @@ class CogState:
     health_color: str | None = None         # green/yellow/orange/red
     health_fraction: float | None = None    # remaining health, 0..1
     plate_bbox: tuple[int, int, int, int] | None = None
-    bar_bbox: tuple[int, int, int, int] | None = None    # coloured health bar
+    # The WHOLE health bar (coloured fill + depleted remainder), so it does not
+    # shrink as the cog is damaged; health_fraction carries the fill.
+    bar_bbox: tuple[int, int, int, int] | None = None
     light_center: tuple[int, int] | None = None          # health-bar center
 
 
@@ -760,18 +781,149 @@ def _health_fraction(frame: np.ndarray, bar_bbox) -> float:
     return float(min(1.0, bw / (bw + empty_w)))
 
 
-def find_health_bars(frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], str]]:
-    """Cog health bars (coloured horizontal rectangles) in the upper frame.
+def _grow_bar_over_empty(empty: np.ndarray, x: int, y: int, w: int, h: int,
+                         fw: int) -> tuple[int, int] | None:
+    """Widen a colour fill across the bar's depleted remainder.
 
-    Returns [((x, y, w, h), color)] sorted left to right.  Filters out the
-    wide coloured gag-track rows by width and aspect.
+    ``empty`` is the frame-wide "depleted bar interior" mask.  Walks out from
+    both ends of the fill along the fill's own rows for as long as the columns
+    read depleted, and returns the whole bar's ``(x, width)`` -- or None when
+    the result is not a plausible bar width (which is also what stops a fill
+    that happens to sit on a dark background from growing without bound).
+    """
+    rows = empty[y:y + h, :]
+    if rows.size == 0:
+        return None
+    col_empty = rows.mean(axis=0) > HEALTH_BAR_EMPTY_ROW_FRAC
+    x1 = x + w
+    while x1 < fw and col_empty[x1]:
+        x1 += 1
+    x0 = x
+    while x0 > 0 and col_empty[x0 - 1]:
+        x0 -= 1
+    width = x1 - x0
+    if not (HEALTH_BAR_W_MIN * fw <= width <= HEALTH_BAR_W_MAX * fw):
+        return None
+    return x0, width
+
+
+def _dedupe_bars(candidates):
+    """One bar per plate: drop grown bars that overlap a bigger-fill one.
+
+    Anti-aliasing at the fill's edge leaves a sliver of the neighbouring hue
+    band, which grows into the SAME bar rectangle.  Left in, each sliver would
+    become an extra ``CogState`` -- and a phantom second cog makes
+    ``ThrowSquirtPolicy`` run away from a solo fight, so this is load-bearing,
+    not tidiness.  Keeps the candidate with the largest fill (the true colour).
+    """
+    kept: list[tuple[tuple[int, int, int, int], str]] = []
+    for (bx, by, bw, bh), color, _fill in sorted(
+        candidates, key=lambda c: -c[2]
+    ):
+        clash = False
+        for (kx, ky, kw, kh), _kc in kept:
+            rows_overlap = by < ky + kh and ky < by + bh
+            cols_overlap = min(bx + bw, kx + kw) - max(bx, kx)
+            if rows_overlap and cols_overlap > 0.5 * min(bw, kw):
+                clash = True
+                break
+        if not clash:
+            kept.append(((bx, by, bw, bh), color))
+    kept = _one_plate_row(kept)
+    kept.sort(key=lambda t: t[0][0])
+    return kept
+
+
+def _one_plate_row(bars):
+    """Keep a single horizontal ROW of bars -- a battle's plates are aligned.
+
+    ``read_cogs`` is a per-bar scan precisely because 1-4 plates "line up
+    horizontally", and the battle camera is fixed during CHOOSING, so every real
+    bar shares a y within a few pixels.  Anything on another row is scenery that
+    happened to match (street signs and greenery match the hue+size gates on a
+    minority of frames -- unavoidable at this stage, and downstream the "Level"
+    word rejects most of it).
+
+    This matters because of ONE asymmetry: a stray bar does not merely add noise,
+    it adds a ``CogState``, and ``ThrowSquirtPolicy`` runs away from any battle
+    with 2+ cogs.  So a single phantom turns a winnable solo fight into a trip
+    back to the playground.  Keeping one row makes that need TWO phantoms that
+    also agree on y.
+
+    Ties go to the topmost row: real plates float above the cog, and during
+    CHOOSING the gag panel occupies the middle of the frame, so a lower "row" is
+    the more likely impostor.
+    """
+    if len(bars) < 2:
+        return bars
+    rows: list[list] = []
+    for bar in sorted(bars, key=lambda b: b[0][1]):
+        (_x, y, _w, h) = bar[0]
+        for row in rows:
+            ry = row[0][0][1]
+            if abs(y - ry) <= max(4, h):
+                row.append(bar)
+                break
+        else:
+            rows.append([bar])
+    return max(rows, key=lambda r: (len(r), -r[0][0][1]))
+
+
+def _bar_fill_fraction(frame: np.ndarray, bar_bbox) -> float:
+    """Remaining health of a WHOLE-bar bbox: coloured columns / bar width.
+
+    The companion to :func:`find_health_bars`, whose bbox spans fill +
+    depleted remainder, so the fill can simply be measured inside it.  (The
+    older :func:`_health_fraction` takes a FILL-only bbox and looks right for
+    the empty run; it is still what ``read_cog_info_panel`` needs, since
+    ``_find_bar_in`` returns a fill.)
+
+    Sanity-checked on recordings/20260727-020833: a level-2 cog (12 hp) after
+    one Fruit Pie Slice (10 dmg) measures 0.18 against the true 2/12 = 0.17.
+    """
+    bx, by, bw, bh = bar_bbox
+    fh, fw = frame.shape[:2]
+    x0, x1 = max(0, bx), min(fw, bx + bw)
+    y0 = max(0, by + bh // 4)
+    y1 = min(fh, max(y0 + 1, by + (3 * bh) // 4))
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return 1.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    filled = (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 120)
+    columns = filled.mean(axis=0) > 0.5
+    if columns.size == 0:
+        return 1.0
+    return float(min(1.0, columns.sum() / float(columns.size)))
+
+
+def find_health_bars(frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Cog health bars in the upper frame, whole-bar (fill + depleted).
+
+    Returns [((x, y, w, h), color)] sorted left to right, where the bbox is the
+    ENTIRE bar and ``color`` is the hue of its remaining fill.  Returning the
+    whole bar keeps every plate measurement that hangs off it (the "Level N"
+    search band, ``plate_bbox``) invariant as the cog takes damage -- see
+    read_cogs, whose geometry is calibrated against a full-health bar.
+
+    The fill is the only coloured thing to search for, and it shrinks with the
+    cog's health (a hit takes a level-2 cog's 42x11 px green bar down to a 7x9
+    px red sliver), so it is gated on HEIGHT and then grown over the depleted
+    remainder.  Gating on the fill's WIDTH -- as this did until the live session
+    of 2026-07-27 -- returns [] for every damaged cog, which made read_cogs
+    report an empty roster from round 2 of every fight onward: the policy then
+    saw no cog, returned ``retry``, and the controller blind-replayed the
+    previous gag (no throw/squirt alternation, no level matching, and enough
+    idle ticks to trip the 60 s stall).  It passed the reference set because
+    every capture in it shows a cog at full health.
     """
     fh, fw = frame.shape[:2]
     top = frame[: int(fh * 0.5)]
     hsv = cv2.cvtColor(top, cv2.COLOR_BGR2HSV)
     h_, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     sat = (s >= 150) & (v >= 120)
-    out: list[tuple[tuple[int, int, int, int], str]] = []
+    empty = (v <= HEALTH_BAR_EMPTY_V_MAX) & (s <= HEALTH_BAR_EMPTY_S_MAX)
+    candidates: list[tuple[tuple[int, int, int, int], str, int]] = []
     for color, lo, hi in HEALTH_HUE_BANDS:
         m = (sat & (h_ >= lo) & (h_ <= hi))
         if color == "red":
@@ -780,16 +932,21 @@ def find_health_bars(frame: np.ndarray) -> list[tuple[tuple[int, int, int, int],
         n, _labels, stats, cent = cv2.connectedComponentsWithStats(mask)
         for i in range(1, n):
             x, y, w, hh, area = (int(v_) for v_ in stats[i])
-            if not (HEALTH_BAR_W_MIN * fw <= w <= HEALTH_BAR_W_MAX * fw):
+            if not (HEALTH_BAR_H_MIN * fh <= hh <= HEALTH_BAR_H_MAX * fh):
                 continue
-            aspect = w / max(hh, 1)
-            if not (HEALTH_BAR_ASPECT_MIN <= aspect <= HEALTH_BAR_ASPECT_MAX):
+            if w > HEALTH_BAR_W_MAX * fw:         # the wide coloured track rows
                 continue
             if area < 0.45 * w * hh:              # reasonably filled rectangle
                 continue
-            out.append(((x, y, w, hh), color))
-    out.sort(key=lambda t: t[0][0])
-    return out
+            grown = _grow_bar_over_empty(empty, x, y, w, hh, fw)
+            if grown is None:
+                continue
+            bx, bw = grown
+            aspect = bw / max(hh, 1)
+            if not (HEALTH_BAR_ASPECT_MIN <= aspect <= HEALTH_BAR_ASPECT_MAX):
+                continue
+            candidates.append(((bx, y, bw, hh), color, area))
+    return _dedupe_bars(candidates)
 
 
 def find_toon_panels(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -897,7 +1054,7 @@ def read_cogs(frame: np.ndarray, suit_reader: GlyphReader,
         level = _parse_level(text)
         if level is None:
             conf = 0.0
-        frac = _health_fraction(frame, (bx, by, bw, bh))
+        frac = _bar_fill_fraction(frame, (bx, by, bw, bh))
         # Plate bbox from bar geometry: bar is the bottom-right of the plate.
         plate = (int(bx - 1.3 * bw), int(by - 3.6 * bh),
                  int(2.6 * bw), int(5.3 * bh))

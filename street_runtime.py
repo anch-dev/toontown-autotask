@@ -700,19 +700,23 @@ class CogPipeline:
             self._classifier = TTCNametagClassifier(read_levels=True)
         return self._classifier
 
-    def set_home_target(self, name: str | None = "any", *, min_level=None) -> None:
+    def set_home_target(
+        self, name: str | None = "any", *, min_level=None, names=None
+    ) -> None:
         """Arm cog homing (pass-through to CogAvoider).
 
-        A named / min-level spec needs identities, so it forces the classifier
-        on even under ``--no-cog-classify``: homing cannot match a name it
-        never read.
+        A named / allow-listed / min-level spec needs identities, so it forces
+        the classifier on even under ``--no-cog-classify``: homing cannot match
+        a name it never read.
         """
         if self.avoider is None:
             return
-        self.avoider.set_home_target(name, min_level=min_level)
+        self.avoider.set_home_target(name, min_level=min_level, names=names)
         need_class = (
-            name is not None and str(name).lower() != "any"
-        ) or min_level is not None
+            bool(names)
+            or (name is not None and str(name).lower() != "any")
+            or min_level is not None
+        )
         if need_class:
             self._ensure_classifier()
 

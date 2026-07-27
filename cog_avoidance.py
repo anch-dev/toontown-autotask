@@ -67,7 +67,8 @@ Homing mode (opt-in) — deliberately steer INTO a cog
 :meth:`CogAvoider.set_home_target` arms the inverse of avoidance: instead of
 routing around cogs the toon drives into a chosen one to start a battle (for
 defeat-cog tasks). Target selection needs N-consecutive-frame agreement with
-the spec (name or ``"any"``, optional min level) before locking — the
+the spec (``"any"``, one name, or an explicit ``names`` allow-list — a whole
+department, say — plus an optional min level) before locking — the
 classifier is unreliable — then tracks the locked cog by detection
 association, unlocking after M frames without a sighting. While a target is
 locked and live its wedge is NOT painted and its bearing becomes the steering
@@ -453,7 +454,13 @@ class CogAvoider:
         self.home_unlock_frames = home_unlock_frames
         # Homing spec (set via set_home_target): None = homing OFF. Persists
         # across reset(); only the per-track lock is cleared on reset.
+        # ``_home_names`` is the lowercased set of acceptable identity names;
+        # EMPTY means "any name" (``_home_name`` is then just the label shown
+        # in logs). Keeping the label and the match set apart is what lets a
+        # department spec ("Lawbot") match eight cog names none of which is
+        # the word the task said.
         self._home_name: str | None = None
+        self._home_names: frozenset[str] = frozenset()
         self._home_min_level: int | None = None
         self.reset()
 
@@ -475,25 +482,46 @@ class CogAvoider:
     # ------------------------------------------------------------------
 
     def set_home_target(
-        self, name: str | None = "any", *, min_level: int | None = None
+        self,
+        name: str | None = "any",
+        *,
+        min_level: int | None = None,
+        names: Sequence[str] | None = None,
     ) -> None:
-        """Arm homing: steer into a cog matching ``name`` (or ``"any"``).
+        """Arm homing: steer into a cog matching the spec.
 
         ``name`` is a TTC cog name (e.g. ``"Flunky"``) matched case-
-        insensitively against the classifier identity, or ``"any"`` to home
-        on whichever matching cog is largest/nearest regardless of type
-        (needs no classification). ``min_level`` optionally requires the read
-        level to be at least this — but the level read is unreliable (see
-        NAMETAG_YOLO.md), so a level gate will reject most detections; prefer
-        ``None`` unless you specifically want that.
+        insensitively against the classifier identity, or ``"any"`` to home on
+        whichever cog is largest/nearest regardless of type (needs no
+        classification at all). ``names`` is an explicit allow-list — pass it
+        for a spec that is not one cog and not every cog, a whole department
+        being the case that exists (``name="Lawbot", names=[...]``); ``name``
+        is then only the label. An EMPTY ``names`` and a non-``"any"`` ``name``
+        mean the same thing they always did: that one name.
+
+        ``min_level`` is a floor on the read level, applied **leniently**: a
+        detection is rejected only when its level was actually READ and is
+        below the floor. Level digits sit at the template-matching noise floor
+        (NAMETAG_YOLO.md), so requiring a positive read rejected nearly every
+        detection and homing simply never locked (FM-14). An unread level is
+        therefore a maybe, not a no — but a *confirmed* match still outranks it
+        when both are on screen (:meth:`_spec_confirmed`).
 
         Changing the spec clears any existing lock so the next lock respects
         the new spec. ``None`` is equivalent to :meth:`clear_home_target`.
         """
-        if name is None:
+        if name is None and not names:
             self.clear_home_target()
             return
-        self._home_name = name
+        label = (name or "").strip()
+        allowed = frozenset(n.lower() for n in (names or ()) if n)
+        # An empty label with no allow-list is "any", never a match set of one
+        # empty string -- that would arm a spec no detection can satisfy, which
+        # is the failure this whole path exists to make unrepresentable.
+        if not allowed and label and label.lower() != "any":
+            allowed = frozenset({label.lower()})
+        self._home_name = label or "any"
+        self._home_names = allowed
         self._home_min_level = min_level
         self._home_lock_id = None
         self._home_missing = 0
@@ -501,6 +529,7 @@ class CogAvoider:
     def clear_home_target(self) -> None:
         """Disarm homing and drop any lock; plain avoidance resumes."""
         self._home_name = None
+        self._home_names = frozenset()
         self._home_min_level = None
         self._home_lock_id = None
         self._home_missing = 0
@@ -511,15 +540,34 @@ class CogAvoider:
         return self._home_name is not None
 
     def _spec_match(self, threat: DetectionThreat) -> bool:
-        """Does this detection satisfy the armed homing spec?"""
+        """Could this detection be the cog we want? (lenient — see below)
+
+        A criterion the classifier could not read does NOT reject: the name
+        gate needs a positive match (we cannot home on a specific cog without
+        reading its tag), but an unread LEVEL passes. See
+        :meth:`set_home_target` for why, and :meth:`_spec_confirmed` for how
+        the two are ranked against each other.
+        """
         if self._home_name is None:
             return False
-        if self._home_name != "any":
-            if threat.name is None or threat.name.lower() != self._home_name.lower():
+        if self._home_names:
+            if threat.name is None or threat.name.lower() not in self._home_names:
                 return False
         if self._home_min_level is not None:
-            if threat.level is None or threat.level < self._home_min_level:
+            if threat.level is not None and threat.level < self._home_min_level:
                 return False
+        return True
+
+    def _spec_confirmed(self, threat: DetectionThreat) -> bool:
+        """Did this detection satisfy every armed criterion by a real READ?
+
+        Only meaningful for matches. It separates "this is the cog we want"
+        from "this might be" so lock selection can prefer the former; with no
+        level floor armed every match is confirmed and ranking is by size
+        alone, exactly as before.
+        """
+        if self._home_min_level is not None and threat.level is None:
+            return False
         return True
 
     def _lane_widening(self, height_fraction: float) -> float:
@@ -722,8 +770,17 @@ class CogAvoider:
                 and self._spec_match(t.threat)
             ]
             if candidates:
-                # Largest tag == nearest cog is the best thing to walk into.
-                best = max(candidates, key=lambda t: t.threat.height_fraction)
+                # Largest tag == nearest cog is the best thing to walk into --
+                # but a detection that CONFIRMS the whole spec outranks one
+                # that only fails to contradict it (an unread level), however
+                # close the latter is.
+                best = max(
+                    candidates,
+                    key=lambda t: (
+                        self._spec_confirmed(t.threat),
+                        t.threat.height_fraction,
+                    ),
+                )
                 self._home_lock_id = best.track_id
                 self._home_missing = 0
                 home_target = best

@@ -45,7 +45,8 @@ SOURCE_JSON = "json"
 HQ_OPTION_KEY = "hq-pickup"
 
 # The building name Toon HQ doors carry in graphs.json (see graph_io.find_building).
-TOON_HQ_BUILDING = "Toon HQ"
+# Shared with the resolver, which sends a FINISHED task to the same door.
+TOON_HQ_BUILDING = task_resolver.TOON_HQ_BUILDING
 
 # ToonTasks slots a toon can carry. Fewer posters than this on the book page
 # means there is room to pick another task up.

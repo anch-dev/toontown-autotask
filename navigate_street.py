@@ -171,11 +171,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--home-cog",
-        metavar="NAME|any",
+        metavar="NAME|DEPT|any",
         default=None,
         help="HOMING: deliberately steer INTO a cog to start a battle instead "
-        "of avoiding it. Pass a cog name (e.g. Flunky) or 'any' for the "
-        "nearest cog. Optional min level via --home-min-level. The route "
+        "of avoiding it. Pass a cog name (e.g. Flunky), a department (e.g. "
+        "Lawbot, matching any of its eight cogs) or 'any' for the nearest "
+        "cog whatever it is. Optional min level via --home-min-level. The route "
         "still provides corridor context; the locked target overrides the "
         "pull. (For defeat-cog tasks; battle entry itself is the mission FSM.)",
     )
@@ -211,9 +212,18 @@ def main() -> None:
         classify=not args.no_cog_classify,
     )
     if args.home_cog is not None:
-        cog.set_home_target(args.home_cog, min_level=args.home_min_level)
+        # Through the same vocabulary translation the task path uses, so a
+        # department or a plural works here too and the flag stays a faithful
+        # control for the task-driven hunt (FM-14).
+        from task_resolver import homing_spec
+
+        label, names = homing_spec(args.home_cog)
+        cog.set_home_target(
+            label, min_level=args.home_min_level, names=names or None
+        )
         print(
-            f"HOMING armed: steering into '{args.home_cog}'"
+            f"HOMING armed: steering into '{label}'"
+            + (f" (any of {len(names)} cogs)" if names else "")
             + (
                 f" (level >= {args.home_min_level})"
                 if args.home_min_level is not None

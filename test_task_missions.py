@@ -1,5 +1,8 @@
 """Golden tests for the task -> legs mission builder (task_missions)."""
 
+import contextlib
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,8 +14,39 @@ from task_missions import (
     UnsupportedTaskError,
     _return_leg,
     build_task_mission,
+    shuttle_labels,
+    street_playgrounds,
+    supported_streets,
 )
 from task_resolver import COG, DOOR, NONE, CogSpec, ResolvedDestination
+import task_vocab as vocab
+
+
+# --- synthetic graphs.json fixtures ----------------------------------------
+# Real graphs.json cannot express the shapes the refusals are about (a
+# one-tunnel street, an ungraphed neighbour), so build them.
+
+def _node(node_id, x=0.0, y=0.0, **extra):
+    return {"id": node_id, "x": float(x), "y": float(y), **extra}
+
+
+def _tunnel(node_id, label, x=0.0, y=0.0):
+    return _node(node_id, x, y, label=label, type="tunnel")
+
+
+def _entry(nodes, edges):
+    return {
+        "nodes": nodes,
+        "edges": [{"start": a, "end": b, "distance": 1.0} for a, b in edges],
+    }
+
+
+@contextlib.contextmanager
+def _graphs_file(graphs):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "graphs.json"
+        path.write_text(json.dumps(graphs))
+        yield path
 
 
 def _visit_dest():
@@ -23,11 +57,11 @@ def _visit_dest():
     )
 
 
-def _cog_dest(count=1, name="Bloodsucker", min_level=None):
+def _cog_dest(count=1, name="Bloodsucker", min_level=None, dept="Lawbot"):
     return ResolvedDestination(
         resolvable=True, target_kind=COG, playground="Toontown Central",
         street="loopylane", street_name="Loopy Lane",
-        cog_spec=CogSpec(name=name, dept="Lawbot", min_level=min_level, count=count),
+        cog_spec=CogSpec(name=name, dept=dept, min_level=min_level, count=count),
         reason="farm cogs",
     )
 
@@ -111,6 +145,226 @@ class CogMissionTests(unittest.TestCase):
         self.assertEqual(plan.home_target.min_level, 6)
 
 
+class HomeTargetSpecTests(unittest.TestCase):
+    """FM-14: the card's cog word is not the word a nametag says.
+
+    Arming the word verbatim is why a generic hunt avoided every cog on the
+    street -- ``set_home_target("Cogs")`` can never match a classifier that
+    only ever returns real cog names.
+    """
+
+    def test_generic_cog_word_arms_any(self) -> None:
+        for word in vocab.GENERIC_COG_WORDS:            # Cogs, Skelecogs, V2.0
+            plan = build_task_mission(
+                _cog_dest(count=3, name=word, dept=None), start_on_street=True
+            )
+            self.assertEqual(plan.home_target.name, "any", word)
+            self.assertEqual(plan.home_target.names, (), word)
+
+    def test_no_cog_word_at_all_arms_any(self) -> None:
+        plan = build_task_mission(
+            _cog_dest(name=None, dept=None), start_on_street=True
+        )
+        self.assertEqual(plan.home_target.name, "any")
+
+    def test_generic_word_with_a_department_expands_to_its_cogs(self) -> None:
+        # "20 Sellbots" reads as a generic word plus a department.
+        plan = build_task_mission(
+            _cog_dest(count=20, name="Cogs", dept="Sellbot"), start_on_street=True
+        )
+        self.assertEqual(plan.home_target.name, "Sellbot")
+        self.assertEqual(plan.home_target.names, tuple(vocab.COGS["Sellbot"]))
+        self.assertIn("Cold Caller", plan.home_target.names)
+        self.assertNotIn("Bloodsucker", plan.home_target.names)
+
+    def test_department_plural_expands_to_its_cogs(self) -> None:
+        plan = build_task_mission(
+            _cog_dest(name="Lawbots", dept="Lawbot"), start_on_street=True
+        )
+        self.assertEqual(plan.home_target.name, "Lawbot")
+        self.assertEqual(plan.home_target.names, tuple(vocab.COGS["Lawbot"]))
+
+    def test_specific_cog_is_not_widened_to_its_department(self) -> None:
+        # The resolver fills dept in for a named cog too (it is that cog's
+        # department); homing must still target the ONE cog.
+        plan = build_task_mission(_cog_dest(name="Bloodsucker"), start_on_street=True)
+        self.assertEqual(plan.home_target.name, "Bloodsucker")
+        self.assertEqual(plan.home_target.names, ())
+
+    def test_plural_cog_name_is_canonicalized(self) -> None:
+        # Injected JSON reaches the resolver without task_reader's snapping.
+        plan = build_task_mission(_cog_dest(name="Bloodsuckers"), start_on_street=True)
+        self.assertEqual(plan.home_target.name, "Bloodsucker")
+
+    def test_irregular_plural_is_canonicalized(self) -> None:
+        plan = build_task_mission(
+            _cog_dest(name="Flunkies", dept="Bossbot"), start_on_street=True
+        )
+        self.assertEqual(plan.home_target.name, "Flunky")
+
+    def test_min_level_and_count_survive_every_branch(self) -> None:
+        for name, dept in (("Cogs", None), ("Lawbots", "Lawbot"),
+                           ("Bloodsucker", "Lawbot")):
+            plan = build_task_mission(
+                _cog_dest(count=8, name=name, min_level=2, dept=dept),
+                start_on_street=True,
+            )
+            self.assertEqual(plan.home_target.min_level, 2, name)
+            self.assertEqual(plan.home_target.count, 8, name)
+
+    def test_the_armed_spec_is_what_reaches_every_shuttle_leg(self) -> None:
+        plan = build_task_mission(
+            _cog_dest(count=3, name="Cogs", dept=None), start_on_street=True
+        )
+        for leg in plan.mission.legs:
+            self.assertEqual(leg.home_target, plan.home_target)
+
+
+class HomingChainTests(unittest.TestCase):
+    """The whole FM-14 chain: a task card word -> a cog the avoider locks onto.
+
+    Each layer was individually reasonable; the bug only existed in the
+    hand-off, so this asserts the hand-off. The live loop's one remaining step
+    (``navigate_mission`` calling ``set_home_target`` off the active leg) is
+    reproduced here verbatim.
+    """
+
+    FRAME = (800, 600)
+    COG = ((420.0, 200.0, 500.0, 242.0), 0.9)   # right of centre, near
+
+    def _arm(self, dest):
+        from cog_avoidance import CogAvoider
+
+        home = build_task_mission(dest, start_on_street=True).home_target
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target(
+            home.name, min_level=home.min_level, names=home.names or None
+        )
+        return avoider
+
+    def _drive(self, avoider, identities=None, frames=4):
+        state = None
+        for index in range(frames):
+            state = avoider.update(
+                [self.COG], self.FRAME, now=index * 0.1, identities=identities
+            )
+        return state
+
+    def test_generic_hunt_locks_onto_an_unidentified_cog(self) -> None:
+        # The headline symptom: "defeat 3 cogs" shuttled the street avoiding
+        # every cog. No classification at all is available here, which is
+        # exactly the common case on a live street.
+        avoider = self._arm(_cog_dest(count=3, name="Cogs", dept=None))
+        self.assertTrue(self._drive(avoider).homing_locked)
+
+    def test_generic_hunt_with_a_level_rider_still_locks(self) -> None:
+        # "3 Level 2+ Cogs": the level abstains, which used to reject.
+        avoider = self._arm(
+            _cog_dest(count=3, name="Cogs", min_level=2, dept=None)
+        )
+        self.assertTrue(self._drive(avoider).homing_locked)
+
+    def test_department_hunt_locks_onto_a_member(self) -> None:
+        avoider = self._arm(_cog_dest(count=4, name="Lawbots"))
+
+        class _Ident:
+            name, level = "Bloodsucker", None
+
+        self.assertTrue(self._drive(avoider, [_Ident()]).homing_locked)
+
+    def test_department_hunt_ignores_another_departments_cog(self) -> None:
+        avoider = self._arm(_cog_dest(count=4, name="Lawbots"))
+
+        class _Ident:
+            name, level = "Cold Caller", None
+
+        self.assertFalse(self._drive(avoider, [_Ident()], frames=6).homing_locked)
+
+    def test_named_hunt_still_needs_its_name(self) -> None:
+        # The case that always worked must not become a free-for-all.
+        avoider = self._arm(_cog_dest(count=2, name="Bloodsucker"))
+        self.assertFalse(self._drive(avoider, frames=6).homing_locked)
+
+        class _Ident:
+            name, level = "Bloodsucker", None
+
+        self.assertTrue(self._drive(avoider, [_Ident()]).homing_locked)
+
+
+class ShuttleLabelTests(unittest.TestCase):
+    """The patrol's two ends come from the street's graph, not Loopy Lane's.
+
+    "defeat 2 Short Change" resolves to Punchline Place, whose tunnels are
+    labelled ``dd``/``ttc``; the hard-coded pair made every leg die on
+    ``Expected one node labelled "mml-tunnel", found 0``.
+    """
+
+    def test_every_graphed_street_yields_two_shuttle_labels(self) -> None:
+        for street in sorted(supported_streets()):
+            labels = shuttle_labels(street)
+            self.assertEqual(len(labels), 2, street)
+
+    def test_the_playground_tunnel_sorts_last(self) -> None:
+        """The approach leg lands beside it, so the first shuttle leg goes far."""
+        for street, expected in (
+            ("loopylane", ("mml-tunnel", "ttc-tunnel")),
+            ("sillystreet", ("dg", "ttc")),
+            ("punchlineplace", ("dd", "ttc")),
+        ):
+            self.assertEqual(shuttle_labels(street), expected, street)
+
+    def test_labels_resolve_to_real_waypoints_on_their_own_graph(self) -> None:
+        for street in sorted(supported_streets()):
+            graph = load_graph(Path("graphs.json"), street)
+            nodes = [
+                AdjacentTarget(label).resolve(graph)
+                for label in shuttle_labels(street)
+            ]
+            self.assertEqual(len(set(nodes)), 2, street)   # two distinct ends
+
+    def test_cog_hunt_off_loopy_lane_builds_that_street_s_legs(self) -> None:
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=COG, street="punchlineplace",
+            street_name="Punchline Place",
+            cog_spec=CogSpec(name="Short Change", count=2),
+        )
+        plan = build_task_mission(dest, current_graph="punchlineplace")
+        self.assertEqual(plan.defeat_count, 2)
+        self.assertEqual(plan.mission.cycle_from, 0)
+        self.assertEqual(
+            [leg.target.entrance_label for leg in plan.mission.legs],
+            ["dd", "ttc"],
+        )
+
+    def test_an_ungraphed_street_has_no_shuttle(self) -> None:
+        self.assertEqual(shuttle_labels("nowhere"), ())
+
+
+class StreetPlaygroundDerivationTests(unittest.TestCase):
+    """The street -> playground map is read off the playground graphs."""
+
+    def test_ttc_streets_are_discovered_from_its_tunnel_labels(self) -> None:
+        self.assertEqual(
+            street_playgrounds(),
+            {"loopylane": "ttc", "sillystreet": "ttc", "punchlineplace": "ttc"},
+        )
+
+    def test_a_tunnel_to_an_ungraphed_area_is_not_supported(self) -> None:
+        """ttc labels a goofyspeedway tunnel, but there is no such graph."""
+        self.assertNotIn("goofyspeedway", supported_streets())
+
+    def test_a_newly_graphed_street_needs_no_code_change(self) -> None:
+        with _graphs_file({
+            "ttc": _entry([_tunnel(0, "newstreet"), _node(1)], [(0, 1)]),
+            "newstreet": _entry(
+                [_tunnel(0, "ttc"), _node(1), _node(2), _tunnel(3, "far")],
+                [(0, 1), (1, 2), (2, 3)],
+            ),
+        }) as path:
+            self.assertEqual(supported_streets(path), {"newstreet"})
+            self.assertEqual(shuttle_labels("newstreet", path), ("far", "ttc"))
+
+
 class RefusalTests(unittest.TestCase):
     def test_unresolvable_is_refused(self) -> None:
         dest = ResolvedDestination(resolvable=False, reason="building not found")
@@ -141,13 +395,18 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(door.graph_name, "sillystreet")
 
     def test_cog_hunt_on_a_one_tunnel_street_is_refused(self) -> None:
-        dest = ResolvedDestination(
-            resolvable=True, target_kind=COG, street="sillystreet",
-            street_name="Silly Street", cog_spec=CogSpec(name="Cog"),
-        )
-        with self.assertRaises(UnsupportedTaskError) as cm:
-            build_task_mission(dest, start_on_street=False)
-        self.assertIn("one tunnel", str(cm.exception))
+        """A street with a single tunnel has no shuttle to run."""
+        with _graphs_file({
+            "ttc": _entry([_tunnel(0, "deadend"), _node(1)], [(0, 1)]),
+            "deadend": _entry([_tunnel(0, "ttc"), _node(1)], [(0, 1)]),
+        }) as path:
+            dest = ResolvedDestination(
+                resolvable=True, target_kind=COG, street="deadend",
+                street_name="Dead End", cog_spec=CogSpec(name="Cog"),
+            )
+            with self.assertRaises(UnsupportedTaskError) as cm:
+                build_task_mission(dest, start_on_street=False, graphs_path=path)
+        self.assertIn("two tunnels", str(cm.exception))
 
     def test_none_target_kind_is_refused(self) -> None:
         dest = ResolvedDestination(

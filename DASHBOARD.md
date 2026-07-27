@@ -227,27 +227,112 @@ task.
 | Verdict | When | What happens |
 |---|---|---|
 | `REFUSE` | laff below `--laff-floor` (default 10), or the task is unrunnable | START does nothing; the reason is shown in red |
-| `GAG_SHOP` | both level-3 attack gags at or below 1 (`gag_stock.GagStock.sufficient`) | drive to the gag shop door first, wait for you to restock, then continue to the task |
+| `GAG_SHOP` | both level-3 attack gags at or below 1 (`gag_stock.GagStock.sufficient`) | drive to the gag shop door first, wait for you to restock, re-read the gag page, then continue to the task |
 | `GO` | otherwise | load the task's mission and start driving |
 
 Checks run in refusal order — a toon too hurt to fight is never sent shopping
 first. **Unknown values never block**: no gag reader means a warning and a `GO`.
-`--no-gag-check` skips the gag half entirely.
+`--no-gag-check` skips the gag half entirely — the Gags row still shows `LOW`
+when it does, so the console prints the gate's state on every START:
 
-The gag-shop detour routes to the `Gag Shop` door in the current playground
-graph (`ttc` node 14). Coming back out is detected by
-`preflight.ShopExitWatcher`: coordinates lost (inside), then a **stable** lock
-for 1.5 s (the flicker during the door transition does not count). A graph
-without that door reports `no 'Gag Shop' door in graph '<key>' — graph it in
-Graph Studio` rather than driving somewhere wrong.
+```
+preflight GAG_SHOP: THROW and SQUIRT spent (T3:0 S3:1) - restock first
+    (laff=23, gags=T3:0 S3:1, gag check on)
+```
+
+### The restock detour
+
+`preflight.RestockTrip` is the whole detour as one state machine, and the
+message line narrates every phase:
+
+| Phase | What the bot is doing | Message |
+|---|---|---|
+| `DRIVING` | routing to the `Gag Shop` door in the current playground graph (`ttc` node 14) | `restocking first: ...` |
+| `AT_DOOR` | walked in through the door, parked with controls off, watching for you | `at the gag shop - buy gags, I'll re-check when you come out` |
+| `CHECKING` | you came back out; the book is open on the gag page | `back outside - checking gags...` |
+| `READY` | the new stock passes the sufficiency rule; the task's mission is loaded | `restocked - resuming the task` |
+
+**You do the shopping** — indoor navigation and the shopkeeper are yours. The
+door leg is drive-through, so the bot walks *in* and hands over there.
+
+While the trip runs, the **executor is held** (`TaskExecutor.hold`) and the
+loop's terminal-state break is disabled. Both are load-bearing: the task is
+still queued on the runner so the panel keeps showing it, and without the hold
+the executor resolved that task on the next tick and loaded the task's mission
+straight over the detour — which is what "START ignored my low gags and drove to
+the task" looked like live (2026-07-27). Without the second, the toon walking
+through the shop door ends the run: a trip's `DONE` is "parked in the shop", not
+"mission complete".
+
+Coming back out is detected by `building_exit.BuildingExitWatcher`, which counts
+**door blackouts and nothing else**: every crossing blacks the screen out and
+back in, so the way out is the *second* blackout since the bot parked — one in,
+one out — confirmed once the screen has stayed clear for 1.5 s. The coordinate
+lock is not consulted at all, and both halves of that are deliberate:
+
+* it cannot tell the two sides of the door apart (shop and NPC interiors have
+  their own readable coordinate frame, so a lock comes back seconds after the
+  toon walks *in*); and
+* **waiting for one deadlocks.** After a zone change the F1 panel only returns
+  once the runner's wiggle-forward recovery runs, and that recovery never runs
+  while the bot is parked at a door — so the bot waited for a fix that could not
+  arrive until it stopped waiting. The re-read now starts on the transition
+  itself and whatever runs next re-locks by driving.
+
+The watcher is armed only at the door, so the tunnel a street-side toon takes
+back into the playground is not counted as a shop visit either, and the per-tick
+decision is pure (`preflight.restock_tick`) so the wiring is testable without
+the game.
+
+Coming back out is not coming back *stocked*: the exit only buys a fresh
+`gag_reader.read_gag_stock` pass (on a worker thread, like INIT's survey), and
+the same `GagStock.sufficient` rule decides. Still short → the message says so
+and the bot goes back to waiting, re-armed, for as many trips as you need. An
+unreadable gag page does not block, consistent with the rest of the gate.
+
+A successful re-read also refreshes the Gags row (and what the next START's
+preflight sees), so a restocked toon stops showing `LOW`.
+
+If a watchdog reset or STOP eats the trip, it is cancelled with `restock trip
+interrupted - press START again` rather than waiting forever wherever it
+stopped; if the *drive* to the shop fails outright the bot parks in IDLE with
+the reason instead of ending the run.
+
+A graph without that door reports `no 'Gag Shop' door in graph '<key>' — graph
+it in Graph Studio` rather than driving somewhere wrong.
+
+## Visits: the bot drives, you do the NPC
+
+A VISIT (including a Toon HQ task) ends with a drive-through door, so the bot
+walks the toon *into* the building and then **stops**, controls off, message
+`inside - talk to the NPC, I'll wait`. Walking in is not completing the task —
+what completes it is the conversation, which the bot cannot have. So it waits
+for **you** to walk back out (one door blackout in, one out — the same
+`building_exit` watcher the gag shop uses), and only then treats the visit as
+over.
+
+On the way out it parks in IDLE and **re-surveys the book**: a finished visit is
+not a ticked box, the NPC *replaces* the card with the next stage of the chain,
+so re-reading the task list is the only honest check available. The picker then
+shows whatever you now have and you press START again — one task per START.
+(`--task-mission` keeps the old chain-straight-into-the-next behaviour for
+unattended dev runs.)
+
+Two things this replaced, both wrong in the same way — they treated *entering*
+as *finishing*:
+
+* the executor drove a `DoorRecoveryHandler` straight back out of the door and
+  acked the task, so a Toon HQ visit was "complete" the moment the toon stepped
+  inside, with the bot walking the toon out from under you; and
+* the loop fired a book read "after a building visit" on that same edge, which
+  opened the Shticker book over your conversation.
 
 ## Task progress
 
-Progress is read from the game rather than inferred. After each **deliberate
-interaction** — a won battle (`BATTLE → ACQUIRING`) or a finished building visit
-— the loop re-reads the End panel on a worker thread and updates the Progress
-row from the task's own "N of M" line. That closes the loop without needing cog
-identity verification.
+Progress is read from the game rather than inferred: a cog hunt's VERIFY phase
+reads the ToonTasks page once, when the bot believes the tally is met, and the
+book's "N of M" overrides its own count. Visits are checked by the post-exit
+survey above. Nothing opens the book per-battle or per-door any more.
 
 ## Live laff
 

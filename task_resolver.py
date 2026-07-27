@@ -17,7 +17,11 @@ Resolution rules
   (e.g. a Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.
 * **RECOVER** -- resolves exactly like DEFEAT_COG (the item drops from
   defeating those cogs).
-* **COMPLETE / DEFEAT_BUILDING / unknown** -> NONE with a reason.
+* **COMPLETE** -- a finished task, which still has to be handed in.  The card's
+  "Return to:" block is either a named building (resolved exactly like a VISIT)
+  or ``Toon HQ / Any Street / Any Neighborhood``, which resolves to the
+  playground's own Toon HQ door.
+* **DEFEAT_BUILDING / unknown** -> NONE with a reason.
 * A street with no graph in graphs.json -> ``resolvable=False`` with a reason.
 
 Import discipline: torch is never imported.  ``task_reader`` is TYPE_CHECKING
@@ -53,8 +57,65 @@ COG_DEPARTMENTS: dict[str, str] = {
     name: dept for dept, names in COGS.items() for name in names
 }
 
+# The sentinel meaning "whichever cog is nearest" in a homing spec.  Matching
+# needs no classifier at all, which is why every unnameable spec ends here.
+HOME_ANY = "any"
+
+
+def homing_spec(
+    name: str | None, dept: str | None = None
+) -> tuple[str, tuple[str, ...]]:
+    """Translate a task's cog word into ``(label, allowed names)`` for homing.
+
+    The word a task CARD prints and the word a nametag CLASSIFIER returns come
+    from different vocabularies, and conflating them is FM-14 -- a "defeat 3
+    Cogs" task armed the literal string ``"Cogs"``, which no classifier can
+    ever return, so the toon shuttled the street avoiding every cog on it.
+
+    Three cases:
+
+    * a specific cog (``"Bloodsucker"``, or the card's plural
+      ``"Bloodsuckers"``) -> itself, no allow-list.  The only case where the
+      two vocabularies already agreed.
+    * a **department** (``"Lawbot"`` / ``"Lawbots"``, or ``dept`` alongside a
+      generic word) -> that department's eight cog names as the allow-list,
+      because no nametag says "Lawbot".  ``dept`` alone is NOT enough to widen
+      a spec: the resolver fills it in for a specific cog too, so the specific
+      case is tested first.
+    * anything else -- a generic word, an unknown word, nothing at all ->
+      :data:`HOME_ANY`.  Skelecogs and v2.0 cogs land here deliberately: they
+      wear the same NAMES as their flesh counterparts, so no name-based spec
+      distinguishes them (exact on TTC streets, where nothing else spawns).
+
+    Returns a plain tuple pair rather than a ``HomeTarget`` so the pure
+    steering side (``navigate_street --home-cog``) can use it without dragging
+    in the mission layer.
+    """
+    canonical = vocab.COG_PLURALS.get(name, name) if name else None
+    if canonical in vocab.COG_NAMES:
+        return canonical, ()
+    department = None
+    if canonical in vocab.COG_DEPTS:                     # "Lawbot"
+        department = canonical
+    elif canonical in vocab.DEPT_PLURALS:                # "Lawbots"
+        department = vocab.DEPT_PLURALS[canonical]
+    elif dept in vocab.COG_DEPTS:                        # generic word + dept
+        department = dept
+    if department:
+        return department, tuple(COGS[department])
+    return HOME_ANY, ()
+
 # Placeholder door names to skip when matching (nameless3, HQdoor0, door1, ...).
 _PLACEHOLDER = vocab._PLACEHOLDER
+
+# Playground graphs and their display names.  A DOOR target on one of these is
+# reached without a tunnel leg (see task_missions.build_task_mission).  Source
+# of truth for the mapping is book_reset.PLAYGROUND_GRAPHS; kept local so the
+# resolver stays import-light, exactly as task_missions.PLAYGROUND_GRAPHS is.
+PLAYGROUND_GRAPH_NAMES: dict[str, str] = {"ttc": "Toontown Central"}
+
+# The building a finished task is handed in at, as graphs.json names its door.
+TOON_HQ_BUILDING = "Toon HQ"
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +335,57 @@ def _resolve_visit(task: "Task", graphs_path: Path) -> ResolvedDestination:
         reason=f"matched door '{bldg}' (fuzzy {_score:.0f})")
 
 
+def _resolve_complete(task: "Task", graphs_path: Path) -> ResolvedDestination:
+    """A FINISHED task: drive to wherever it is handed in.
+
+    The card's own "Return to:" block says where.  Two shapes exist:
+
+    * a named building ("Return to: Honey Haha / The Laughin' Place / Silly
+      Street") -- identical to a VISIT, so it resolves through the same path;
+    * ``Toon HQ / Any Street / Any Neighborhood`` -- an HQ Officer, and any HQ
+      will do, so the playground's own Toon HQ door is the shortest trip.  A
+      toon out on a street gets walked back in through the tunnel first
+      (``build_task_mission`` handles the playground-door case).
+
+    Which playground: the resolver is not told where the toon is standing, so
+    it takes the first graphed one.  That is exact while ``ttc`` is the only
+    graphed playground and there is no inter-playground router either way; a
+    second graphed playground needs the toon's current one passed in here.
+
+    The turn-in itself is the user's: like every other DOOR task the executor
+    parks inside with controls off and acks once the toon walks back out.
+    """
+    if task.location.building:
+        dest = _resolve_visit(task, graphs_path)
+        if dest.resolvable:
+            dest.reason = f"turn the finished task in at '{dest.building}'"
+        return dest
+    if not task.location.toon_hq:
+        return _unresolvable(
+            NONE, "COMPLETE task: the card names nowhere to turn it in")
+
+    from graph_io import find_building, load_graph
+
+    available = _available_graphs(graphs_path)
+    for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & available):
+        try:
+            graph = load_graph(Path(graphs_path), key)
+        except (OSError, ValueError):
+            continue
+        node = find_building(graph, TOON_HQ_BUILDING)
+        if node is None:
+            continue
+        name = PLAYGROUND_GRAPH_NAMES[key]
+        who = f" ({task.npc})" if task.npc else ""
+        return ResolvedDestination(
+            resolvable=True, target_kind=DOOR, playground=name,
+            street=key, street_name=name, door_node=node,
+            building=TOON_HQ_BUILDING,
+            reason=f"turn the finished task in at {name}'s Toon HQ{who}")
+    return _unresolvable(
+        NONE, f"no graphed {TOON_HQ_BUILDING!r} door to turn the task in at")
+
+
 def _resolve_cog(task: "Task", graphs_path: Path,
                  spawns_path: Path) -> ResolvedDestination:
     available = _available_graphs(graphs_path)
@@ -334,7 +446,5 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":
-        return _unresolvable(
-            NONE, "COMPLETE task: return to the NPC to turn in "
-                  "(NPC-location resolution not supported)")
+        return _resolve_complete(task, graphs_path)
     return _unresolvable(NONE, f"unhandled task kind '{kind}'")

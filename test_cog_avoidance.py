@@ -1067,6 +1067,105 @@ class HomingTests(unittest.TestCase):
         high = self._lock(avoider, detections, 3, identities=[_Ident("Flunky", 6)])
         self.assertTrue(high.homing_locked)
 
+    def test_min_level_gate_accepts_an_UNREAD_level(self) -> None:
+        # FM-14: the level digits sit at the classifier's noise floor, so
+        # requiring a positive read meant a level-gated hunt never locked onto
+        # anything. An unread level is a maybe, not a no.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=5)
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 3, identities=[_Ident("Flunky", None)]
+        )
+        self.assertTrue(state.homing_locked)
+
+    def test_confirmed_level_outranks_an_unread_one(self) -> None:
+        # Both match leniently; the one that actually READ a passing level is
+        # the better bet even though it is the smaller (further) tag.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=5)
+        detections = [tag(0.2, 0.05), tag(0.8, 0.09)]   # left far, right near
+        identities = [_Ident("Flunky", 6), _Ident("Flunky", None)]
+        state = self._lock(avoider, detections, 3, identities=identities)
+        self.assertTrue(state.homing_locked)
+        # The confirmed cog is on the LEFT => positive bearing.
+        self.assertGreater(state.homing_target_bearing, 0.0)
+
+    def test_a_read_level_below_the_floor_still_rejects(self) -> None:
+        # Leniency is only about the UNREAD case; a confident low read is a no.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any", min_level=5)
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 5, identities=[_Ident("Flunky", 2)]
+        )
+        self.assertFalse(state.homing_locked)
+
+    def test_names_allow_list_matches_any_member(self) -> None:
+        # A department spec: the label is "Lawbot", which no nametag ever says.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Lawbot", names=["Bloodsucker", "Big Wig"])
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 3, identities=[_Ident("Big Wig")]
+        )
+        self.assertTrue(state.homing_locked)
+
+    def test_names_allow_list_rejects_a_non_member(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Lawbot", names=["Bloodsucker", "Big Wig"])
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 6, identities=[_Ident("Cold Caller")]
+        )
+        self.assertFalse(state.homing_locked)
+        self.assertIsNone(avoider._home_lock_id)
+
+    def test_allow_list_picks_its_member_over_a_stranger(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Lawbot", names=list(("Bloodsucker", "Big Wig")))
+        detections = [tag(0.2, 0.07), tag(0.8, 0.07)]   # left, right
+        identities = [_Ident("Bloodsucker"), _Ident("Cold Caller")]
+        state = self._lock(avoider, detections, 3, identities=identities)
+        self.assertTrue(state.homing_locked)
+        self.assertGreater(state.homing_target_bearing, 0.0)  # left one
+
+    def test_any_needs_no_identities_at_all(self) -> None:
+        # The "any" sentinel must not depend on classification -- that is the
+        # whole point of routing a generic hunt through it.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any")
+        state = self._lock(avoider, [tag(0.85, 0.07)], 3)
+        self.assertTrue(state.homing_locked)
+
+    def test_names_only_arms_without_a_label(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target(None, names=["Bloodsucker"])
+        self.assertTrue(avoider.homing)
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 3, identities=[_Ident("Bloodsucker")]
+        )
+        self.assertTrue(state.homing_locked)
+
+    def test_none_with_no_names_still_disarms(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("any")
+        avoider.set_home_target(None)
+        self.assertFalse(avoider.homing)
+
+    def test_an_empty_label_arms_any_rather_than_nothing(self) -> None:
+        # A blank --home-cog must not build a match set of one empty string,
+        # which no detection could ever satisfy.
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("  ")
+        self.assertTrue(avoider.homing)
+        self.assertTrue(self._lock(avoider, [tag(0.85, 0.07)], 3).homing_locked)
+
+    def test_rearming_replaces_the_allow_list(self) -> None:
+        avoider = CogAvoider(home_lock_frames=2)
+        avoider.set_home_target("Lawbot", names=["Bloodsucker"])
+        avoider.set_home_target("Flunky")
+        state = self._lock(
+            avoider, [tag(0.85, 0.07)], 6, identities=[_Ident("Bloodsucker")]
+        )
+        self.assertFalse(state.homing_locked)
+
     def test_forward_veto_relaxed_only_for_locked_target(self) -> None:
         # A close central cog normally blocks forward; homing INTO it must
         # release forward so the toon walks in.

@@ -45,16 +45,27 @@ Perception → planning → keys, one tick at a time:
   `AvoidanceState.threats[i].name/.level` and the COG LOG panel);
   `laff_reader.py` (overworld laff dial, cheap, ~1 Hz).
 - **Navigation**: `graphs.json` + `graph_io.py` (streets graphed so far:
-  loopylane, ttc, altoavenue, seaweedstreet; schema in GRAPH_SCHEMA.md);
+  loopylane, sillystreet, punchlineplace, ttc, altoavenue, seaweedstreet;
+  schema in GRAPH_SCHEMA.md);
   `navigation.py` (GraphPlanner routes — incl. virtual attachment of
   edgeless door targets to their corridor; PathFollower steers, incl. the
   cruise progress gate).
 - **Cog avoidance + homing (VFH)**: `gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
-  steering targets the free gap nearest the route pull. `cog_avoidance.py`
+  steering targets the free gap nearest the route pull. A locked homing target
+  gets a lane cleared of **every** painter (`_clear_home_lane`), not just its
+  own cog wedge — the graphed corridor is a narrow band and cogs wander the
+  whole street, so walls and doors otherwise cover the cog the bot is trying to
+  walk into (FM-14, second half). `cog_avoidance.py`
   keeps threat assessment, the opt-in ghost memory (`--ghost-danger`), and
   the homing mode (`set_home_target` — locked target's wedge un-painted,
-  its bearing becomes the pull; `--home-cog` on navigate_street).
+  its bearing becomes the pull; `--home-cog` on navigate_street). A homing spec
+  is a *label* plus an *allow-list of classifier names* (empty = `"any"`, which
+  needs no classification), and the level floor is **lenient**: only a level
+  actually read below it rejects. Both because the task's word and the
+  classifier's word are different vocabularies — arming the card's literal
+  `"Cogs"` is FM-14, where a generic hunt avoided every cog on the street.
+  `task_resolver.homing_spec` is the one translation between them.
   `door_avoidance.py` is the key-level door veto, with a `target_door`
   whitelist for deliberate entry (`navigate_street --target-door <id>`).
 - **Mission FSM / integration seams**: `mission_contracts.py`
@@ -81,21 +92,65 @@ Perception → planning → keys, one tick at a time:
 - **Combat (recalibrated on real TTR captures 2026-07-24)**:
   `combat_vision.py` (BattleState: phase, gag grid, per-cog level plates +
   health bars, laff, timer, total gags; `read_cog_info_panel`,
-  `detect_run_confirmation`); `combat_policy.py` (`ThrowSquirtPolicy` —
+  `detect_run_confirmation`). **The health bar is the only entry point into a
+  cog plate** — level text, `plate_bbox` and health all derive from its bbox, so
+  losing the bar loses the whole cog. `find_health_bars` therefore returns the
+  WHOLE bar (fill + depleted remainder) and keys on the bar's invariant HEIGHT;
+  gating on the coloured fill's width read an empty roster for every damaged cog
+  and was the "blind from round 2" bug fixed 2026-07-27 (COMBAT.md TODO 2).
+  Every reference capture shows a cog at FULL health — never assume a reader
+  that passes them handles a damaged one; `combat_policy.py` (`ThrowSquirtPolicy` —
   level-matched throw→squirt for one cog, RUN for 2+); `combat_actions.py`
   (fraction-calibrated clicks incl. `run_away`, dry-run-able);
   `combat_controller.py` (`run_battle`). COMBAT.md has remaining coverage
   gaps (target-selection UI, non-green bars, sad state, reward screen).
-- **Tasks**: `task_reader.py` + `task_vocab.py` (End-key frame → `Task`;
-  TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict);
-  `task_executor.py` (task → legs → ack; **always constructed**, dormant with
-  no task — it is what turns a terminal DONE/FAILED into "park in IDLE", and
-  without it those states break the live loop and the process exits; a
-  completed RESET resumes the task from the playground rather than failing it);
+- **Tasks**: `task_reader.py` + `task_vocab.py` (book ToonTasks page → `Task`;
+  TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict. Two
+  page-level primitives, both fixed 2026-07-27: `detect_task_cards` takes the
+  pale-GREEN poster of a *completed* task as well as the cream one, and
+  "am I on the tasks page?" is `page_title_score` matching the rendered
+  "ToonTasks" heading — counting posters made an empty page, a completed task
+  and a tab click that never landed all look the same);
+  `task_executor.py` (task → legs → **verify** → ack; **always constructed**,
+  dormant with no task — it is what turns a terminal DONE/FAILED into "park in
+  IDLE", and without it those states break the live loop and the process exits;
+  a completed RESET resumes the task from the playground rather than failing it.
+  A cog hunt does NOT ack on its own tally: reaching `defeat_count` only means
+  *believed* done, and the VERIFY phase reads the ToonTasks page once and lets
+  the book's N/M override both the count and the requirement — disagreement
+  sends the toon back to hunting, agreement acks. The book is opened once per
+  believed completion, **not** after every defeated cog, which is what it used
+  to do purely to refresh a dashboard number.
+  A **VISIT / Toon HQ task is finished by the USER walking back out**, not by
+  the bot walking in: the INSIDE phase parks with controls off (the NPC
+  conversation is the user's and is what actually completes the task), watches
+  for the exit door blackout (`building_exit`), then acks. `auto_next=False`
+  (the dashboard) then parks in IDLE and fires `on_finished`, which re-surveys
+  the book — a completed visit is not a ticked box, the NPC REPLACES the card,
+  so a fresh task list is the only honest check. Entering used to ack
+  immediately AND walk the toon back out from under the user);
   `task_provider.py` (protocol) + `live_task_reader.py` (presses End) +
   `scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
   task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
-  graphs.json doors + `street_cog_spawns.json` suit splits).
+  graphs.json doors + `street_cog_spawns.json` suit splits; a **COMPLETE**
+  task is not a dead end — it resolves to its turn-in, the named building or
+  the playground's `Toon HQ` door, and runs as an ordinary DOOR mission).
+- **Doors the user walks back out of**: `building_exit.py`
+  (`BuildingExitWatcher`) — shared by the gag-shop detour and task visits.
+  Counts door **blackouts and nothing else**: one in, one out, parity seeded
+  by `arm()` (called mid-entry-blackout). Never look at the coordinate lock
+  here — it cannot tell the two sides of a door apart (interiors have their
+  own frame), and *waiting* for one deadlocks: the F1 panel only returns via
+  the runner's wiggle recovery, which never runs while the bot is parked.
+- **START gate + restock**: `gag_stock.py` (the sufficiency rule: both
+  level-3 attack tracks at or below 1) + `gag_reader.py` (book → GAG tab) +
+  `preflight.py` (`evaluate` → GO / GAG_SHOP / REFUSE, `plan_gag_shop`,
+  and the whole gag-shop detour as pure state: `RestockTrip` + `restock_tick`,
+  the per-tick decision the live loop applies).
+  The detour drives a mission that is NOT the task's, so it **holds** the
+  executor (`TaskExecutor.hold`) and disables the loop's terminal-state
+  break; skipping either is how a low-gag START drove to the task anyway /
+  exited the process at the shop door (DASHBOARD.md, MILESTONE.md M5).
 - **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
   strip, coordinate crop, cog/battle panel, and the rightmost COG LOG column —
   the last 5 cogs and how the classifier named them) as a BGR ndarray and knows
@@ -171,9 +226,17 @@ Next, in order:
 4. Door targeting (`navigate_street --target-door <id>`) and homing
    (`--home-cog any`) as standalone street tests.
 
-Known deferred: M4 interiors + NPC dialogue, Punchline Place has a graph but
-no labelled tunnel (so no route back out of it), cog-hunt identity (any won
-battle counts). Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
+Known deferred: M4 interiors + NPC dialogue, **a battle the bot didn't start ends the
+run** (FM-15: joining another toon's fight shows no gag panel, so it reads as a
+lost toon, escalates to a book reset that cannot run mid-battle, and the click
+opens Settings — joined battles are inevitable and fine to fight; the fix is to
+wait out an *unexplained* coords loss ~30 s instead of escalating through the
+blind window, and FM-16's shifted camera needs a sprint double-tap the wiggle
+recovery cannot produce), cog-hunt identity (any won
+battle still counts toward the tally — the executor's VERIFY phase now catches
+the *consequence* by trusting the book's count over its own, and gives up after
+`max_verify_rounds` disagreements, but nothing yet checks WHICH cog was
+fought). Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
 what remains there is recall on tags the F1 info bubble covers — the bot's own
 coordinate readout eats a third of the remaining abstentions — and the
 detector's own false positives on street geometry, which is a YOLO issue, not

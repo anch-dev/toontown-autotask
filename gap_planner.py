@@ -171,6 +171,16 @@ class GapPlanner:
         (matches the DoorGuard radius).
     min_gap_width_degrees:
         Free runs narrower than this are not admissible gaps.
+    home_clearance_degrees:
+        Width of the window around a HOMING target's bearing that is cleared
+        of every wedge -- wall, door and other cogs alike -- so a lane to the
+        target always exists. Skipping only the target's own cog wedge was
+        not enough: the corridor wall and shop doors kept painting over it,
+        which is FM-14's second half (the toon avoided a cog dead ahead
+        whenever the shuttle waypoint or a storefront was behind it). Widened
+        at use to at least one bin over ``min_gap_width_degrees``, since a
+        narrower lane is not an admissible gap and could not be steered
+        through.
     gap_margin_degrees:
         The steering target keeps this much clearance from a gap's edges
         (gaps narrower than twice the margin steer at their center).
@@ -204,6 +214,7 @@ class GapPlanner:
         gap_margin_degrees: float = 6.0,
         switch_margin_degrees: float = 15.0,
         crossing_penalty: float = 2.0,
+        home_clearance_degrees: float = 16.0,
     ) -> None:
         if bin_width_degrees <= 0.0 or span_degrees <= 0.0:
             raise ValueError("bin_width_degrees and span_degrees must be positive")
@@ -215,6 +226,8 @@ class GapPlanner:
             raise ValueError("threat thresholds must be positive")
         if min_gap_width_degrees <= 0.0:
             raise ValueError("min_gap_width_degrees must be positive")
+        if home_clearance_degrees <= 0.0:
+            raise ValueError("home_clearance_degrees must be positive")
         if gap_margin_degrees < 0.0 or switch_margin_degrees < 0.0:
             raise ValueError("margins must be non-negative")
         if crossing_penalty < 0.0:
@@ -237,6 +250,7 @@ class GapPlanner:
         self.gap_margin_degrees = gap_margin_degrees
         self.switch_margin_degrees = switch_margin_degrees
         self.crossing_penalty = crossing_penalty
+        self.home_clearance_degrees = home_clearance_degrees
         count = int(round(2.0 * span_degrees / bin_width_degrees)) + 1
         self._centers = tuple(
             -span_degrees + index * bin_width_degrees for index in range(count)
@@ -309,6 +323,51 @@ class GapPlanner:
                 threat.blocking or threat.threat >= self.hard_wedge_threat,
                 threat.blocking,
             )
+
+    def _clear_home_lane(
+        self,
+        cost: list[float],
+        hard: list[bool],
+        veto: list[bool],
+        home_bearing: float,
+    ) -> None:
+        """Free a lane to the homing target from EVERY painter.
+
+        Exempting the target's own cog wedge is not enough. The corridor wall
+        and the shop doors are painted from the route graph, and both routinely
+        cover a cog the bot is trying to walk into:
+
+        * the graphed corridor is a narrow band along the route, while cogs
+          wander the whole street and the wall probe only reaches 10 units --
+          so approaching the shuttle waypoint at a corridor's END makes the
+          forward bins unwalkable and the target unreachable, which is why the
+          toon "avoided a cog right in front of it whenever it was about to
+          turn";
+        * a cog standing in front of a storefront sits inside that door's hard
+          wedge, and Loopy Lane is lined with storefronts.
+
+        A cog is standing at that bearing, so the lane is walkable by
+        demonstration -- better evidence than a corridor polygon drawn for
+        route-following. What this does NOT relax is the irreversible part:
+        ``door_avoidance``'s key-level veto runs after the planner and still
+        owns doormat capture (FM-8), and the stall watchdog still backstops a
+        target that turns out to be behind real geometry.
+        """
+        # Widened to whatever the gap extractor will actually admit, rather
+        # than trusted to be wide enough: a caller who raises
+        # min_gap_width_degrees should not have to know homing exists.
+        half = (
+            max(
+                self.home_clearance_degrees,
+                self.min_gap_width_degrees + self.bin_width_degrees,
+            )
+            / 2.0
+        )
+        for index, bearing in enumerate(self._centers):
+            if abs(bearing - home_bearing) <= half:
+                cost[index] = 0.0
+                hard[index] = False
+                veto[index] = False
 
     def _wall_blocks(self, context: SteeringContext) -> list[bool] | None:
         """Per-bin corridor-wall blocking; None means walls are unknowable.
@@ -489,6 +548,9 @@ class GapPlanner:
             route_bearing = min(
                 self.span_degrees, max(-self.span_degrees, home_bearing)
             )
+            # After every painter, so the lane survives walls and doors too --
+            # and before forward_blocked is read, so walking IN is allowed.
+            self._clear_home_lane(cost, hard, veto, route_bearing)
         forward_blocked = veto[self._center_index]
 
         blocked = [

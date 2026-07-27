@@ -1,14 +1,19 @@
 """Golden tests for the Shticker-book ToonTasks page reader.
 
-Reference: ``reference_ui/tasks_book/toontasks_1_visit.png``, captured live
-2026-07-26 -- one VISIT card ("Honey Haha", The Laughin' Place, Silly Street,
-Toontown Central) with three empty slots.
+References, both captured live at 800x600:
+
+* ``reference_ui/tasks_book/toontasks_1_visit.png`` (2026-07-26) -- one VISIT
+  card ("Honey Haha", The Laughin' Place, Silly Street, Toontown Central) with
+  three empty slots.
+* ``reference_ui/tasks_book/toontasks_1_complete.png`` (2026-07-27) -- the same
+  page holding a FINISHED task: the poster is pale GREEN, headed COMPLETE, and
+  says to return to an HQ Officer at Toon HQ.
 
 Why this reader exists: pressing End was verified live to do NOTHING in TTR
 (the overlay `detect_slot_markers` targets is a Realms feature), and that
 marker hunt keys on a red circled digit which is the item-QUANTITY badge --
-present on RECOVER tasks, absent on VISIT ones. Locating the parchment poster
-instead is task-kind independent.
+present on RECOVER tasks, absent on VISIT ones. Locating the poster instead is
+task-kind independent.
 """
 
 from __future__ import annotations
@@ -16,15 +21,15 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-REFERENCE = (
-    Path(__file__).with_name("reference_ui") / "tasks_book" / "toontasks_1_visit.png"
-)
+_BOOK_DIR = Path(__file__).with_name("reference_ui") / "tasks_book"
+REFERENCE = _BOOK_DIR / "toontasks_1_visit.png"
+COMPLETE_REFERENCE = _BOOK_DIR / "toontasks_1_complete.png"
 
 
-def _load():
+def _load(path: Path = REFERENCE):
     import cv2 as cv
 
-    return cv.imread(str(REFERENCE))
+    return cv.imread(str(path))
 
 
 @unittest.skipUnless(REFERENCE.exists(), "ToonTasks page capture missing")
@@ -117,8 +122,52 @@ class ReadTaskPageTests(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(COMPLETE_REFERENCE.exists(), "COMPLETE page capture missing")
+class CompletedTaskCardTests(unittest.TestCase):
+    """A finished task's poster is pale GREEN, not parchment.
+
+    Keying the locator on cream alone made a completed task invisible, and
+    because "is this the tasks page?" was "can I see a poster?", the bot then
+    decided it had never reached the page at all and clicked the tab until its
+    retries ran out -- for the one board state it most needs to read.
+    """
+
+    def setUp(self):
+        self.frame = _load(COMPLETE_REFERENCE)
+        self.assertIsNotNone(self.frame)
+
+    def test_the_green_poster_is_found(self):
+        import task_reader as tr
+
+        boxes = tr.detect_task_cards(self.frame)
+        self.assertEqual(len(boxes), 1)
+        (x0, y0, x1, y1) = boxes[0]
+        self.assertAlmostEqual(x0, 142, delta=8)
+        self.assertAlmostEqual(y0, 105, delta=8)
+        self.assertAlmostEqual(x1 - x0, 244, delta=12)
+        self.assertAlmostEqual(y1 - y0, 172, delta=12)
+
+    def test_the_page_is_recognised_as_the_tasks_page(self):
+        from live_task_reader import is_tasks_page
+
+        self.assertTrue(is_tasks_page(self.frame))
+
+    def test_the_card_reads_as_a_completed_task(self):
+        import task_reader as tr
+
+        try:
+            slots = tr.read_task_page(self.frame)
+        except Exception as exc:                # no OCR backend installed
+            self.skipTest(f"task OCR unavailable: {exc!r}")
+        self.assertEqual(len(slots), 1)
+        self.assertTrue(slots[0].occupied)
+        task = slots[0].task
+        self.assertEqual(task.kind, "COMPLETE")
+        self.assertTrue(task.location.toon_hq)
+
+
 class TasksPagePredicateTests(unittest.TestCase):
-    def test_is_tasks_page_is_false_without_cards(self):
+    def test_is_tasks_page_is_false_on_a_blank_frame(self):
         import numpy as np
 
         from live_task_reader import is_tasks_page
@@ -131,6 +180,27 @@ class TasksPagePredicateTests(unittest.TestCase):
         from live_task_reader import is_tasks_page
 
         self.assertTrue(is_tasks_page(_load()))
+
+    def test_other_book_pages_are_rejected(self):
+        """The predicate must not let _click_until stop on the wrong page."""
+        import cv2 as cv
+
+        from live_task_reader import is_tasks_page
+
+        ui = Path(__file__).with_name("reference_ui")
+        others = [
+            ui / "gag_page_schticker_book.png",
+            ui / "return_to_pg" / "map_page_in_playground.png",
+            ui / "return_to_pg" / "ttr-screenshot-Fri-Jul-24-06-16-40-2026-26467.png",
+        ]
+        checked = 0
+        for path in others:
+            if not path.exists():
+                continue
+            checked += 1
+            self.assertFalse(is_tasks_page(cv.imread(str(path))), str(path))
+        if not checked:
+            self.skipTest("no other book-page captures")
 
 
 if __name__ == "__main__":

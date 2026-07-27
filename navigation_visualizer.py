@@ -672,9 +672,13 @@ def draw_battle_panel(
         image, title, (panel_x, header_y), cv.FONT_HERSHEY_SIMPLEX, 0.55,
         (60, 120, 240), 1, cv.LINE_AA,
     )
+    # DRY-RUN is the SURPRISING state (it means no gag is ever clicked and the
+    # fight will be lost to the round timer), so it gets the loud colour -- it
+    # used to be _MUTED, which is how a whole dry-run session went unnoticed.
     cv.putText(
-        image, "DRY-RUN" if dry_run else "LIVE", (x + width - 96, header_y),
-        cv.FONT_HERSHEY_SIMPLEX, 0.5, _MUTED if dry_run else _RED, 1,
+        image, "DRY-RUN: NO CLICKS" if dry_run else "LIVE",
+        (x + width - (200 if dry_run else 96), header_y),
+        cv.FONT_HERSHEY_SIMPLEX, 0.5, _AMBER if dry_run else _MUTED, 1,
         cv.LINE_AA,
     )
 

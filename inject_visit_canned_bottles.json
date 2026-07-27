@@ -1,0 +1,12 @@
+{
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Canned Bottles",
+                "street": "Silly Street"
+            },
+            "slot": 1
+        }
+    ]
+}

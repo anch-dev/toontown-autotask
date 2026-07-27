@@ -333,6 +333,99 @@ class HomingTests(unittest.TestCase):
             route_error + heading_bias, decision.target_bearing
         )
 
+    def test_corridor_END_does_not_hide_the_target(self) -> None:
+        # The live report: "it avoided a cog right in front of it again",
+        # noticed while the toon was about to turn at a shuttle waypoint. The
+        # route pull is overridden correctly -- what covered the cog was the
+        # corridor WALL, because the graphed corridor runs out at the waypoint
+        # and the 10-unit wall probe lands outside it.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=0.0, proximity=0.9, threat=0.8, blocking=True,
+            is_home_target=True,
+        )
+        at_the_end = corridor_context(position=(93.0, 0.0))
+        # Without a target the wall correctly blocks: this IS a real edge.
+        wall = planner.plan([], at_the_end)
+        self.assertTrue(wall.blocked)
+        planner.reset()
+        decision = planner.plan([target], at_the_end)
+        self.assertFalse(decision.blocked)
+        self.assertFalse(decision.forward_blocked)
+        self.assertAlmostEqual(decision.target_bearing, 0.0, places=6)
+
+    def test_shop_door_does_not_hide_the_target(self) -> None:
+        # A cog standing in front of a storefront sat inside that door's hard
+        # wedge, so the planner steered ~42 deg away from a cog dead ahead.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=0.0, proximity=0.9, threat=0.8, blocking=True,
+            is_home_target=True,
+        )
+        by_a_door = corridor_context(position=(50.0, 0.0), doors=[(58.0, 0.0)])
+        self.assertTrue(planner.plan([], by_a_door).forward_blocked)
+        planner.reset()
+        decision = planner.plan([target], by_a_door)
+        self.assertFalse(decision.forward_blocked)
+        self.assertAlmostEqual(decision.target_bearing, 0.0, places=6)
+
+    def test_route_pull_never_outvotes_the_target(self) -> None:
+        # The reported hypothesis, tested in the clear: even a hard shuttle
+        # turn must not pull steering off a locked target.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=0.0, proximity=0.9, threat=0.8, blocking=True,
+            is_home_target=True,
+        )
+        for route_error in (-80.0, -30.0, 0.0, 30.0, 80.0):
+            planner.reset()
+            decision = planner.plan(
+                [target], corridor_context(route_heading_error=route_error)
+            )
+            self.assertAlmostEqual(
+                decision.target_bearing, 0.0, places=6, msg=f"route {route_error}"
+            )
+
+    def test_the_freed_lane_is_only_around_the_target(self) -> None:
+        # The clearing must be a lane, not a licence: a wall 40 deg away from
+        # the target stays blocked.
+        planner = GapPlanner()
+        target = FakeThreat(
+            offset=0.0, proximity=0.9, threat=0.8, blocking=True,
+            is_home_target=True,
+        )
+        decision = planner.plan([target], corridor_context(position=(93.0, 0.0)))
+        # The corridor end blocks everything ahead; only the target's lane is
+        # admissible, so exactly one gap survives and it contains the target.
+        self.assertEqual(len(decision.gaps), 1)
+        low, high = decision.gaps[0]
+        self.assertLessEqual(low, 0.0)
+        self.assertGreaterEqual(high, 0.0)
+        self.assertLessEqual(high - low, planner.home_clearance_degrees + 5.0)
+
+    def test_clearance_widens_to_whatever_the_extractor_admits(self) -> None:
+        # A caller tuning min_gap_width_degrees must not silently disable
+        # homing by making the freed lane too narrow to be a gap.
+        planner = GapPlanner(home_clearance_degrees=4.0, min_gap_width_degrees=30.0)
+        target = FakeThreat(
+            offset=0.0, proximity=0.9, threat=0.8, blocking=True,
+            is_home_target=True,
+        )
+        decision = planner.plan([target], corridor_context(position=(93.0, 0.0)))
+        self.assertFalse(decision.blocked)
+        self.assertAlmostEqual(decision.target_bearing, 0.0, places=6)
+
+    def test_walls_and_doors_still_block_with_no_target(self) -> None:
+        # Nothing above may leak into ordinary avoidance.
+        planner = GapPlanner()
+        self.assertTrue(planner.plan([], corridor_context((93.0, 0.0))).blocked)
+        planner.reset()
+        self.assertTrue(
+            planner.plan(
+                [], corridor_context((50.0, 0.0), doors=[(58.0, 0.0)])
+            ).forward_blocked
+        )
+
     def test_no_homing_flag_leaves_fields_default(self) -> None:
         planner = GapPlanner()
         decision = planner.plan(

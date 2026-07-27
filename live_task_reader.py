@@ -177,13 +177,25 @@ class LiveTaskProvider:
 # Tasks live on the Shticker book's ToonTasks page (5th tab). This reader
 # navigates there the same way the gag reader reaches the gag page.
 
+TASKS_PAGE_TITLE = "ToonTasks"
+
+
 def is_tasks_page(frame) -> bool:
-    """True when the book is open on ToonTasks (at least one poster visible)."""
-    from task_reader import detect_task_cards
+    """True when the book is open on ToonTasks.
+
+    Keys on the PAGE TITLE, not on the posters.  Counting posters made an empty
+    page and a tab click that never landed the same thing, and -- worse -- a
+    toon whose only task was FINISHED also looked empty, because a completed
+    task's poster is pale green rather than parchment.  The predicate then never
+    passed, so ``_click_until`` clicked the tab until its retries ran out and
+    handed back "could not reach the tasks page" for the one board state the bot
+    most needs to read.  The title is on the page whatever the toon carries.
+    """
+    from task_reader import PAGE_TITLE_ACCEPT, page_title_score
 
     if frame is None or getattr(frame, "size", 0) == 0:
         return False
-    return bool(detect_task_cards(frame))
+    return page_title_score(frame, TASKS_PAGE_TITLE) >= PAGE_TITLE_ACCEPT
 
 
 def read_tasks_via_book(
@@ -201,9 +213,11 @@ def read_tasks_via_book(
     ``_click_until`` return without ever clicking the tab (the bug that broke
     the map page -- see book_reset.BUTTON_BAND_FRAC).
 
-    Returns ``[]`` when the page could not be reached. Note a toon with NO
-    tasks also yields ``[]``; INIT treats both as "no tasks offered", which is
-    the same outcome either way.
+    Returns ``[]`` when the page could not be reached, and ``[]`` again for a
+    toon with no tasks -- INIT treats both as "no tasks offered", the same
+    outcome either way.  The two are no longer confused *upstream* of this,
+    though: the predicate reads the page title, so an empty page still satisfies
+    it and the tab is clicked once rather than ``retries`` times.
     """
     from book_reset import BookResetActions, TASKS_TAB_FRAC
     from task_reader import read_task_page

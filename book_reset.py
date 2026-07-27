@@ -1072,10 +1072,11 @@ def survey_book(
                 survey.task_slots = read_task_page(grab("tasks"))
                 reached.append("tasks")
             else:
-                # A toon with NO tasks shows no posters, so the predicate can
-                # never pass -- indistinguishable from a failed tab click. Not
-                # an error: an empty task list is the correct answer either way.
-                reached.append("tasks (none visible)")
+                # This used to be logged as "tasks (none visible)", because the
+                # predicate counted posters and so could not pass for a toon
+                # with no tasks. It reads the page title now, so a failure here
+                # really is a failure to reach the page.
+                survey.errors.append("could not reach the tasks page")
     except Exception as exc:                    # pragma: no cover - defensive
         survey.errors.append(f"book survey error: {exc!r}")
     finally:

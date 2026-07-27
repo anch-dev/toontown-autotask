@@ -7,7 +7,7 @@ directives/snapshots -- no game, GPU or real MissionRunner needed.
 import unittest
 
 from mission_contracts import HandlerResult
-from task_executor import ExecutorTick, TaskExecutor
+from task_executor import ExecutorTick, ProgressReading, TaskExecutor
 from task_provider import StaticTaskProvider
 from task_resolver import COG, DOOR, CogSpec, ResolvedDestination
 
@@ -33,18 +33,74 @@ class FakeDirective:
         self.status = state
 
 
-class FakeExit:
-    """Scripted DoorRecoveryHandler stand-in for the visit-exit phase."""
+class FakeSnapshot:
+    """Just the two fields the INSIDE phase reads off a TickSnapshot."""
 
-    def __init__(self, results):
-        self.results = list(results)
-        self.entered = 0
+    def __init__(self, now=0.0, black_screen=False):
+        self.now = now
+        self.black_screen = black_screen
 
-    def enter(self, snapshot):
-        self.entered += 1
 
-    def step(self, snapshot):
-        return self.results.pop(0)
+def _walk_out(ex, t0=0.0, state="DONE"):
+    """The user's half of a visit: time inside, then the walk back out.
+
+    The entry blackout clears (the toon is in the building), the NPC
+    conversation happens, and then the door blacks the screen out and back in
+    one more time -- which is the only signal the executor waits for.
+    """
+    ex.post_update(FakeDirective(state), FakeSnapshot(t0, False), None)
+    ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 5.0, False), None)
+    ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 20.0, True), None)
+    ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 21.0, False), None)
+    return ex.post_update(
+        FakeDirective(state), FakeSnapshot(t0 + 23.0, False), None
+    )
+
+
+class FakeVerifier:
+    """Scripted ProgressVerifier: hands back queued book readings on demand.
+
+    ``busy_for`` refuses that many ``start`` calls the way the live probe does
+    when an abandoned read is still finishing (retry, not refusal); ``delay``
+    is how many ticks a started read takes before ``poll`` answers.
+    """
+
+    def __init__(self, readings=(), *, verifiable=True, busy_for=0, delay=0):
+        self.readings = list(readings)
+        self.verifiable = verifiable
+        self.busy_for = busy_for
+        self.delay = delay
+        self.starts = 0
+        self._pending = None
+        self._delay_left = 0
+
+    def can_verify(self, task):
+        return self.verifiable
+
+    def start(self, task):
+        if self.busy_for > 0:
+            self.busy_for -= 1
+            return False
+        self.starts += 1
+        self._pending = self.readings.pop(0) if self.readings else None
+        self._delay_left = self.delay
+        return True
+
+    def poll(self):
+        if self._pending is None:
+            return None                     # read still running
+        if self._delay_left > 0:
+            self._delay_left -= 1
+            return None
+        reading, self._pending = self._pending, None
+        return reading
+
+
+class FakeSnap:
+    """A snapshot with a clock, for the verification timeout."""
+
+    def __init__(self, now=0.0):
+        self.now = now
 
 
 _SNAP = object()   # opaque; the executor only forwards it to the exit handler
@@ -65,7 +121,15 @@ def _cog_dest(count=1):
     )
 
 
-def _make(runner, provider, *, resolve_map, exit_handler=None, auto_start=False):
+def _make(
+    runner,
+    provider,
+    *,
+    resolve_map,
+    auto_start=False,
+    verifier=None,
+    **kwargs,
+):
     loaded = []
 
     def on_load(mission):
@@ -77,14 +141,36 @@ def _make(runner, provider, *, resolve_map, exit_handler=None, auto_start=False)
         runner,
         provider=provider,
         on_load=on_load,
-        exit_handler=exit_handler or FakeExit([HandlerResult.done()]),
         planner_for=None,   # -> start_on_street False (deterministic prefix)
         resolve_fn=lambda task, path: resolve_map[task],
         auto_start=auto_start,
+        verifier=verifier,
         log=lambda *a, **k: None,
+        **kwargs,
     )
     ex._loaded = loaded
     return ex
+
+
+def _win(ex, snap=_SNAP, pos=(0.0, 0.0)):
+    """One won battle: the BATTLE -> ACQUIRING edge the executor counts."""
+    ex.post_update(FakeDirective("BATTLE"), snap, pos)
+    return ex.post_update(FakeDirective("ACQUIRING"), snap, pos)
+
+
+def _hunt(count, verifier, provider=None, **kwargs):
+    """A started cog hunt for ``count`` with ``verifier`` wired in."""
+    runner = FakeRunner()
+    cog = object()
+    runner.current_task = cog
+    runner.state = "ACQUIRING"
+    provider = provider if provider is not None else StaticTaskProvider([cog])
+    ex = _make(
+        runner, provider, resolve_map={cog: _cog_dest(count=count)},
+        verifier=verifier, **kwargs,
+    )
+    ex.pre_update((0.0, 0.0))
+    return runner, provider, ex
 
 
 # --- tests -----------------------------------------------------------------
@@ -114,6 +200,45 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(len(ex._loaded), 1)
         self.assertIs(runner.mission, ex._loaded[0])
 
+    def test_a_hold_keeps_the_detour_mission_on_the_runner(self) -> None:
+        """The gag-shop detour drives its own mission with the task still queued.
+
+        Without the hold the executor resolved that queued task on the very next
+        pre_update and loaded the TASK's mission over the detour -- START looked
+        like it had ignored the low-gag verdict and driven straight to the task.
+        """
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"          # driving to the gag shop
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _visit_dest()})
+        ex.hold("gag-shop detour")
+        for _ in range(5):
+            ex.pre_update(position=(0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertEqual(ex._loaded, [])
+        # Parked inside the shop: DONE must not be consumed as a task outcome.
+        self.assertFalse(
+            ex.post_update(FakeDirective("DONE"), _SNAP, (0.0, 0.0)).handled
+        )
+        self.assertEqual(runner.park_calls, 0)
+
+    def test_release_lets_the_offered_task_plan_start(self) -> None:
+        """Restocked: START re-loads the task and hands the plan over."""
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _visit_dest()})
+        ex.hold("gag-shop detour")
+        ex.pre_update(position=(0.0, 0.0))
+        ex.release()
+        ex.pre_update(position=(0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.plan.kind, "VISIT")
+
     def test_auto_start_activates_from_idle_without_start(self) -> None:
         runner = FakeRunner()          # stays IDLE, no current_task
         task = object()
@@ -132,14 +257,9 @@ class VisitThenCogEndToEndTests(unittest.TestCase):
         runner.current_task = visit
         runner.state = "ACQUIRING"
         provider = StaticTaskProvider([visit, cog])
-        exit_handler = FakeExit([
-            HandlerResult.busy(command=None, release_keys=True),   # WAIT_INTERIOR
-            HandlerResult.done("back on street"),                  # exited
-        ])
         ex = _make(
             runner, provider,
             resolve_map={visit: _visit_dest(), cog: _cog_dest(count=1)},
-            exit_handler=exit_handler,
         )
         pos = (0.0, 0.0)
 
@@ -152,15 +272,15 @@ class VisitThenCogEndToEndTests(unittest.TestCase):
         self.assertFalse(tick.handled)
         self.assertEqual(ex.phase_text, "driving to Bottled Cans")
 
-        # 3) inside the building -> exit phase begins
-        tick = ex.post_update(FakeDirective("DONE"), _SNAP, pos)
+        # 3) through the door -> parked inside, waiting for the user
+        tick = ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), pos)
         self.assertTrue(tick.handled)
-        self.assertEqual(ex.phase, TaskExecutor.EXIT)
-        self.assertEqual(exit_handler.entered, 1)
+        self.assertFalse(tick.controls_enabled)     # the user drives indoors
+        self.assertEqual(ex.phase, TaskExecutor.INSIDE)
+        self.assertEqual(len(provider), 2)          # NOT acked on the way in
 
-        # 4) exit completes -> ack visit, queue cog (pending), still not acked
-        #    until applied
-        tick = ex.post_update(FakeDirective("DONE"), _SNAP, pos)
+        # 4) the user comes back out -> ack visit, queue cog (pending)
+        tick = _walk_out(ex, t0=10.0)
         self.assertTrue(tick.handled)
         self.assertEqual(len(provider), 1)          # visit acked, cog remains
         self.assertIs(provider.poll(), cog)
@@ -202,6 +322,240 @@ class VisitThenCogEndToEndTests(unittest.TestCase):
             if expected < 3:
                 self.assertFalse(tick.handled)      # keep hunting
         self.assertTrue(tick.handled)               # third win completes
+        self.assertEqual(len(provider), 0)
+
+
+class VisitInsideTests(unittest.TestCase):
+    """A visit finishes when the USER walks back out, not when the bot walks in.
+
+    Entering the building used to be the whole visit: the executor drove a
+    door-recovery handler straight back out and acked. So a Toon HQ task read as
+    complete the moment the toon stepped inside -- before the NPC had said a
+    word, and with the bot walking the toon out from under the user.
+    """
+
+    def _visit(self, **kwargs):
+        runner = FakeRunner()
+        visit = object()
+        runner.current_task = visit
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([visit])
+        ex = _make(runner, provider, resolve_map={visit: _visit_dest()},
+                   **kwargs)
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex, visit
+
+    def test_entering_the_building_does_not_finish_the_task(self):
+        runner, provider, ex, _ = self._visit()
+        # Parked inside for a good while: the NPC conversation is the user's.
+        ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), None)
+        for t in (1.0, 5.0, 30.0, 120.0, 300.0):
+            tick = ex.post_update(FakeDirective("DONE"), FakeSnapshot(t), None)
+            self.assertTrue(tick.handled)         # the loop must not end the run
+            self.assertFalse(tick.controls_enabled)
+            self.assertEqual(ex.phase, TaskExecutor.INSIDE)
+        self.assertEqual(len(provider), 1)        # still not acked
+        self.assertEqual(runner.park_calls, 0)
+
+    def test_walking_back_out_finishes_it(self):
+        runner, provider, ex, visit = self._visit()
+        ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), None)
+        _walk_out(ex, t0=1.0)
+        self.assertEqual(len(provider), 0)        # acked on the way OUT
+
+    def test_it_parks_for_the_user_instead_of_chaining(self):
+        """auto_next off (the dashboard): one task per START."""
+        finished = []
+        runner, provider, ex, visit = self._visit(
+            auto_next=False, on_finished=finished.append,
+        )
+        ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), None)
+        _walk_out(ex, t0=1.0)
+        ex.pre_update(None)                       # applies the pending park
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.state, "IDLE")
+        self.assertEqual(finished, [visit])       # -> caller re-reads the tasks
+        self.assertIn("press START", ex.phase_text)
+
+    def test_a_stop_inside_the_building_does_not_ack(self):
+        runner, provider, ex, _ = self._visit()
+        ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), None)
+        ex.post_update(FakeDirective("IDLE"), FakeSnapshot(5.0), None)
+        self.assertFalse(ex.active)
+        self.assertEqual(len(provider), 1)        # kept for a re-START
+
+    def test_the_entry_blackout_is_not_the_exit(self):
+        """The way in and the way out look identical; only parity tells them apart."""
+        runner, provider, ex, _ = self._visit()
+        # DONE lands on the entry blackout's first frame and it lasts a while.
+        for t in (0.0, 0.5, 1.0, 2.0, 3.0):
+            ex.post_update(FakeDirective("DONE"), FakeSnapshot(t, True), None)
+        # Then the interior. Long enough to matter, never black again.
+        for t in (4.0, 10.0, 60.0):
+            ex.post_update(FakeDirective("DONE"), FakeSnapshot(t), None)
+        self.assertEqual(len(provider), 1)
+        self.assertEqual(ex.phase, TaskExecutor.INSIDE)
+
+
+class VerificationTests(unittest.TestCase):
+    """The book, not the executor's tally, decides when a hunt is done."""
+
+    def test_the_book_confirms_the_belief_and_the_task_is_acked(self) -> None:
+        verifier = FakeVerifier([ProgressReading(progress=(1, 1))])
+        runner, provider, ex = _hunt(1, verifier)
+        tick = _win(ex)
+        # Believed done, but NOT acked: standing still with the book open.
+        self.assertTrue(tick.handled)
+        self.assertTrue(tick.release_keys)
+        self.assertEqual(ex.phase, ex.VERIFY)
+        self.assertEqual(len(provider), 1)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # read
+        self.assertEqual(verifier.starts, 1)
+        self.assertEqual(len(provider), 0)                             # acked
+
+    def test_a_book_that_disagrees_sends_the_toon_back_to_hunting(self) -> None:
+        verifier = FakeVerifier([
+            ProgressReading(progress=(1, 3)),      # not done after all
+            ProgressReading(progress=(3, 3)),      # done two wins later
+        ])
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        # Calibrated off the book: 1 of 3, not the 1 of 1 the resolver planned.
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertEqual((ex.defeats, ex.required), (1, 3))
+        self.assertEqual(len(provider), 1)                             # no ack
+        tick = _win(ex)
+        self.assertFalse(tick.handled)          # 2 of 3: no second book trip
+        self.assertEqual(verifier.starts, 1)
+        _win(ex)                                # 3 of 3: believed done again
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(verifier.starts, 2)
+        self.assertEqual(len(provider), 0)
+
+    def test_the_book_wins_over_a_miscounted_tally(self) -> None:
+        verifier = FakeVerifier([ProgressReading(progress=(2, 5))])
+        runner, provider, ex = _hunt(5, verifier)
+        for _ in range(5):
+            _win(ex)
+        self.assertEqual(ex.defeats, 5)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(ex.defeats, 2)         # two of those five did not count
+        self.assertEqual(ex.phase, ex.RUN)
+
+    def test_an_unverifiable_task_acks_on_the_bots_own_count(self) -> None:
+        # An injected task is not in the book at all -- no read is even started.
+        verifier = FakeVerifier([ProgressReading(progress=(9, 9))],
+                                verifiable=False)
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        self.assertEqual(verifier.starts, 0)
+        self.assertEqual(len(provider), 0)
+
+    def test_no_verifier_at_all_keeps_the_old_ack_on_belief(self) -> None:
+        runner, provider, ex = _hunt(1, None)
+        _win(ex)
+        self.assertEqual(len(provider), 0)
+
+    def test_an_inconclusive_read_falls_back_to_the_count(self) -> None:
+        verifier = FakeVerifier([ProgressReading(error="book never opened")])
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(provider), 0)      # acked rather than stranded
+
+    def test_a_busy_reader_is_retried_not_read_as_a_refusal(self) -> None:
+        verifier = FakeVerifier([ProgressReading(progress=(1, 1))], busy_for=2)
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(verifier.starts, 0)
+        self.assertEqual(ex.phase, ex.VERIFY)   # still waiting, still not acked
+        self.assertEqual(len(provider), 1)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(verifier.starts, 1)
+        self.assertEqual(len(provider), 0)
+
+    def test_a_battle_mid_check_defers_it_instead_of_acking(self) -> None:
+        verifier = FakeVerifier([
+            ProgressReading(progress=(1, 1)),
+            ProgressReading(progress=(2, 2)),
+        ], delay=5)
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        tick = ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertFalse(tick.handled)          # fight; the read is worthless
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertEqual(len(provider), 1)
+        # Winning that battle re-triggers the whole check.
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(ex.phase, ex.VERIFY)
+        # Deferring is not a disagreement and must not spend a verify round.
+        self.assertEqual(ex.verify_rounds, 0)
+
+    def test_a_reset_mid_check_defers_it_and_resumes_the_hunt(self) -> None:
+        # A book RESET must never race a book read.
+        verifier = FakeVerifier([ProgressReading(progress=(1, 1))], delay=5)
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        tick = ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        self.assertFalse(tick.handled)          # the reset handler owns the tick
+        self.assertEqual(ex.phase, ex.RUN)
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))
+        self.assertTrue(ex.active)              # resumed, not failed
+        self.assertEqual(ex.defeats, 1)         # the defeat still counts
+        self.assertEqual(len(provider), 1)      # and still not acked
+
+    def test_a_read_that_never_finishes_times_out_onto_the_count(self) -> None:
+        verifier = FakeVerifier([])             # started, never answers
+        runner, provider, ex = _hunt(1, verifier, verify_timeout=30.0)
+        _win(ex, snap=FakeSnap(100.0))
+        ex.post_update(FakeDirective("ACQUIRING"), FakeSnap(101.0), (0.0, 0.0))
+        self.assertEqual(len(provider), 1)
+        ex.post_update(FakeDirective("ACQUIRING"), FakeSnap(131.0), (0.0, 0.0))
+        self.assertEqual(len(provider), 0)
+
+    def test_a_book_that_never_agrees_parks_the_run(self) -> None:
+        # The tally moves, the book does not: the defeats are not counting
+        # (the wrong cog for a WANTED task looks exactly like this).
+        verifier = FakeVerifier([ProgressReading(progress=(0, 1))] * 2)
+        runner, provider, ex = _hunt(1, verifier, max_verify_rounds=2)
+        for _ in range(2):
+            _win(ex)
+            for _ in range(2):
+                ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertEqual(len(provider), 1)      # NOT acked
+        self.assertIn("not counting", ex.failure_reason)
+        self.assertGreaterEqual(runner.park_calls, 1)
+
+    def test_a_visit_is_never_verified(self) -> None:
+        """A visit card has no progress bar; the book cannot answer for it.
+
+        What replaces the check is the walk back out plus a fresh task survey
+        (``on_finished``) -- a completed visit shows up as a DIFFERENT task.
+        """
+        runner = FakeRunner()
+        visit = object()
+        runner.current_task = visit
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([visit])
+        verifier = FakeVerifier([ProgressReading(progress=(0, 1))])
+        ex = _make(runner, provider, resolve_map={visit: _visit_dest()},
+                   verifier=verifier)
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), (0.0, 0.0))
+        _walk_out(ex, t0=1.0)
+        self.assertEqual(verifier.starts, 0)
         self.assertEqual(len(provider), 0)
 
 

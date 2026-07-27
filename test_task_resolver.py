@@ -112,12 +112,40 @@ class TestResolveCog(unittest.TestCase):
         self.assertEqual(dest.cog_spec.count, 8)
 
 
-class TestResolveOther(unittest.TestCase):
-    def test_complete_is_none(self):
+class TestResolveComplete(unittest.TestCase):
+    """A finished task still has somewhere to go: the turn-in."""
+
+    def test_toon_hq_card_resolves_to_the_playground_hq_door(self):
+        task = Task(kind="COMPLETE", npc="HQ Officer",
+                    summary="2 Short Changes",
+                    location=Location(toon_hq=True, any_street=True,
+                                      any_neighborhood=True))
+        dest = _resolve(task)
+        self.assertTrue(dest.resolvable)
+        self.assertEqual(dest.target_kind, tres.DOOR)
+        self.assertEqual(dest.street, "ttc")
+        self.assertEqual(dest.building, "Toon HQ")
+        self.assertEqual(dest.door_node, 21)
+        self.assertIn("Toon HQ", dest.describe())
+
+    def test_a_named_building_turn_in_resolves_like_a_visit(self):
+        task = Task(kind="COMPLETE", npc="Flippy",
+                    location=Location(street="Loopy Lane",
+                                      building="Jest for Laughs"))
+        dest = _resolve(task)
+        self.assertTrue(dest.resolvable)
+        self.assertEqual(dest.target_kind, tres.DOOR)
+        self.assertEqual(dest.door_node, 28)
+        self.assertIn("turn the finished task in", dest.reason)
+
+    def test_a_card_naming_nowhere_is_still_unresolvable(self):
         dest = _resolve(Task(kind="COMPLETE"))
         self.assertFalse(dest.resolvable)
         self.assertEqual(dest.target_kind, tres.NONE)
+        self.assertIn("nowhere", dest.reason)
 
+
+class TestResolveOther(unittest.TestCase):
     def test_defeat_building_unsupported(self):
         dest = _resolve(Task(kind="DEFEAT_BUILDING", stories=5,
                                  supported=False))
@@ -132,6 +160,63 @@ class TestCogSpecDescribe(unittest.TestCase):
         self.assertIn("6x", text)
         self.assertIn("Bloodsucker", text)
         self.assertIn("Lawbot", text)
+
+
+class TestHomingSpec(unittest.TestCase):
+    """FM-14: the card's word vs the word a nametag classifier returns."""
+
+    def test_generic_words_become_any(self):
+        for word in ("Cogs", "Skelecogs", "Version 2.0 Cogs"):
+            self.assertEqual(tres.homing_spec(word), (tres.HOME_ANY, ()))
+
+    def test_nothing_becomes_any(self):
+        self.assertEqual(tres.homing_spec(None), (tres.HOME_ANY, ()))
+        self.assertEqual(tres.homing_spec(""), (tres.HOME_ANY, ()))
+
+    def test_unknown_word_degrades_to_any_rather_than_never_matching(self):
+        # A misread card must not silently disable the hunt.
+        self.assertEqual(tres.homing_spec("Blooodsuker"), (tres.HOME_ANY, ()))
+
+    def test_specific_cog_passes_through(self):
+        self.assertEqual(tres.homing_spec("Bloodsucker"), ("Bloodsucker", ()))
+
+    def test_plurals_are_canonicalized(self):
+        self.assertEqual(tres.homing_spec("Bloodsuckers")[0], "Bloodsucker")
+        self.assertEqual(tres.homing_spec("Flunkies")[0], "Flunky")   # irregular
+
+    def test_department_expands_to_its_eight_cogs(self):
+        label, names = tres.homing_spec("Lawbots")
+        self.assertEqual(label, "Lawbot")
+        self.assertEqual(len(names), 8)
+        self.assertIn("Bloodsucker", names)
+        self.assertNotIn("Flunky", names)
+        self.assertEqual(tres.homing_spec("Lawbot"), (label, names))
+
+    def test_generic_word_plus_dept_expands(self):
+        label, names = tres.homing_spec("Cogs", "Sellbot")
+        self.assertEqual(label, "Sellbot")
+        self.assertIn("Cold Caller", names)
+
+    def test_dept_never_widens_a_specific_cog(self):
+        # The resolver sets dept for a named cog too -- widening on it would
+        # turn "defeat 6 Bloodsuckers" into "defeat 6 Lawbots".
+        self.assertEqual(
+            tres.homing_spec("Bloodsucker", "Lawbot"), ("Bloodsucker", ())
+        )
+
+    def test_every_department_resolves(self):
+        for dept in ("Sellbot", "Cashbot", "Lawbot", "Bossbot"):
+            label, names = tres.homing_spec(dept)
+            self.assertEqual(label, dept)
+            self.assertEqual(len(names), 8)
+
+    def test_the_names_it_emits_are_what_a_classifier_can_return(self):
+        # The whole point: every allow-listed name must be a real cog name.
+        from task_vocab import COG_NAMES
+
+        for dept in ("Sellbot", "Cashbot", "Lawbot", "Bossbot"):
+            for name in tres.homing_spec(dept)[1]:
+                self.assertIn(name, COG_NAMES)
 
 
 if __name__ == "__main__":

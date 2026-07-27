@@ -16,6 +16,244 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — GAME BUG, recovery known
+
+**Symptom (user, 2026-07-27):** the toon is queued to join a battle already in
+progress and **the battle ends before it can enter**. The game leaves the camera
+in a shifted position. This is a **bug in Toontown Rewritten, not in the bot** —
+a human player hits it too.
+
+**The recovery is a double-tap forward (sprint).** Sprinting resets the camera;
+nothing else the player does fixes it. Any bot-side handling has to reproduce
+that specific input: **two forward presses in quick succession**, not a held
+forward and not the existing pulse.
+
+**Why the bot cares.** A shifted camera is the FM-3 family: the F1 coordinate
+bubble is attached to the toon in 3D, so moving the camera moves and rescales it
+out of the fixed OCR ROI — coordinates are lost, and they stay lost until the
+camera is fixed, because driving normally does not fix it. The existing
+wiggle-forward recovery (`WIGGLE_ON_S` 0.4 on / `WIGGLE_OFF_S` 0.8 off) presses
+forward in single long pulses spaced 0.8 s apart, which is **not** a sprint
+double-tap — so today's recovery for lost coordinates cannot clear this state,
+and the run walks the escalation ladder to a book reset instead.
+
+Note the ordering with FM-15: this is the *other* outcome of the same joined-
+battle situation. FM-15 is "the battle starts and the bot doesn't notice"; this
+is "the battle never starts and the camera breaks". A longer unexplained-
+coords-lost timeout (FM-15's first fix) is correct for both, but only buys time
+here — the camera needs the sprint.
+
+**Fix direction (nothing landed):** add a sprint gesture (two forward taps
+~100 ms apart, tunable) to the coordinate-loss recovery ladder, tried once
+before the wiggle escalates further. Cheap, safe when the camera is fine, and it
+is the only known cure for this state. Wants a live capture of a shifted-camera
+frame first — nothing in `reference_ui/` or the recordings shows one, so the
+ROI displacement is currently only described, not measured.
+
+## FM-15: joining another toon's battle → coords-lost RESET → the click lands on Settings — OPEN
+
+**Symptom (live, 2026-07-27):** the toon walks into a battle that is **already
+running** — another toon's fight, mid-round. The bot shows no battle UI and no
+coordinates, waits, concludes it is lost, and starts a book reset. The click at
+`BOOK_TOGGLE_FRAC` is not the Shticker book during a battle, so it opens the
+game's **Settings**, and the run ends sitting in the options screen.
+
+**Mechanism — three layers, each individually reasonable:**
+
+1. *Entry is undetectable in that moment.* `BattleEnteredDetector`'s gate is a
+   CONJUNCTION — the red gag panel (`find_panel`) **and** a cog plate with a
+   parsed "Level N" (`battle_handler.py:100`). Joining mid-round there is no gag
+   panel: the toon is dropped into the running round's attack movie / "Waiting
+   for other Toons…" state, and the panel only appears when the *next* round's
+   choosing phase opens. `BATTLE_ENTERED` never fires and the runner stays in
+   DRIVING. The conjunction was calibrated against battles the bot *starts* by
+   bumping a cog, where CHOOSING is the first thing on screen.
+2. *Coordinate loss then reads as "the toon is lost".* The battle hides the F1
+   panel, so `CoordsLostDetector` (10 s, `watchdogs.py:211`) accumulates across
+   DRIVING ticks whose frames are actually a battle, fires `COORDS_LOST`, and
+   the runner enters RESET.
+3. *The reset cannot work inside a battle, and its first click is dangerous.*
+   `BOOK_TOGGLE_FRAC` (762/800, 560/600) is the **battle round-timer** during a
+   fight and the teal **Options gadget** on Loopy Lane (MILESTONE 2026-07-27);
+   `open_book` clicks it blind and `_click_until` retries. Here it opened
+   Settings — the "book left on Options" hazard in CLAUDE.md, reached this time
+   without anyone killing the run.
+
+This is the same *escalate-into-a-battle* failure as MILESTONE's "BATTLE can
+escalate without leaving the battle", reached through a different door: there
+the runner knows it is in a battle and escalates anyway; here it never knew.
+One guard fixes both — **probe for battle evidence before entering RESET**.
+
+**Not an anomaly to be avoided (user, 2026-07-27).** An existing battle has a
+**large join hitbox**, so the bot will inevitably be pulled into fights it did
+not start, and once it is in one it should behave exactly like any other
+accidental cog fight — the battle stack already handles that. Nothing here is
+about *entering*; the whole failure is the **blind window** between the join and
+the first gag panel, where the bot has neither coordinates nor battle UI.
+
+**Fix direction (nothing landed) — first move is simply to wait longer:**
+
+- **Be patient when coordinates are lost for no known reason.** The join wait
+  can outlast `CoordsLostDetector`'s 10 s, and the battle UI appears at the end
+  of it — so most of these resolve themselves if nothing escalates. Raise the
+  unexplained-loss timeout to ~30 s (the *unexplained* case only: a loss with a
+  known cause — blackout, the bot's own book over the panel — keeps its current
+  handling), which gives `BattleEnteredDetector` the chance to fire on the next
+  round's CHOOSING phase and hand the fight to `BattleHandler` normally. This is
+  the cheapest fix and it needs no new detector.
+- Widen battle detection for the coords-lost case as the follow-up. FM-5's
+  original `is_battle_frame` gate *was* "coords lost + not a blackout +
+  battle-ish frame"; the wave-2 detector traded that away for the stricter
+  conjunction. When the F1 panel has also gone, weaker evidence is enough —
+  `is_waiting_panel` (MILESTONE bug 8), the pale-green toon laff panels, or cog
+  plates alone. This shortens the blind window rather than just tolerating it.
+- Gate RESET on a battle probe regardless: with battle evidence present, never
+  open the book — wait, or take the existing RUN exit.
+- `open_book` should verify the icon under `BOOK_TOGGLE_FRAC` before clicking
+  (already on the open list). That alone downgrades this from "the bot is in
+  Settings" to a clean reset failure.
+
+**Note the interaction with the wiggle:** coordinate loss also arms the
+forward-pulse wiggle recovery after 1.5 s (`WIGGLE_AFTER_S`), and battle entry
+only preempts it once the battle is *detected* — which is precisely what fails
+here. So through the whole blind window the bot is pulsing forward and sweeping
+left/right at a toon that is pinned in a battle queue. Harmless as far as
+anything observed, and it is *nearly* the FM-16 camera fix by accident, but a
+longer coords-lost timeout extends this stretch and it should be checked.
+
+## FM-14: a generic cog task never homes — every cog is avoided — MITIGATED
+
+**Symptom (live, 2026-07-27):** `defeat 3 cogs` shuttles the toon up and down
+Loopy Lane correctly, but it **avoids every cog it meets**, so the tally never
+moves. A *named* hunt behaves the way the feature is supposed to: the toon
+eventually locks onto a matching tag and walks into it.
+
+**Mechanism — the homing spec is armed with the task's cog word verbatim.**
+`task_resolver` sets `CogSpec.name = task.cog`, which for a generic task is one
+of `task_vocab.GENERIC_COG_WORDS` — literally `"Cogs"` / `"Skelecogs"` /
+`"Version 2.0 Cogs"` (the mission is even named `task-cog-Cogs`, MILESTONE
+2026-07-26). `task_missions` copies that into `HomeTarget.name`,
+`navigate_mission` calls `CogAvoider.set_home_target("Cogs")`, and
+`_spec_match` (`cog_avoidance.py:513`) compares the string case-insensitively
+against the **classifier identity** of a nametag — always a real cog name
+(Flunky, Bloodsucker, …). Nothing can ever match, so `_update_home_lock` never
+locks: homing reads as *armed* (`homing` is True, the dashboard says so) while
+every cog keeps its blocking wedge and plain avoidance runs unchanged. The
+sentinel that actually means "any cog will do" is the string `"any"`, which
+only `--home-cog any` produces — the task path cannot emit it.
+
+**Two more gates on the same path, both silent:**
+
+- **Department tasks are equally unmatchable.** "3 Lawbots" resolves with
+  `CogSpec.dept="Lawbot"` and a dept plural in `name`, but `HomeTarget` carries
+  only name/min_level/count and `_spec_match` never looks at `dept` — and a
+  nametag identity is a cog name, not a department. Homing on a department
+  needs a name→dept lookup (`COG_DEPARTMENTS`) at the match site.
+- **`min_level` rejects nearly everything.** "3 Level 2+ Cogs" arms
+  `min_level=2`, and `_spec_match` requires a *read* level ≥ that. Level digits
+  sit at the template-matching noise floor (NAMETAG_YOLO.md;
+  `set_home_target`'s own docstring warns of exactly this), so most detections
+  abstain with `level=None` and are rejected **even when the name matches** — a
+  named hunt with a level rider is as blind as a generic one.
+
+**Fix (landed 2026-07-27, offline-validated).** The card's word and the
+classifier's word are now translated between instead of compared:
+
+- **`task_resolver.homing_spec(name, dept)`** is the one translation, returning
+  `(label, allowed names)`. A specific cog (plural canonicalized) passes
+  through; a department becomes its eight cog names; a generic word, an unknown
+  word or nothing becomes `"any"`. A *misread* card therefore degrades to
+  hunting anything rather than silently hunting nothing — the old failure was
+  unbounded, this one is bounded. It returns a plain tuple pair so the pure
+  steering side can use it without importing the mission layer.
+- **`CogAvoider.set_home_target` takes an explicit `names` allow-list**, and the
+  spec is stored as a *label* plus a *match set* — which is what lets "Lawbot"
+  match eight tags none of which says "Lawbot". An empty match set means "any".
+- **The level floor is now lenient.** `_spec_match` rejects a level only when
+  one was actually READ and is below the floor; an unread level is a maybe. To
+  stop that from throwing away good information, `_spec_confirmed` marks the
+  matches that satisfied every criterion by a real read, and lock selection
+  ranks `(confirmed, size)` — so a confirmed level-6 at distance beats an
+  unknown one point-blank, and with no floor armed the ranking collapses to
+  size exactly as before.
+- `task_missions.home_target_for` wraps that into the `HomeTarget` (additive
+  `names` field, carried to every shuttle leg and armed by the live loop), and
+  **`navigate_street --home-cog` goes through the same translation** so the CLI
+  control is faithful and now accepts a department too.
+
+**Verified:** `test_task_resolver.TestHomingSpec` (the vocabulary, incl. "dept
+never widens a specific cog" and "every emitted name is one a classifier can
+return"), `test_cog_avoidance.HomingTests` (+11: unread level locks, read-low
+still rejects, confirmed outranks unread, allow-list match/reject/prefer,
+re-arming replaces the list), and `test_task_missions.HomingChainTests`, which
+drives the whole chain — task card word → mission → a real `CogAvoider` locking
+onto a detection — because every layer here was individually reasonable and the
+bug lived only in the hand-off. Suite: 1173 tests, the 4 failures unrelated
+(a WIP test module, and graph assertions against a locally-edited graphs.json).
+Direct before/after: arming `"Cogs"` never locks on an unclassified cog,
+`"any"` locks in 2 frames; `"Lawbots"` never locks on a Bloodsucker, the
+allow-list does.
+
+### Second mechanism: the target was armed and locked, and still avoided
+
+**Symptom (live, 2026-07-27, after the fix above):** "it just avoided a cog
+right in front of it again", noticed while the toon was about to turn at a
+shuttle waypoint. The user's read was that navigation/shuttling outranks
+homing.
+
+**Half right, and the half that is wrong is the useful half.** The route *pull*
+is overridden correctly — `plan()` replaces `route_bearing` with the target's
+bearing, and a hard shuttle turn does not move the steering target by a degree
+(now pinned by `test_route_pull_never_outvotes_the_target`, sweeping ±80°).
+What covered the cog was the route *geometry*. Exempting the target's own cog
+wedge left two painters untouched, and both are fed by the navigation graph:
+
+- **The corridor wall.** The walkable set is the active corridor plus the next
+  one, and the wall probe reaches 10 units. Approaching the END of a corridor —
+  which is exactly the shuttle waypoint the toon turns at — the forward probes
+  land outside it, so the target's bearing is hard-blocked and vetoed.
+  Measured on a 100-unit corridor with the toon at x=93 and a cog dead ahead:
+  **steering target −47.5° instead of 0°, forward vetoed.** This is precisely
+  the "it was about to turn for shuttling" observation.
+- **Shop doors.** A cog standing in front of a storefront sits inside that
+  door's hard wedge, and Loopy Lane is lined with storefronts. Same setup with
+  a door 8 units ahead: **+42.2° instead of 0°.**
+
+The graphed corridor is a narrow band drawn for route-following, while cogs
+wander the whole street — so "the cog is outside the corridor" is routine, not
+exceptional.
+
+**Fix (landed 2026-07-27):** `GapPlanner._clear_home_lane` frees a window
+(`home_clearance_degrees`, 16°, widened at use to at least one bin over
+`min_gap_width_degrees`) around the locked target's bearing of **every**
+painter — wall, door and other cogs — after all of them have run and before
+`forward_blocked` is read. The justification is evidential: a cog is standing
+at that bearing, so the lane is walkable by demonstration, which is better
+evidence than a corridor polygon drawn for a different purpose.
+
+**What it deliberately does not relax:** the irreversible part. `door_avoidance`'s
+key-level veto still runs after the planner and still owns doormat capture
+(FM-8), and the stall watchdog still backstops a target that turns out to be
+behind real geometry. The freed window is a *lane*, not a licence — a wall 40°
+away from the target stays blocked (`test_the_freed_lane_is_only_around_the_target`),
+and with no target armed nothing changes at all.
+
+**Verified:** six new `test_gap_planner.HomingTests` (corridor end, shop door,
+route-pull sweep, lane-not-licence, clearance self-widening, and "walls and
+doors still block with no target"). Regression recordings rerun: 0
+target-outside-gap violations on all three — though note they carry no homing
+spec, so that confirms *no collateral damage*, not that homing works. Suite:
+1180 tests, same 4 unrelated failures.
+
+**Still open — this fixes arming, not identity.** Homing now steers into a cog
+of the right *kind*; nothing yet verifies which cog was actually FOUGHT (see the
+cog-hunt identity note in MILESTONE.md), and a generic hunt with a level rider
+will now walk into cogs whose level it never read, which may be below the floor.
+That is the deliberate trade: a wasted fight the book's VERIFY count absorbs,
+against a hunt that never started. **Wants live confirmation** — the eyeball
+test is that a "defeat 3 cogs" run now closes on cogs instead of steering
+around them.
+
 ## FM-13: "throw twice in a row" instead of alternating throw→squirt — MITIGATED
 
 **Symptom (live):** `ThrowSquirtPolicy` is supposed to alternate THROW round 1,

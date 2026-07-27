@@ -1629,27 +1629,46 @@ if __name__ == '__main__':
 CARD_HUE = (12, 40)
 CARD_SAT = (30, 140)
 CARD_VAL_MIN = 140
+# A FINISHED task's poster is not parchment at all -- it turns pale green (the
+# COMPLETE card `_parchment_mask` already accounts for).  Keying on cream alone
+# made a completed task invisible: no card meant no page, so the tab was clicked
+# until the retries ran out and the reader handed back an empty page.  Measured
+# on reference_ui/tasks_book/toontasks_1_complete.png: H 42..55, S 61..92,
+# V 147..236, hence a band tight enough to keep playground grass (H >= 59) and
+# scene green out.
+DONE_HUE = (38, 60)
+DONE_SAT = (35, 130)
 # A real card is ~244x172 at 800x600; accept a generous band around that so a
 # different task kind (or a slightly different page) still matches.
 CARD_MIN_AREA_FRAC = 0.030            # of the whole frame
 CARD_ASPECT = (0.9, 2.2)              # w/h
+# A poster is a SOLID rectangle.  Rings and speckle (the book's own green
+# border, foliage) fill their bounding box far more thinly -- the card measures
+# 0.85, the book border 0.04.
+CARD_SOLIDITY_MIN = 0.55
 
 
 def detect_task_cards(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """Find ToonTasks parchment cards -> [(x0, y0, x1, y1), ...].
+    """Find ToonTasks posters -> [(x0, y0, x1, y1), ...].
 
-    Task-kind independent (it keys on the poster, not on any badge), and
-    ordered top-to-bottom then left-to-right so the first card is slot 1.
+    Task-kind independent (it keys on the poster, not on any badge, and takes
+    the pale-green COMPLETE poster as well as the cream one), and ordered
+    top-to-bottom then left-to-right so the first card is slot 1.
     """
     if frame is None or frame.size == 0:
         return []
     h, w = frame.shape[:2]
     hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
-    mask = (
-        (hsv[:, :, 0] > CARD_HUE[0]) & (hsv[:, :, 0] < CARD_HUE[1])
-        & (hsv[:, :, 1] > CARD_SAT[0]) & (hsv[:, :, 1] < CARD_SAT[1])
-        & (hsv[:, :, 2] > CARD_VAL_MIN)
-    ).astype(np.uint8)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    parchment = (
+        (hue > CARD_HUE[0]) & (hue < CARD_HUE[1])
+        & (sat > CARD_SAT[0]) & (sat < CARD_SAT[1])
+    )
+    done = (
+        (hue > DONE_HUE[0]) & (hue < DONE_HUE[1])
+        & (sat > DONE_SAT[0]) & (sat < DONE_SAT[1])
+    )
+    mask = ((parchment | done) & (val > CARD_VAL_MIN)).astype(np.uint8)
     mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     count, _, stats, _ = cv.connectedComponentsWithStats(mask)
     min_area = CARD_MIN_AREA_FRAC * w * h
@@ -1660,9 +1679,65 @@ def detect_task_cards(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
             continue
         if not (CARD_ASPECT[0] <= bw / bh <= CARD_ASPECT[1]):
             continue
+        if area < CARD_SOLIDITY_MIN * bw * bh:
+            continue
         boxes.append((x, y, x + bw, y + bh))
     boxes.sort(key=lambda b: (b[1], b[0]))
     return boxes
+
+
+# --- page identity ---------------------------------------------------------
+# Every Shticker-book page prints its name in the game GUI font at the top of
+# the spread ("ToonTasks", "Gags", ...).  That title is the ONLY thing on the
+# page that is there whatever the toon is carrying, so it -- not the posters --
+# is what says "we are on the tasks page".  Counting posters cannot: a toon with
+# no tasks, and (until DONE_HUE) a toon whose only task is finished, both look
+# exactly like a tab click that never landed.
+PAGE_TITLE_ROI_FRAC = (0.25, 0.09, 0.75, 0.18)   # x0, y0, x1, y1
+# Title cap height as a fraction of frame height (26/600 measured), swept wide
+# enough that a differently sized window still matches.
+PAGE_TITLE_H_FRAC = (0.028, 0.066)
+PAGE_TITLE_H_STEPS = 12
+# Measured separation on the reference captures: ToonTasks page 0.94, every
+# other page/scene <= 0.39.
+PAGE_TITLE_ACCEPT = 0.60
+
+
+def page_title_score(frame: np.ndarray, text: str) -> float:
+    """Best template score for `text` rendered as the book's page title."""
+    if frame is None or frame.size == 0:
+        return 0.0
+    h, w = frame.shape[:2]
+    x0, y0 = int(PAGE_TITLE_ROI_FRAC[0] * w), int(PAGE_TITLE_ROI_FRAC[1] * h)
+    x1, y1 = int(PAGE_TITLE_ROI_FRAC[2] * w), int(PAGE_TITLE_ROI_FRAC[3] * h)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0:
+        return 0.0
+    if roi.ndim == 3:
+        roi = cv.cvtColor(roi, cv.COLOR_BGR2GRAY)
+    renderer = _get_page_title_renderer()
+    lo, hi = (round(f * h) for f in PAGE_TITLE_H_FRAC)
+    best = 0.0
+    for step in range(PAGE_TITLE_H_STEPS):
+        th = lo + round((hi - lo) * step / max(1, PAGE_TITLE_H_STEPS - 1))
+        if th < 6:
+            continue
+        tpl = renderer.template(text, th)
+        if tpl.shape[0] >= roi.shape[0] or tpl.shape[1] >= roi.shape[1]:
+            continue
+        best = max(best, float(cv.matchTemplate(roi, tpl,
+                                                cv.TM_CCOEFF_NORMED).max()))
+    return best
+
+
+_page_title_renderer: _Renderer | None = None
+
+
+def _get_page_title_renderer() -> _Renderer:
+    global _page_title_renderer
+    if _page_title_renderer is None:
+        _page_title_renderer = _Renderer()
+    return _page_title_renderer
 
 
 def read_task_page(frame: np.ndarray, reader=None) -> list[SlotReading]:

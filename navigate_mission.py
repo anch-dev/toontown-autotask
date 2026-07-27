@@ -55,10 +55,10 @@ from mission_contracts import (
     TickSnapshot,
     summarize_task,
 )
-from bot_init import InitRunner as BotInitRunner
+from bot_init import SOURCE_JSON, InitRunner as BotInitRunner
 import dashboard_ui
 from dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
-from preflight import ShopExitWatcher
+import preflight as preflight_mod
 from task_provider import NullTaskProvider, TaskProvider
 from navigation import (
     ControlCommand,
@@ -285,11 +285,19 @@ class HomeTarget:
 
     Frozen/by-value so the live loop can cheaply detect an arm/disarm edge by
     comparing the current leg's ``home_target`` against what is armed.
+
+    ``name`` is what the spec is CALLED (a cog, a department, or ``"any"``);
+    ``names`` is the explicit allow-list of cog names it accepts, empty when
+    ``name`` speaks for itself. They differ for a department task, whose cards
+    say "Lawbots" while every nametag says ``Bloodsucker`` or ``Big Wig`` —
+    see :func:`task_missions.home_target_for`. Additive: a bare
+    ``HomeTarget("Flunky")`` behaves exactly as it always did.
     """
 
     name: str | None = None
     min_level: int | None = None
     count: int | None = None
+    names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -715,8 +723,9 @@ class MissionRunner:
             self.state_entered = now
             self._last_progress = now
         if observation.panel_blocked and self.state in self.DRIVING_STATES:
-            # The bot has the Shticker book open over the F1 panel (a progress
-            # re-read after a won battle). Coordinates are unreadable BY
+            # The bot has the Shticker book open over the F1 panel (the
+            # executor verifying a believed-complete task, or the refresh after
+            # a building visit). Coordinates are unreadable BY
             # DESIGN, so every clock that punishes a missing lock is rebased by
             # this tick's delta instead of being left to run: live (2026-07-26)
             # a post-battle re-read blinded the reacquire timer and failed the
@@ -1502,6 +1511,116 @@ STREET_GRAPH_MISSIONS = {
 # so the pump path is dead and has been deleted (Part A4).
 
 
+def slot_progress(report, task) -> tuple[int, int] | None:
+    """The book's ``(N, M)`` for ``task``, matched across the read slots.
+
+    Matched on kind AND subject: two cog tasks in two slots are not
+    interchangeable, and matching on kind alone (what this used to do) let a
+    second card's count overwrite the running task's. ``task`` None matches the
+    first card carrying any progress at all -- the dashboard's "just show me
+    something" case, never verification's.
+    """
+    kind = getattr(task, "kind", None)
+    cog = getattr(task, "cog", None)
+    npc = getattr(task, "npc", None)
+    for slot in getattr(report, "slots", None) or []:
+        found = getattr(slot, "task", None)
+        progress = getattr(found, "progress", None)
+        if progress is None:
+            continue
+        if kind is not None and getattr(found, "kind", None) != kind:
+            continue
+        if cog is not None and getattr(found, "cog", None) != cog:
+            continue
+        if npc is not None and getattr(found, "npc", None) != npc:
+            continue
+        return (int(progress[0]), int(progress[1]))
+    return None
+
+
+class BookProgressProbe:
+    """The ToonTasks re-read, shared by the dashboard and the executor.
+
+    One worker (``reader``) with two callers: :class:`~task_executor.TaskExecutor`
+    checking a believed-complete task (this is its ``ProgressVerifier``:
+    ``can_verify`` / ``start`` / ``poll``), and the loop's own after-a-visit
+    refresh (:meth:`request`, result goes to the dashboard only).
+
+    :meth:`pump` MUST be called once per tick from the mission thread and is the
+    only permitted caller of ``reader.poll()`` -- that hands a finished report
+    back exactly once, so a second caller would eat somebody else's answer.
+
+    The read opens the Shticker book over the F1 panel for seconds, so it is
+    deliberately rare: once per *believed completion*, not once per defeated cog.
+    """
+
+    def __init__(
+        self,
+        reader,
+        *,
+        start_read,
+        on_progress,
+        verifiable,
+        log=print,
+    ) -> None:
+        self.reader = reader
+        self._start_read = start_read
+        self._on_progress = on_progress
+        self._verifiable = verifiable
+        self.log = log
+        self._task = None
+        self._result = None
+
+    @property
+    def busy(self) -> bool:
+        return self.reader.busy
+
+    # -- ProgressVerifier ---------------------------------------------------
+    def can_verify(self, task) -> bool:
+        return bool(self._verifiable(task))
+
+    def start(self, task, reason: str = "verifying") -> bool:
+        """Kick off a read. False = busy, ask again -- never a refusal."""
+        if self.busy:
+            return False
+        self._result = None
+        self._task = task
+        if not self._start_read():
+            return False
+        self.log(f"progress: reading the task page ({reason})")
+        return True
+
+    def poll(self):
+        result, self._result = self._result, None
+        return result
+
+    # -- loop-side ----------------------------------------------------------
+    def request(self, task, reason: str) -> bool:
+        """A read nobody is waiting on: refresh the dashboard if it can."""
+        return self.start(task, reason=reason)
+
+    def pump(self) -> None:
+        """Land a finished read: dashboard first, then stash it for poll()."""
+        from task_executor import ProgressReading
+
+        done = self.reader.poll()
+        if done is None:
+            return
+        report, error = done
+        if error is not None or report is None:
+            self.log(f"progress: re-read failed ({error})")
+            self._result = ProgressReading(error=error or "task page read failed")
+            return
+        progress = slot_progress(report, self._task)
+        if progress is None:
+            self.log("progress: the book showed no progress for this task")
+            self._result = ProgressReading(error="no progress on the task's card")
+            return
+        self.log(f"progress: {progress[0]}/{progress[1]}")
+        self._on_progress(progress)
+        self._result = ProgressReading(progress=progress)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1616,10 +1735,16 @@ def main() -> None:
     )
     parser.add_argument(
         "--battle-live",
-        action="store_true",
-        help="actually click gag buttons during battles (UNVERIFIED live); "
-        "off by default so the fight is only logged. The global --dry-run "
-        "always overrides this to no-clicks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="actually click gag buttons during battles (default: on). "
+        "`--no-battle-live` logs the chosen gag instead of clicking it, which "
+        "is useful for checking the policy's picks but does NOT fight: the "
+        "round is lost to the timer and the battle is abandoned after 30 s "
+        "instead of 180. Defaults ON since 2026-07-27 -- the battle geometry is "
+        "calibration-grade (only multi-cog target selection is unverified), and "
+        "a silent dry-run fight inside an otherwise-live run cost a debugging "
+        "session. The global --dry-run still overrides this to no-clicks",
     )
     parser.add_argument(
         "--laff-floor",
@@ -1878,6 +2003,22 @@ def main() -> None:
         print("Cog detection is off.")
     print("Focus Toontown; F1 coordinate refresh is automatic.")
     print("Escape is the emergency stop.")
+    # Say this LOUDLY. A run that drives for real but only *logs* its gag clicks
+    # is the most confusing state the bot has: the log reads
+    # "combat: round 1: gag THROW[0]" -- the policy working perfectly -- and
+    # nothing lands, so the fight is lost to the round timer. It then abandons at
+    # battle_timeout_s (30 s in dry-run, not 180) and escalates to a Shticker
+    # book reset that CANNOT run mid-battle, because _last_resort_run_away is
+    # itself gated on `not dry_run`. That whole cascade was diagnosed live
+    # 2026-07-27 as simply "--battle-live was not passed", which is why the flag
+    # now defaults ON and why this line exists.
+    if args.battle and not args.dry_run:
+        if args.battle_live:
+            print("Battle clicks are LIVE (gags will really be clicked).")
+        else:
+            print("!! Battle clicks are DRY-RUN (--no-battle-live): gag picks "
+                  "are only logged, so fights are lost to the round timer and "
+                  "abandoned after 30 s. Drop --no-battle-live to fight.")
 
     follower: PathFollower | None = None
     route = None
@@ -1926,12 +2067,14 @@ def main() -> None:
     window: "BotWindow | None" = None
     init_runner = BotInitRunner()
     progress_reader = BotInitRunner()
+    # The gag re-read that ends a restock trip. Its own worker, not the progress
+    # one: BookProgressProbe.pump is the only permitted caller of that reader's
+    # poll(), and a second caller would eat somebody else's answer.
+    gag_reread = BotInitRunner()
     init_report = None
     task_progress = None
     selected_option = None
-    pending_preflight = None
-    shop_watcher = None
-    prev_directive_state = None
+    restock_trip = None
     if visualizer is not None:
         # Two interchangeable shells behind one interface (see dashboard_cv).
         # "cv" is the default: the Tk shell was adopted on a tight-loop waitKey
@@ -2225,10 +2368,34 @@ def main() -> None:
                 f"{len(report.options)} task(s) - pick one and press START"
             )
 
+    def task_finished(task) -> None:
+        """A task just finished and the runner is parked: re-read the tasks.
+
+        Called by the executor (``on_finished``). A completed task is not a
+        ticked box on the dashboard's list -- especially a visit, where the NPC
+        hands over the next stage of the chain and the old card is simply GONE.
+        So the honest answer to "did that work?" is to look at the book again,
+        which is what INIT's survey does; it also refreshes where the toon is
+        and the gag stock, which is exactly what the next START needs.
+        """
+        label = summarize_task(task) or "task"
+        print(f"executor: {label} finished - re-reading the task list")
+        if window is None:
+            return
+        if init_runner.busy:
+            # Something else already has the book open; say so rather than
+            # leaving the picker quietly showing the task that just finished.
+            window.set_message(
+                "task finished - press INIT to re-read your tasks", DASH_WARN
+            )
+            return
+        window.set_message("task finished - re-reading your tasks...")
+        start_init_survey()
+
     def request_start() -> None:
         """The START button: gate on laff/gags, then load the chosen task."""
-        nonlocal pending_preflight
-        import preflight
+        nonlocal restock_trip
+        preflight = preflight_mod
 
         option = window.selected_option() if window is not None else None
         laff = getattr(init_report, "laff", None)
@@ -2242,9 +2409,16 @@ def main() -> None:
         )
         for warning in result.warnings:
             print(f"preflight: {warning}")
+        # Always log the verdict WITH what it was decided on: "START ignored my
+        # low gags" is otherwise indistinguishable from "the gate was off" or
+        # "the stock the gate saw was not the stock on the panel".
+        print(
+            f"preflight {result.verdict}: {result.reason} "
+            f"(laff={result.laff}, gags={result.gag_summary or 'unknown'}, "
+            f"gag check {'off' if args.no_gag_check else 'on'})"
+        )
         if not result.may_start:
             window.set_message(f"cannot start: {result.reason}", DASH_DANGER)
-            print(f"preflight REFUSED: {result.reason}")
             return
         if result.needs_gags:
             # The gag shop is in the PLAYGROUND; CurrentArea may well be a
@@ -2263,14 +2437,13 @@ def main() -> None:
                 )
                 print(f"preflight: gag shop unavailable - {plan.reason}")
                 return
-            pending_preflight = (option, plan)
+            restock_trip = preflight.RestockTrip(option, plan)
             window.set_message(f"restocking first: {result.reason}", DASH_WARN)
             print(f"preflight: gag shop detour - {result.reason}")
             _focus_game()
             load_option_mission(option, gag_shop=plan)
             return
         window.set_message(f"running: {getattr(option, 'label', '')}")
-        print(f"preflight OK: {result.reason}")
         _focus_game()
         load_option_mission(option)
 
@@ -2288,8 +2461,9 @@ def main() -> None:
         destination = getattr(option, "destination", None)
         if gag_shop is not None:
             # The restock detour: drive to the SHOP door, not to the task. The
-            # loop's pending_preflight watcher re-calls this without gag_shop
-            # once the toon is back outside, and the task runs then.
+            # loop's restock_trip watcher re-calls this without gag_shop once
+            # the toon is back outside AND a fresh gag read agrees; the task
+            # runs then.
             import task_resolver
 
             destination = task_resolver.ResolvedDestination(
@@ -2333,9 +2507,16 @@ def main() -> None:
             return
         # Hand the built plan to the executor rather than letting it re-resolve
         # the same task on its next pre_update. The gag-shop detour is NOT a
-        # task, so it stays outside the executor's bookkeeping.
-        if executor is not None and gag_shop is None:
-            executor.offer_plan(getattr(option, "task", None), plan)
+        # task, so it stays outside the executor's bookkeeping -- and the
+        # executor must be HELD for it, or it resolves the still-queued
+        # current_task and loads the task's mission over the detour on the very
+        # next tick (the "START ignored the low gags" report, 2026-07-27).
+        if executor is not None:
+            if gag_shop is None:
+                executor.release()
+                executor.offer_plan(getattr(option, "task", None), plan)
+            else:
+                executor.hold("gag-shop detour")
         runner.start()
         print(f"start: {plan.describe}")
 
@@ -2396,6 +2577,36 @@ def main() -> None:
         visualizer.refresh(recalculate_viewport=True)
         displayed_area_key = key
 
+    # ---- the gag re-read that ends a restock trip ---------------------------
+    def _read_gag_stock():
+        """Book -> GAG tab -> counts -> close.  Runs on the worker thread."""
+        import gag_reader
+
+        return gag_reader.read_gag_stock(
+            capture_fn=capture.get_screenshot,
+            frame_size=(capture.w, capture.h),
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=args.dry_run,
+        )
+
+    def _start_gag_reread() -> bool:
+        """Kick the gag page read off the mission thread (the FM-12 rule).
+
+        Seconds of clicking and OCR inline would freeze the loop and the window,
+        so it goes to a worker exactly like INIT's survey; the loop keeps
+        ticking and pumping while the book is open.
+        """
+        return bool(
+            gag_reread.start(
+                location_fn=None,
+                laff_fn=None,
+                gag_fn=_read_gag_stock,
+                slots_fn=None,
+                graph_path=args.graph,
+                log=lambda *a, **k: None,
+            )
+        )
+
     # ---- live dashboard readouts -------------------------------------------
     def live_laff():
         """Freshest laff: the watchdog's per-second read, else INIT's."""
@@ -2406,61 +2617,66 @@ def main() -> None:
         return getattr(init_report, "laff", None)
 
     def current_progress():
-        """The selected task's N/M, refreshed after each interaction."""
+        """N/M for the dashboard: the book's word when it has given one.
+
+        Until it has (and always, for an injected task the book knows nothing
+        about) this is the executor's own running count, so the row still moves
+        during a hunt instead of sitting at whatever INIT read.
+        """
         if task_progress is not None:
             return task_progress
+        if executor is not None and executor.active and executor.required:
+            return (executor.defeats, executor.required)
         option = window.selected_option() if window is not None else None
         return getattr(option, "progress", None)
 
-    def note_interaction(reason: str) -> None:
-        """A deliberate cog/NPC interaction finished -> re-read the task panel.
+    def _set_task_progress(progress) -> None:
+        nonlocal task_progress
+        task_progress = progress
 
-        Task progress is the game's own ground truth ("3 of 5 defeated"), so
-        rather than inferring completion from battle counts we simply re-read
-        it after every interaction that could have moved it. The read opens the
-        Shticker book and OCRs the ToonTasks page, so it runs on a worker thread
-        exactly like INIT and lands via poll_progress_read() on the mission
-        thread.
-        """
-        if progress_reader.busy or runner.state == MissionRunner.BATTLE:
-            return
-        print(f"progress: re-reading the task page after {reason}")
-        progress_reader.start(
-            slots_fn=_read_task_slots,
-            location_fn=None,
-            laff_fn=None,
-            gag_fn=None,
-            graph_path=args.graph,
-            log=lambda *a, **k: None,
+    def _start_task_page_read() -> bool:
+        """Kick the ToonTasks read onto the INIT worker thread."""
+        if runner.state == MissionRunner.BATTLE:
+            return False
+        return bool(
+            progress_reader.start(
+                slots_fn=_read_task_slots,
+                location_fn=None,
+                laff_fn=None,
+                gag_fn=None,
+                graph_path=args.graph,
+                log=lambda *a, **k: None,
+            )
         )
 
-    def poll_progress_read() -> None:
-        """Apply a finished progress re-read (mission thread only)."""
-        nonlocal task_progress
-        done = progress_reader.poll()
-        if done is None:
-            return
-        report, error = done
-        if error is not None or report is None:
-            print(f"progress: re-read failed ({error})")
-            return
+    def _task_is_in_the_book(task) -> bool:
+        """Can this task be verified against the book at all?
+
+        No for an INJECTED task: it exists only in the JSON, so the ToonTasks
+        page has no card for it and a read could only match some unrelated real
+        task -- worse than useless, since that card's count would then override
+        the run. The executor's own tally is the best truth an injected task
+        has. No in a dry run either, where the book reader never clicks
+        anything and could only ever come back empty.
+
+        Provenance comes from the dropdown option that START ran (its ``task``
+        is the very object the executor now holds). With no dashboard, or for a
+        task the executor pulled from the provider itself, the only provider
+        that ever hands one over is the injected JSON.
+        """
+        if args.dry_run or getattr(task, "kind", None) is None:
+            return False
         option = window.selected_option() if window is not None else None
-        wanted = getattr(option, "task", None)
-        kind = getattr(wanted, "kind", None)
-        for slot in report.slots:
-            task = getattr(slot, "task", None)
-            progress = getattr(task, "progress", None)
-            if progress is None:
-                continue
-            # Match the slot back to the running task by kind + subject so a
-            # second task in another slot cannot overwrite this one's progress.
-            if wanted is not None and getattr(task, "kind", None) != kind:
-                continue
-            task_progress = progress
-            print(f"progress: {progress[0]}/{progress[1]}")
-            if progress[0] >= progress[1]:
-                print("progress: task requirement met")
-            return
+        if option is not None and getattr(option, "task", None) is task:
+            return getattr(option, "source", None) != SOURCE_JSON
+        return args.inject_task is None
+
+    progress_probe = BookProgressProbe(
+        progress_reader,
+        start_read=_start_task_page_read,
+        on_progress=_set_task_progress,
+        verifiable=_task_is_in_the_book,
+    )
 
     def render_tick(base_status: str, leg, task_phase) -> None:
         """Shared per-tick dashboard render + telemetry + frame pacing.
@@ -2644,15 +2860,24 @@ def main() -> None:
     # (active=False) and every tick passes straight through, exactly as the
     # plain --mission CLI runs behave today.
     from task_executor import TaskExecutor
-    from door_recovery import DoorRecoveryHandler as _ExitDoorHandler
     executor = TaskExecutor(
         runner,
         provider=task_provider,
         on_load=apply_mission,
-        exit_handler=_ExitDoorHandler(),
         graph_path=args.graph,
         planner_for=planner_for,
         auto_start=args.task_mission,
+        # One task per START on the dashboard: a finished task parks in IDLE and
+        # the picker is re-surveyed, because a completed visit does not tick a
+        # box -- the NPC REPLACES it with the next stage of the chain, so the
+        # only honest answer to "did that work?" is a fresh read of the book.
+        # The --task-mission dev flag keeps the old chain-through behaviour.
+        auto_next=args.task_mission,
+        on_finished=lambda task: task_finished(task),
+        # The book is the executor's ground truth: it acks a hunt only once the
+        # ToonTasks page agrees, and re-calibrates its count off the page when
+        # it does not (see TaskExecutor's VERIFY phase).
+        verifier=progress_probe,
     )
     armed_home: HomeTarget | None = None
 
@@ -2669,7 +2894,7 @@ def main() -> None:
             done = init_runner.poll()
             if done is not None:
                 apply_init_report(*done)
-            poll_progress_read()
+            progress_probe.pump()
             started = time.perf_counter()
             door_state = None
             door_shaped = door_masked = False
@@ -2724,10 +2949,11 @@ def main() -> None:
                     ),
                     black_screen=black,
                     battle=battle,
-                    # A progress re-read has the Shticker book open over the F1
-                    # panel: the runner must hold still and stop its clocks,
-                    # not fail the mission for coordinates the bot itself hid.
-                    panel_blocked=progress_reader.busy,
+                    # A progress or gag re-read has the Shticker book open over
+                    # the F1 panel: the runner must hold still and stop its
+                    # clocks, not fail the mission for coordinates the bot
+                    # itself hid.
+                    panel_blocked=progress_reader.busy or gag_reread.busy,
                 ),
                 snapshot,
             )
@@ -2758,39 +2984,106 @@ def main() -> None:
             # reset. Dry-run keeps output off regardless.
             controller.set_enabled(directive.controls_enabled and not args.dry_run)
 
-            # ---- deliberate interactions + the gag-shop detour -------------
-            # A won battle (BATTLE -> ACQUIRING) and a finished building visit
-            # are the two moments task progress can move, so each triggers a
-            # panel re-read rather than the bot inferring completion itself.
-            if (
-                prev_directive_state == MissionRunner.BATTLE
-                and directive.state == MissionRunner.ACQUIRING
-            ):
-                note_interaction("a won battle")
-            elif (
-                prev_directive_state != MissionRunner.DONE
-                and directive.state == MissionRunner.DONE
-            ):
-                note_interaction("a building visit")
-            prev_directive_state = directive.state
+            # ---- the gag-shop detour ----------------------------------------
+            # DONE no longer triggers a book read here. It used to fire "after a
+            # building visit" -- but a visit's DONE is the toon walking IN, so
+            # the bot opened the Shticker book over the user's NPC conversation,
+            # and it asked before the visit could possibly have counted. The
+            # executor now waits inside for the walk back out and the task list
+            # is re-surveyed then (task_finished).
+            if restock_trip is not None:
+                # The gag-shop detour. The bot drives INTO the shop and stops
+                # there; the user does the indoor navigation and the shopkeeper
+                # (theirs for now); the bot spots the walk back out, RE-READS the
+                # gag page, and only resumes the task if the new stock passes the
+                # same sufficiency rule that sent it here. The decision itself is
+                # pure (preflight.restock_tick) -- this is only the I/O.
+                action = preflight_mod.restock_tick(
+                    restock_trip,
+                    state=directive.state,
+                    failure=directive.failure,
+                    now=now,
+                    black_screen=black,
+                )
+                if action == preflight_mod.ABORT:
+                    # The drive to the shop died (unroutable, wedged). Park
+                    # instead of breaking the loop: without this the process
+                    # exits on a detour the user never asked to be fatal.
+                    print(f"gag shop: the trip failed - {directive.failure}")
+                    if window is not None:
+                        window.set_message(
+                            f"gag shop trip failed: {directive.failure}",
+                            DASH_DANGER,
+                        )
+                    restock_trip = None
+                    if executor is not None:
+                        executor.release()
+                    runner.park()
+                    continue
+                if action == preflight_mod.CANCEL:
+                    # A watchdog reset (or STOP) ate the detour. Cancel rather
+                    # than wait forever at wherever it stopped: pressing START
+                    # re-runs the gate and plans a fresh trip from where the toon
+                    # now is.
+                    restock_trip = None
+                    if executor is not None:
+                        executor.release()
+                    print("gag shop: the trip was interrupted - press START "
+                          "again to retry")
+                    if window is not None:
+                        window.set_message(
+                            "restock trip interrupted - press START again",
+                            DASH_WARN,
+                        )
+                elif action == preflight_mod.ARRIVED:
+                    print("gag shop: inside the shop - waiting for you to "
+                          "restock")
+                    if window is not None:
+                        window.set_message(
+                            "at the gag shop - buy gags, I'll re-check when "
+                            "you come out", DASH_WARN
+                        )
+                elif action == preflight_mod.RECHECK:
+                    print("gag shop: back outside - re-reading the gag page")
+                    if window is not None:
+                        window.set_message("back outside - checking gags...")
+                    if not _start_gag_reread():
+                        # Reader busy: back to watching so the next confirmed
+                        # exit tries again rather than stranding the trip.
+                        restock_trip.wait_again()
 
-            if pending_preflight is not None:
-                # Driving to the gag shop: the user restocks inside, and the
-                # bot resumes on its own once a stable lock says it is back out.
-                if shop_watcher is None:
-                    shop_watcher = ShopExitWatcher()
-                if directive.state == MissionRunner.DONE or shop_watcher.exited:
-                    if shop_watcher.update(now, perceived.fix.ready):
-                        option, _plan = pending_preflight
-                        pending_preflight = None
-                        shop_watcher = None
-                        print("gag shop: back outside, resuming the task")
-                        if window is not None:
-                            window.set_message("restocked - resuming the task")
-                        load_option_mission(option)
-                        continue
-                else:
-                    shop_watcher.update(now, perceived.fix.ready)
+            reread = gag_reread.poll()
+            if reread is not None:
+                report, error = reread
+                stock = getattr(report, "gags", None)
+                for err in getattr(report, "errors", None) or []:
+                    print(f"gag shop: {err}")
+                if error is not None:
+                    print(f"gag shop: gag re-read failed ({error})")
+                if stock is not None and init_report is not None:
+                    # The panel's Gags row (and the next START's preflight) read
+                    # the INIT survey; leaving it stale means a restocked toon
+                    # still shows LOW and a re-START would plan a second detour.
+                    # Done even when the trip was cancelled mid-read: the read
+                    # itself is still the freshest thing we know about the bag.
+                    init_report.gags = stock
+            if reread is not None and restock_trip is not None:
+                if restock_trip.restocked(stock):
+                    option = restock_trip.option
+                    summary = restock_trip.gag_summary
+                    restock_trip = None
+                    print(f"gag shop: stocked ({summary}) - resuming the task")
+                    if window is not None:
+                        window.set_message("restocked - resuming the task")
+                    load_option_mission(option)
+                    continue
+                print(f"gag shop: still short ({restock_trip.gag_summary}) "
+                      f"after {restock_trip.rounds} trip(s) - waiting")
+                if window is not None:
+                    window.set_message(
+                        f"still short on gags ({restock_trip.gag_summary}) - "
+                        "buy more and come back out", DASH_WARN
+                    )
             # Executor observes the runner's outcome and, in the visit-exit
             # phase, owns steering for the tick (ex_tick.handled).
             task_phase = None
@@ -2825,7 +3118,12 @@ def main() -> None:
             # DONE/FAILED end the run ONLY when no executor is driving tasks;
             # with an active executor those states are transitions it consumes
             # (visit finished -> exit; mission failed -> park without acking).
-            if not executor_handled:
+            # A restock trip owns both terminal states while it runs: its DONE is
+            # "parked in the gag shop", not the end of the run, and the loop must
+            # keep ticking there or the exit is never seen and the process exits
+            # the moment the toon walks through the shop door. (Its FAILED is
+            # handled above, which parks and never reaches here.)
+            if not executor_handled and restock_trip is None:
                 if directive.failure is not None:
                     stop_reason = (
                         "MISSION FAILED (candidate for FAILURE_MODES.md): "
@@ -2887,6 +3185,7 @@ def main() -> None:
                     cog.set_home_target(
                         leg.home_target.name,
                         min_level=leg.home_target.min_level,
+                        names=leg.home_target.names or None,
                     )
                 armed_home = leg.home_target
 

@@ -164,6 +164,85 @@ class CogPlateTests(unittest.TestCase):
         self.assertLessEqual(cog.health_fraction, 1.0)
 
 
+class DamagedHealthBarTests(unittest.TestCase):
+    """A DAMAGED cog must still be read -- the live 2026-07-27 blindness.
+
+    Every reference capture shows a cog at FULL health, where the bar's coloured
+    fill IS the whole bar.  ``find_health_bars`` used to gate the fill on the
+    bar's width, so one hit (fill down to a 7x9 px sliver on a 42x11 px bar)
+    made it return [] -- ``read_cogs`` then reported an EMPTY roster from round
+    2 of every real fight onward, ``ThrowSquirtPolicy`` returned ``retry``, and
+    the controller blind-replayed the previous gag (no alternation, no level
+    match, idle ticks toward the 60 s stall).  Measured on
+    recordings/20260727-020833: 0 of 650 CHOOSING frames past round 1 parsed a
+    cog; all 650 do now.
+
+    These tests repaint the golden frame's bar to a known remaining fraction
+    using the depleted-interior colour measured off that recording (HSV
+    ~(8, 37, 68)), so they need no recording of their own.
+    """
+
+    FULL_BAR = (393, 102, 42, 11)      # the golden's bar, both goldens agree
+
+    @staticmethod
+    def _deplete(frame, fraction, hue):
+        """Golden frame with its health bar repainted to ``fraction`` in ``hue``."""
+        import cv2
+        out = frame.copy()
+        bx, by, bw, bh = DamagedHealthBarTests.FULL_BAR
+        filled = max(1, int(round(fraction * bw)))
+        patch = np.zeros((bh, bw, 3), np.uint8)
+        patch[:, :filled] = (hue, 255, 230)          # remaining health
+        patch[:, filled:] = (8, 37, 68)              # depleted interior
+        out[by:by + bh, bx:bx + bw] = cv2.cvtColor(patch, cv2.COLOR_HSV2BGR)
+        return out
+
+    @classmethod
+    def setUpClass(cls):
+        import cv2
+        cls.frame = cv2.imread(TTR)
+        assert cls.frame is not None, TTR
+
+    def _cogs(self, fraction, hue):
+        return cv_mod.read_cogs(
+            self._deplete(self.frame, fraction, hue),
+            _analyze.vision.suit_reader, _analyze.vision.ui_reader)
+
+    def test_a_hit_cog_is_still_found(self):
+        # 2/12 hp on a level-2 cog: the exact case that read as "no cogs".
+        cogs = self._cogs(0.17, 4)               # hue 4 = red band
+        self.assertEqual(len(cogs), 1, "a damaged cog must still be one cog")
+        self.assertEqual(cogs[0].health_color, "red")
+
+    def test_level_survives_damage(self):
+        # The plate geometry hangs off the bar bbox, so a shrinking bar used to
+        # take the "Level N" read down with it.
+        self.assertEqual(self._cogs(0.17, 4)[0].level, 2)
+
+    def test_bar_bbox_is_the_whole_bar_not_the_fill(self):
+        for fraction in (1.0, 0.5, 0.17):
+            with self.subTest(fraction=fraction):
+                bbox = self._cogs(fraction, 4)[0].bar_bbox
+                self.assertAlmostEqual(bbox[0], self.FULL_BAR[0], delta=2)
+                self.assertAlmostEqual(bbox[2], self.FULL_BAR[2], delta=3)
+
+    def test_health_fraction_tracks_the_fill(self):
+        for fraction, hue in ((0.17, 4), (0.33, 16), (0.75, 30), (1.0, 60)):
+            with self.subTest(fraction=fraction):
+                self.assertAlmostEqual(
+                    self._cogs(fraction, hue)[0].health_fraction,
+                    fraction, delta=0.12)
+
+    def test_no_phantom_second_cog(self):
+        # Anti-aliasing at the fill's edge leaves a sliver of the neighbouring
+        # hue band that grows into the SAME bar; un-deduped it becomes an extra
+        # CogState, and a phantom second cog makes the policy RUN from a solo
+        # fight.  Every hue is checked because the sliver's band depends on it.
+        for hue in (4, 16, 30, 60):
+            with self.subTest(hue=hue):
+                self.assertEqual(len(self._cogs(0.4, hue)), 1)
+
+
 # ---------------------------------------------------------------------------
 # Cog info panel (optional identity path)
 

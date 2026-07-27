@@ -196,6 +196,17 @@ on a map page, the OCR'd location. A calibration aid — offline only.
 
 ## Open gaps (states with no reference capture)
 
+- **`BOOK_TOGGLE_FRAC` is not always the book, and `open_book` clicks it
+  blind.** At (762/800, 560/600) the icon is the Shticker book in a playground,
+  the teal **Options gadget** on Loopy Lane, and the **battle round-timer**
+  during a fight (measured live 2026-07-27). `open_book` has no icon check — it
+  clicks and then asks whether a book opened, and `_click_until` retries — so
+  a reset attempted anywhere the icon is something else clicks that something
+  else, repeatedly. Live consequence: a reset triggered *during a battle* (the
+  book is not available there at all) opened the game's **Settings** and left
+  the run sitting in it (FAILURE_MODES.md FM-15). Two things are missing: a
+  positive check of the icon under the toggle before clicking, and a caller-side
+  rule that a battle is never a legal moment to open the book.
 - **Non-map book pages** (`PAGE_OTHER`). We have no capture of the book open
   on a different tab, so `goto_map_page()`'s "click the 3rd tab from a
   non-map page" path and the `PAGE_OTHER` classification are validated only

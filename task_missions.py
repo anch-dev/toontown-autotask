@@ -9,10 +9,12 @@ to completion (door node for the visit-then-exit dance, defeat count + homing
 spec for a cog hunt).
 
 Routing is limited by what ``graphs.json`` holds: a street is supported when it
-is graphed AND the ttc playground graph has a tunnel node labelled with its key
-(``loopylane``, ``sillystreet`` today).  Every other street is refused with a
-clear reason, surfaced on the dashboard.  The playground approach is a single
-ttc -> tunnel leg; there is still no general (non-ttc) playground router.
+is graphed AND a graphed playground has a tunnel node labelled with its key.
+That is read off the graphs (:func:`street_playgrounds`), not hand-listed, so
+graphing a new street makes it routable with no code change here.  Every other
+street is refused with a clear reason, surfaced on the dashboard.  The
+playground approach is a single playground -> tunnel leg; with only ttc graphed
+there is still no inter-playground router.
 
 Leg shapes
 ----------
@@ -24,10 +26,13 @@ Leg shapes
   (its black screen is the intended entry, not an accident).
 
 * **COG (DEFEAT_COG / RECOVER)** -- ``[playground?, shuttle-A, shuttle-B]``
-  cycling over the two tunnel-adjacent waypoints (exactly
-  ``loopylane_shuttle``'s legs) with cog homing armed on every street leg.  A
-  cog mission never ends on its own; the executor counts won battles and stops
-  it once ``defeat_count`` is reached.
+  cycling over the street's two tunnel-adjacent waypoints (on Loopy Lane,
+  exactly ``loopylane_shuttle``'s legs) with cog homing armed on every street
+  leg.  The two tunnels are found by TYPE in the street's graph
+  (:func:`shuttle_labels`) rather than by name -- streets were graphed at
+  different times and label their tunnels differently.  A cog mission never
+  ends on its own; the executor counts won battles and stops it once
+  ``defeat_count`` is reached.
 
 ``start_on_street`` is decided by the executor (it tries to localize the toon
 on the street graph first); when True the playground prefix leg is dropped.
@@ -38,7 +43,9 @@ dataclasses) and :mod:`task_resolver` constants.  No cv2/torch/paddle.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from navigate_mission import (
@@ -52,15 +59,7 @@ from navigate_mission import (
 )
 import task_resolver as tr
 
-
-# Streets we can actually route to: graphed, AND reachable by a tunnel node the
-# playground graph labels with the street key (see _playground_leg).
-SUPPORTED_STREETS: frozenset[str] = frozenset({"loopylane", "sillystreet"})
-
-# Cog hunts shuttle between the two tunnel-adjacent waypoints below, so they
-# only work on a street that HAS two tunnels. Silly Street has one (back to
-# ttc), so it can be visited but not patrolled.
-COG_STREETS: frozenset[str] = frozenset({"loopylane"})
+GRAPHS_JSON = tr.GRAPHS_JSON
 
 # Playground graphs. A DOOR target on one of these (Toon HQ, and the gag shop
 # once it is graphed) is reached WITHOUT a tunnel leg -- the toon is already
@@ -69,32 +68,92 @@ COG_STREETS: frozenset[str] = frozenset({"loopylane"})
 # set of its values, kept local so task_missions stays import-light.
 PLAYGROUND_GRAPHS: frozenset[str] = frozenset({"ttc"})
 
-# The playground each graphed street hangs off, as graphs.json keys.  Needed in
-# both directions: to pick the tunnel leg INTO a street, and to walk a toon that
-# is standing on the WRONG street back out to the playground first.
-STREET_PLAYGROUND: dict[str, str] = {
-    "loopylane": "ttc",
-    "sillystreet": "ttc",
-    "punchlineplace": "ttc",
-}
+
+def _load_graphs(graphs_path: Path | str) -> dict[str, Any]:
+    """Raw graphs.json, or {} when it is missing/corrupt (-> nothing routable)."""
+    try:
+        return json.loads(Path(graphs_path).read_text())
+    except (OSError, ValueError):
+        return {}
 
 
-def _playground_of(graph: str | None) -> str | None:
+def _tunnel_labels(entry: dict[str, Any]) -> list[str]:
+    """Labels of every labelled ``tunnel`` node in one graphs.json entry."""
+    return [
+        node["label"]
+        for node in entry.get("nodes", ())
+        if node.get("type") == "tunnel" and node.get("label")
+    ]
+
+
+def street_playgrounds(graphs_path: Path | str = GRAPHS_JSON) -> dict[str, str]:
+    """street key -> playground key, read off the graphed playgrounds.
+
+    A playground graph labels each of its tunnel nodes with the graph key of the
+    street behind it, so graphs.json already records which streets hang off a
+    playground; graphing a new one makes it routable with no table to edit here.
+    Needed in both directions: to pick the tunnel leg INTO a street, and to walk
+    a toon standing on the WRONG street back out to the playground first.
+
+    A tunnel to something not graphed (ttc's ``goofyspeedway``) is skipped -- an
+    approach leg there could be planned but not driven.
+    """
+    graphs = _load_graphs(graphs_path)
+    return {
+        street: playground
+        for playground in sorted(PLAYGROUND_GRAPHS)
+        for street in _tunnel_labels(graphs.get(playground, {}))
+        if street in graphs and street not in PLAYGROUND_GRAPHS
+    }
+
+
+def supported_streets(graphs_path: Path | str = GRAPHS_JSON) -> frozenset[str]:
+    """Streets a mission can actually route to (graphed + a playground tunnel)."""
+    return frozenset(street_playgrounds(graphs_path))
+
+
+def shuttle_labels(
+    street: str, graphs_path: Path | str = GRAPHS_JSON
+) -> tuple[str, ...]:
+    """``street``'s tunnel labels, the one back to its playground LAST.
+
+    A cog patrol shuttles between the two ends of a street.  Every graphed
+    street marks its ends with ``tunnel`` nodes, but the labels are per-street
+    history -- ``mml-tunnel``/``ttc-tunnel`` on Loopy Lane, ``dd``/``ttc`` on
+    Punchline Place, ``dg``/``ttc`` on Silly Street -- so they are read off the
+    graph by node TYPE.  Hard-coding Loopy Lane's pair is what made a cog hunt
+    on any other street die on ``Expected one node labelled "mml-tunnel"``.
+
+    The playground tunnel sorts last because the approach leg drops the toon
+    beside it: the first shuttle leg should then walk the length of the street.
+    Ties break alphabetically, so the order is stable across runs.
+    """
+    graphs = _load_graphs(graphs_path)
+    playground = _playground_of(street, graphs_path)
+    home = {playground, f"{playground}-tunnel"} if playground else set()
+    labels = _tunnel_labels(graphs.get(street, {}))
+    labels.sort(key=lambda label: (label in home, label))
+    return tuple(labels)
+
+
+def _playground_of(
+    graph: str | None, graphs_path: Path | str = GRAPHS_JSON
+) -> str | None:
     """The playground graph ``graph`` belongs to (itself, if it IS one)."""
     if graph is None:
         return None
     if graph in PLAYGROUND_GRAPHS:
         return graph
-    return STREET_PLAYGROUND.get(graph)
+    return street_playgrounds(graphs_path).get(graph)
 
 
 # The playground approach leg, generalised from ``loopylane_loop``: drive from
 # the playground into the target street's tunnel (avoidance off -- the
 # playground has no cogs and toon nametags false-positive the detector).  The
-# ttc graph labels each tunnel node with the street's graph key, so the street
-# key doubles as the label to steer at.
-def _playground_leg(street: str) -> Leg:
-    return Leg(_playground_of(street) or "ttc", LabelTarget(street),
+# playground graph labels each tunnel node with the street's graph key, so the
+# street key doubles as the label to steer at.
+def _playground_leg(street: str, graphs_path: Path | str = GRAPHS_JSON) -> Leg:
+    return Leg(_playground_of(street, graphs_path) or "ttc", LabelTarget(street),
                drive_through=True, avoidance=False)
 
 
@@ -109,10 +168,24 @@ def _return_leg(street: str, playground: str) -> Leg:
                drive_through=True, avoidance=True)
 
 
-# The two street shuttle waypoints (beside the tunnels), same as
-# ``loopylane_shuttle``.
-_SHUTTLE_A = "mml-tunnel"
-_SHUTTLE_B = "ttc-tunnel"
+def home_target_for(spec: Any) -> HomeTarget:
+    """Turn a :class:`task_resolver.CogSpec` into an armable homing spec.
+
+    The vocabulary translation -- card word to classifier name, and the FM-14
+    bug it fixes -- lives in :func:`task_resolver.homing_spec`; this is the
+    mission-layer wrapper that carries ``min_level`` and ``count`` along with
+    it.  The level floor is applied LENIENTLY by the avoider (an unread level
+    does not reject a match); see ``CogAvoider.set_home_target``.
+    """
+    label, names = tr.homing_spec(
+        getattr(spec, "name", None), getattr(spec, "dept", None)
+    )
+    return HomeTarget(
+        name=label,
+        min_level=getattr(spec, "min_level", None),
+        count=getattr(spec, "count", None),
+        names=names,
+    )
 
 
 class UnsupportedTaskError(ValueError):
@@ -139,7 +212,8 @@ class TaskMissionPlan:
 
 
 def _prefix(
-    street: str, start_on_street: bool, current_graph: str | None = None
+    street: str, start_on_street: bool, current_graph: str | None = None,
+    graphs_path: Path | str = GRAPHS_JSON,
 ) -> tuple[Leg, ...]:
     """The legs that get the toon from where it IS onto ``street``'s graph.
 
@@ -155,28 +229,29 @@ def _prefix(
     first, so every leg runs in the coordinate frame it was planned in.
     """
     if current_graph is None:
-        return () if start_on_street else (_playground_leg(street),)
+        return () if start_on_street else (_playground_leg(street, graphs_path),)
     if current_graph == street:
         return ()                                   # already there
-    playground = _playground_of(street)
+    playground = _playground_of(street, graphs_path)
     if current_graph == playground:
-        return (_playground_leg(street),)           # in the playground
-    home = _playground_of(current_graph)
+        return (_playground_leg(street, graphs_path),)   # in the playground
+    home = _playground_of(current_graph, graphs_path)
     if home is None:
         # An ungraphed / unknown area: no way to route out of it, so assume the
         # playground (the pre-existing behaviour) rather than refuse outright.
-        return (_playground_leg(street),)
+        return (_playground_leg(street, graphs_path),)
     if home != playground:
         raise UnsupportedTaskError(
             f"toon is in {home} but the task is in {playground}"
             " (no route between playgrounds yet)"
         )
-    return (_return_leg(current_graph, home), _playground_leg(street))
+    return (_return_leg(current_graph, home), _playground_leg(street, graphs_path))
 
 
 def build_task_mission(
     dest: "tr.ResolvedDestination", *, start_on_street: bool = False,
     current_graph: str | None = None,
+    graphs_path: Path | str = GRAPHS_JSON,
 ) -> TaskMissionPlan:
     """Build a :class:`TaskMissionPlan` from a resolved destination.
 
@@ -202,7 +277,7 @@ def build_task_mission(
         # before a playground door leg means anything.
         approach: tuple[Leg, ...] = ()
         if current_graph is not None and current_graph != street:
-            if _playground_of(current_graph) == street:
+            if _playground_of(current_graph, graphs_path) == street:
                 approach = (_return_leg(current_graph, street),)
         mission = Mission(
             name=f"task-visit-{dest.door_node}",
@@ -226,10 +301,10 @@ def build_task_mission(
             building=dest.building,
         )
 
-    if street not in SUPPORTED_STREETS:
+    if street not in supported_streets(graphs_path):
         where = dest.street_name or street or "that street"
         raise UnsupportedTaskError(f"no mission route to {where} (not graphed yet)")
-    prefix = _prefix(street, start_on_street, current_graph)
+    prefix = _prefix(street, start_on_street, current_graph, graphs_path)
 
     if dest.target_kind == tr.DOOR:
         if dest.door_node is None:
@@ -254,24 +329,27 @@ def build_task_mission(
         )
 
     if dest.target_kind == tr.COG:
-        if street not in COG_STREETS:
+        # The patrol shuttles between the street's own two tunnel ends, whatever
+        # this particular street calls them; a one-tunnel street is a dead end.
+        shuttle = shuttle_labels(street, graphs_path)
+        if len(shuttle) < 2:
             where = dest.street_name or street
             raise UnsupportedTaskError(
-                f"no cog patrol route on {where} (it has only one tunnel)"
+                f"no cog patrol route on {where}"
+                f" (a patrol needs two tunnels, its graph labels {len(shuttle)})"
             )
         spec = dest.cog_spec
-        home = HomeTarget(
-            name=getattr(spec, "name", None),
-            min_level=getattr(spec, "min_level", None),
-            count=getattr(spec, "count", None),
-        )
+        home = home_target_for(spec)
         count = getattr(spec, "count", None) or 1
-        legs = prefix + (
-            Leg(street, AdjacentTarget(_SHUTTLE_A), avoidance=True, home_target=home),
-            Leg(street, AdjacentTarget(_SHUTTLE_B), avoidance=True, home_target=home),
+        legs = prefix + tuple(
+            Leg(street, AdjacentTarget(label), avoidance=True, home_target=home)
+            for label in shuttle[:2]
         )
         mission = Mission(
-            name=f"task-cog-{home.name or dest.playground or 'cogs'}",
+            # Named for what the CARD asked for, not for the armed spec: a
+            # generic hunt arms "any" but reads better in the log as the word
+            # the task used.
+            name=f"task-cog-{getattr(spec, 'name', None) or dest.playground or 'cogs'}",
             legs=legs,
             cycle_from=len(prefix),   # cycle over the two shuttle legs
         )

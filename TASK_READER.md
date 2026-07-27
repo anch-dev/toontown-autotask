@@ -58,6 +58,32 @@ Open (RAW OCR text, listed in `Task.raw_fields`, non-actionable): NPC
 names, recover-item names, COMPLETE-card task summaries, and buildings
 not yet in graphs.json.
 
+## The live source: the Shticker book's ToonTasks page
+
+The End-key view this module was written against does not exist in TTR. Live
+tasks are read off the book's ToonTasks page (5th tab), by
+`live_task_reader.read_tasks_via_book()` / `book_reset.survey_book()`. Only
+*locating* the cards differs; `normalize_card` / `parse_card` are unchanged.
+
+- **`detect_task_cards(frame)`** finds the posters by colour. Two bands, not
+  one: a live task's poster is cream (`CARD_HUE`/`CARD_SAT`) and a **finished**
+  task's is pale green (`DONE_HUE` 38–60, `DONE_SAT` 35–130 — measured H 42–55,
+  S 61–92, V 147–236 on `reference_ui/tasks_book/toontasks_1_complete.png`).
+  The band is kept tight because playground grass sits at H ≥ 59, and a
+  `CARD_SOLIDITY_MIN` gate drops rings and speckle: a poster fills its bounding
+  box 0.85, the book's own green border 0.04.
+- **`page_title_score(frame, text)`** is how the bot knows it is *on* the page.
+  Every book page prints its name at the top of the spread in the GUI font, so
+  the title is rendered from `impress-bt.ttf` and template-matched over a scale
+  sweep inside `PAGE_TITLE_ROI_FRAC`. Measured: ToonTasks page **0.94**, gag
+  page 0.33, map page 0.31, battle 0.34, street 0.34 — `PAGE_TITLE_ACCEPT` 0.60
+  sits in the middle of that gap. 2.5 ms/call.
+
+  Counting posters instead (what `is_tasks_page` used to do) conflates "empty
+  page" with "the tab click never landed", and before `DONE_HUE` it also made a
+  **completed** task look like an empty page: the tab was then clicked until the
+  retries ran out and the reader returned nothing. See MILESTONE.md item 11.
+
 ## Bake-off (per-line exact matches, all reference images)
 
 | card                       | ocr-raw | ocr+snap | render |
