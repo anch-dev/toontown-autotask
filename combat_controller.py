@@ -40,6 +40,7 @@ from combat_vision import (
 )
 from combat_actions import CombatActions
 from combat_policy import CombatAction, CombatPolicy, SimpleTTCPolicy, THROW
+import battle_report
 
 
 def _default_escape_pressed() -> bool:
@@ -52,10 +53,13 @@ def _default_coords_probe() -> Callable[[object], bool]:
 
     The F1 coordinate panel is hidden by the game during a battle and only
     becomes readable again while roaming the street, so a successful position
-    read is a zero-false-positive "battle is over" signal (measured
+    read is a near-zero-false-positive "battle is over" signal (measured
     2026-07-24: 0 reads across 656 recorded battle frames; 60-100% on street
-    frames).  Lazy so ``import combat_controller`` never drags in the OCR
-    filter stack; one CoordinateReader is built and reused per battle.
+    frames).  NOT zero, though: the battle camera swings between rounds and
+    some angles briefly uncover the panel mid-fight, which is why the exit
+    needs ``exit_coords_reads`` CONSECUTIVE reads and not one.  Lazy so
+    ``import combat_controller`` never drags in the OCR filter stack; one
+    CoordinateReader is built and reused per battle.
     """
     from street_runtime import CoordinateReader
     reader = CoordinateReader()
@@ -141,6 +145,20 @@ class BattleSummary:
     outcome: str = "unknown"       # "exited" | "escape" | "max-rounds"
     last_state: BattleState | None = None
     debug: BattleDebugState | None = None
+    # --- what the fight COST, for battle_report.report_from_summary.
+    # Every gag whose click was CONFIRMED (the phase left CHOOSING), as
+    # ``(track index, slot index)``.  Confirmed, not chosen: an unregistered
+    # click is re-issued on the same track (FM-13) and must not be billed
+    # twice, and a best-guess click that the policy never returned still
+    # leaves the bag.
+    spent_gags: list[tuple[int, int]] = field(default_factory=list)
+    # The last frame whose gag panel was actually legible, plus how many spends
+    # had been confirmed when it was captured.  The panel is gone by the time
+    # the battle exits, so the freshest possible inventory read is stale by the
+    # gags thrown since; the pair is what lets the report subtract exactly
+    # those.  Additive/None-safe -- the report tolerates a summary without it.
+    last_grid_state: BattleState | None = None
+    last_grid_spent: int = 0
 
 
 class BattleMachine:
@@ -163,8 +181,11 @@ class BattleMachine:
     click-confirm retry deadline is likewise ``time_fn``-based.
 
     Behaviour is preserved exactly from the old loop: multi-frame phase
-    agreement, the coordinate-based exit debounce (``exit_coords_reads``
-    consecutive reads), the grid-unreadable retry -> best-guess (never a silent
+    agreement, the coordinate-based exit debounce (``exit_coords_reads`` (8)
+    consecutive reads, ~3 s at the default ``tick`` -- 3 was too short, the
+    battle camera uncovers the F1 panel for a beat between rounds and the
+    fight was declared over mid-fight), the grid-unreadable retry ->
+    best-guess (never a silent
     PASS), the sticky ``last_parsed`` roster, ``BattleDebugState`` publishing,
     and the low-timer act-without-agreement override.  New (FM-13): the
     alternation parity is committed to the policy only once the phase leaves
@@ -189,7 +210,7 @@ class BattleMachine:
         max_rounds: int = 60,
         max_wait_ticks: int = 150,
         coords_probe: Optional[Callable[[object], bool]] = None,
-        exit_coords_reads: int = 3,
+        exit_coords_reads: int = 8,
         grid_retry_ticks: int = 8,
         debug_sink: Optional[Callable[["BattleDebugState"], None]] = None,
         escape_fn=None,
@@ -281,6 +302,16 @@ class BattleMachine:
         )
 
     def _maybe_commit(self) -> None:
+        # The pending gag's click registered, so it has actually left the bag:
+        # bill it here and nowhere else (see BattleSummary.spent_gags).
+        action = self._pending_action
+        if (
+            action is not None
+            and getattr(action, "kind", None) == "gag"
+            and action.track is not None
+            and action.slot is not None
+        ):
+            self.summary.spent_gags.append((int(action.track), int(action.slot)))
         commit = getattr(self._policy, "commit", None)
         if callable(commit):
             commit()
@@ -318,6 +349,12 @@ class BattleMachine:
         if state.cogs:
             self._last_parsed_state = state
             self._last_parsed_ts = time.time()
+        # Same idea for the gag panel, kept separately because the two do not
+        # always parse on the same frame: this is the inventory the battle
+        # report reads back, and it is only readable while the panel is up.
+        if battle_report._grid_legible(state):
+            self.summary.last_grid_state = state
+            self.summary.last_grid_spent = len(self.summary.spent_gags)
         stable = self._tracker.update(state.phase)
 
         # --- battle exit: F1 coordinate panel readable again (authoritative).
@@ -484,7 +521,7 @@ def run_battle(
     max_rounds: int = 60,
     max_wait_ticks: int = 150,
     coords_probe: Optional[Callable[[object], bool]] = None,
-    exit_coords_reads: int = 3,
+    exit_coords_reads: int = 8,
     grid_retry_ticks: int = 8,
     debug_sink: Optional[Callable[["BattleDebugState"], None]] = None,
     escape_fn=None,

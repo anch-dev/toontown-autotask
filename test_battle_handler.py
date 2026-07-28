@@ -645,6 +645,63 @@ class CoordsExitConfirmationTests(unittest.TestCase):
         self.assertEqual(drive(h).status, HandlerResult.ESCALATE)
 
 
+class BattleReportPublicationTests(unittest.TestCase):
+    """Every resolved fight hands back a structured report, exactly once.
+
+    The report is what lets the executor gate its cog tally (FM-20) and the
+    live loop refresh the gag survey a fight has invalidated; ``battles_resolved``
+    is the once-per-fight edge those callers watch.  Publishing on the
+    exit-unconfirmed RETRY would bill one battle twice.
+    """
+
+    def _handler(self, *, outcome="exited", policy=None, drive_policy=False,
+                 **kw):
+        def run(*a, **k):
+            if drive_policy:
+                # run_battle drives the (wrapped) policy; RUN is only visible
+                # to the handler once the policy has actually chosen it.
+                k["policy"].choose(SimpleNamespace(cogs=[FakeCog(1), FakeCog(2)]))
+            return fake_summary(outcome=outcome, cogs=(4,))
+
+        kw.setdefault("coords_probe", lambda _f: True)
+        return BattleHandler(
+            FakeCapture(), run_battle_fn=run, actions_factory=lambda c: None,
+            policy=policy or _GagPolicy(), escape_fn=lambda: False,
+            log=lambda *a, **k: None, **kw,
+        )
+
+    def test_a_won_battle_publishes_what_it_fought(self) -> None:
+        h = self._handler()
+        h.enter(snap())
+        self.assertEqual(drive(h).status, HandlerResult.DONE)
+        self.assertEqual(h.battles_resolved, 1)
+        self.assertEqual(h.last_battle_report.cog_levels, (4,))
+        self.assertTrue(h.last_battle_report.won)
+
+    def test_a_run_away_is_reported_as_not_won(self) -> None:
+        h = self._handler(policy=_RunPolicy(), drive_policy=True)
+        h.enter(snap())
+        self.assertEqual(drive(h).status, HandlerResult.ESCALATE)
+        self.assertEqual(h.battles_resolved, 1)
+        self.assertTrue(h.last_battle_report.ran_away)
+        self.assertFalse(h.last_battle_report.won)
+
+    def test_the_exit_retry_publishes_only_once(self) -> None:
+        checks = iter([False, True])
+        h = self._handler(exit_check_fn=lambda: next(checks))
+        h.enter(snap())
+        self.assertEqual(drive(h).status, HandlerResult.DONE)
+        self.assertEqual(h.battles_resolved, 1)
+
+    def test_an_unresolved_battle_still_publishes(self) -> None:
+        """A stalled fight spent gags too -- the caller needs to hear about it."""
+        h = self._handler(outcome="stalled")
+        h.enter(snap())
+        self.assertEqual(drive(h).status, HandlerResult.ESCALATE)
+        self.assertEqual(h.battles_resolved, 1)
+        self.assertFalse(h.last_battle_report.won)
+
+
 class DebugStateTests(unittest.TestCase):
     """run_battle publishes a BattleDebugState the handler exposes."""
 

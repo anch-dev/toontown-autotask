@@ -33,6 +33,7 @@ import cv2 as cv
 import networkx as nx
 import pyautogui as pg
 
+from dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
 from graph_io import load_graph as load_named_graph
@@ -127,6 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-f1-refresh",
         action="store_true",
         help="disable automatic F1 coordinate-panel refresh",
+    )
+    parser.add_argument(
+        "--dead-reckoning",
+        type=float,
+        default=MAX_BLIND_SECONDS,
+        metavar="SECONDS",
+        help="how long to keep driving on a pose estimated from the held "
+        "keys when the coordinate panel goes unreadable or reads a "
+        "teleport (default: %(default)s; 0 disables the bridge)",
     )
     parser.add_argument(
         "--no-visualization",
@@ -251,10 +261,19 @@ def main() -> None:
         if args.node is not None:
             return args.node
         return resolve_target_node(graph, args.target)
+    controller = KeyController(enabled=not args.dry_run)
+    # Before Perception: the dead-reckoning bridge integrates the keys this
+    # controller is holding, so it needs the controller to exist first.
     perception = Perception(
         capture,
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
+        dead_reckoning=(
+            None
+            if args.dead_reckoning <= 0
+            else DeadReckoner(max_seconds=args.dead_reckoning)
+        ),
+        key_state=lambda: controller.motion,
     )
     recorder = build_recorder(
         args,
@@ -265,7 +284,6 @@ def main() -> None:
         graph_snapshots={args.street: serialise_graph(graph)},
         panel_roi=perception.reader.roi,
     )
-    controller = KeyController(enabled=not args.dry_run)
     # World-space keep-out around every non-target shop door (recording
     # 20260722-110407: a doormat auto-opened and pulled the toon inside).
     door_guard = DoorGuard()

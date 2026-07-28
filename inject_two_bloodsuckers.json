@@ -2,7 +2,7 @@
     "tasks": [
         {
             "kind": "DEFEAT_COG",
-            "cog": "Bloodsucker",
+            "cog": "Short Change",
             "count": 2,
             "progress": [0, 2],
             "location": {

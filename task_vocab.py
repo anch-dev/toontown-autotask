@@ -125,7 +125,17 @@ def building_names(graphs_path: Path | None = None) -> list[str]:
 # --------------------------------------------------------------- structural
 FROM_LABEL = 'from:'
 RETURN_TO_LABEL = 'Return to:'
-HEADERS = ['WANTED', 'RECOVER', 'DEFEAT', 'VISIT', 'COMPLETE']
+TO_LABEL = 'to:'
+BY_LABEL = 'by:'
+HEADERS = ['WANTED', 'RECOVER', 'DEFEAT', 'VISIT', 'COMPLETE', 'DELIVER']
+
+# What a RECOVER card names after "by:" -- an ACTIVITY, not a suit.  The card
+# is headed RECOVER like any other, so this list is the only thing that
+# distinguishes "recover 4 Goldfish by: Fishing" from a cog hunt.  Closed and
+# tiny; grows as captures turn up.  None of these is implemented, and the
+# vocabulary exists precisely so the bot REFUSES the task instead of reading
+# the activity as a cog and hunting the street for it.
+ACTIVITIES = ['Fishing']
 
 # Verbs the progress bar uses: "3 of 6 defeated".
 PROGRESS_VERBS = ['defeated', 'recovered', 'completed', 'rescued', 'visited']
@@ -153,3 +163,23 @@ def cog_target_candidates() -> list[str]:
         for word in GENERIC_COG_WORDS:
             out.append(f'Level {k}+ {word}')
     return out
+
+
+# The definite article the game prints on a RECOVER card's GENERIC and
+# department sources ("The Cogs", "The Sellbots") and never on a specific suit
+# ("Legal Eagles").
+ARTICLE = 'The '
+
+
+def cog_source_candidates() -> list[str]:
+    """Every string a RECOVER card's "from:" caption can be.
+
+    Same language as a WANTED target minus the leading count, plus the
+    articled forms.  It needs a vocabulary of its own because the naive one --
+    the 32 suit names and their plurals -- cannot express the commonest
+    source of all: a "Recover <object> from: The Cogs" card, whose item drops
+    from ANY cog.  Read against suit names only, "The Cogs" fuzzy-snapped onto
+    "Big Wigs" and sent the hunt after one specific level-8 Bossbot.
+    """
+    bare = cog_target_candidates()
+    return bare + [ARTICLE + b for b in bare]

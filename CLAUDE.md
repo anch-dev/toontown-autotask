@@ -31,6 +31,23 @@ Perception → planning → keys, one tick at a time:
   `coordinate_detector.py` (OCR of the F1 panel → position + heading —
   works indoors too, in the interior's own coordinate frame);
   `cog_tracker.py` + `cog_detector.py` (ONNX YOLO on cog nametags);
+  `dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
+  reads a teleport, integrate the toon forward on the keys the bot is HOLDING
+  instead of reporting it lost. Armed by a real lock, expires after
+  `--dead-reckoning` seconds, default 3.0. Applied at ONE seam,
+  `Perception._bridge`, which substitutes a `ready`/un-`lost` `CoordinateFix`
+  so the follower, gap planner, door guard and FSM keep driving without knowing
+  the bridge exists. The motion model is measured AND scored against the local
+  recordings by `evaluate_dead_reckoning.py` — 20.5 units/s, 91 deg/s, ~2.9
+  units of drift after a full 3 blind seconds of real driving. **Two consumers
+  must see through it and both are wired explicitly**: `fix.real_ready` ("the
+  screen reported a pose") gates the battle detector — a fight IS a coordinate
+  loss, so bridging it would walk the toon into the battle screen for 3 s —
+  and the perf line's `coord-lock`, whose whole job is to expose the OCR
+  degradation this hides; `TickSnapshot.dead_reckoned` stops `StallDetector`
+  counting a reckoned pose as progress, because a toon wedged on geometry
+  reckons forward at a full 20 units/s and would re-arm the very watchdog meant
+  to catch it);
   `nametag_classifier.py` (**recalibrated 2026-07-27** against
   `nametag_ground_truth.json`, 144 hand-read real detections — the first
   independent ground truth it has ever had: 64% recall / 0 wrong / 0 false
@@ -76,12 +93,31 @@ Perception → planning → keys, one tick at a time:
   whitelist for deliberate entry (`navigate_street --target-door <id>`).
 - **Mission FSM / integration seams**: `mission_contracts.py`
   (AnomalyDetector/StateHandler protocols, TickSnapshot, HandlerResult,
+  PlanFailure, the `wiggle_pulse`/`wiggle_sweep` motor primitives,
   BotStatus, AnomalyKind→state map) — the contract layer, documented in
   **INTEGRATION.md** (read it before touching the FSM). `navigate_mission.py`
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
-  + IDLE/BATTLE/RECOVER_DOOR/RESET/RETURNING; recovery modules register
-  detectors + handlers ONLY in the marked `wave-2 registrations` seam in
-  `main()`. **RETURNING** is the one non-recovery handler state: a leg carrying
+  + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RESET/RETURNING; recovery
+  modules register detectors + handlers ONLY in the marked
+  `wave-2 registrations` seam in `main()`. **Adding a recovery is four edits**:
+  an `AnomalyKind`, a row in `ANOMALY_TARGET_STATE`, a state constant added to
+  `HANDLER_STATES` (which is what `update()` dispatches on — a hand-written
+  tuple is how RECOVER_LOCALIZATION was first added and silently never
+  ticked), and a registration. What a recovery may *report* is the same four
+  outcomes as every other: BUSY (optionally steering, holding forward, or
+  wiggling), DONE, DONE-with-`reset_graph` ("recovered, but somewhere else"),
+  or ESCALATE.
+- **The live loop's own state** is `NavigationResources` (graphs / planners /
+  per-leg targets) and `DrivingState` (the route, the pose, the per-tick door
+  readout, a one-tick-old `plan_failure`) — in `navigate_mission.py`, and the
+  reason the tick body's steering is module-level `apply_directive_keys` /
+  `drive_tick` / `plan_leg` / `steer_leg` / `tunnel_tick` instead of 150 lines
+  of `main()` reading a dozen closure locals. They are unit-tested
+  (`test_drive_tick.py`) — `main()` itself still is not, so anything moved out
+  of it gains coverage it cannot otherwise have. `DrivingState`'s three
+  invalidation rules are methods (`invalidate_route` / `clear_perception` /
+  `begin_tick`) precisely because they were scattered assignments that went out
+  of step. **RETURNING** is the one non-recovery handler state: a leg carrying
   `teleport_to` (built by `task_missions._return_leg`) is finished with the
   Shticker book's *Back to Playground* instead of by walking the street to its
   tunnel, since everything the toon wants in the playground — Toon HQ, the gag
@@ -99,10 +135,21 @@ Perception → planning → keys, one tick at a time:
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
   (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
-  (stall / coords-lost / laff-floor-10 detectors → RESET); `book_reset.py`
+  (stall / coords-lost / laff-floor-10 detectors → RESET);
+  `localization_recovery.py` (the planner refused the position as off-graph →
+  wiggle → re-plan → escalate after 2 attempts, FM-21. The cheap explanation is
+  an **OCR misread**, so it is tested before the expensive one; verification is
+  the runner's own retry, not a second planner, which is why the module needs
+  no graph, planner or capture and is pure state over a clock);
+  `book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
   BOOK_RESET.md). Every completed RESET parks in IDLE with controls off.
+  **Any bot-driven book read must appear in the loop's `panel_blocked` term**
+  (`progress_reader` / `gag_reread` / `init_runner`): an open book covers the F1
+  panel, and a reader missing from that list makes the runner fail the mission
+  for coordinates the bot itself is hiding. `init_runner` was the one that was
+  missing (FM-22); FM-12 is the same lesson through a different reader.
 - **Combat (recalibrated on real TTR captures 2026-07-24)**:
   `combat_vision.py` (BattleState: phase, gag grid, per-cog level plates +
   health bars, laff, timer, total gags; `read_cog_info_panel`,
@@ -118,13 +165,64 @@ Perception → planning → keys, one tick at a time:
   (fraction-calibrated clicks incl. `run_away`, dry-run-able);
   `combat_controller.py` (`run_battle`). COMBAT.md has remaining coverage
   gaps (target-selection UI, non-green bars, sad state, reward screen).
+- **The combat→task seam**: `battle_report.py` (pure — stdlib + `gag_stock`,
+  everything else duck-typed, so it tests with no cv2 and no game). Every
+  resolved fight publishes a `BattleReport` on
+  `BattleHandler.last_battle_report`, and `battles_resolved` is the
+  once-per-fight edge callers diff against. It carries **what was fought** (the
+  last parsed roster's levels; `cog_names` is in the shape and always None until
+  the info-panel click lands, COMBAT.md TODO 1b) and **what it cost** (the gag
+  bag). Two consumers: `task_executor._defeat_counts` runs it through
+  `hunt_verdict` against the plan's `HomeTarget` so a cog READ below the task's
+  level floor no longer banks a defeat (FM-20), and the live loop folds
+  `report.gags` into `init_report.gags` so the next START's preflight gates on
+  post-fight reality instead of a book survey the fight invalidated.
+  **Combat reports, the caller judges** — `BattleHandler` stays task-agnostic
+  and stdlib-only at import. Two asymmetries are load-bearing: the verdict is
+  LENIENT (only evidence actually read may reject — an unread plate counts,
+  exactly as the homing lock treats an unread level, FM-18), while the gag read
+  is STRICT (the panel is gone by the time the battle exits, so the last legible
+  grid is decremented by the gags CONFIRMED since — and a read the sticky-note
+  total contradicts publishes *nothing*, because an unread track looks empty,
+  which looks low, which routes a stocked toon to the gag shop and parks the bot
+  there waiting for a user).
 - **Tasks**: `task_reader.py` + `task_vocab.py` (book ToonTasks page → `Task`;
   TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict. Two
   page-level primitives, both fixed 2026-07-27: `detect_task_cards` takes the
   pale-GREEN poster of a *completed* task as well as the cream one, and
   "am I on the tasks page?" is `page_title_score` matching the rendered
   "ToonTasks" heading — counting posters made an empty page, a completed task
-  and a tab click that never landed all look the same);
+  and a tab click that never landed all look the same. **The card's KIND comes
+  from its icon-band label, not its heading** (2026-07-28): `from:` = RECOVER,
+  `to:` = DELIVER, `Return to:` = COMPLETE, `by:` = RECOVER_ACTIVITY (fishing —
+  headed RECOVER and shaped like a cog recover, so the label is the ONLY thing
+  that separates them; it is `supported=False` and the resolver refuses it,
+  which is the whole point of reading it — unrecognised, it is a cog recover
+  whose source snapped onto nothing, i.e. a GENERIC hunt, FM-28), and a
+  pale-green poster is COMPLETE
+  whatever it says. The slab-font header templates are a weak matcher (the words
+  separate by hundredths; the font ships only as a Panda3D .bam, so it cannot be
+  rendered like the body font) and are asked the narrowest question the rest of
+  the card leaves open — one word to corroborate when the label already settled
+  it, else the three `UNLABELLED_HEADERS`. Adding a sixth template (DELIVER) to
+  an unrestricted vote was enough to outscore DEFEAT on the DEFEAT fixture,
+  0.411 to 0.405. **DELIVER is a VISIT carrying something**: item caption on the
+  left, NPC on the right, same building/street block, so it resolves, plans and
+  runs down the identical DOOR path. Three card-level fixes
+  2026-07-28: a RECOVER card's `from:` caption is read against
+  `vocab.cog_source_candidates()` — the WANTED target language plus the article
+  the game prints on the GENERIC and department forms — because the suit-name
+  list alone cannot say "any cog" and snapped "The Cogs" onto "Big Wigs"
+  (FM-24), and it is set **only** on an `ocr+snap`, since a guessed suit picks
+  the wrong street and arms homing on the wrong name; `claim_building` — the
+  body lines above the recognised locations — now runs on COMPLETE and DELIVER
+  cards as well as VISIT ones, without which every task handed in anywhere but
+  Toon HQ resolved to "the card names nowhere to turn it in" (FM-25); and
+  DELIVER exists at all (FM-26). The icon mask is **hole-filled** — what is
+  saturated is the coloured backing square and the portrait on it need not be,
+  so a Cashbot's grey head dropped its whole icon; a missed icon turns the
+  portrait into text INK, which merged with the `from:` label into one band too
+  tall for the line finder and cost the card its kind, FM-27);
   `task_executor.py` (task → legs → **verify** → ack; **always constructed**,
   dormant with no task — it is what turns a terminal DONE/FAILED into "park in
   IDLE", and without it those states break the live loop and the process exits;
@@ -135,14 +233,31 @@ Perception → planning → keys, one tick at a time:
   sends the toon back to hunting, agreement acks. The book is opened once per
   believed completion, **not** after every defeated cog, which is what it used
   to do purely to refresh a dashboard number.
+  A **RECOVER** hunt has no N/M to read — the card prints no count because the
+  item drops at random — so its plan is `count_known=False`: the tally may never
+  ack on its own, `defeat_count=1` exists only to bring every won fight back to
+  the book, and the book answers the coarser `ProgressReading.pending` instead
+  (`navigate_mission.task_on_page`: a finished task is not ticked, it is
+  REPLACED by its turn-in card, so the card being GONE is the completion). Still
+  there = keep hunting, free. Unreadable = keep hunting and spend a verify
+  round. An EMPTY read is "cannot tell", never "gone" — `read_tasks_via_book`
+  returns `[]` both for a toon with no tasks and for a page it never reached.
   A **VISIT / Toon HQ task is finished by the USER walking back out**, not by
   the bot walking in: the INSIDE phase parks with controls off (the NPC
   conversation is the user's and is what actually completes the task), watches
   for the exit door blackout (`building_exit`), then acks. `auto_next=False`
-  (the dashboard) then parks in IDLE and fires `on_finished`, which re-surveys
-  the book — a completed visit is not a ticked box, the NPC REPLACES the card,
-  so a fresh task list is the only honest check. Entering used to ack
-  immediately AND walk the toon back out from under the user);
+  (the dashboard) then parks in IDLE and fires `on_finished`, which re-reads the
+  **ToonTasks page** — a completed visit is not a ticked box, the NPC REPLACES
+  the card, so a fresh task list is the only honest check. Entering used to ack
+  immediately AND walk the toon back out from under the user.
+  **A task the executor has finished is finished**: `_done_with` records the
+  acked-or-abandoned task and `_activate` refuses it, because
+  `runner.current_task` deliberately outlives the ack (it is the runner's
+  display/queue slot — the gag-shop `hold` depends on that) and reading it back
+  as an activation source restarted a completed hunt one tick after parking, and
+  looped a parked failure through ACQUIRING forever (FM-22). Per-task, not a
+  latch: `auto_next` still chains into a different queued task, and a deliberate
+  re-run comes through `offer_plan`, which `_activate` honours first);
   `task_provider.py` (protocol) + `live_task_reader.py` (presses End) +
   `scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
   task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
@@ -223,7 +338,15 @@ Next, in order:
    walks into street geometry, the stall watchdog's only answer is a full
    return-to-playground reset (the executor now resumes rather than giving up,
    but the run still loses a minute). Wants a bounded back-up-and-turn nudge
-   at the `mission_contracts` seam before escalating.
+   at the `mission_contracts` seam before escalating. Note the new interaction:
+   a wedged toon is exactly where `dead_reckoning` is most wrong (it reckons
+   forward at full speed while the toon goes nowhere), which is why a reckoned
+   pose is barred from re-arming `StallDetector` — the unstick nudge inherits
+   that rule rather than re-litigating it.
+1b. **Dead reckoning wants a live read** (landed offline 2026-07-28,
+   MILESTONE.md). Watch `reckon %` in the perf line on a real street leg: it
+   says what share of ticks the bridge covered, and next to `coord-lock` it
+   separates "the OCR is missing ticks" from "the bot noticed".
 2. **The live lag was the Tk shell — largely RESOLVED 2026-07-27.** The
    `--no-visualization` experiment settled it: 20 fps on a street with the Tk
    dashboard, 26 in a playground, **30 with the dashboard off** — and 30 was
@@ -246,16 +369,22 @@ lost toon, escalates to a book reset that cannot run mid-battle, and the click
 opens Settings — joined battles are inevitable and fine to fight; the fix is to
 wait out an *unexplained* coords loss ~30 s instead of escalating through the
 blind window, and FM-16's shifted camera needs a sprint double-tap the wiggle
-recovery cannot produce), cog-hunt identity (**FM-20**: any won
-battle still counts toward the tally — the executor's VERIFY phase now catches
-the *consequence* by trusting the book's count over its own, and gives up after
-`max_verify_rounds` disagreements, but nothing yet checks WHICH cog was
-fought; the plan is to click the cog in the battle and read the top-right info
-panel — `combat_vision.read_cog_info_panel` is TTR-verified already, so what is
-missing is the click, a hook at the first CHOOSING phase, and a structured
-verdict the executor can gate the tally on, COMBAT.md TODO 1b), a **successful
-RUN escalating into a full playground reset** (FM-17) and a **door forward-block
-freezing the toon** where a cog would make it turn (FM-19).
+recovery cannot produce), cog-hunt identity by NAME (**FM-20**, now half-fixed:
+the channel and the level check landed 2026-07-27 — `battle_report` above — so a
+cog read below the task's level floor no longer counts, and the executor's
+VERIFY phase still backstops the rest by trusting the book's count over its own.
+What is left needs the click: `combat_vision.read_cog_info_panel` is
+TTR-verified already, so the missing pieces are the click itself and a hook at
+the first CHOOSING phase; landing them fills `BattleReport.cog_names` and no
+call site changes, COMBAT.md TODO 1b) and a **successful
+RUN escalating into a full playground reset** (FM-17).
+A **door forward-block freezing the toon** where a cog would make it turn was
+fixed 2026-07-28 (FM-19): a forward-vetoed tick now always holds a rotation key,
+at both steering seams — `apply_heading_bias` when the deadband would emit
+nothing, and `apply_door_guard` when its own veto takes the last key. Measured
+offline over 3960 forward-vetoed door geometries: 116 key-free ticks before, 0
+after, and all 116 came from the guard's veto rather than the deadband, because
+its ±60° cone is far wider than the door wedge that vetoed forward.
 Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
 what remains there is recall on tags the F1 info bubble covers — the bot's own
 coordinate readout eats a third of the remaining abstentions — and the

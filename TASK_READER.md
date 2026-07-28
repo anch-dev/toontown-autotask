@@ -27,11 +27,20 @@ Full 800x600 frames with red slot digits are read in panel mode
    components" filters; row bands split at weak valleys; segments split at
    column gaps. Icon portraits (saturated squares) and the red slot digit
    are masked out. The "N of M defeated" text is found like any line.
-4. **Header**: matched against the five slab-font templates in
+
+   The icon mask is **hole-filled**: what is saturated is the coloured backing
+   square, and the portrait on it need not be — a Cashbot's grey head leaves
+   56% of its square below the gate, dropping the whole icon under the area
+   test. A missed icon is not a cosmetic miss: its dark pixels become text ink,
+   and on the two-card capture they merged with the `from:` label into one
+   67-row band that the line finder discards as taller than `BAND_H_MAX`,
+   costing the card the label that says what kind it is (FM-27).
+4. **Header**: matched against the slab-font templates in
    `task_header_templates/` (harvested from the reference images — the
    slab font ships only as a Panda3D .bam, so it cannot be re-rendered
-   with Pillow). Structure overrides: green card body → COMPLETE,
-   "from:" between icons → RECOVER, "Return to:" → COMPLETE.
+   with Pillow). It is a *tie-breaker*, not the authority: the green card body
+   and the icon-band label decide the kind first, and the templates are then
+   asked only what those leave open (see "Which kind a card is" below).
 5. **Text reading** (`TextReader` interface):
    - `PaddleOcrReader` — **PRIMARY**. True OCR per line, then fuzzy
      snapping onto the closed vocabulary for closed fields only. Lazy
@@ -57,6 +66,60 @@ only on a decisive >=85 fuzzy match).
 Open (RAW OCR text, listed in `Task.raw_fields`, non-actionable): NPC
 names, recover-item names, COMPLETE-card task summaries, and buildings
 not yet in graphs.json.
+
+**A RECOVER card's `from:` caption has its own list**
+(`vocab.cog_source_candidates()`): the WANTED target language minus the count,
+plus the definite article the game prints on the generic and department forms
+(`The Cogs`, `The Sellbots`) and never on a specific suit (`Legal Eagles`).
+Read against the suit names alone — which cannot say "any cog" — the commonest
+recover card of all snapped onto `Big Wigs` (FM-24). `_parse_cog_source` strips
+the article (except on `The Mingler` / `The Big Cheese`, whose *names* start
+with one) and runs the rest through `_parse_target`, so generic / department /
+level-gated / specific all land in the fields `task_resolver` already reads.
+The field is set only on an `ocr+snap`: a *guessed* suit name is worse than
+none, because it picks the street by that suit's department and arms homing on
+that one name.
+
+**VISIT, COMPLETE and DELIVER** all claim the body lines above the recognised
+locations as the building name (`claim_building`). COMPLETE did not, so a task
+handed in at a named building — the majority of them — resolved to "the card
+names nowhere to turn it in" (FM-25).
+
+### Which kind a card is
+
+The **icon-band label** decides, not the heading: it names what the right-hand
+portrait is *for*, so it identifies the kind outright (`LABEL_KINDS`).
+
+| label        | kind               | icons                      |
+|--------------|--------------------|----------------------------|
+| `from:`      | `RECOVER`          | item ← cog it drops from   |
+| `to:`        | `DELIVER`          | item → NPC to carry it to  |
+| `Return to:` | `COMPLETE`         | summary → NPC to hand in   |
+| `by:`        | `RECOVER_ACTIVITY` | item ← activity ("Fishing")|
+| *(none)*     | header decides: `WANTED` / `DEFEAT` / `VISIT` | |
+
+A pale-green poster is `COMPLETE` whatever it says, and wins over the label.
+
+`RECOVER_ACTIVITY` is headed **RECOVER** and laid out exactly like a cog
+recover (`KIND_HEADING`), so the label is the *only* thing that separates them —
+and none of the activities is implemented. Reading the kind is what makes the
+resolver refuse it: an unrecognised `by:` card is a cog recover whose source
+snapped onto nothing, which is a *generic* hunt, and sends the toon to farm a
+street for an item no cog carries.
+
+The `HeaderClassifier` is therefore asked the **narrowest question the rest of
+the card leaves open**: one word to corroborate when the label already settled
+the kind, otherwise the three `UNLABELLED_HEADERS`. It is a weak matcher — the
+slab font ships only as a Panda3D `.bam`, so the templates are harvested pixels
+and their scores separate by hundredths — and adding a sixth word (DELIVER) to
+an unrestricted six-way vote was enough to outscore DEFEAT on the DEFEAT
+fixture, 0.411 to 0.405. The fix is the narrower question, not a better matcher
+(`test_task_reader.TestHeaderClassifier` pins both halves).
+
+`DELIVER` is a `VISIT` carrying something: item caption left, NPC right, the
+same building/street/playground block underneath, so it resolves to the same
+DOOR, plans the same mission and runs the same INSIDE phase — handing the item
+over is part of the NPC conversation, which is the user's half either way.
 
 ## The live source: the Shticker book's ToonTasks page
 

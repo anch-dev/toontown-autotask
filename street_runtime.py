@@ -41,6 +41,7 @@ from cog_avoidance import AvoidanceState, CogAvoider
 from cog_identity_log import CogIdentityLog
 from cog_tracker import CogTracker, CogTrackerError
 from coordinate_detector import DetectionResult
+from dead_reckoning import DeadReckoner
 from door_avoidance import DoorGuardState, apply_door_guard
 from gap_planner import SteeringContext
 from graph_io import find_building
@@ -101,6 +102,24 @@ class GlobalHotkeys:
         return pressed
 
 
+def forced_turn_direction(error: float, away_direction: float) -> float:
+    """A definite rotation side for a forward-vetoed, key-free tick (FM-19).
+
+    Prefer the sign of the chosen bearing: the veto wedge is painted
+    relative to the FACING, so rotating the few degrees toward the free gap
+    is exactly what moves it off dead-ahead. Then the committed away side,
+    and finally LEFT — an arbitrary but definite choice, because a bearing
+    of exactly 0.0 with no commitment still may not emit zero keys.
+    """
+    if error > 0.0:
+        return 1.0
+    if error < 0.0:
+        return -1.0
+    if away_direction != 0.0:
+        return 1.0 if away_direction > 0.0 else -1.0
+    return 1.0
+
+
 def apply_heading_bias(
     follower: PathFollower,
     command: ControlCommand,
@@ -117,8 +136,17 @@ def apply_heading_bias(
     toward-turn suppression is needed here. Two guarantees remain at the
     key level: ``forward_allowed`` vetoes the forward key (dead-ahead veto
     wedge, or no gap at all), and ``hold_turn`` (no admissible gap) holds
-    the commanded rotation key outright — a blocked tick never releases
-    every key.
+    the commanded rotation key outright.
+
+    **A forward-vetoed tick never releases every key** (FM-19). ``hold_turn``
+    guaranteed that only for "no admissible gap"; the commoner case is a
+    narrow veto wedge — a DOOR, whose wedge stays narrow and close-range —
+    with a free gap beside it at 3-6°, inside the ``steering_deadband``. The
+    deadband then emits no turn while ``forward_allowed`` is False, nothing
+    moves, and the next tick is identical: the toon stands still until the
+    stall watchdog resets the run. So a vetoed forward with no surviving turn
+    key falls back to :func:`forced_turn_direction` and rotates in place until
+    the veto clears.
     """
     if command.arrived or (
         avoidance.heading_bias == 0.0
@@ -135,6 +163,12 @@ def apply_heading_bias(
         left = avoidance.away_direction > 0.0
         right = avoidance.away_direction < 0.0
         forward = False
+    elif not avoidance.forward_allowed and not (left or right):
+        # Forward vetoed and the chosen bearing sits inside the deadband:
+        # turn in place rather than freeze.
+        direction = forced_turn_direction(error, avoidance.away_direction)
+        left = direction > 0.0
+        right = direction < 0.0
     return replace(
         command,
         forward=forward,
@@ -251,6 +285,19 @@ class KeyController:
         self.state[key] = pressed
         if self.enabled:
             (pg.keyDown if pressed else pg.keyUp)(key)
+
+    @property
+    def motion(self) -> dict[str, bool]:
+        """What the GAME is being told to hold, for dead reckoning.
+
+        Not ``state``: that is the intent, and in a dry run the intent is
+        never sent. Reckoning a toon forward on keys nobody pressed is the one
+        way this bridge can invent motion out of nothing, so output being off
+        reads as no keys at all.
+        """
+        if not self.enabled:
+            return {key: False for key in self.state}
+        return dict(self.state)
 
     def apply(self, command: ControlCommand) -> None:
         self._set("up", command.forward)
@@ -382,7 +429,14 @@ class CoordinateReader:
 
 @dataclass(frozen=True)
 class CoordinateFix:
-    """One CoordinateSmoother tick: acquisition status plus any smoothed pose."""
+    """One CoordinateSmoother tick: acquisition status plus any smoothed pose.
+
+    ``dead_reckoned`` marks a fix whose pose came from :mod:`dead_reckoning`
+    rather than from the screen: ``ready`` is True and ``lost`` is False so
+    every steering consumer keeps driving, which is the entire point of the
+    bridge. The two extra fields exist so the handful of consumers that must
+    NOT be fooled can ask -- see :attr:`real_ready`.
+    """
 
     raw: dict[str, float]
     coordinate: dict[str, float]
@@ -393,6 +447,19 @@ class CoordinateFix:
     position: Point | None
     heading: float | None
     smoothed: dict[str, float] | None
+    dead_reckoned: bool = False
+    blind_seconds: float = 0.0
+
+    @property
+    def real_ready(self) -> bool:
+        """Did the SCREEN report a pose this tick?
+
+        The battle detector is the consumer that matters: "coordinates are
+        gone and the screen is not black" is how a fight is spotted, and a
+        dead-reckoned fix would hide that signal for the whole bridge -- three
+        seconds of walking into a battle screen before the runner notices.
+        """
+        return self.ready and not self.dead_reckoned
 
 
 class CoordinateSmoother:
@@ -576,9 +643,21 @@ class Perception:
         *,
         f1_refresh: bool = True,
         f1_settle: "float | str" = 0.01,
+        dead_reckoning: "DeadReckoner | None" = None,
+        key_state=None,
+        foreground_only: bool = True,
     ) -> None:
         self.capture = capture
         self.f1_refresh = f1_refresh
+        # Hold the per-tick F1 press back while the game is not the foreground
+        # window (see read()). Off restores the unconditional spam.
+        self.foreground_only = foreground_only
+        # The dead-reckoning bridge and the callable that tells it which keys
+        # are down (``KeyController.motion``). Passing the reckoner without a
+        # key source is meaningful rather than broken: it then holds the last
+        # pose still, which is what a bot that has released its keys is doing.
+        self.dead_reckoning = dead_reckoning
+        self.key_state = key_state
         # "auto" replaces the fixed post-press sleep with a timestamp
         # handshake: wait (bounded) until the capture stream holds a frame
         # presented AFTER the F1 press, so the panel OCR'd this tick cannot be
@@ -593,11 +672,90 @@ class Perception:
         self.smoother = CoordinateSmoother()
 
     def reset(self) -> None:
-        """Drop smoothing state after a zone transition."""
+        """Drop smoothing state after a zone transition.
+
+        The reckoner goes with it: the coordinate frame just changed, so its
+        remembered pose is not stale, it is meaningless (the same reason
+        ``DrivingState.clear_perception`` drops the pose).
+        """
         self.smoother.reset()
+        if self.dead_reckoning is not None:
+            self.dead_reckoning.reset()
+
+    def _bridge(
+        self, fix: CoordinateFix, now: float, *, keys_landing: bool = True
+    ) -> CoordinateFix:
+        """Stand a dead-reckoned pose in for a fix the screen could not give.
+
+        Everything downstream steers on ``ready``/``position``/``heading``, so
+        the bridge is applied by *substitution* rather than by teaching each
+        consumer about it -- one seam instead of a dozen. ``lost`` is cleared
+        for the same reason: it is what releases the movement keys.
+
+        ``keys_landing`` is False while the game is not the foreground window:
+        the held keys are going into the user's browser, so believing them
+        would walk the estimate away from a toon that is standing perfectly
+        still. Same rule as ``KeyController.motion`` -- only keys the game can
+        actually receive may move the estimate -- and the bridge still holds
+        the last pose, which is the honest answer for an alt-tabbed run.
+        """
+        if self.dead_reckoning is None:
+            return fix
+        estimate = self.dead_reckoning.update(
+            ready=fix.ready,
+            position=fix.position,
+            heading=fix.heading,
+            now=now,
+            keys=(
+                {}
+                if self.key_state is None or not keys_landing
+                else self.key_state()
+            ),
+        )
+        if estimate is None:
+            return fix
+        return replace(
+            fix,
+            status=f"DEAD RECKONING {estimate.elapsed:.1f}s",
+            lost=False,
+            ready=True,
+            position=estimate.position,
+            heading=estimate.heading,
+            smoothed={
+                "x": estimate.position[0],
+                "y": estimate.position[1],
+                "h": estimate.heading,
+            },
+            dead_reckoned=True,
+            blind_seconds=estimate.elapsed,
+        )
+
+    def _game_has_focus(self) -> bool:
+        """Is the captured window the foreground app?
+
+        Unknown counts as yes: a capture backend with no ``is_foreground``
+        (window_capture, the test stubs) must keep the old behaviour rather
+        than silently stop refreshing the panel.
+        """
+        probe = getattr(self.capture, "is_foreground", None)
+        if probe is None:
+            return True
+        try:
+            return bool(probe())
+        except Exception:                    # pragma: no cover - defensive
+            return True
 
     def read(self) -> PerceptionState:
-        if self.f1_refresh:
+        # F1 goes to whatever window has focus, so it is only pressed while the
+        # game is the foreground app -- alt-tabbing out otherwise sprays a key
+        # per tick into the user's browser or editor. The panel then goes stale
+        # rather than absent, which is honest: the toon is not moving either,
+        # since the movement keys are landing in that other window too.
+        # One probe, two consumers: the same fact decides whether F1 is worth
+        # pressing and whether the dead-reckoning bridge may believe the keys.
+        focused = not self.foreground_only or self._game_has_focus()
+        refresh = self.f1_refresh and focused
+        if refresh:
             pressed_at = time.perf_counter()
             pg.press("f1")
             if self.f1_sync:
@@ -606,7 +764,12 @@ class Perception:
                 time.sleep(self.f1_settle)
         frame = self.capture.get_screenshot()
         coordinate_frame, result = self.reader.read(frame)
-        fix = self.smoother.update(result.coordinates, time.monotonic())
+        now = time.monotonic()
+        fix = self._bridge(
+            self.smoother.update(result.coordinates, now),
+            now,
+            keys_landing=focused,
+        )
         return PerceptionState(frame, coordinate_frame, result, fix)
 
 
@@ -807,6 +970,10 @@ def fix_record(fix: CoordinateFix | None) -> dict | None:
         "lost": bool(fix.lost),
         "used_cached_heading": bool(fix.used_cached_heading),
         "status": fix.status,
+        # Additive (telemetry schema rule): old recordings replay with these
+        # absent and read as "never bridged", which is what they were.
+        "dead_reckoned": bool(fix.dead_reckoned),
+        "blind_seconds": float(fix.blind_seconds),
     }
 
 

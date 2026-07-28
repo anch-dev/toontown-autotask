@@ -23,10 +23,14 @@ Phases of a single task
       the target building; the executor then switches to INSIDE.
     - a COG mission cycles forever; the executor counts won battles (a
       BATTLE -> ACQUIRING edge while the cog leg is active) and *believes* the
-      task done once ``defeat_count`` is reached.  Its own count is not
-      trustworthy on its own -- cog identity is never checked, so any won
-      battle counts whichever cog it was -- which is exactly why the belief is
-      checked against the book before the ack (VERIFY below).
+      task done once ``defeat_count`` is reached.  A won battle only counts if
+      the cog it was fought against satisfies the task's own homing spec: the
+      BATTLE handler publishes a ``battle_report.BattleReport`` carrying the
+      levels its plates read, and ``hunt_verdict`` rejects a fight whose cog was
+      READ below the task's level floor (FM-20).  It stays lenient by design --
+      an unread plate counts, a name is not checked at all yet (that needs the
+      info-panel click, COMBAT.md TODO 1b) -- so the belief is still checked
+      against the book before the ack (VERIFY below).
 * **VERIFY** (COG only) -- the bot believes the task is done, so it stands
   still and reads the ToonTasks page.  The book's "N of M defeated" is the
   game's own ground truth and OVERRIDES the executor: N becomes the defeat
@@ -37,6 +41,17 @@ Phases of a single task
   that is not in the book at all, an OCR failure, the timeout) falls back to
   trusting the bot's own count -- refusing to ack on a failed *read* would
   strand a finished task forever.
+
+  A **RECOVER** task has no N/M to read: the card prints no count, because the
+  item drops at random.  Its plan is therefore ``count_known=False`` -- the
+  tally is not evidence and may never ack on its own, ``defeat_count`` is 1
+  only so that every won fight comes back here -- and the book answers a
+  coarser question instead: is the task's card still on the page
+  (``ProgressReading.pending``)?  A finished task is not ticked, it is
+  REPLACED by its turn-in card, so the card being gone IS the completion.
+  Still there means keep hunting, for free; an unreadable page also means keep
+  hunting, but spends a verify round, so a reader that never works parks the
+  run rather than acking a task the toon may not have finished.
 * **INSIDE** (VISIT only) -- the runner is parked in DONE inside the building
   and the executor holds still with the controls off, because **the indoor half
   is the user's**: walking to the NPC and clicking through the dialogue is what
@@ -70,6 +85,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import battle_report
 from building_exit import BuildingExitWatcher
 from mission_contracts import TickSnapshot
 from navigation import ControlCommand
@@ -100,9 +116,17 @@ class ProgressReading:
     ``progress`` is the book's own ``(N, M)`` for the running task, or None
     when the page could not be reached / the task's card carried no progress
     bar -- an inconclusive read, not a "not done" one.
+
+    ``pending`` is the coarser signal underneath it: is the task's own card
+    still on the page at all?  None means the read could not tell (the page was
+    not reached, or came back empty -- which is indistinguishable from a failed
+    read).  It is the ONLY evidence a RECOVER task has: a recover card carries
+    no progress bar, because the item drops at random, and a finished one is
+    not ticked but REPLACED by its turn-in card.
     """
 
     progress: Optional[tuple] = None
+    pending: Optional[bool] = None
     error: Optional[str] = None
 
 
@@ -213,6 +237,14 @@ class TaskExecutor:
         self._pending: Optional[tuple] = None
         self._last_position: Any = None
         self._offered: Optional[task_missions.TaskMissionPlan] = None
+        # The task this executor is FINISHED with -- acked, or given up on.
+        # ``runner.current_task`` outlives both (it is the runner's display /
+        # queue slot, not the executor's bookkeeping: see :meth:`hold`), so
+        # without this ``_activate`` reads the just-acked task straight back off
+        # the runner and re-plans it one tick after parking. Live 2026-07-27
+        # that made a completed hunt restart three times, and a parked FAILURE
+        # re-enter ACQUIRING every 15 s forever (FM-22).
+        self._done_with: Any = None
         # Set while something else owns the runner's mission (the gag-shop
         # detour). See :meth:`hold`.
         self._held_reason: Optional[str] = None
@@ -287,7 +319,10 @@ class TaskExecutor:
             self._start_plan(plan, load=False)
             return
         task = getattr(self.runner, "current_task", None) or self.provider.poll()
-        if task is None:
+        if task is None or task is self._done_with:
+            # Already acked (or already given up on). The runner keeps carrying
+            # it so the dashboard can still name what it just ran; picking it up
+            # again here is how a finished task restarted itself.
             return
         self._begin_task(task, position)
 
@@ -371,18 +406,66 @@ class TaskExecutor:
         self._prev_state = state
         return tick
 
+    def _battle_report(self) -> Any:
+        """The structured result the BATTLE handler published for this fight.
+
+        Duck-typed through the runner (``runner.handlers[BATTLE]``) rather than
+        injected, because the handler is a wave-2 seam registration that may not
+        exist at all: ``--no-battle``, a stub handler, or any of the executor's
+        own fakes leave this None and the tally falls back to its old
+        count-every-win behaviour.
+        """
+        handlers = getattr(self.runner, "handlers", None) or {}
+        try:
+            handler = handlers.get(_BATTLE)
+        except AttributeError:          # pragma: no cover - exotic fake
+            return None
+        return getattr(handler, "last_battle_report", None)
+
+    def _defeat_counts(self) -> tuple[bool, str]:
+        """Does the fight that just ended count toward this hunt? (FM-20)
+
+        The tally used to increment on the BATTLE -> ACQUIRING edge alone, so a
+        "defeat 3 level 3+ Cogs" task banked whatever cog happened to bump into
+        the toon.  The plan already carries the spec that decides it -- the
+        ``HomeTarget`` the cog leg was armed with -- and the battle UI already
+        read the cog's level, so the judgment is just a matter of asking.
+
+        Leniently, though: ``battle_report.hunt_verdict`` only rejects on
+        evidence actually READ, the same asymmetry the homing lock uses
+        (FM-18).  With no report, no spec, or an unread plate the defeat counts
+        exactly as it always did -- and VERIFY is still there to catch a
+        systematic overcount by trusting the book's N/M over this tally.
+        """
+        report = self._battle_report()
+        if report is None:
+            return True, ""
+        home = getattr(self.plan, "home_target", None)
+        verdict = battle_report.hunt_verdict(
+            report,
+            min_level=getattr(home, "min_level", None),
+            allowed_names=getattr(home, "names", ()) or (),
+        )
+        return bool(verdict.counts), verdict.reason
+
     def _step_run(
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
         state = getattr(directive, "state", None)
 
-        # A won battle (BATTLE -> ACQUIRING) while hunting counts one defeat.
+        # A won battle (BATTLE -> ACQUIRING) while hunting counts one defeat --
+        # but only if it was a cog this task actually wants (see _defeat_counts).
         if (
             self.plan is not None
             and self.plan.kind == "COG"
             and self._prev_state == _BATTLE
             and state == _ACQUIRING
         ):
+            counts, reason = self._defeat_counts()
+            if not counts:
+                self.log(f"executor: battle done but it does not count -- {reason}")
+                self.phase_text = self._run_phase_text()
+                return ExecutorTick(handled=False)
             self.defeats += 1
             self.log(
                 f"executor: battle done, defeats {self.defeats}/{self.required}"
@@ -428,7 +511,13 @@ class TaskExecutor:
     def _begin_verify(
         self, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
-        """Believed done -> enter VERIFY, or ack now if nothing can verify."""
+        """Believed done -> enter VERIFY, or ack now if nothing can verify.
+
+        Nothing to verify against means nothing to wait for, even for a
+        countless hunt whose tally means nothing: an injected RECOVER task is
+        not in the book, so it acks after one fight and always will.  The live
+        path always has a verifier.
+        """
         if self.verifier is None or not self.verifier.can_verify(self.task):
             self._complete_task(position)
             return ExecutorTick(handled=True, release_keys=True)
@@ -474,10 +563,24 @@ class TaskExecutor:
         if reading is None:
             return self._verify_wait(now, position)
         if reading.progress is None:
-            self._verify_inconclusive(
-                reading.error or "the book showed no progress for this task",
-                position,
-            )
+            # No N/M -- fall back to the coarser question the book can always
+            # answer: is the card still there? A finished task is not ticked,
+            # it is REPLACED by its turn-in card, so its absence is a real
+            # completion signal (and the only one a RECOVER has).
+            if reading.pending is False:
+                self.log("executor: the task is off the book's page -- complete")
+                self._complete_task(position)
+            elif reading.pending is True and not self._count_is_evidence():
+                # The expected answer while a countless hunt is still running:
+                # keep going, and do NOT spend a verify round on it.
+                self.log("executor: the book still lists the task -- back to hunting")
+                self._resume_run()
+            else:
+                self._verify_inconclusive(
+                    reading.error
+                    or "the book showed no progress for this task",
+                    position,
+                )
             return ExecutorTick(handled=True, release_keys=True)
 
         banked, needed = int(reading.progress[0]), int(reading.progress[1])
@@ -528,8 +631,39 @@ class TaskExecutor:
             )
         return ExecutorTick(handled=True, release_keys=True)
 
+    def _count_is_evidence(self) -> bool:
+        """Does reaching the tally say anything about this task being done?
+
+        True for a card that printed its own requirement, False for a RECOVER
+        (see :attr:`task_missions.TaskMissionPlan.count_known`) -- there the
+        count is 1 only so that every won fight triggers a book check, and
+        acking on it would end the task after the first cog.
+        """
+        return bool(getattr(self.plan, "count_known", True))
+
     def _verify_inconclusive(self, why: str, position: Any) -> None:
-        """No usable read: trust the tally rather than strand a done task."""
+        """No usable read.
+
+        Normally: trust the tally rather than strand a done task.  But a
+        countless hunt has no tally worth trusting, so an unreadable book means
+        *carry on* -- and each unreadable read spends a round, so a reader that
+        never works parks the run instead of silently acking a task the toon may
+        not have finished.
+        """
+        if not self._count_is_evidence():
+            self.verify_rounds += 1
+            if self.verify_rounds >= self.max_verify_rounds:
+                self._park_failed(
+                    f"the book could not confirm the task after "
+                    f"{self.verify_rounds} checks ({why})"
+                )
+                return
+            self.log(
+                f"executor: verification inconclusive ({why}) -- "
+                "nothing to trust but the book, back to hunting"
+            )
+            self._resume_run()
+            return
         self.log(f"executor: verification inconclusive ({why}) -- trusting my count")
         self._complete_task(position)
 
@@ -596,6 +730,7 @@ class TaskExecutor:
         self.log(f"executor: task complete -- {self.plan.describe if self.plan else ''}")
         self.provider.ack(self.task)
         finished = self.task
+        self._done_with = finished
         if not self.auto_next:
             # One task per START, which is the dashboard flow today: park and
             # let the caller re-read the task list. That read is the only honest
@@ -670,6 +805,11 @@ class TaskExecutor:
         self.active = False
         self.phase = None
         self._pending = None
+        # Parked means parked: without this, ``auto_start`` re-activates on the
+        # task still sitting in ``runner.current_task`` and the run oscillates
+        # FAILED -> park -> ACQUIRING -> FAILED forever. A deliberate retry
+        # comes through ``offer_plan``, which _activate honours first.
+        self._done_with = self.task
         self.log(f"executor: task NOT acked -- {reason}")
         self.runner.park()
 
@@ -740,4 +880,8 @@ class TaskExecutor:
         if plan.kind == "VISIT":
             return f"driving to {plan.building or 'door'}"
         who = plan.home_target.name if plan.home_target else None
+        if not self._count_is_evidence():
+            # No requirement to count towards -- say what the toon is doing,
+            # not "1/1", which reads as one fight away from done and is not.
+            return f"hunting {who or 'cogs'} ({self.defeats} beaten so far)"
         return f"hunting {self.defeats}/{self.required} {who or 'cogs'}"

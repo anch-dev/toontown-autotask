@@ -95,6 +95,35 @@ LOC_ACCEPT = 0.55                      # location vocab score for a body
 
 HEADER_WORDS = vocab.HEADERS
 
+# Kinds whose icon-band portraits carry CAPTIONS underneath them (an item name,
+# an NPC name, a cog name, a task summary).  On a WANTED / DEFEAT card the same
+# strip of the card holds the target line instead, so grouping captions there
+# would eat it -- which is why the kind has to be decided before the grouping.
+CAPTIONED_KINDS = ('RECOVER', 'RECOVER_ACTIVITY', 'VISIT', 'COMPLETE', 'DELIVER')
+
+# What the label between the two icon portraits says the card IS.  It names
+# what the right-hand portrait is FOR, so it identifies the kind outright.
+LABEL_KINDS = {
+    vocab.FROM_LABEL: 'RECOVER',        # ... a cog the item drops from
+    vocab.RETURN_TO_LABEL: 'COMPLETE',  # ... the NPC to hand the finished task to
+    vocab.TO_LABEL: 'DELIVER',          # ... the NPC to carry the item to
+    vocab.BY_LABEL: 'RECOVER_ACTIVITY',  # ... an ACTIVITY that yields the item
+}
+
+# The heading a kind prints, where the two differ.  A "by:" card is headed
+# RECOVER exactly like a cog one -- only the label tells them apart.
+KIND_HEADING = {'RECOVER_ACTIVITY': 'RECOVER'}
+
+# Kinds that can carry an "N of M <verb>" progress bar. An UNSTARTED task
+# renders the bar unfilled, which the colour detector misses, so for these
+# the bottom-most body line is probed for the pattern as well.
+PROGRESS_KINDS = ('WANTED', 'DEFEAT', 'RECOVER', 'RECOVER_ACTIVITY')
+
+# Kinds that print NO such label -- the only ones the header templates have to
+# arbitrate.  Every word the card demonstrably ISN'T is one more way for a
+# matcher that separates its words by hundredths to be wrong.
+UNLABELLED_HEADERS = ('WANTED', 'DEFEAT', 'VISIT')
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -143,12 +172,15 @@ class Location:
 
 @dataclass
 class Task:
-    kind: str                          # VISIT | DEFEAT_COG | RECOVER |
+    kind: str                          # VISIT | DELIVER | DEFEAT_COG |
+                                       # RECOVER | RECOVER_ACTIVITY |
                                        # DEFEAT_BUILDING | COMPLETE
     npc: str | None = None
     cog: str | None = None             # canonical cog name, or generic
                                        # 'Cogs'/'Skelecogs'/dept name
     item: str | None = None
+    activity: str | None = None        # RECOVER_ACTIVITY: what yields the item
+                                       # ('Fishing') -- none is implemented
     summary: str | None = None         # COMPLETE card task caption
     count: int | None = None           # required M
     min_level: int | None = None       # "Level K+" targets
@@ -335,11 +367,19 @@ def normalize_card(bgr: np.ndarray) -> Card:
     green_frac = float(np.count_nonzero(green)) / region_area
 
     # saturated square regions = icon portraits (open first: JPEG chroma
-    # noise around text must not bridge into the icon component)
+    # noise around text must not bridge into the icon component).
+    # Then FILL: what is saturated is the icon's coloured backing square, and
+    # the portrait sitting on it need not be -- a Cashbot's grey head leaves
+    # 56% of its square below the gate, which drops the whole icon under the
+    # area test.  Losing an icon is not a cosmetic miss: the portrait's dark
+    # pixels then read as text ink, merging with the "from:" label into one
+    # 67-row band that the line finder discards as too tall, so the card loses
+    # the very label that says what kind it is (FM-27).
     sat = ((sch >= 90) & (vch > 60)).astype(np.uint8) * 255
     sat = cv.bitwise_and(sat, region)
     sat = cv.morphologyEx(sat, cv.MORPH_OPEN, np.ones((3, 3), np.uint8))
     sat = cv.morphologyEx(sat, cv.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    sat = _fill_holes(sat)
     n, _, stats, _ = cv.connectedComponentsWithStats(sat)
     icon_boxes: list[tuple[int, int, int, int]] = []
     ch = bgr.shape[0]
@@ -748,6 +788,19 @@ class RenderedLineReader:
 # PaddleOCR fallback backend (lazy import; optional dependency)
 # ---------------------------------------------------------------------------
 
+# "N of M <verb>". Two OCR habits this has to survive, both seen on real bars:
+# a zero read as the letter O ("O of 4 recovered"), and the space after "of"
+# swallowed ("O of4 recovered"). Rejecting either sent the line to the
+# rendered-line fallback, which guessed a plausible pair -- and a WRONG N/M is
+# worse than none, because VERIFY trusts the book over its own tally.
+_PROGRESS_RE = re.compile(r'([\dOo]+)\s*of\s*([\dOo]+)\s*([A-Za-z]+)')
+_OCR_DIGITS = str.maketrans({'O': '0', 'o': '0'})
+
+
+def _as_int(text: str) -> int:
+    return int(text.translate(_OCR_DIGITS))
+
+
 def _snap(text: str, candidates: list[str],
           cutoff: float = 72.0) -> tuple[str | None, float]:
     """Fuzzy-snap free text onto a vocabulary."""
@@ -860,12 +913,12 @@ class PaddleOcrReader:
             return LineReading('', 0.0, 'none')
         cleaned = re.sub(r'\s+', ' ', text).strip()
         if ctx.progress:
-            m = re.search(r'(\d+)\s*of\s*(\d+)\s*([A-Za-z]+)', cleaned)
+            m = _PROGRESS_RE.search(cleaned)
             if m:
                 verb, ratio = _snap(m.group(3), vocab.PROGRESS_VERBS)
                 if verb:
                     return LineReading(
-                        f'{int(m.group(1))} of {int(m.group(2))} {verb}',
+                        f'{_as_int(m.group(1))} of {_as_int(m.group(2))} {verb}',
                         conf * ratio, 'ocr+snap')
             return LineReading(cleaned, 0.3 * conf, self.name)
         if ctx.counted:
@@ -965,7 +1018,7 @@ def _warn_no_ocr(reason: str | None) -> None:
 # ---------------------------------------------------------------------------
 
 class HeaderClassifier:
-    """Match the header strip against the five slab-font templates."""
+    """Match the header strip against the slab-font templates."""
 
     def __init__(self, directory: Path = HEADER_DIR):
         self.templates: dict[str, np.ndarray] = {}
@@ -976,14 +1029,23 @@ class HeaderClassifier:
                 if tpl is not None:
                     self.templates[word] = tpl
 
-    def classify(self, strip: np.ndarray) -> tuple[str, float]:
-        if not self.templates:
+    def classify(self, strip: np.ndarray,
+                 words: tuple[str, ...] | None = None) -> tuple[str, float]:
+        """Best-scoring header word, optionally restricted to `words`.
+
+        Restricting is not an optimisation: the matcher separates the six
+        headings by hundredths, so every word the card demonstrably ISN'T is a
+        way for it to be wrong (see parse_card's use of the icon-band label).
+        """
+        candidates = {w: t for w, t in self.templates.items()
+                      if words is None or w in words}
+        if not candidates:
             return '', 0.0
         sh, sw = strip.shape
         base_h = max(8, sh - 6)
         padded = _pad_strip(strip, max(8, round(0.12 * sw)))
         best = ('', 0.0)
-        for word, master in self.templates.items():
+        for word, master in candidates.items():
             for f in _HEIGHT_FACTORS:
                 th = max(8, round(base_h * f))
                 s = th / master.shape[0]
@@ -1085,6 +1147,27 @@ def _parse_target(text: str, task: Task) -> None:
         task.cog = body or None
 
 
+_ARTICLE_RE = re.compile(r'^[Tt]he\s+')
+# Suit names that START with the article, so it must not be stripped off them.
+_ARTICLED_COG_NAMES = frozenset(
+    n for n in vocab.COG_NAMES if _ARTICLE_RE.match(n))
+
+
+def _parse_cog_source(text: str, task: Task) -> None:
+    """Fill the cog fields from a RECOVER card's "from:" caption.
+
+    The caption is a WANTED target line without its count, so it goes through
+    the same parser -- generic ('The Cogs' -> ``cog='Cogs'``), department
+    ('The Sellbots' -> ``cog='Sellbot'``), level-gated and specific forms all
+    land in the fields the resolver already reads.  The article is the game's
+    own and comes off first, except on the two suits whose NAME begins with it.
+    """
+    body = text.strip()
+    if body not in _ARTICLED_COG_NAMES:
+        body = _ARTICLE_RE.sub('', body, count=1)
+    _parse_target(body, task)
+
+
 def _location_candidates() -> list[str]:
     return vocab.location_line_candidates()
 
@@ -1107,21 +1190,13 @@ def parse_card(card_bgr: np.ndarray, reader=None,
         readings.append((line, reading))
         return reading
 
-    # ---- header ----
+    # ---- header ---- (found here, CLASSIFIED below: which words it can be
+    # depends on whether the icon band carries a label)
     header_line = None
     for line in lines:
         if line.cy < 0.22 * ch and line.h >= 0.6 * max(l.h for l in lines):
             header_line = line
             break
-    # The header is a closed 5-word field that must be right; the slab-font
-    # templates are the reliable reader for it regardless of backend.
-    classifier = _get_header_classifier()
-    header_word, header_conf = ('', 0.0)
-    if header_line is not None:
-        header_word, header_conf = classifier.classify(header_line.strip)
-        header_line.role = 'header'
-        record(header_line, LineReading(header_word, header_conf, 'header'))
-    fc['header'] = header_conf
 
     body_lines = [l for l in lines if l is not header_line]
 
@@ -1146,28 +1221,52 @@ def parse_card(card_bgr: np.ndarray, reader=None,
                 mid_label = line
                 break
 
-    # ---- kind (needed BEFORE caption grouping: only RECOVER / VISIT /
-    # COMPLETE cards have icon captions; on WANTED cards the target line
-    # sits under the icon exactly where a caption would) ----
+    # ---- kind (needed BEFORE caption grouping: only the CAPTIONED kinds have
+    # icon captions; on WANTED cards the target line sits under the icon
+    # exactly where a caption would).
+    #
+    # The mid-band label is a better witness than the header template: it says
+    # what the two icons MEAN ("from:" a cog, "to:" an NPC, "Return to:" a
+    # turn-in), and the three words are far more separable at caption size than
+    # six slab-font headings are. ----
     mid_reading = None
     if mid_label is not None:
         mid_reading = record(mid_label, reader.read_line(
             mid_label, LineContext(
-                'label', [vocab.FROM_LABEL, vocab.RETURN_TO_LABEL])))
+                'label', list(LABEL_KINDS))))
         mid_label.role = 'label'
-    kind = header_word
+
+    # Two strong signals settle the kind before the header is consulted at all:
+    # a pale-GREEN poster is a finished task whatever it once was, and the
+    # icon-band label names the kind outright.
+    kind = ''
     if card.green_frac >= GREEN_CARD_FRAC:
         kind = 'COMPLETE'
-    elif mid_reading and mid_reading.confidence >= ACCEPT:
-        if mid_reading.text == vocab.FROM_LABEL:
-            kind = 'RECOVER'
-        elif mid_reading.text == vocab.RETURN_TO_LABEL:
-            kind = 'COMPLETE'
-    if not kind:
-        kind = 'WANTED'
+    elif mid_reading is not None and mid_reading.confidence >= ACCEPT:
+        kind = LABEL_KINDS.get(mid_reading.text, '')
+
+    # The header templates are the only reader for the heading (the slab font
+    # ships as a Panda3D .bam and cannot be rendered like the body font), and
+    # they are a WEAK matcher -- the words separate by hundredths. So they are
+    # asked the narrowest question the rest of the card leaves open: one word to
+    # corroborate when the kind is already known, otherwise the three kinds that
+    # print no label. Six-way, DELIVER outscores DEFEAT on the DEFEAT fixture,
+    # 0.411 to 0.405.
+    classifier = _get_header_classifier()
+    header_word, header_conf = ('', 0.0)
+    if header_line is not None:
+        header_word, header_conf = classifier.classify(
+            header_line.strip,
+            (KIND_HEADING.get(kind, kind),) if kind else
+            HEADER_WORDS if mid_label is not None else UNLABELLED_HEADERS)
+        header_line.role = 'header'
+        record(header_line, LineReading(header_word, header_conf, 'header'))
+    fc['header'] = header_conf
+
+    kind = kind or header_word or 'WANTED'
 
     captions: list[TextLine] = []
-    if kind in ('RECOVER', 'VISIT', 'COMPLETE'):
+    if kind in CAPTIONED_KINDS:
         for icon in sorted(card.icon_boxes, key=lambda b: b[0]):
             for line in body_lines:
                 if line is bar_line or line is mid_label \
@@ -1188,7 +1287,7 @@ def parse_card(card_bgr: np.ndarray, reader=None,
     # ---- progress ("N of M defeated"): over the green bar when one is
     # detected; otherwise probe the bottom-most body line (an unstarted
     # task renders the bar unfilled, which the colour detector misses) ----
-    if bar_line is None and kind in ('WANTED', 'DEFEAT', 'RECOVER') \
+    if bar_line is None and kind in PROGRESS_KINDS \
             and plain:
         probe = max(plain, key=lambda l: l.y0)
         got = reader.read_line(probe, LineContext('progress', progress=True))
@@ -1229,10 +1328,33 @@ def parse_card(card_bgr: np.ndarray, reader=None,
             task.raw_fields.add(fld)
         return got
 
+    def claim_building(lines: list[TextLine]) -> None:
+        """Body lines above the recognised locations = the building name.
+
+        A building name wraps over as many lines as it needs ("The Chattering /
+        Chronicle"), so every leftover line is read and joined.  Shared by
+        VISIT and COMPLETE: a finished task is handed in at a named building
+        just as often as at Toon HQ, and reading that name is the whole
+        difference between driving there and reporting the card unresolvable.
+        """
+        parts, confs = [], []
+        for line in lines:
+            got = read_open(line, 'building', 'building',
+                            vocab.building_names())
+            if got.text:
+                parts.append(got.text)
+                confs.append(got.confidence)
+        if parts:
+            task.location.building = ' '.join(parts)
+            fc['building'] = float(min(confs))
+
     if kind == 'COMPLETE':
         task.kind = 'COMPLETE'
         caps = sorted(captions, key=lambda l: l.x0)
         if caps:
+            # Whatever the task WAS: a summary ("Ride On The Trolley") on a
+            # plain task, the recovered item on a finished RECOVER. Display
+            # only -- where to hand it in is the "Return to:" block below.
             got = read_open(caps[0], 'summary', 'summary')
             task.summary = got.text or None
             fc['summary'] = got.confidence
@@ -1240,6 +1362,9 @@ def parse_card(card_bgr: np.ndarray, reader=None,
             got = read_open(caps[1], 'npc', 'npc')
             task.npc = got.text or None
             fc['npc'] = got.confidence
+        if leftover:
+            claim_building(leftover)
+            leftover = []
     elif kind == 'RECOVER':
         task.kind = 'RECOVER'
         caps = sorted(captions, key=lambda l: l.x0)
@@ -1250,31 +1375,58 @@ def parse_card(card_bgr: np.ndarray, reader=None,
         if len(caps) > 1:
             caps[1].role = 'cog'
             got = record(caps[1], reader.read_line(caps[1], LineContext(
-                'cog', list(vocab.COG_PLURALS) + list(vocab.COG_NAMES))))
-            if got.text in vocab.COG_PLURALS:
-                task.cog = vocab.COG_PLURALS[got.text]
-            else:
-                task.cog = got.text or None
+                'cog', vocab.cog_source_candidates())))
             fc['cog'] = got.confidence
-    elif kind == 'VISIT':
-        task.kind = 'VISIT'
+            if got.source == 'ocr+snap':
+                _parse_cog_source(got.text, task)
+            else:
+                # Never INVENT a source.  A guessed suit name is far worse
+                # than none: it picks the street by that suit's department and
+                # arms homing on that one name, so the toon walks past every
+                # cog the item actually drops from.  Left unset the hunt is
+                # generic, which is what a RECOVER card most often means -- and
+                # the rendered-line fallback, which returns the NEAREST
+                # vocabulary entry whatever the line says, is exactly the
+                # reader that used to guess here (it answered "Big Wigs" to
+                # "The Cogs").
+                task.raw_fields.add('cog')
+    elif kind == 'RECOVER_ACTIVITY':
+        # "Recover 4 Goldfish BY: Fishing". Headed RECOVER like a cog card and
+        # laid out like one, so only the label tells them apart -- and getting
+        # that wrong is expensive: read as a cog source, "Fishing" snaps onto
+        # nothing, which leaves a GENERIC hunt and sends the toon to farm a
+        # street for an item no cog carries.
+        task.kind = 'RECOVER_ACTIVITY'
+        task.supported = False
         caps = sorted(captions, key=lambda l: l.x0)
+        if caps:
+            got = read_open(caps[0], 'item', 'item')
+            task.item = got.text or None
+            fc['item'] = got.confidence
+        if len(caps) > 1:
+            caps[1].role = 'activity'
+            got = record(caps[1], reader.read_line(
+                caps[1], LineContext('activity', vocab.ACTIVITIES)))
+            task.activity = got.text or None
+            fc['activity'] = got.confidence
+    elif kind in ('VISIT', 'DELIVER'):
+        # Same card, one icon apart: a DELIVER card carries the ITEM on the
+        # left and the NPC on the right, a VISIT card only the NPC. Both are
+        # finished by walking into the building under the captions, so they
+        # resolve, plan and run identically from here on.
+        task.kind = kind
+        caps = sorted(captions, key=lambda l: l.x0)
+        if kind == 'DELIVER' and len(caps) > 1:
+            got = read_open(caps[0], 'item', 'item')
+            task.item = got.text or None
+            fc['item'] = got.confidence
+            caps = caps[1:]
         if caps:
             got = read_open(caps[0], 'npc', 'npc')
             task.npc = got.text or None
             fc['npc'] = got.confidence
-        # leftover body lines above the recognised locations = building name
         if leftover:
-            parts, confs = [], []
-            for line in leftover:
-                got = read_open(line, 'building', 'building',
-                                vocab.building_names())
-                if got.text:
-                    parts.append(got.text)
-                    confs.append(got.confidence)
-            if parts:
-                task.location.building = ' '.join(parts)
-                fc['building'] = float(min(confs))
+            claim_building(leftover)
             leftover = []
     else:                                   # WANTED / DEFEAT
         task.kind = 'DEFEAT_COG'
@@ -1451,11 +1603,15 @@ _HARVEST_SPEC = [
     ('COMPLETE',
      'reference_ui/tasks/ttrealms-screenshot-2026-07-22-00-10-48-75326.png',
      (143, 133, 390, 318), None),
+    # The only DELIVER capture is a book page, so the crop is the poster box
+    # detect_task_cards reports for it.
+    ('DELIVER', 'reference_ui/tasks_book/toontasks_1_deliver.png',
+     (142, 105, 386, 277), None),
 ]
 
 
 def harvest_headers(out_dir: Path = HEADER_DIR) -> None:
-    """Cut the five header words out of the reference images -> templates."""
+    """Cut the header words out of the reference images -> templates."""
     out_dir.mkdir(exist_ok=True)
     for word, rel, crop, sub in _HARVEST_SPEC:
         img = cv.imread(str(BASE_DIR / rel))
@@ -1487,6 +1643,7 @@ _ROLE_COLORS = {
     'location': (0, 200, 0), 'progress': (0, 128, 255),
     'npc': (255, 128, 0), 'item': (255, 0, 128), 'cog': (128, 0, 255),
     'summary': (255, 200, 0), 'label': (128, 128, 128),
+    'activity': (0, 90, 255),
     'building': (0, 220, 180), '': (180, 180, 180),
 }
 

@@ -13,7 +13,10 @@ is a future feature (task-resolution's call, INTEGRATION.md §7).
     15 s) fires only when the toon is not actively manoeuvring.
   * :class:`CoordsLostDetector` -- the coordinate lock has been gone for
     ``lost_timeout_s`` (default 10 s) of continuous driving, with no black
-    screen to explain it.
+    screen to explain it.  Dead reckoning (:mod:`dead_reckoning`) reports
+    ``coordinates_ready`` for its first few seconds of a loss, so in practice
+    this fires ``lost_timeout_s`` after the BRIDGE gives up -- which is the
+    intended ordering: a gap the bot could drive through is not an anomaly.
   * :class:`LowLaffDetector` -- the overworld laff dial has read below the
     floor (default 10) for ``consecutive_readings`` (default 3) checks in a
     row, so a single dial misread cannot nuke a run.
@@ -175,7 +178,16 @@ class StallDetector:
             return None
         # A missing lock is a *known cause* (CoordsLostDetector owns it):
         # pause and reset the stall clock rather than counting stillness.
-        if snapshot.position is None or not snapshot.coordinates_ready:
+        # A dead-reckoned pose counts as missing here even though it reports
+        # ready: it is the keys played back, so a toon wedged against street
+        # geometry reckons forward at a full 20 units/s and would *re-arm* the
+        # very detector meant to catch it. The bridge may hide a loss from the
+        # steering; it may not manufacture progress for a watchdog.
+        if (
+            snapshot.position is None
+            or not snapshot.coordinates_ready
+            or snapshot.dead_reckoned
+        ):
             self._reset()
             return None
         now = snapshot.now

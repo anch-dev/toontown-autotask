@@ -264,6 +264,107 @@ class TestParseTarget(unittest.TestCase):
         self.assertEqual((task.stories, task.dept), (2, None))
 
 
+class TestParseCogSource(unittest.TestCase):
+    """The RECOVER card's "from:" caption -- the WANTED language, articled."""
+
+    def _task(self, text):
+        task = tr.Task(kind='RECOVER')
+        tr._parse_cog_source(text, task)
+        return task
+
+    def test_generic_cogs(self):
+        """The card this whole vocabulary exists for; it read 'Big Wigs'."""
+        self.assertEqual(self._task('The Cogs').cog, 'Cogs')
+
+    def test_specific_suit_keeps_its_plural_mapping(self):
+        self.assertEqual(self._task('Legal Eagles').cog, 'Legal Eagle')
+
+    def test_department(self):
+        self.assertEqual(self._task('The Sellbots').cog, 'Sellbot')
+
+    def test_level_gated_generic(self):
+        task = self._task('The Level 4+ Cogs')
+        self.assertEqual((task.cog, task.min_level), ('Cogs', 4))
+
+    def test_a_suit_whose_name_starts_with_the_article_survives(self):
+        """'The Mingler' is a NAME; stripping its article loses the cog."""
+        self.assertEqual(self._task('The Mingler').cog, 'The Mingler')
+        self.assertEqual(self._task('Minglers').cog, 'The Mingler')
+
+    def test_source_candidates_cover_both_forms(self):
+        cands = vocab.cog_source_candidates()
+        for expected in ('The Cogs', 'Cogs', 'Legal Eagles', 'The Sellbots',
+                         'Sellbots', 'The Level 4+ Cogs'):
+            self.assertIn(expected, cands)
+
+    def test_the_generic_source_reads_closer_than_any_suit_name(self):
+        """The snap must prefer 'The Cogs' over the old vocabulary's answer."""
+        got, _ = tr._snap('The Cog', vocab.cog_source_candidates())
+        self.assertEqual(got, 'The Cogs')
+
+
+class TestProgressPattern(unittest.TestCase):
+    """"N of M <verb>" has to survive two OCR habits seen on real bars."""
+
+    def _read(self, text):
+        m = tr._PROGRESS_RE.search(text)
+        return None if m is None else (tr._as_int(m.group(1)),
+                                       tr._as_int(m.group(2)), m.group(3))
+
+    def test_clean_bars(self):
+        self.assertEqual(self._read('0 of 2 defeated'), (0, 2, 'defeated'))
+        self.assertEqual(self._read('14 of 140 defeated'), (14, 140, 'defeated'))
+
+    def test_a_zero_read_as_the_letter_o(self):
+        self.assertEqual(self._read('O of 4 recovered'), (0, 4, 'recovered'))
+
+    def test_the_space_after_of_swallowed(self):
+        """The real capture: 'O of4 recovered' on the fishing card.
+
+        Rejecting it sent the line to the rendered-line fallback, which guessed
+        '0 of 1' -- and a WRONG N/M is worse than none, because VERIFY trusts
+        the book over its own tally.
+        """
+        self.assertEqual(self._read('O of4 recovered'), (0, 4, 'recovered'))
+
+    def test_a_line_that_is_not_a_progress_bar(self):
+        self.assertIsNone(self._read('6 Bloodsuckers'))
+        self.assertIsNone(self._read('Toontown Central'))
+
+
+class TestLabelKinds(unittest.TestCase):
+    """The icon-band label is what says which kind a card is."""
+
+    def test_every_label_maps_to_a_kind(self):
+        self.assertEqual(tr.LABEL_KINDS[vocab.FROM_LABEL], 'RECOVER')
+        self.assertEqual(tr.LABEL_KINDS[vocab.TO_LABEL], 'DELIVER')
+        self.assertEqual(tr.LABEL_KINDS[vocab.RETURN_TO_LABEL], 'COMPLETE')
+        self.assertEqual(tr.LABEL_KINDS[vocab.BY_LABEL], 'RECOVER_ACTIVITY')
+
+    def test_every_labelled_kind_takes_captions(self):
+        for kind in tr.LABEL_KINDS.values():
+            self.assertIn(kind, tr.CAPTIONED_KINDS, kind)
+
+    def test_no_labelled_kind_is_left_to_the_header_templates(self):
+        for kind in tr.LABEL_KINDS.values():
+            self.assertNotIn(kind, tr.UNLABELLED_HEADERS, kind)
+
+    def test_a_by_card_is_headed_recover_like_a_cog_one(self):
+        """Which is why only the label separates them."""
+        self.assertEqual(tr.KIND_HEADING['RECOVER_ACTIVITY'], 'RECOVER')
+        self.assertIn('RECOVER', tr.HEADER_WORDS)
+        self.assertNotIn('RECOVER_ACTIVITY', tr.HEADER_WORDS)
+
+    def test_the_by_label_does_not_snap_onto_the_others(self):
+        """'by' has no business becoming 'to:' -- which is what it used to do
+        through the rendered-line fallback, making a fishing card a DELIVER."""
+        got, _ = tr._snap('by', [vocab.FROM_LABEL, vocab.RETURN_TO_LABEL,
+                                 vocab.TO_LABEL])
+        self.assertIsNone(got)
+        got, _ = tr._snap('by', list(tr.LABEL_KINDS))
+        self.assertEqual(got, vocab.BY_LABEL)
+
+
 class TestApplyLocation(unittest.TestCase):
     def test_literals_and_vocab(self):
         loc = tr.Location()
@@ -474,27 +575,61 @@ class TestHeaderClassifier(unittest.TestCase):
     def setUpClass(cls):
         cls.classifier = tr.HeaderClassifier()
 
-    def _classify(self, image):
+    def _classify(self, image, words=None):
         card = tr.normalize_card(image)
         lines = tr.find_lines(card)
         self.assertTrue(lines)
-        return self.classifier.classify(lines[0].strip)
+        return self.classifier.classify(lines[0].strip, words)
 
     def test_templates_present(self):
         self.assertEqual(sorted(self.classifier.templates),
                          sorted(tr.HEADER_WORDS))
 
-    def test_all_reference_headers(self):
+    def test_unlabelled_headers_are_decided_by_the_templates_alone(self):
+        """WANTED / DEFEAT / VISIT print no icon-band label: nothing else can.
+
+        These are the headings the matcher actually has to get right, and the
+        question it is asked in `parse_card` is exactly this three-way one.
+        """
         for spec in GOLDENS:
-            word, score = self._classify(_golden_image(spec))
-            self.assertEqual(word, spec['parsed'][0], spec['name'])
+            word = spec['parsed'][0]
+            if word not in tr.UNLABELLED_HEADERS:
+                continue
+            got, score = self._classify(_golden_image(spec),
+                                        tr.UNLABELLED_HEADERS)
+            self.assertEqual(got, word, spec['name'])
             self.assertGreater(score, 0.4, spec['name'])
+
+    def test_a_labelled_cards_heading_still_corroborates_its_label(self):
+        """RECOVER / COMPLETE / DELIVER are settled by the label; the heading
+        is then asked only whether it agrees, not which word it is."""
+        for spec in GOLDENS:
+            word = spec['parsed'][0]
+            if word in tr.UNLABELLED_HEADERS:
+                continue
+            _got, score = self._classify(_golden_image(spec), (word,))
+            self.assertGreater(score, 0.4, spec['name'])
+
+    def test_the_six_way_vote_is_why_the_question_is_narrowed(self):
+        """Pins the limitation the restriction exists for.
+
+        The slab font ships only as a Panda3D .bam, so these templates are
+        harvested pixels rather than rendered text and their scores separate by
+        hundredths. Adding a sixth word (DELIVER) was enough to outscore DEFEAT
+        on the DEFEAT fixture. The fix is not a better matcher, it is a
+        narrower question: the card itself says which words are possible.
+        """
+        spec = next(s for s in GOLDENS if s['name'] == 'defeat_buildings')
+        wide, _ = self._classify(_golden_image(spec))
+        narrow, _ = self._classify(_golden_image(spec), tr.UNLABELLED_HEADERS)
+        self.assertEqual(wide, 'DELIVER')       # the unrestricted vote is wrong
+        self.assertEqual(narrow, 'DEFEAT')      # the card's own question is not
 
     def test_cross_image_wanted(self):
         # WANTED template comes from 6_bloodsuckers; the four examples0
         # headers are an independent capture (photo of a screen)
         for i in range(4):
-            word, _ = self._classify(_examples0_card(i))
+            word, _ = self._classify(_examples0_card(i), tr.UNLABELLED_HEADERS)
             self.assertEqual(word, 'WANTED', f'examples0 card {i}')
 
 

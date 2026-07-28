@@ -224,6 +224,13 @@ class TaskMissionPlan:
     # COG
     defeat_count: int | None = None
     home_target: HomeTarget | None = None
+    # Does reaching ``defeat_count`` MEAN anything?  A WANTED card prints its
+    # requirement ("6 Bloodsuckers") and the tally is real evidence.  A RECOVER
+    # card prints no count at all -- the item drops at random -- so the count
+    # falls back to 1 purely to trigger a book check after every won fight, and
+    # only the book may end the hunt.  The executor reads this to decide whether
+    # an unusable read can be resolved by trusting its own count.
+    count_known: bool = True
 
 
 def _prefix(
@@ -356,7 +363,8 @@ def build_task_mission(
             )
         spec = dest.cog_spec
         home = home_target_for(spec)
-        count = getattr(spec, "count", None) or 1
+        wanted = getattr(spec, "count", None)
+        count = wanted or 1
         legs = prefix + tuple(
             Leg(street, AdjacentTarget(label), avoidance=True, home_target=home)
             for label in shuttle[:2]
@@ -375,6 +383,7 @@ def build_task_mission(
             describe=dest.describe(),
             defeat_count=int(count),
             home_target=home,
+            count_known=wanted is not None,
         )
 
     raise UnsupportedTaskError(

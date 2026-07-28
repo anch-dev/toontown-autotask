@@ -55,12 +55,17 @@ New/changed files created by agent 1:
 | `TRANSITION` | `"TRANSITION"` | Zone loading; coordinates reset. |
 | `BATTLE` | `"BATTLE"` | Cog battle. Handler-delegated (inline fallback). **NEW handler seam** |
 | `RECOVER_DOOR` | `"RECOVER DOOR"` | Wrong interior recovery. Handler-delegated. **NEW** |
+| `RECOVER_LOCALIZATION` | `"RECOVER LOCALIZATION"` | Position refused by the planner as off-graph. Handler-delegated. **NEW 2026-07-27** |
 | `RESET` | `"RESET"` | Return-to-playground reset. Handler-delegated. **NEW** |
 | `RETURNING` | `"RETURNING"` | **Planned** book teleport for a `teleport_to` leg. Borrows the RESET handler. **NEW** |
 | `DONE` | `"DONE"` | Mission complete (terminal). |
 | `FAILED` | `"FAILED"` | Terminal failure; `directive.failure` explains. |
 
-`MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RESET, RETURNING)`.
+`MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION,
+RESET, RETURNING)`. **`update()` dispatches handler states off this tuple**, not
+off a hand-written list — adding a state to it is what makes the state tick at
+all. (Listing them by hand is how RECOVER_LOCALIZATION was first added and
+silently never ticked; caught by a test, but only because one existed.)
 
 `RETURNING` is the odd one out: it is not a recovery state and no anomaly maps
 to it. A mission leg whose only job is to get the toon off a street and back
@@ -115,11 +120,41 @@ frame: np.ndarray | None      # RAW BGR capture (cog-detector input)
 position: Point | None        # None while coordinates are lost
 heading: float | None
 coordinates_ready: bool; black_screen: bool; battle: bool
+plan_failure: PlanFailure | None   # the planner's last refusal, or None
+dead_reckoned: bool                # the pose is ESTIMATED, not read
 ```
 Append new fields with defaults; never reorder/remove.
 
+**`dead_reckoned` (2026-07-28).** `coordinates_ready` is True on those ticks on
+purpose — `dead_reckoning.py` bridges a blind coordinate panel so the run keeps
+driving — but the pose is the held keys played back, not the screen. A detector
+that concludes anything from the pose *moving* must consult this flag: a toon
+wedged on street geometry reckons forward at a full 20 units/s, which is why
+`StallDetector` drops reckoned samples exactly as it drops a missing lock.
+Steering consumers are meant to be fooled; watchdogs are not.
+
+### `PlanFailure` (frozen dataclass, 2026-07-27)
+The route planner's refusal, reified so it crosses the detector seam like any
+other observation instead of being an exception that ends the run at the plan
+site.
+```
+message: str; graph: str; leg_index: int
+position: Point | None            # the pose the attempt used
+distance / maximum: float | None  # set only by the off-graph guard
+.off_graph -> bool                # distance and maximum are both present
+.describe() -> str
+```
+The live loop sets it in `plan_leg` and clears it on the next runner tick, so
+it is never more than one tick old. `navigation.OffGraphError` (a `ValueError`
+subclass, so every existing `except ValueError` still catches it) is what
+carries `distance`/`maximum` out of `GraphPlanner.plan`.
+
+**If no detector claims a reported failure the runner fails the mission** with
+the same message the escaping ValueError used to produce. That is the
+pre-seam behaviour, and it is what `--no-localization-recovery` selects.
+
 ### `AnomalyKind` (Enum)
-`BATTLE_ENTERED, WRONG_INTERIOR, STALLED, COORDS_LOST, LOW_LAFF`.
+`BATTLE_ENTERED, WRONG_INTERIOR, STALLED, COORDS_LOST, LOW_LAFF, PLAN_FAILED`.
 
 ### `AnomalyEvent` (frozen dataclass)
 ```
@@ -129,7 +164,7 @@ data: dict[str, Any] = {}     # free-form bag (e.g. {"laff": 8, "cogs": 2})
 .target_state -> str          # via ANOMALY_TARGET_STATE
 ```
 `ANOMALY_TARGET_STATE`: BATTLE_ENTERED→BATTLE, WRONG_INTERIOR→RECOVER_DOOR,
-STALLED/COORDS_LOST/LOW_LAFF→RESET.
+PLAN_FAILED→RECOVER_LOCALIZATION, STALLED/COORDS_LOST/LOW_LAFF→RESET.
 
 ### `AnomalyDetector` (runtime_checkable Protocol)
 ```python
@@ -154,20 +189,43 @@ release_keys: bool = True    # BUSY: release all movement keys this tick
 hold_forward: bool = False   # BUSY: hold the forward key
 command: ControlCommand | None = None   # BUSY: full steering override
 detail: str = ""             # appended to the status string
-reset_graph: str | None = None   # RESET->DONE only: graphs.json key to
-                                 # localize against after a playground reset
+reset_graph: str | None = None   # DONE: graphs.json key the toon landed in
+reset_area: str | None = None    # DONE: its human-readable name
+wiggle_forward: bool = False # BUSY: pulse forward (motor primitive below)
+wiggle_turn: int = 0         # BUSY: +1 left / -1 right sweep
 ```
 Constructors: `HandlerResult.busy(release_keys=, hold_forward=, command=,
-detail=)`, `HandlerResult.done(detail="", *, reset_graph=None)`,
-`HandlerResult.escalate(detail="")`. `reset_graph` (additive, added 2026-07-24)
-is consulted only on a RESET→DONE result: the return-to-playground handler sets
-it to the graphs.json key of the playground the toon landed in, and
-MissionRunner switches the active leg onto that graph before parking in IDLE so
-a later resume localizes against the playground graph, not the stale street
-graph (FM-10). None = park in IDLE without swapping (the safe fallback).
-On BUSY the runner applies `command` if set, else honors `hold_forward` /
-`release_keys`; `suppress_coordinate_loss` is set automatically whenever a
-handler is steering so the loop won't fight it.
+detail=, wiggle_forward=, wiggle_turn=)`, `HandlerResult.done(detail="", *,
+reset_graph=None, reset_area=None)`, `HandlerResult.escalate(detail="")`.
+
+`reset_graph`/`reset_area` say **where a DONE left the toon**, and are honoured
+in every handler state (widened 2026-07-27; RESET-only before):
+- **RESET** → switch the active leg onto that graph before parking in IDLE, so
+  a later resume localizes against the playground graph, not the stale street
+  graph (FM-10). None = park without swapping (the safe fallback).
+- **RETURNING** → the planned teleport landed; the read beats the leg's guess.
+- **any other** → recorded as ground-truth `CurrentArea`; ACQUIRING's
+  leg/area reconciliation follows it on the next tick. This is how a recovery
+  says *"recovered, but somewhere else"* instead of choosing between DONE
+  (resume in a coordinate frame the toon has left) and ESCALATE (a full book
+  reset to reach a place it may already be standing in — the FM-17 cost).
+
+On BUSY the runner applies `command` if set, else honors `wiggle_forward` /
+`hold_forward` / `release_keys`; `suppress_coordinate_loss` is set
+automatically whenever a handler is steering so the loop won't fight it. A
+handler that sets `wiggle_forward` also suppresses that tick's key release —
+the ON phase must not be stopped the moment it starts, so a handler produces
+the OFF phase by simply not setting the flag.
+
+### Motor primitives (`mission_contracts`, 2026-07-27)
+```python
+wiggle_pulse(elapsed, *, on, off) -> bool   # ON phase of a duty cycle
+wiggle_sweep(now, *, period) -> int         # +1 left / -1 right (cosine)
+```
+The forward-pulse-plus-sweep written for FM-3's camera settle. Pure functions
+of a clock, shared by `MissionRunner._wiggle_forward/_wiggle_turn` and by any
+handler emitting the same motion, so the duty cycle has exactly one definition
+and a handler needs no wall-clock state of its own.
 
 ### `StateHandler` (runtime_checkable Protocol) + `BaseStateHandler`
 ```python
@@ -226,6 +284,30 @@ advanced between calls, assert it returns BUSY more than once (it genuinely
 spanned ticks) and that an early re-call before the machine's tick gate is a
 BUSY no-op that captures nothing.
 
+### What a handler reports BESIDE its HandlerResult
+
+`HandlerResult` says what the runner should do next; it is not a data channel.
+When a recovery *observes* something the rest of the bot needs, publish it as an
+attribute on the handler and let interested parties read it through
+`runner.handlers[STATE]`. `BattleHandler` does both flavours:
+
+* `debug_state` / `last_battle_summary` — per-tick and per-fight, for the
+  dashboard only.
+* `last_battle_report` (a `battle_report.BattleReport`) + `battles_resolved` —
+  the structured result, published once per resolved fight.
+  `TaskExecutor._defeat_counts` reads it to decide whether a won battle counts
+  toward its cog hunt (FM-20), and `main()`'s loop reads it to fold the
+  post-fight gag stock back into the INIT survey the START preflight gates on.
+  `battles_resolved` is the monotonic counter callers diff against, so
+  "a battle just ended" needs no second detector.
+
+Two rules keep this from becoming a back door. **The handler reports, the
+caller judges**: `BattleHandler` knows nothing about tasks or gag policy — it
+publishes what its plates and panel read, and `battle_report.hunt_verdict` /
+`preflight` decide what that means. And **every consumer reads with `getattr`
+and tolerates None**, because a handler may not be registered at all
+(`--no-battle`, a stub, a test fake) and the fields are additive.
+
 **Frame source.** `TickSnapshot.frame` is the frame captured at the *top* of
 the tick — one tick stale by the time the handler acts, and irrelevant to a
 handler that clicks and then needs to read the *result*. So the two production
@@ -237,9 +319,10 @@ without acting, reusing `snapshot.frame` is fine; anything that clicks-then-read
 must re-capture.
 
 ### Default stub handlers
-`EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR),
-`StopHandler` (immediately DONE → IDLE — default for RESET), `NoOpHandler`
-(BUSY forever). `DEFAULT_HANDLERS = {RECOVER_DOOR: EscalateHandler(), RESET:
+`EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR and
+RECOVER_LOCALIZATION), `StopHandler` (immediately DONE → IDLE — default for
+RESET), `NoOpHandler` (BUSY forever). `DEFAULT_HANDLERS = {RECOVER_DOOR:
+EscalateHandler(), RECOVER_LOCALIZATION: EscalateHandler(), RESET:
 StopHandler()}`. **BATTLE is intentionally absent** so it falls back to inline,
 and so is **RETURNING** — a stub that reports DONE without driving the book
 would advance a teleport leg with the toon still on the street, so no handler
@@ -277,20 +360,44 @@ Per tick, in order:
    a. reset per-tick handler outputs;
    b. IDLE short-circuit (poll TaskProvider, keys off);
    c. battle-signal preempt (unchanged);
-   d. BATTLE/RECOVER_DOOR/RESET/RETURNING → run the state handler;
+   d. any state in `HANDLER_STATES` (BATTLE first, then the rest) → run the
+      state handler;
    d2. a `teleport_to` leg with a RESET handler available → enter RETURNING
        (before ACQUIRING/DRIVING: the shortcut needs no lock and no route);
-   e. **DRIVING → poll anomaly detectors first**, then the normal
+   e. **DRIVING → poll anomaly detectors first**, then an unclaimed
+      `plan_failure` (fail the mission), then the normal
       black/arrival/progress chain;
    f. build the `Directive`.
-6. `controller.set_enabled(directive.controls_enabled and not dry_run)`.
-7. Apply keys: `release_keys` → stop; coordinate-loss release (unless
-   `suppress_coordinate_loss`); `wiggle_forward`; `handler_command`; else the
-   DRIVING/ENTERING_TUNNEL steering.
-8. Render dashboard, record telemetry, sleep to frame budget.
+6. `drive.plan_failure = None` — consumed by the tick above.
+7. `controller.set_enabled(directive.controls_enabled and not dry_run)`.
+8. `apply_directive_keys(...)`: coordinate-loss release (unless
+   `suppress_coordinate_loss`) → `wiggle_forward` → `handler_command` →
+   copy a fresh fix onto `DrivingState.position/heading`.
+9. State steering: DRIVING → `drive_tick(...)` (plan if needed, then steer);
+   ENTERING_TUNNEL → `tunnel_tick(...)`.
+10. Render dashboard, record telemetry, sleep to frame budget.
 
 Detectors see the frame/pose for the tick that is *about to be steered*.
 Handlers run before steering, so their `command` overrides everything else.
+
+**A plan refusal is one tick behind**, and deliberately so: the plan attempt
+happens at step 9, after the runner has already ticked, so its outcome reaches
+detectors at step 5 of the *next* tick. The success path keeps its exact
+timing; only the failure path pays the tick, which it can afford.
+
+### Live-loop state (`navigate_mission`, 2026-07-27)
+The tick body's mutable state lives in two objects rather than a dozen loose
+locals in `main()`, which is what lets steps 8–9 be module-level functions with
+their inputs written down (and unit-tested — `test_drive_tick.py`):
+- **`NavigationResources`** — `graphs` / `planners` / `targets`. Grows lazily;
+  `targets` is REPLACED wholesale on a mission swap (a stale one drives new
+  legs against old destinations).
+- **`DrivingState`** — the route (`follower`/`route`/`command`/
+  `unbiased_command`), the pose (`position`/`heading`/`smoothed_coordinate`),
+  the per-tick debug readout, and `plan_failure`. Three invalidation rules,
+  each a method: `invalidate_route()` (replan), `clear_perception()` (zone
+  change — the coordinate frame moved, so a cached pose is meaningless, not
+  merely stale), `begin_tick()` (per-tick door readout).
 
 ---
 
@@ -321,6 +428,7 @@ request it from agent 1 (it will be added additively).
 | cog-eval-homing | `gap_planner.py`, `cog_avoidance.py`, a new eval script, their tests |
 | battle-recovery | new `battle_handler.py` + registration + `test_battle_handler.py` |
 | door-recovery | new `door_recovery.py` (detector + handler) + registration + its test |
+| localization-recovery | `localization_recovery.py` (detector + handler) + registration + `test_localization_recovery.py` |
 | watchdogs | new watchdog module + overworld laff reader + tests |
 | dashboard | `navigation_visualizer.py` (+ consume `BotStatus` / `runner.status()` / `start()`/`stop()`) |
 | integration (agent 1) | `navigate_mission.py`, `mission_contracts.py`, `task_provider.py`, `test_mission_integration.py`, `KeyController.set_enabled` in `street_runtime.py`, this file |
@@ -347,6 +455,11 @@ handlers[MissionRunner.RECOVER_DOOR] = DoorRecoveryHandler(...)
 from watchdogs import StallWatchdog, CoordsLostWatchdog, LowLaffWatchdog
 detectors += [StallWatchdog(...), CoordsLostWatchdog(...), LowLaffWatchdog(...)]
 handlers[MissionRunner.RESET] = BookResetHandler(...)   # from book_reset
+
+# localization-recovery
+from localization_recovery import PlanFailedDetector, LocalizationRecovery
+detectors.append(PlanFailedDetector())
+handlers[MissionRunner.RECOVER_LOCALIZATION] = LocalizationRecovery()
 
 # task-pipeline
 from live_task_provider import LiveTaskReaderProvider

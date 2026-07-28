@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from math import cos, pi
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
 from navigation import ControlCommand, Point
@@ -56,6 +57,11 @@ ENTERING_TUNNEL = "ENTERING TUNNEL"
 TRANSITION = "TRANSITION"
 BATTLE = "BATTLE"
 RECOVER_DOOR = "RECOVER DOOR"
+# The route planner refused the toon's position (it is further from the
+# navigation graph than GraphPlanner.maximum_start_distance). Distinct from
+# RESET because the cheap explanation -- a misread coordinate -- is testable
+# in place, and only a position that survives the test deserves a teleport.
+RECOVER_LOCALIZATION = "RECOVER LOCALIZATION"
 RESET = "RESET"
 # A PLANNED book teleport: the active leg carries a ``teleport_to`` shortcut and
 # the runner drives the RESET handler to take it. No anomaly maps here and it is
@@ -77,6 +83,9 @@ class AnomalyKind(Enum):
     STALLED = "STALLED"
     COORDS_LOST = "COORDS_LOST"
     LOW_LAFF = "LOW_LAFF"
+    # The route planner rejected the toon's position as too far off-graph.
+    # Carries ``distance``/``maximum``/``graph``/``error`` in ``data``.
+    PLAN_FAILED = "PLAN_FAILED"
 
 
 # Which FSM state each anomaly drives the runner into.  LOW_LAFF resets and
@@ -88,6 +97,7 @@ ANOMALY_TARGET_STATE: dict[AnomalyKind, str] = {
     AnomalyKind.STALLED: RESET,
     AnomalyKind.COORDS_LOST: RESET,
     AnomalyKind.LOW_LAFF: RESET,
+    AnomalyKind.PLAN_FAILED: RECOVER_LOCALIZATION,
 }
 
 
@@ -110,6 +120,40 @@ class AnomalyEvent:
         return ANOMALY_TARGET_STATE[self.kind]
 
 
+@dataclass(frozen=True)
+class PlanFailure:
+    """A route planner's refusal to plan from the toon's current position.
+
+    Raised in the live loop as a ``ValueError`` out of ``GraphPlanner.plan``
+    and reified here so it can cross the detector seam like any other
+    observation.  The overwhelmingly common cause is the off-graph guard
+    (``maximum_start_distance``): either the OCR misread the F1 panel, or the
+    toon really has walked somewhere the graph does not cover.  Those want
+    different answers, which is precisely why this is an anomaly and not an
+    immediate failure.
+
+    ``distance``/``maximum`` are the snap distance and the limit when the
+    guard is what fired, else None (a graph with no edges, or no route to the
+    target, also arrive here).  ``position`` is the pose the attempt used, so
+    a handler can tell whether a later reading actually moved.
+    """
+
+    message: str
+    graph: str
+    leg_index: int
+    position: Optional[Point] = None
+    distance: Optional[float] = None
+    maximum: Optional[float] = None
+
+    @property
+    def off_graph(self) -> bool:
+        """True when the off-graph distance guard is what refused the plan."""
+        return self.distance is not None and self.maximum is not None
+
+    def describe(self) -> str:
+        return f"cannot plan on {self.graph}: {self.message}"
+
+
 @dataclass
 class TickSnapshot:
     """Everything a detector or handler plausibly needs for one tick.
@@ -119,6 +163,19 @@ class TickSnapshot:
     ``frame`` is the RAW captured BGR frame (what the cog detector consumes)
     or None in headless tests.  ``leg_index``/``leg_description`` describe the
     leg the runner is currently servicing.
+
+    ``plan_failure`` (additive) is the route planner's refusal from the most
+    recent attempt, or None when the last attempt succeeded / none was made.
+    It is what makes an off-graph position detectable at this seam instead of
+    only as an exception in the live loop -- see :class:`PlanFailure`.
+
+    ``dead_reckoned`` (additive) says the pose was ESTIMATED from the keys the
+    bot is holding rather than read off the screen (see :mod:`dead_reckoning`).
+    ``coordinates_ready`` is True on those ticks on purpose -- the bridge
+    exists so the run keeps driving -- so a detector that would draw a
+    conclusion from the pose *moving* must consult this flag: a stuck toon
+    reckons forward at full walking speed, and measured over the recordings
+    that is where the estimate is wrong by tens of units (2026-07-28).
     """
 
     now: float
@@ -131,6 +188,8 @@ class TickSnapshot:
     coordinates_ready: bool = False
     black_screen: bool = False
     battle: bool = False
+    plan_failure: "Optional[PlanFailure]" = None
+    dead_reckoned: bool = False
 
 
 @runtime_checkable
@@ -145,6 +204,48 @@ class AnomalyDetector(Protocol):
 
     def check(self, snapshot: TickSnapshot) -> Optional[AnomalyEvent]:
         ...
+
+
+# ---------------------------------------------------------------------------
+# Motor primitives
+#
+# The wiggle -- a forward pulse with a left/right sweep layered on -- is the
+# bot's one way of asking the game "does anything change if I move a little?".
+# It was written for FM-3 (a post-zone-entry camera leaves the F1 info bubble
+# too big for the OCR ROI) and lives in MissionRunner, but the *shape* is not
+# specific to that: any recovery that wants to disturb a stuck perception
+# reading wants exactly this.  Both halves are pure functions of a clock, so a
+# handler can emit the same motion without duplicating the duty cycle or
+# holding wall-clock state of its own (see HandlerResult.wiggle_forward).
+# ---------------------------------------------------------------------------
+
+def wiggle_pulse(elapsed: float, *, on: float, off: float) -> bool:
+    """True during the ON phase of an ``on``/``off`` duty cycle.
+
+    ``elapsed`` is seconds since the wiggle became due (already past any
+    start delay); negative means not yet due.  A non-positive period is
+    treated as "always off" so a zeroed config cannot divide by zero.
+    """
+    if elapsed < 0:
+        return False
+    period = on + off
+    if period <= 0:
+        return False
+    return (elapsed % period) < on
+
+
+def wiggle_sweep(now: float, *, period: float) -> int:
+    """Left/right sweep direction for the forward pulse.
+
+    The sign of ``cos(2*pi*now/period)``: +1 steers LEFT, -1 steers RIGHT
+    (repo convention: positive = left).  It flips every ``period``/2 seconds,
+    so the toon sweeps side to side instead of only lurching straight ahead.
+    Derived purely from the caller's clock, so it is deterministic and adds no
+    wall-clock state.  A non-positive period means "no sweep" (0).
+    """
+    if period <= 0:
+        return 0
+    return 1 if cos(2.0 * pi * now / period) >= 0 else -1
 
 
 # ---------------------------------------------------------------------------
@@ -168,13 +269,31 @@ class HandlerResult:
     forward); when None the runner falls back to ``release_keys`` /
     ``hold_forward``.
 
-    ``reset_graph`` is consulted only on a RESET->DONE result: a
-    return-to-playground handler (book_reset) sets it to the graphs.json key
-    of the playground the toon landed in (e.g. ``"ttc"``).  MissionRunner then
-    switches the active leg onto that graph before parking in IDLE, so a later
-    resume localizes against the playground graph instead of the stale street
-    graph (FM-10).  Leave it None to park in IDLE without swapping graphs (the
-    safe fallback when the destination playground is unknown or ungraphed).
+    ``wiggle_forward`` / ``wiggle_turn`` are the motor primitive above,
+    offered so a handler can pulse-and-sweep without rebuilding it out of
+    ``command``.  They are honoured on a BUSY result and suppress that tick's
+    key release (the ON phase must not be stopped the moment it starts); a
+    handler produces the OFF phase by simply not setting them.  Use
+    :func:`wiggle_pulse` / :func:`wiggle_sweep` to compute them.
+
+    ``reset_graph`` / ``reset_area`` say WHERE a DONE result left the toon:
+
+      * On a **RESET** DONE (the return-to-playground handler, book_reset)
+        MissionRunner switches the active leg onto that graph before parking
+        in IDLE, so a later resume localizes against the playground graph
+        instead of the stale street graph (FM-10).
+      * On a **RETURNING** DONE the planned teleport landed; the read beats
+        the leg's expectation.
+      * On any **other** handler state's DONE the runner records the area as
+        ground truth and lets ACQUIRING's leg/area reconciliation follow it.
+        This is how a recovery says "recovered, but somewhere else" -- the
+        outcome that otherwise forces a false choice between DONE (resume in
+        a coordinate frame the toon has left) and ESCALATE (a full book reset
+        to reach a place it may already be standing in).
+
+    Leave both None when the handler does not know where the toon ended up
+    (the safe fallback: a RESET parks in IDLE without swapping graphs, and any
+    other state resumes on the graph it was already using).
 
     ``reset_area`` (additive, 2026-07-24) is the human-readable name of the
     playground the reset landed in (e.g. ``"Toontown Central"``), read from the
@@ -195,6 +314,8 @@ class HandlerResult:
     detail: str = ""
     reset_graph: Optional[str] = None
     reset_area: Optional[str] = None
+    wiggle_forward: bool = False
+    wiggle_turn: int = 0
 
     @classmethod
     def busy(
@@ -204,8 +325,18 @@ class HandlerResult:
         hold_forward: bool = False,
         command: Optional[ControlCommand] = None,
         detail: str = "",
+        wiggle_forward: bool = False,
+        wiggle_turn: int = 0,
     ) -> "HandlerResult":
-        return cls(cls.BUSY, release_keys, hold_forward, command, detail)
+        return cls(
+            cls.BUSY,
+            release_keys,
+            hold_forward,
+            command,
+            detail,
+            wiggle_forward=wiggle_forward,
+            wiggle_turn=wiggle_turn,
+        )
 
     @classmethod
     def done(
@@ -295,6 +426,7 @@ class StopHandler(BaseStateHandler):
 # (release keys, wait for the battle to end) for backward compatibility.
 DEFAULT_HANDLERS: dict[str, StateHandler] = {
     RECOVER_DOOR: EscalateHandler(),
+    RECOVER_LOCALIZATION: EscalateHandler(),
     RESET: StopHandler(),
 }
 

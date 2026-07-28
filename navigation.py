@@ -66,10 +66,19 @@ class CorridorArea:
         return along, lateral
 
     def contains(self, point: Point, *, longitudinal_inset: float = 0.0) -> bool:
+        length = self.length
+        # A zero-length corridor is a point, not a rectangle: it contains
+        # nothing. Without this, ``measure`` degenerates to (0, 0) for EVERY
+        # point and the area appears to contain the whole world -- which is
+        # how a stray self-loop edge in graphs.json won ``_attach_target_door``
+        # against every real corridor and straight-lined the route at a door
+        # hundreds of units away.
+        if length <= 0.0:
+            return False
         along, lateral = self.measure(point)
-        inset = min(max(0.0, longitudinal_inset), self.length / 2.0)
+        inset = min(max(0.0, longitudinal_inset), length / 2.0)
         return (
-            inset <= along <= self.length
+            inset <= along <= length
             and -self.right_width <= lateral <= self.left_width
         )
 
@@ -156,6 +165,23 @@ def route_geometry(
         for index, point in enumerate(points)
     )
     return points, corridors, node_areas
+
+
+class OffGraphError(ValueError):
+    """The start position is further from the graph than the planner allows.
+
+    A ``ValueError`` subclass on purpose: every existing caller catches
+    ``ValueError`` around :meth:`GraphPlanner.plan` and must keep working
+    unchanged.  What it adds is the two numbers a *recovery* needs -- how far
+    off-graph the position read, and the limit it broke -- so a handler can
+    tell "the OCR misread by 400 units" from "the toon is 50 units into a
+    corner the graph does not cover" without parsing the message text.
+    """
+
+    def __init__(self, message: str, *, distance: float, maximum: float):
+        super().__init__(message)
+        self.distance = distance
+        self.maximum = maximum
 
 
 class GraphPlanner:
@@ -277,6 +303,12 @@ class GraphPlanner:
         for left, right in graph.edges:
             left_pos = tuple(graph.nodes[left]["pos"])
             right_pos = tuple(graph.nodes[right]["pos"])
+            if distance(left_pos, right_pos) <= 0.0:
+                # Self-loops and coincident-node edges carry no direction, so
+                # there is nothing to splice an attachment node onto and their
+                # ``t`` is meaningless. Graph editors can author them by
+                # accident; skipping is the only sane reading.
+                continue
             projected, t = project_to_segment(door_position, left_pos, right_pos)
             gap = distance(door_position, projected)
             contains = corridor_area(
@@ -343,18 +375,25 @@ class GraphPlanner:
         for left, right in graph.edges:
             left_pos = tuple(graph.nodes[left]["pos"])
             right_pos = tuple(graph.nodes[right]["pos"])
+            if distance(left_pos, right_pos) <= 0.0:
+                # Degenerate edge (see _attach_target_door): splitting it would
+                # collapse both halves back onto the same undirected edge and
+                # leave START dangling off a point.
+                continue
             projected, t = project_to_segment(start, left_pos, right_pos)
             candidate = (distance(start, projected), left, right, projected, t)
             if closest is None or candidate[0] < closest[0]:
                 closest = candidate
         if closest is None:
-            raise ValueError("Navigation graph has no edges")
+            raise ValueError("Navigation graph has no edges of non-zero length")
 
         start_distance, left, right, projected, t = closest
         if start_distance > self.maximum_start_distance:
-            raise ValueError(
+            raise OffGraphError(
                 f"Position is {start_distance:.1f} units from the navigation graph "
-                f"(maximum {self.maximum_start_distance:.1f})"
+                f"(maximum {self.maximum_start_distance:.1f})",
+                distance=start_distance,
+                maximum=self.maximum_start_distance,
             )
 
         graph.add_node(self.START_NODE, pos=projected, label=None, virtual=True)

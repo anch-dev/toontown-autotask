@@ -27,6 +27,7 @@ from navigate_mission import (
     loopylane_loop,
     loopylane_shuttle,
     slot_progress,
+    task_on_page,
 )
 from street_runtime import (
     CogPipeline,
@@ -1284,11 +1285,12 @@ class _Slot:
 
 
 class _Task:
-    def __init__(self, kind, progress=None, cog=None, npc=None):
+    def __init__(self, kind, progress=None, cog=None, npc=None, item=None):
         self.kind = kind
         self.progress = progress
         self.cog = cog
         self.npc = npc
+        self.item = item
 
 
 def _report(*tasks):
@@ -1312,6 +1314,40 @@ class SlotProgressTests(unittest.TestCase):
     def test_no_task_matches_the_first_card_with_progress(self) -> None:
         report = _report(_Task("VISIT"), _Task("DEFEAT_COG", progress=(2, 3)))
         self.assertEqual(slot_progress(report, None), (2, 3))
+
+
+class TaskOnPageTests(unittest.TestCase):
+    """"Is my card still there?" -- the only completion a RECOVER task has."""
+
+    def _recover(self, item="A Goldfish Receipt"):
+        return _Task("RECOVER", cog="Cogs", item=item)
+
+    def test_the_same_card_is_still_pending(self) -> None:
+        self.assertIs(
+            task_on_page(_report(self._recover()), self._recover()), True)
+
+    def test_ocr_wobble_in_the_item_name_is_still_the_same_card(self) -> None:
+        """Two reads of one card by one pipeline; only the wobble differs."""
+        report = _report(self._recover("A Goldfish Receipi"))
+        self.assertIs(task_on_page(report, self._recover()), True)
+
+    def test_the_turn_in_card_that_replaces_it_is_not_it(self) -> None:
+        """A finished task is REPLACED by a COMPLETE card, never ticked."""
+        report = _report(_Task("COMPLETE", npc="HQ Officer"))
+        self.assertIs(task_on_page(report, self._recover()), False)
+
+    def test_a_different_recover_task_is_not_it(self) -> None:
+        report = _report(self._recover("A Cog Part"))
+        self.assertIs(task_on_page(report, self._recover()), False)
+
+    def test_an_empty_read_cannot_tell(self) -> None:
+        """``read_tasks_via_book`` returns [] for a page it never reached."""
+        self.assertIsNone(task_on_page(_report(), self._recover()))
+        self.assertIsNone(
+            task_on_page(_report(None, None), self._recover()))
+
+    def test_a_task_with_no_kind_cannot_be_matched(self) -> None:
+        self.assertIsNone(task_on_page(_report(self._recover()), None))
 
 
 class BookProgressProbeTests(unittest.TestCase):
@@ -1354,6 +1390,25 @@ class BookProgressProbeTests(unittest.TestCase):
         self.reader.finish(_report(_Task("VISIT", progress=(0, 1))))
         self.probe.pump()
         self.assertIsNone(self.probe.poll().progress)
+
+    def test_a_card_with_no_bar_still_reports_whether_it_is_there(self) -> None:
+        """The RECOVER path: no N/M, but the page answered the coarse question."""
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self.reader.finish(_report(_Task("RECOVER", cog="Cogs",
+                                         item="A Goldfish Receipt")))
+        self.probe.pump()
+        reading = self.probe.poll()
+        self.assertIsNone(reading.progress)
+        self.assertIs(reading.pending, True)
+        self.assertEqual(self.seen, [])         # nothing for the dashboard
+
+    def test_a_card_replaced_by_its_turn_in_reads_as_gone(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self.reader.finish(_report(_Task("COMPLETE", npc="HQ Officer")))
+        self.probe.pump()
+        self.assertIs(self.probe.poll().pending, False)
 
     def test_a_busy_reader_refuses_to_start_a_second_read(self) -> None:
         self.assertTrue(self.probe.start(_Task("DEFEAT_COG")))

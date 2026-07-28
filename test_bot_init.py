@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import bot_init
 import task_resolver
@@ -291,6 +292,39 @@ class RunInitTests(unittest.TestCase):
         self.assertTrue(hq.runnable)
         self.assertEqual(hq.destination.street, "ttc")
 
+    def test_a_tasks_only_survey_still_offers_toon_hq(self):
+        """The after-a-finished-task refresh reads no map page (FM-22).
+
+        It re-reads the ToonTasks page and nothing else, so it states the
+        playground it already knows.  Without that the Toon HQ pickup -- the
+        ONLY option a toon whose last task just finished may have left -- came
+        back UNAVAILABLE for want of a location nobody asked it to re-read.
+        """
+        report = run_init(
+            location_fn=None, laff_fn=None, gag_fn=None,
+            slots_fn=lambda: [FakeSlot(0, None)],
+            resolve_fn=lambda t, p: cog_dest(),
+            known_playground_graph="ttc",
+            known_playground_name="Toontown Central",
+            log=lambda *a, **k: None,
+        )
+        hq = next(o for o in report.options if o.key == HQ_OPTION_KEY)
+        self.assertTrue(hq.runnable)
+        self.assertEqual(hq.destination.street, "ttc")
+        # It read no location and must not claim otherwise: the live loop keeps
+        # its CurrentArea (a zone transition knows better than a stale INIT).
+        self.assertIsNone(report.area_name)
+        self.assertIsNone(report.area_graph)
+
+    def test_a_read_location_still_wins_over_the_known_one(self):
+        report = self.survey(
+            location_fn=lambda: FakeLocation("Toontown Central"),
+            known_playground_graph="dd",
+            known_playground_name="Donald's Dock",
+        )
+        hq = next(o for o in report.options if o.key == HQ_OPTION_KEY)
+        self.assertEqual(hq.destination.street, "ttc")
+
     def test_json_tasks_join_the_live_list(self):
         report = self.survey(json_tasks=[FakeTask(cog="Injected")])
         self.assertEqual(
@@ -314,6 +348,39 @@ class InitReportTests(unittest.TestCase):
         report = InitReport(area_name="Toontown Central", area_graph="ttc",
                             area_street="Loopy Lane")
         self.assertIn("Loopy Lane", report.area_text)
+
+
+class InitRunnerDelayTests(unittest.TestCase):
+    """The settle pause is taken on the WORKER, not on the caller's thread."""
+
+    def test_delay_is_slept_before_the_survey_and_off_the_caller(self):
+        from bot_init import InitRunner
+
+        order = []
+        runner = InitRunner()
+        with mock.patch.object(bot_init.time, "sleep",
+                               side_effect=lambda s: order.append(("sleep", s))), \
+                mock.patch.object(bot_init, "run_init",
+                                  side_effect=lambda **kw: order.append(("run",))
+                                  or InitReport()):
+            self.assertTrue(runner.start(delay=0.5))
+            runner._thread.join(5)
+            runner.poll()
+
+        self.assertEqual(order, [("sleep", 0.5), ("run",)])
+
+    def test_no_delay_by_default(self):
+        from bot_init import InitRunner
+
+        runner = InitRunner()
+        with mock.patch.object(bot_init.time, "sleep") as sleep, \
+                mock.patch.object(bot_init, "run_init",
+                                  return_value=InitReport()):
+            runner.start()
+            runner._thread.join(5)
+            runner.poll()
+
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

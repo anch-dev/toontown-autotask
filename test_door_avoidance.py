@@ -248,6 +248,111 @@ class TrackReferenceTests(unittest.TestCase):
         self.assertFalse(state.block_forward)
 
 
+def two_sided_graph() -> nx.Graph:
+    """Doors on BOTH sides of the +X line, both coned, neither in the block
+    radius: the toon at the origin has 11.2 units to the left-hand door and
+    9.5 to the right-hand one."""
+    graph = nx.Graph(name="test-two-sided")
+    graph.add_node(0, pos=(0.0, 0.0), label="start", type="waypoint")
+    graph.add_node(1, pos=(60.0, 0.0), label="end", type="waypoint")
+    graph.add_node(2, pos=(10.0, 5.0), type="door", building="Left Shop")
+    graph.add_node(3, pos=(9.0, -3.0), type="door", building="Right Shop")
+    graph.add_edge(0, 1, weight=60.0)
+    return graph
+
+
+class KeyFreeTickTests(unittest.TestCase):
+    """FM-19: a forward-vetoed tick must never release every key.
+
+    The upstream gap planner has already vetoed forward (a wedge covers dead
+    ahead) and chose the one turn this guard forbids -- reachable whenever the
+    guard's track-referenced bearings disagree with the planner's
+    facing-referenced ones. Dropping that last key left the toon standing
+    completely still: nothing moved, so the next tick was identical, and the
+    only way out was the stall watchdog's full return-to-playground reset.
+    """
+
+    def test_veto_of_the_last_turn_key_commands_the_away_turn(self) -> None:
+        guard = DoorGuard()
+        # 10 units out, door at bearing +36.9 (ahead-left): veto_left, no block.
+        state = guard.assess(
+            street_graph(), (22.0, 4.0), FACING_PLUS_X, target=None
+        )
+        self.assertTrue(state.veto_left)
+        self.assertFalse(state.block_forward)
+        masked = apply_door_guard(command(forward=False, left=True), state)
+        self.assertFalse(masked.forward)  # doors never win forward back
+        self.assertFalse(masked.left)  # ...nor the turn toward the door
+        self.assertTrue(masked.right)  # door on the left => rotate right
+
+    def test_an_already_key_free_command_gets_a_turn(self) -> None:
+        # The planner emitted nothing at all (its own half of FM-19, fixed in
+        # apply_heading_bias): the guard must not pass a freeze through either.
+        guard = DoorGuard()
+        state = guard.assess(
+            street_graph(), (22.0, 4.0), FACING_PLUS_X, target=None
+        )
+        masked = apply_door_guard(command(forward=False), state)
+        self.assertFalse(masked.forward)
+        self.assertTrue(masked.right)
+
+    def test_both_sides_vetoed_turns_away_from_the_nearest_door(self) -> None:
+        guard = DoorGuard()
+        state = guard.assess(
+            two_sided_graph(), (0.0, 0.0), FACING_PLUS_X, target=None
+        )
+        self.assertTrue(state.veto_left)
+        self.assertTrue(state.veto_right)
+        self.assertFalse(state.block_forward)
+        self.assertEqual(state.nearest.building, "Right Shop")
+        masked = apply_door_guard(command(forward=False, left=True), state)
+        self.assertFalse(masked.forward)
+        self.assertTrue(masked.left)  # away from the nearer right-hand door
+        self.assertFalse(masked.right)
+
+    def test_a_surviving_key_is_left_alone(self) -> None:
+        # No freeze to break: the away-turn survived the veto, so the guard
+        # must not substitute anything.
+        guard = DoorGuard()
+        state = guard.assess(
+            street_graph(), (22.0, 4.0), FACING_PLUS_X, target=None
+        )
+        masked = apply_door_guard(command(forward=False, right=True), state)
+        self.assertTrue(masked.right)
+        self.assertFalse(masked.left)
+        self.assertFalse(masked.forward)
+
+    def test_the_escape_turn_never_grants_forward(self) -> None:
+        # FM-8: doors are irreversible, so no branch of the guard may hand
+        # forward back. Sweep the guard band on the approach to a door.
+        guard = DoorGuard()
+        graph = street_graph()
+        for x in (18.0, 20.0, 22.0, 24.0, 26.0):
+            state = guard.assess(graph, (x, 4.0), FACING_PLUS_X, target=None)
+            masked = apply_door_guard(command(forward=False, left=True), state)
+            self.assertFalse(masked.forward, f"forward granted at x={x}")
+            if state.engaged:
+                self.assertNotEqual(
+                    masked.left, masked.right, f"key-free tick at x={x}"
+                )
+
+    def test_escape_direction_defaults_to_left_with_nothing_to_go_on(
+        self,
+    ) -> None:
+        # Hand-built degenerate state (no threats, no block): still a side.
+        state = DoorGuardState(
+            threats=(),
+            veto_left=True,
+            veto_right=True,
+            block_forward=False,
+            away_direction=0.0,
+            door_on_left=False,
+            door_on_right=False,
+            reference_from_track=False,
+        )
+        self.assertEqual(state.escape_direction, 1.0)
+
+
 class DoorWedgeSeamTests(unittest.TestCase):
     """Door awareness now lives in the gap planner's SteeringContext.
 

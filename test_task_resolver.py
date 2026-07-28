@@ -138,6 +138,23 @@ class TestResolveComplete(unittest.TestCase):
         self.assertEqual(dest.door_node, 28)
         self.assertIn("turn the finished task in", dest.reason)
 
+    def test_an_unmatched_building_falls_back_to_the_hq_the_card_also_names(self):
+        """A misread building must not cost a card its HQ Officer."""
+        task = Task(kind="COMPLETE", npc="HQ Officer",
+                    location=Location(building="Jsst fer Laffs",
+                                      toon_hq=True, any_street=True))
+        dest = _resolve(task)
+        self.assertTrue(dest.resolvable)
+        self.assertEqual(dest.building, "Toon HQ")
+
+    def test_an_unmatched_building_with_no_hq_still_says_why(self):
+        task = Task(kind="COMPLETE", npc="Flippy",
+                    location=Location(street="Loopy Lane",
+                                      building="No Such Shop Anywhere"))
+        dest = _resolve(task)
+        self.assertFalse(dest.resolvable)
+        self.assertIn("not found", dest.reason)
+
     def test_a_card_naming_nowhere_is_still_unresolvable(self):
         dest = _resolve(Task(kind="COMPLETE"))
         self.assertFalse(dest.resolvable)

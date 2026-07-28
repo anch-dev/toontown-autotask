@@ -67,6 +67,18 @@ Won-vs-ran is distinguished by a thin policy wrapper
 (:class:`_RunTrackingPolicy`) that records whether the wrapped policy ever
 chose a RUN action -- no edits to the combat modules.
 
+What crosses back
+-----------------
+Every resolved fight publishes a :class:`battle_report.BattleReport` on
+``last_battle_report`` (and bumps ``battles_resolved``, the once-per-fight edge
+callers watch) beside the human ``last_battle_summary`` the dashboard shows.
+The report carries what was fought (the last parsed cog roster's levels) and
+what it cost (the gag bag, decremented by the gags actually spent).  This
+handler REPORTS and never judges: it stays task-agnostic -- and stdlib-only at
+import -- while ``TaskExecutor`` asks ``battle_report.hunt_verdict`` whether the
+fight counts toward its hunt and the live loop feeds the stock back into the
+survey the START preflight gates on.
+
 Coverage gap: a sad toon (laff hitting 0 mid-battle auto-teleports to the
 playground) has no reference capture; it is treated as a timeout/unrecognized
 outcome and escalates, which is safe.
@@ -322,6 +334,14 @@ class BattleHandler(BaseStateHandler):
         self._coords_probe = coords_probe
         self._done = False
         self.last_battle_summary: Optional[str] = None
+        # The STRUCTURED result of the most recent fight (battle_report.
+        # BattleReport): what was fought and what it cost.  Published once per
+        # resolved battle alongside the human string above; ``battles_resolved``
+        # is the edge the live loop watches so it can refresh the gag survey
+        # exactly once per fight.  See battle_report's module docstring for why
+        # this handler reports rather than judges.
+        self.last_battle_report: Any = None
+        self.battles_resolved = 0
         # Latest per-tick battle telemetry for the dashboard (updated every tick
         # via the machine's debug_sink).  See COMBAT.md.
         self.debug_state: Any = None
@@ -465,6 +485,30 @@ class BattleHandler(BaseStateHandler):
         """run_battle's per-tick debug sink -> the dashboard-visible attribute."""
         self.debug_state = dbg
 
+    def _publish_report(self, summary: Any, ran_away: bool) -> None:
+        """Hand the finished fight back structured, exactly once.
+
+        Called only from the TERMINAL branches of ``step``: the exit-unconfirmed
+        retry re-enters the fight loop, and publishing there would bill the same
+        battle twice to everyone watching ``battles_resolved``.  Never allowed to
+        break the handler -- a report is an improvement to the run, not a
+        prerequisite for it.
+        """
+        try:
+            from battle_report import report_from_summary
+            self.last_battle_report = report_from_summary(
+                summary, ran_away=ran_away
+            )
+        except Exception as exc:  # pragma: no cover - reporting is best-effort
+            self.log(f"battle: could not build the battle report: {exc!r}")
+            self.last_battle_report = None
+        self.battles_resolved += 1
+        note = getattr(self.last_battle_report, "gag_note", None)
+        if note and self.last_battle_summary:
+            # The dashboard reads the string, not the report -- and "what did
+            # that fight leave me" is the thing a watching user most wants.
+            self.last_battle_summary += f" | gags {note}"
+
     def _exit_confirmed(self) -> bool:
         """Fresh-frame check that the battle is really over.
 
@@ -506,6 +550,7 @@ class BattleHandler(BaseStateHandler):
             self._done = True
             self.last_battle_summary = f"battle error: {exc!r}"
             self.log(f"battle handler raised: {exc!r}")
+            self._publish_report(getattr(self._machine, "summary", None), False)
             return HandlerResult.escalate(f"battle error: {exc!r}")
 
         # Not resolved yet: hold position (no steering) and come back next tick.
@@ -522,6 +567,7 @@ class BattleHandler(BaseStateHandler):
             # resort): the street leg is invalid; escalate so the RESET chain
             # parks safely in IDLE (see module docstring).
             self._done = True
+            self._publish_report(summary, ran_away)
             return HandlerResult.escalate(
                 f"ran away from battle ({self.last_battle_summary})"
             )
@@ -529,11 +575,13 @@ class BattleHandler(BaseStateHandler):
             # stalled / max-rounds / escape / unknown / dry-run-timeout: cannot
             # confirm a clean win, so escalate rather than resume.
             self._done = True
+            self._publish_report(summary, ran_away)
             return HandlerResult.escalate(
                 f"battle unresolved ({self.last_battle_summary})"
             )
         if self._exit_confirmed():
             self._done = True
+            self._publish_report(summary, ran_away)
             return HandlerResult.done(
                 f"battle won ({self.last_battle_summary})"
             )
@@ -547,6 +595,7 @@ class BattleHandler(BaseStateHandler):
             self._machine = None
             return HandlerResult.busy(release_keys=True)
         self._done = True
+        self._publish_report(summary, ran_away)
         return HandlerResult.escalate(
             "battle exit could not be confirmed (battle UI still on screen "
             f"after retry; {self.last_battle_summary})"

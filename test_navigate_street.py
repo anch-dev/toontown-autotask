@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import networkx as nx
@@ -227,6 +228,65 @@ class HeadingBiasTests(unittest.TestCase):
         self.assertFalse(command.forward)
         self.assertTrue(command.left)
         self.assertFalse(command.right)
+
+    def test_forward_block_inside_the_deadband_turns_toward_the_gap(
+        self,
+    ) -> None:
+        # FM-19: a door's wedge covers dead ahead while the free gap beside
+        # it sits at 5 degrees, INSIDE the steering deadband. Forward is
+        # vetoed and the deadband alone emits no turn, so this tick used to
+        # release every key -- and since nothing moved, the next tick was
+        # identical: the toon stood still until the stall watchdog reset the
+        # whole run. Rotate toward the gap instead; the wedge is painted
+        # relative to the facing, so a few degrees of turn clears it.
+        command = apply_heading_bias(
+            self.follower,
+            self.aligned,
+            avoidance_state(5.0, forward_allowed=False),
+        )
+        self.assertFalse(command.forward)
+        self.assertTrue(command.left)
+        self.assertFalse(command.right)
+
+    def test_forward_block_dead_on_the_route_still_commands_a_turn(
+        self,
+    ) -> None:
+        # The degenerate case: bearing exactly 0 and no committed away side.
+        # An arbitrary side is fine; no side at all is the freeze.
+        command = apply_heading_bias(
+            self.follower,
+            self.aligned,
+            avoidance_state(0.0, forward_allowed=False),
+        )
+        self.assertFalse(command.forward)
+        self.assertNotEqual(command.left, command.right)
+
+    def test_no_vetoed_forward_tick_ever_releases_every_key(self) -> None:
+        # The FM-19 invariant, over the whole deadband band and every
+        # away-side commitment: forward vetoed => exactly one turn key held.
+        for bias in (-40.0, -12.0, -6.9, -0.5, 0.0, 0.5, 6.9, 12.0, 40.0):
+            for away in (-1.0, 0.0, 1.0):
+                state = replace(
+                    avoidance_state(bias, forward_allowed=False),
+                    away_direction=away,
+                )
+                command = apply_heading_bias(self.follower, self.aligned, state)
+                self.assertFalse(command.forward, f"bias={bias} away={away}")
+                self.assertNotEqual(
+                    command.left,
+                    command.right,
+                    f"not exactly one turn key at bias={bias} away={away}",
+                )
+
+    def test_the_forced_turn_follows_the_committed_side_at_zero_bearing(
+        self,
+    ) -> None:
+        state = replace(
+            avoidance_state(0.0, forward_allowed=False), away_direction=-1.0
+        )
+        command = apply_heading_bias(self.follower, self.aligned, state)
+        self.assertTrue(command.right)
+        self.assertFalse(command.left)
 
 
 class EmergencyStopTests(unittest.TestCase):

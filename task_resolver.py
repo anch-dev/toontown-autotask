@@ -7,16 +7,23 @@ shop DOOR (node id + building name), a COG spec to farm, a TUNNEL, or NONE.
 
 Resolution rules
 ----------------
-* **VISIT** -- ``task.location`` carries the street + building.  The street is
-  mapped to a graphs.json key; the building is fuzzy-matched (task_vocab
-  conventions) against that graph's door-node ``building`` names.  A decisive
-  match -> DOOR.  When the task has a building but no street, every graphed
-  street's doors are searched.
+* **VISIT / DELIVER** -- ``task.location`` carries the street + building.  The
+  street is mapped to a graphs.json key; the building is fuzzy-matched
+  (task_vocab conventions) against that graph's door-node ``building`` names.  A
+  decisive match -> DOOR.  When the task has a building but no street, every
+  graphed street's doors are searched.  A delivery is a visit that happens to be
+  carrying something: the destination is the same door, and handing the item
+  over is part of the NPC conversation, which is the user's half either way.
 * **DEFEAT_COG** -- if the task pins a street, use it; otherwise pick the best
   Toontown Central street for the cog's department from ``street_cog_spawns.json``
   (e.g. a Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.
 * **RECOVER** -- resolves exactly like DEFEAT_COG (the item drops from
   defeating those cogs).
+* **RECOVER_ACTIVITY** -- "by: Fishing" and friends: no cog drops it, so there
+  is no street to farm and no mission to run.  NONE with a reason.  Reading the
+  kind at all is what buys that: an unrecognised "by:" card is a RECOVER with an
+  unreadable source, which resolves to a *generic* hunt and farms a street for
+  an item no cog carries.
 * **COMPLETE** -- a finished task, which still has to be handed in.  The card's
   "Return to:" block is either a named building (resolved exactly like a VISIT)
   or ``Toon HQ / Any Street / Any Neighborhood``, which resolves to the
@@ -297,7 +304,8 @@ def _resolve_visit(task: "Task", graphs_path: Path) -> ResolvedDestination:
     available = _available_graphs(graphs_path)
 
     if not building:
-        return _unresolvable(NONE, "VISIT task has no building name to match")
+        return _unresolvable(
+            NONE, f"{task.kind or 'VISIT'} task has no building name to match")
 
     # candidate streets to search: the pinned one, else every graphed street
     if street:
@@ -359,7 +367,11 @@ def _resolve_complete(task: "Task", graphs_path: Path) -> ResolvedDestination:
         dest = _resolve_visit(task, graphs_path)
         if dest.resolvable:
             dest.reason = f"turn the finished task in at '{dest.building}'"
-        return dest
+            return dest
+        # A building that matches nothing is not the end of it: a card naming
+        # both a building and Toon HQ still has an HQ Officer to hand it to.
+        if not task.location.toon_hq:
+            return dest
     if not task.location.toon_hq:
         return _unresolvable(
             NONE, "COMPLETE task: the card names nowhere to turn it in")
@@ -439,10 +451,17 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     graphs_path = Path(graphs_path)
     spawns_path = Path(spawns_path)
     kind = task.kind
-    if kind == "VISIT":
+    if kind in ("VISIT", "DELIVER"):
         return _resolve_visit(task, graphs_path)
     if kind in ("DEFEAT_COG", "WANTED", "RECOVER"):
         return _resolve_cog(task, graphs_path, spawns_path)
+    if kind == "RECOVER_ACTIVITY":
+        # "Recover 4 Goldfish by: Fishing" -- no cog drops it, so there is no
+        # street to farm. Refusing is the whole point of reading it: without
+        # the kind it looked like a cog recover with an unreadable source,
+        # which resolves to a GENERIC hunt and farms a street for nothing.
+        what = (task.activity or "that activity").lower()
+        return _unresolvable(NONE, f"recovering by {what} is not supported")
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":

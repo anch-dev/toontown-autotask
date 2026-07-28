@@ -1,0 +1,16 @@
+{
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cold Caller",
+            "dept": "Sellbot",
+            "count": 3,
+            "min_level": 3,
+            "progress": [0, 3],
+            "location": {
+                "street": "Punchline Place"
+            },
+            "slot": 1
+        }
+    ]
+}

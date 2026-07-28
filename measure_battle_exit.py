@@ -146,7 +146,7 @@ def coords_main() -> None:
     print(f"street: {tot_street_fire}/{tot_street} frames read a position "
           "(the exit fires here, once back roaming).")
     print("run_battle exits after exit_coords_reads consecutive reads "
-          "(currently 3).")
+          "(currently 8).")
 
 
 if __name__ == "__main__":

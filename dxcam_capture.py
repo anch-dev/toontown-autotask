@@ -67,6 +67,23 @@ class DXCamCapture:
             return False
         return win32gui.GetForegroundWindow() == self.hwnd
 
+    def is_foreground(self):
+        """True while the captured window is the foreground app.
+
+        Synthetic keys go to whatever has focus, so anything the loop presses
+        every tick (the F1 coordinate refresh above all) lands in the user's
+        browser / editor the moment they alt-tab out. Callers use this to hold
+        those presses back rather than spraying them at another window.
+        """
+        try:
+            if self.hwnd == win32gui.GetDesktopWindow():
+                # Whole-desktop capture: there is no "our window" to compare
+                # against, so never gate anything off.
+                return True
+            return win32gui.GetForegroundWindow() == self.hwnd
+        except Exception:                          # pragma: no cover - defensive
+            return True
+
     @staticmethod
     def _age_of(camera):
         """Age of ``camera``'s newest buffered frame in ms, or None.

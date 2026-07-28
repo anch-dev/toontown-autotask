@@ -34,6 +34,7 @@ def snap(
     coordinates_ready: bool = True,
     black_screen: bool = False,
     frame=None,
+    dead_reckoned: bool = False,
 ) -> TickSnapshot:
     return TickSnapshot(
         now=now,
@@ -45,6 +46,7 @@ def snap(
         heading=heading,
         coordinates_ready=coordinates_ready,
         black_screen=black_screen,
+        dead_reckoned=dead_reckoned,
     )
 
 
@@ -120,6 +122,26 @@ class StallDetectorTests(unittest.TestCase):
                 refired = ev
             t += 1.0
         self.assertIsNotNone(refired)
+
+    def test_dead_reckoned_progress_does_not_rearm_the_detector(self) -> None:
+        """A wedged toon reckons forward at 20 units/s; that is not progress.
+
+        The bridge reports ``coordinates_ready`` so the run keeps driving, so
+        without the explicit flag these phantom samples would look like the
+        clean headway that re-arms a fired stall -- forever.
+        """
+        det = StallDetector(hard_window_s=1000.0)
+        t = 0.0
+        for _ in range(20):
+            det.check(snap(t, position=(0.0, 0.0)))
+            t += 1.0
+        self.assertTrue(det._fired)
+        for step in range(20):
+            det.check(snap(t, position=(20.0 * step, 0.0), dead_reckoned=True))
+            t += 1.0
+        # Reckoned samples are dropped, so the tracker is empty rather than
+        # holding 400 units of imaginary headway.
+        self.assertEqual(len(det._samples), 0)
 
     def test_coord_loss_resets_tracker(self) -> None:
         det = StallDetector(hard_window_s=1000.0)

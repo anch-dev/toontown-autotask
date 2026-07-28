@@ -16,6 +16,7 @@ Ground truth was hand-verified from zoomed crops of every badge row, label
 band, plate, health bar and dialog.
 """
 
+import inspect
 import os
 import unittest
 
@@ -871,6 +872,34 @@ class ControllerTests(unittest.TestCase):
         # isolated first True.
         self.assertEqual(calls["n"], 5)
 
+    def test_default_debounce_survives_an_inter_round_camera_swing(self):
+        # Live regression ("battle over after 1 round(s) (coordinates readable
+        # x3)"): the battle camera swings between rounds and some angles
+        # uncover the F1 panel for a beat, so SEVERAL consecutive reads are
+        # reachable mid-fight.  The shipped default must ride those bursts out
+        # and only fire on a sustained run -- so this test passes NO
+        # exit_coords_reads and leans on the default.
+        self.assertEqual(
+            inspect.signature(run_battle).parameters["exit_coords_reads"].default,
+            8)
+        # two 3-read camera swings, then the real thing.
+        pattern = [True] * 3 + [False] + [True] * 3 + [False] + [True] * 20
+        reads = iter(pattern)
+        calls = {"n": 0}
+
+        def probe(_f):
+            calls["n"] += 1
+            return next(reads, False)
+
+        vision = _ScriptedVision([IN_BATTLE_WAITING] * 200)
+        summary = run_battle(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, agreement=2, tick=0, escape_fn=lambda: False,
+            coords_probe=probe, max_wait_ticks=100, log=lambda *_: None)
+        self.assertEqual(summary.outcome, "exited")
+        # 3 + 1 + 3 + 1 consumed by the swings, then 8 in a row.
+        self.assertEqual(calls["n"], 16)
+
     def test_no_exit_while_coords_unreadable(self):
         # Battle evidence absent (phase NOT_IN_BATTLE) but coords never read:
         # the old rule would have falsely exited; the new one does not.
@@ -959,6 +988,66 @@ class ControllerTests(unittest.TestCase):
         self._run([CHOOSING] * 4 + [NOT_IN_BATTLE] * 4,
                   policy=_FallbackPolicy(), debug_sink=seen.append)
         self.assertTrue(any(d.fallback_reason for d in seen))
+
+
+class SpentGagBookkeepingTests(unittest.TestCase):
+    """What a fight COST, recorded for battle_report (the gag half of the seam).
+
+    The gag panel is the toon's inventory, but it is gone by the time the battle
+    exits -- so the machine remembers the last legible grid AND every gag whose
+    click was confirmed, and the report subtracts the ones committed since that
+    snapshot.  Confirmed, not chosen: a gag whose click never registered has not
+    left the bag, and the retry re-issues the same track (FM-13).
+    """
+
+    TWO_ROUNDS = ([NOT_IN_BATTLE]
+                  + [CHOOSING] * 4
+                  + [IN_BATTLE_WAITING] * 3
+                  + [CHOOSING] * 4
+                  + [IN_BATTLE_WAITING] * 3
+                  + [NOT_IN_BATTLE] * 6)
+
+    def _run(self, phases, **kw):
+        vision = _ScriptedVision(phases)
+        kw.setdefault(
+            "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
+        kw.setdefault("exit_coords_reads", 3)
+        return run_battle(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0, escape_fn=lambda: False,
+            log=lambda *_: None, **kw)
+
+    def test_confirmed_gags_are_recorded_in_order(self) -> None:
+        summary = self._run(self.TWO_ROUNDS)
+        self.assertEqual(summary.rounds, 2)
+        self.assertEqual(summary.spent_gags, [(THROW, 0), (THROW, 0)])
+
+    def test_a_click_the_phase_never_confirms_is_not_billed(self) -> None:
+        """Stuck in CHOOSING: the gag was clicked but never actually thrown."""
+        summary = self._run([CHOOSING] * 500, max_wait_ticks=20)
+        self.assertEqual(summary.outcome, "stalled")
+        self.assertEqual(summary.rounds, 1)         # chosen and clicked
+        self.assertEqual(summary.spent_gags, [])    # but never confirmed
+
+    def test_the_snapshot_remembers_how_many_spends_predate_it(self) -> None:
+        summary = self._run(self.TWO_ROUNDS)
+        # The last legible panel is in the SECOND choosing block, by which time
+        # round 1's gag was already out of the grid the game drew.
+        self.assertIsNotNone(summary.last_grid_state)
+        self.assertEqual(summary.last_grid_spent, 1)
+
+    def test_the_report_reads_the_bag_back_off_the_fight(self) -> None:
+        """End to end: five level-1 throws, two thrown, four still on the panel.
+
+        The scripted panel never redraws, so the grid the last legible frame
+        showed still says five -- exactly the staleness the decrement exists
+        for, and exactly why only the spend AFTER the snapshot may be taken off.
+        """
+        from battle_report import report_from_summary
+
+        report = report_from_summary(self._run(self.TWO_ROUNDS))
+        self.assertTrue(report.won)
+        self.assertEqual(report.gags.count("THROW", 1), 4)      # 5 - 1, not 5 - 2
 
 
 class ClickRetryTests(unittest.TestCase):

@@ -1,0 +1,390 @@
+"""What a finished battle tells the rest of the bot -- the combat->task seam.
+
+Until now a fight was a black box with a string on the far side: the runner
+went BATTLE -> ACQUIRING, ``BattleHandler.last_battle_summary`` got a human
+sentence for the dashboard, and nothing structured crossed back.  Two things
+the bot needs were lost there:
+
+* **What was fought.**  ``TaskExecutor`` counts a won battle as one defeat
+  toward a cog hunt no matter which cog it was, so a "defeat 3 level 3+ Cogs"
+  task banked whatever wandered into the toon (FM-20).  The battle UI *does*
+  read the cog's level every CHOOSING frame, TTR-calibrated -- it was simply
+  never handed anywhere.
+* **What it cost.**  The gag panel is a per-track, per-level inventory read
+  once a round, and ``combat_vision.TRACKS`` uses the very same track names as
+  :mod:`gag_stock`.  Meanwhile the START preflight gates on the gag stock read
+  by the *last Shticker-book survey*, which a fight has since invalidated -- so
+  a toon that spent its last two level-3 throws still looked stocked.
+
+:class:`BattleReport` is that structured hand-back, and this module is pure:
+stdlib + :mod:`gag_stock`, everything else duck-typed (a ``BattleSummary``, a
+``BattleState``).  No cv2, no torch, no capture -- so the seam unit-tests on
+synthetic states with no game and no GPU, exactly like ``gap_planner`` and
+``preflight`` do for their own decisions.
+
+Direction of the seam
+---------------------
+Combat REPORTS, the caller JUDGES.  ``BattleHandler`` deliberately imports only
+stdlib + ``mission_contracts`` at module load (that is what keeps it testable
+without a GPU), and it has no business knowing what a task wants.  So it
+publishes a report; the executor asks :func:`hunt_verdict` whether that report
+satisfies *its* homing spec, and the live loop feeds ``report.gags`` back into
+the survey the preflight reads.  Nothing in the combat stack learns the word
+"task".
+
+Reading the bag out of a battle
+-------------------------------
+Two wrinkles make this more than a transcription:
+
+* **The freshest legible grid is one action stale.**  The panel is gone by the
+  time the battle exits (that IS the exit signal), so the last frame that could
+  be read is the last CHOOSING frame -- missing the gags thrown since.  With
+  ``gag_stock.LOW_LEVEL_THRESHOLD`` at 1 that off-by-one decides the whole
+  sufficiency rule, so the machine records every CONFIRMED gag spend and
+  :func:`stock_from_state` subtracts the ones committed after the snapshot was
+  taken.  Confirmed, not chosen: a click that never registered is re-issued on
+  the same track (FM-13) and must not be billed twice.
+* **A partial read under-reports, and under-reporting is not free.**  A track
+  whose badges did not parse looks *empty*, which reads as "low" and would send
+  a perfectly stocked toon on a gag-shop detour -- and a detour parks the bot
+  waiting for the user, which is worse than it sounds for an unattended run.
+  There is a cross-check to hand: the sticky note's "N / M" total.  When it
+  agrees with the summed grid the read is coherent (confidence 1.0); when it
+  contradicts it the grid is provably partial and the report carries NO stock
+  at all rather than a plausible-looking wrong one; with no note to check
+  against the read stands at 0.5.  Callers publish on
+  ``>= MIN_PUBLISH_CONFIDENCE``, i.e. anything but positive evidence of a bad
+  read.
+
+Cog identity, today and later
+-----------------------------
+``cog_levels`` is populated now -- it costs nothing, the plates are already
+read -- and closes the "level 3+" half of FM-20 on its own.  ``cog_names`` is
+in the shape and always empty: a name needs the top-right info panel, which
+only exists after clicking the cog's face, and that click does not exist yet
+(COMBAT.md TODO 1b).  :func:`hunt_verdict` already consults it, so landing the
+click later is a one-line change here and none at the call sites.
+
+:func:`hunt_verdict` is LENIENT in the same asymmetric way the homing lock is
+(CLAUDE.md, FM-18): only evidence actually READ can reject a battle.  An
+unread level or an unread name contradicts nothing and the defeat counts.
+Being strict here would silently stall a hunt every time a plate failed to
+parse, and the executor's VERIFY phase already catches a systematic overcount
+by trusting the book's N/M over its own tally.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional, Sequence
+
+from gag_stock import GagStock
+
+# ``combat_vision.TRACKS``, inlined: the panel's row order, which is what a
+# policy's ``CombatAction.track`` indexes into.  Inlined rather than imported
+# because combat_vision pulls cv2/PIL and this module must stay importable
+# (and testable) on its own.
+TRACK_NAMES = ("TOON-UP", "TRAP", "LURE", "SOUND", "THROW", "SQUIRT", "DROP")
+
+# Below this, a caller should not overwrite what it already believes about the
+# gag bag: the grid read contradicted the sticky-note total, so it is provably
+# partial (see the module docstring).
+MIN_PUBLISH_CONFIDENCE = 0.5
+
+# Confidence levels the stock reader hands back.
+CONF_CORROBORATED = 1.0     # summed grid == the sticky note's "N / M"
+CONF_UNCHECKED = 0.5        # grid read, no note to check it against
+CONF_CONTRADICTED = 0.0     # the note says otherwise -- the grid is partial
+
+
+# ---------------------------------------------------------------------------
+# The gag bag, out of a battle frame
+# ---------------------------------------------------------------------------
+
+def _grid_legible(state: Any) -> bool:
+    """Did this frame show a gag panel with at least one readable badge?
+
+    Used by the machine to decide which frame is worth remembering, and here to
+    reject a frame that has a panel bbox but nothing in it.
+    """
+    if state is None or getattr(state, "panel_bbox", None) is None:
+        return False
+    for track in getattr(state, "tracks", None) or ():
+        for slot in getattr(track, "slots", None) or ():
+            if getattr(slot, "occupied", False) and getattr(slot, "count", None):
+                return True
+    return False
+
+
+def _raw_counts(state: Any) -> dict[str, dict[int, int]]:
+    """``counts[track][level]`` straight off the panel grid.
+
+    Column ``k`` is gag level ``k + 1`` (levels unlock strictly left to right --
+    the same mapping ``ThrowSquirtPolicy.level_slot_offset`` encodes).  Only
+    slots whose badge actually parsed are recorded; an unread badge is absent,
+    never a zero, so a partial read stays visibly partial.
+    """
+    counts: dict[str, dict[int, int]] = {}
+    for track in getattr(state, "tracks", None) or ():
+        name = getattr(track, "name", None)
+        if not name:
+            continue
+        levels: dict[int, int] = {}
+        for index, slot in enumerate(getattr(track, "slots", None) or ()):
+            count = getattr(slot, "count", None)
+            if count is None:
+                continue
+            levels[index + 1] = int(count)
+        if levels:
+            counts[name] = levels
+    return counts
+
+
+def _apply_spent(
+    counts: dict[str, dict[int, int]],
+    spent: Iterable[tuple[int, int]],
+    track_names: Sequence[str],
+) -> dict[str, dict[int, int]]:
+    """Subtract confirmed ``(track index, slot index)`` gag spends, in place-safe.
+
+    Spends are the machine's record of gags whose click was CONFIRMED (the
+    phase left CHOOSING), which is the only kind that actually left the bag.  A
+    spend against a level the grid never read is dropped rather than invented:
+    guessing a starting count to decrement is how an unread track would turn
+    into a confident wrong number.
+    """
+    for track_index, slot_index in spent:
+        if not (0 <= track_index < len(track_names)):
+            continue
+        name = track_names[track_index]
+        levels = counts.get(name)
+        if levels is None:
+            continue
+        level = slot_index + 1
+        if level in levels:
+            levels[level] = max(0, levels[level] - 1)
+    return counts
+
+
+def stock_from_state(
+    state: Any,
+    *,
+    spent: Iterable[tuple[int, int]] = (),
+    track_names: Sequence[str] = TRACK_NAMES,
+) -> tuple[Optional[GagStock], float, str]:
+    """Turn a battle frame's gag panel into a :class:`GagStock`.
+
+    Returns ``(stock, confidence, note)``; ``stock`` is None when nothing
+    legible was there or when the sticky-note total proves the read partial.
+    ``spent`` decrements the gags committed since this frame was captured (see
+    the module docstring on staleness).
+
+    ``track_names`` maps the policy's track INDEX onto the panel's track NAME.
+    """
+    if not _grid_legible(state):
+        return None, CONF_CONTRADICTED, "no legible gag panel in the battle"
+    spent = list(spent)
+    counts = _apply_spent(_raw_counts(state), spent, track_names)
+    if not counts:
+        return None, CONF_CONTRADICTED, "no gag counts parsed"
+
+    note = getattr(state, "total_gags", None)
+    summed = sum(v for levels in counts.values() for v in levels.values())
+    confidence = CONF_UNCHECKED
+    detail = f"{summed} gag(s) read, no bag total to check against"
+    if note is not None:
+        # The note was read off the SAME frame as the grid, so it too predates
+        # the spends since -- decrement both sides before comparing.
+        carried = max(0, int(note[0]) - len(spent))
+        if summed == carried:
+            confidence = CONF_CORROBORATED
+            detail = f"{summed} gag(s), matches the bag total"
+        else:
+            return (
+                None,
+                CONF_CONTRADICTED,
+                f"partial grid read: {summed} counted, the bag says {carried}",
+            )
+    stock = GagStock(counts=counts, confidence=confidence)
+    return stock, confidence, f"{stock.describe()} ({detail})"
+
+
+# ---------------------------------------------------------------------------
+# The report
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class BattleReport:
+    """The structured result of one fight, for whoever cares about it.
+
+    Additive by construction (every field defaults), because both consumers --
+    the executor's tally gate and the live loop's gag refresh -- read it with
+    ``getattr`` through the duck-typed handler and must survive a handler that
+    predates a field.
+    """
+
+    outcome: str = "unknown"        # "exited" | "escape" | "stalled" | ...
+    ran_away: bool = False
+    rounds: int = 0
+    # The last roster the plates actually parsed.  ``cog_names`` is always empty
+    # today: naming a cog needs the info-panel click that does not exist yet.
+    cog_levels: tuple[Optional[int], ...] = ()
+    cog_names: tuple[Optional[str], ...] = ()
+    gags: Optional[GagStock] = None
+    gag_confidence: float = 0.0
+    gag_note: str = ""
+
+    @property
+    def won(self) -> bool:
+        """A clean win in place: the battle exited and the toon did not run.
+
+        Not the same as "a cog died" -- a sad toon has no reference capture and
+        would also exit (CLAUDE.md's deferred coverage note).  It is exactly the
+        condition the runner already resumes a leg on, which is the transition
+        the executor's tally hangs off.
+        """
+        return self.outcome == "exited" and not self.ran_away
+
+    @property
+    def levels_read(self) -> tuple[int, ...]:
+        return tuple(v for v in self.cog_levels if v is not None)
+
+    def describe(self) -> str:
+        bits = [f"outcome={self.outcome}", f"rounds={self.rounds}"]
+        if self.ran_away:
+            bits.insert(0, "ran away")
+        if self.levels_read:
+            bits.append("levels=" + ",".join(str(v) for v in self.levels_read))
+        named = [n for n in self.cog_names if n]
+        if named:
+            bits.append("cogs=" + ",".join(named))
+        if self.gag_note:
+            bits.append(f"gags {self.gag_note}")
+        return " | ".join(bits)
+
+
+def _roster(summary: Any) -> Any:
+    """The last battle state that actually parsed a cog roster.
+
+    ``summary.last_state`` at the end of a fight is a post-battle frame with no
+    plates on it (an empty roster is the whole exit condition), so the levels
+    have to come from the machine's sticky ``last_parsed`` memory -- the same
+    one the dashboard dims and shows through an attack movie.
+    """
+    debug = getattr(summary, "debug", None)
+    parsed = getattr(debug, "last_parsed", None)
+    if parsed is not None and getattr(parsed, "cogs", None):
+        return parsed
+    last = getattr(summary, "last_state", None)
+    if last is not None and getattr(last, "cogs", None):
+        return last
+    return None
+
+
+def report_from_summary(
+    summary: Any,
+    *,
+    ran_away: bool = False,
+    track_names: Optional[Sequence[str]] = None,
+) -> BattleReport:
+    """Build a :class:`BattleReport` from a duck-typed ``BattleSummary``.
+
+    Tolerates a summary that predates the ``spent_gags`` / ``last_grid_state``
+    fields (the test fakes, and any older recording replayed through here): it
+    simply reports no gag stock rather than raising.
+    """
+    if summary is None:
+        return BattleReport(ran_away=ran_away)
+    roster = _roster(summary)
+    cogs = list(getattr(roster, "cogs", None) or ())
+    levels = tuple(getattr(c, "level", None) for c in cogs)
+    # Placeholder until the info-panel click lands; keeps the tuples parallel so
+    # hunt_verdict's name branch needs no shape change later.
+    names: tuple[Optional[str], ...] = tuple(None for _ in cogs)
+
+    kwargs: dict[str, Any] = {}
+    if track_names is not None:
+        kwargs["track_names"] = track_names
+    grid_state = getattr(summary, "last_grid_state", None)
+    spent_all = list(getattr(summary, "spent_gags", None) or ())
+    # Only the spends committed AFTER the snapshot: the grid the frame showed
+    # already had the earlier ones taken out of it.
+    since = int(getattr(summary, "last_grid_spent", 0) or 0)
+    stock, confidence, note = stock_from_state(
+        grid_state, spent=spent_all[since:], **kwargs
+    )
+    return BattleReport(
+        outcome=str(getattr(summary, "outcome", "unknown")),
+        ran_away=bool(ran_away),
+        rounds=int(getattr(summary, "rounds", 0) or 0),
+        cog_levels=levels,
+        cog_names=names,
+        gags=stock,
+        gag_confidence=confidence,
+        gag_note=note,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The judgment (the caller's half of the seam)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class HuntVerdict:
+    """Does this fight count toward the running cog task?"""
+
+    counts: bool = True
+    reason: str = ""
+
+    def __bool__(self) -> bool:
+        return self.counts
+
+
+def hunt_verdict(
+    report: Any,
+    *,
+    min_level: Optional[int] = None,
+    allowed_names: Sequence[str] = (),
+) -> HuntVerdict:
+    """Judge a battle against a cog hunt's spec -- leniently.
+
+    The spec is the homing spec the leg was armed with (``HomeTarget``):
+    ``min_level`` is the task's level floor and ``allowed_names`` the
+    classifier-vocabulary allow-list (empty = "any cog", which nothing can
+    fail).  Both are matched exactly as the homing lock matches them, and for
+    the same reason (FM-18): the check is asymmetric.  Evidence READ can
+    reject; missing evidence never does.
+
+      * a level was read and every cog in the roster is below the floor -> the
+        wrong cog was fought, do not count it.
+      * a name was read and none is on the allow-list -> likewise.  (Nothing
+        reads a name yet, so this branch is dormant.)
+      * anything unread -> counts.  A plate that failed to parse is not
+        evidence of a wrong cog, and refusing the tally on it would stall a
+        hunt on an OCR hiccup while the executor's VERIFY phase is already
+        there to catch a real systematic overcount.
+
+    A multi-cog roster counts if ANY of its cogs satisfies the spec.
+    """
+    if not getattr(report, "won", False):
+        return HuntVerdict(False, "the battle was not won in place")
+
+    levels = [v for v in (getattr(report, "cog_levels", None) or ()) if v is not None]
+    if min_level is not None and levels:
+        if not any(int(v) >= int(min_level) for v in levels):
+            shown = ",".join(str(v) for v in levels)
+            return HuntVerdict(
+                False,
+                f"cog level {shown} is below the task's level {min_level}",
+            )
+
+    allowed = tuple(n for n in (allowed_names or ()) if n)
+    names = [n for n in (getattr(report, "cog_names", None) or ()) if n]
+    if allowed and names:
+        if not any(n in allowed for n in names):
+            return HuntVerdict(
+                False,
+                f"{'/'.join(names)} is not one of the cogs this task wants",
+            )
+
+    return HuntVerdict(True, "")

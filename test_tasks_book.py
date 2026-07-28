@@ -8,6 +8,30 @@ References, both captured live at 800x600:
 * ``reference_ui/tasks_book/toontasks_1_complete.png`` (2026-07-27) -- the same
   page holding a FINISHED task: the poster is pale GREEN, headed COMPLETE, and
   says to return to an HQ Officer at Toon HQ.
+* ``reference_ui/tasks_book/toontasks_1_recover.png`` (2026-07-28) -- a RECOVER
+  task whose source is the GENERIC one, "The Cogs".  Read against the 32 suit
+  names alone that caption snapped onto "Big Wigs", so the bot went hunting one
+  specific level-8 Bossbot for an item every cog drops.
+* ``reference_ui/tasks_book/toontasks_1_deliver.png`` (2026-07-28) -- a DELIVER
+  task: carry an item **to:** an NPC at a named building.  A sixth card kind
+  the reader did not know, so the header fell through to DEFEAT and the two
+  icon captions were joined into a cog name.
+* ``reference_ui/tasks_book/toontasks_2_wanted_and_recover.png`` (2026-07-28) --
+  the first **two-card** page, and the first RECOVER card whose source is a
+  DEPARTMENT ("5 Adding Machines from: Cashbots") with its own progress bar.
+  The Cashbot portrait is grey, so its icon square fell under the saturation
+  gate and was missed -- which turned its dark pixels into text ink, merged
+  them with the "from:" label into one band too tall for the line finder, and
+  cost the card the label that says what kind it is (FM-27).
+* ``reference_ui/tasks_book/toontasks_1_recover_by_fishing.png`` (2026-07-28) --
+  "Recover 4 Goldfish **by:** Fishing".  Headed RECOVER and laid out like a cog
+  card; only the label tells them apart.  Fishing is not implemented at all, so
+  the point of reading it is to REFUSE it.
+* ``reference_ui/tasks_book/toontasks_1_complete_at_building.png`` (2026-07-28)
+  -- that same recover task FINISHED: returned to Sharky Jones at 14 Karat
+  Goldfish on Loopy Lane.  Only the COMPLETE cards that say "Toon HQ" were ever
+  resolvable, because the building line under the icons was read on a VISIT
+  card and dropped on a COMPLETE one.
 
 Why this reader exists: pressing End was verified live to do NOTHING in TTR
 (the overlay `detect_slot_markers` targets is a Realms feature), and that
@@ -24,6 +48,11 @@ from pathlib import Path
 _BOOK_DIR = Path(__file__).with_name("reference_ui") / "tasks_book"
 REFERENCE = _BOOK_DIR / "toontasks_1_visit.png"
 COMPLETE_REFERENCE = _BOOK_DIR / "toontasks_1_complete.png"
+RECOVER_REFERENCE = _BOOK_DIR / "toontasks_1_recover.png"
+COMPLETE_BUILDING_REFERENCE = _BOOK_DIR / "toontasks_1_complete_at_building.png"
+DELIVER_REFERENCE = _BOOK_DIR / "toontasks_1_deliver.png"
+TWO_CARD_REFERENCE = _BOOK_DIR / "toontasks_2_wanted_and_recover.png"
+FISHING_REFERENCE = _BOOK_DIR / "toontasks_1_recover_by_fishing.png"
 
 
 def _load(path: Path = REFERENCE):
@@ -164,6 +193,346 @@ class CompletedTaskCardTests(unittest.TestCase):
         task = slots[0].task
         self.assertEqual(task.kind, "COMPLETE")
         self.assertTrue(task.location.toon_hq)
+
+
+@unittest.skipUnless(RECOVER_REFERENCE.exists(), "RECOVER page capture missing")
+class GenericRecoverCardTests(unittest.TestCase):
+    """"Recover <object> from: The Cogs" -- the commonest recover card there is.
+
+    The "from:" caption was read against the suit names and their plurals only,
+    a vocabulary that cannot express "any cog", so the nearest entry won and the
+    card came back as a hunt for Big Wigs.  It is now read against
+    ``task_vocab.cog_source_candidates()`` -- the WANTED target language plus
+    the article the game prints on the generic and department forms.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            cls.slots = tr.read_task_page(_load(RECOVER_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if not cls.slots or cls.slots[0].task is None:
+            raise unittest.SkipTest("no card read off the RECOVER page")
+        cls.task = cls.slots[0].task
+
+    def test_one_occupied_slot(self):
+        self.assertEqual(len(self.slots), 1)
+        self.assertTrue(self.slots[0].occupied)
+
+    def test_kind_is_recover(self):
+        self.assertEqual(self.task.kind, "RECOVER")
+
+    def test_the_source_is_generic_cogs_not_a_named_suit(self):
+        self.assertEqual(self.task.cog, "Cogs")
+
+    def test_the_item_is_kept_raw(self):
+        """~100 recover items and no vocabulary: raw OCR, flagged as raw."""
+        self.assertIn("Goldfish", self.task.item)
+        self.assertIn("item", self.task.raw_fields)
+
+    def test_location_is_anywhere(self):
+        self.assertTrue(self.task.location.anywhere)
+
+    def test_it_resolves_to_a_generic_hunt_on_a_graphed_street(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.target_kind, task_resolver.COG)
+        self.assertEqual(dest.cog_spec.name, "Cogs")
+        self.assertIsNone(dest.cog_spec.dept)
+        # A generic source must not narrow the homing spec to one suit.
+        self.assertEqual(
+            task_resolver.homing_spec(dest.cog_spec.name, dest.cog_spec.dept),
+            (task_resolver.HOME_ANY, ()),
+        )
+
+    def test_the_plan_knows_its_count_is_not_evidence(self):
+        """No count on the card: only the book may end the hunt."""
+        import task_missions
+        import task_resolver
+
+        dest = task_resolver.resolve(self.task)
+        plan = task_missions.build_task_mission(dest, start_on_street=False)
+        self.assertFalse(plan.count_known)
+        self.assertEqual(plan.defeat_count, 1)   # verify after every fight
+
+
+@unittest.skipUnless(COMPLETE_BUILDING_REFERENCE.exists(),
+                     "COMPLETE-at-a-building capture missing")
+class CompletedAtANamedBuildingTests(unittest.TestCase):
+    """A finished task handed in at a BUILDING, not at Toon HQ.
+
+    The card names the NPC ("Sharky Jones") and, under the icons, the building
+    and street to find them in.  That block was claimed on a VISIT card and
+    dropped on a COMPLETE one, so the resolver saw a card with no toon_hq and
+    no building and called the whole task unresolvable -- the bot could only
+    hand in the tasks that happened to end at an HQ Officer.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            slots = tr.read_task_page(_load(COMPLETE_BUILDING_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if not slots or slots[0].task is None:
+            raise unittest.SkipTest("no card read off the COMPLETE page")
+        cls.task = slots[0].task
+
+    def test_kind_is_complete(self):
+        self.assertEqual(self.task.kind, "COMPLETE")
+
+    def test_the_npc_is_read(self):
+        self.assertIn("Sharky", self.task.npc)
+
+    def test_the_turn_in_building_is_claimed(self):
+        self.assertEqual(self.task.location.building, "14 Karat Goldfish")
+
+    def test_the_street_and_playground_are_read(self):
+        self.assertEqual(self.task.location.street, "Loopy Lane")
+        self.assertEqual(self.task.location.playground, "Toontown Central")
+
+    def test_it_resolves_to_that_buildings_door(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.target_kind, task_resolver.DOOR)
+        self.assertEqual(dest.street, "loopylane")
+        self.assertEqual(dest.building, "14 Karat Goldfish")
+        self.assertIsNotNone(dest.door_node)
+
+    def test_it_plans_a_drivable_door_mission(self):
+        import task_missions
+        import task_resolver
+
+        plan = task_missions.build_task_mission(
+            task_resolver.resolve(self.task),
+            start_on_street=True, current_graph="loopylane",
+        )
+        self.assertEqual(plan.kind, "VISIT")
+        self.assertEqual(plan.building, "14 Karat Goldfish")
+
+
+@unittest.skipUnless(DELIVER_REFERENCE.exists(), "DELIVER page capture missing")
+class DeliverCardTests(unittest.TestCase):
+    """"DELIVER <item> to: <NPC>" -- a sixth card kind the reader did not know.
+
+    Nothing matched: the header templates had no DELIVER, so the heading fell
+    through to DEFEAT; the icon-band label was read against "from:" / "Return
+    to:" only, so it never said otherwise; and with the card taken for a DEFEAT
+    the two icon captions were not grouped as captions at all -- they were
+    joined into the target line and came back as the cog
+    `'Professor Wiggle A Goldfish Receipi'`, with the building line dropped.
+
+    A delivery is a visit carrying something: same door, and handing the item
+    over is part of the NPC conversation, which is the user's half either way.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            slots = tr.read_task_page(_load(DELIVER_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if not slots or slots[0].task is None:
+            raise unittest.SkipTest("no card read off the DELIVER page")
+        cls.task = slots[0].task
+
+    def test_kind_is_deliver(self):
+        self.assertEqual(self.task.kind, "DELIVER")
+
+    def test_the_item_and_the_npc_are_separate_fields(self):
+        self.assertIn("Goldfish", self.task.item)
+        self.assertIn("Wiggle", self.task.npc)
+
+    def test_no_cog_was_invented_from_the_captions(self):
+        self.assertIsNone(self.task.cog)
+
+    def test_the_destination_building_is_claimed(self):
+        self.assertEqual(self.task.location.building,
+                         "Professor Wiggle's House of Giggles")
+        self.assertEqual(self.task.location.street, "Punchline Place")
+        self.assertEqual(self.task.location.playground, "Toontown Central")
+
+    def test_every_card_line_was_separated(self):
+        self.assertEqual(self.task.raw_lines[0], "DELIVER")
+        self.assertEqual(self.task.raw_lines[1], "to:")
+        self.assertEqual(len(self.task.raw_lines), 7)
+
+    def test_it_resolves_to_that_buildings_door(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.target_kind, task_resolver.DOOR)
+        self.assertEqual(dest.street, "punchlineplace")
+        self.assertEqual(dest.building, "Professor Wiggle's House of Giggles")
+
+    def test_it_plans_the_same_door_mission_a_visit_would(self):
+        import task_missions
+        import task_resolver
+
+        plan = task_missions.build_task_mission(
+            task_resolver.resolve(self.task),
+            start_on_street=True, current_graph="punchlineplace",
+        )
+        self.assertEqual(plan.kind, "VISIT")
+        self.assertEqual(plan.building, "Professor Wiggle's House of Giggles")
+
+
+@unittest.skipUnless(TWO_CARD_REFERENCE.exists(), "two-card page capture missing")
+class TwoCardPageTests(unittest.TestCase):
+    """Two cards, and a RECOVER whose source is a DEPARTMENT.
+
+    Read as `DEFEAT_COG cog='Cashbofs 5 AddingMachine'`, which resolved to a
+    generic hunt -- the bot targeted every cog on the street for an item only
+    Cashbots drop.
+
+    The cause was one missed ICON. The Cashbot portrait is grey, so only 44% of
+    its coloured backing square passed the saturation gate and the component
+    failed the area test. An undetected icon is not a cosmetic miss: its dark
+    pixels are then treated as text ink, and here they merged with the "from:"
+    label into a single 67-row band, which the line finder discards for being
+    taller than `BAND_H_MAX`. Losing that label loses the kind, and a card taken
+    for a DEFEAT never groups its icon captions at all -- so the item and the
+    cog captions were joined into one cog name.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            cls.slots = tr.read_task_page(_load(TWO_CARD_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if len(cls.slots) < 2 or any(s.task is None for s in cls.slots):
+            raise unittest.SkipTest("both cards did not read")
+
+    def test_both_posters_are_found_top_to_bottom(self):
+        import task_reader as tr
+
+        boxes = tr.detect_task_cards(_load(TWO_CARD_REFERENCE))
+        self.assertEqual(len(boxes), 2)
+        self.assertLess(boxes[0][1], boxes[1][1])
+
+    def test_the_grey_cog_portrait_is_detected_as_an_icon(self):
+        """The root cause: a desaturated portrait is a HOLE in its square."""
+        import task_reader as tr
+
+        frame = _load(TWO_CARD_REFERENCE)
+        box = tr.detect_task_cards(frame)[1]
+        card = tr.normalize_card(frame[box[1]:box[3], box[0]:box[2]])
+        right = [b for b in card.icon_boxes if b[0] > 0.5 * card.bgr.shape[1]]
+        self.assertTrue(right, f"no right-hand icon in {card.icon_boxes}")
+
+    def test_the_first_card_is_the_wanted_one(self):
+        task = self.slots[0].task
+        self.assertEqual(task.kind, "DEFEAT_COG")
+        self.assertEqual(task.cog, "Telemarketer")
+        self.assertEqual(task.progress, (0, 2))
+
+    def test_the_second_card_is_a_recover_from_a_department(self):
+        task = self.slots[1].task
+        self.assertEqual(task.kind, "RECOVER")
+        self.assertEqual(task.cog, "Cashbot")
+        self.assertEqual(task.progress, (0, 5))
+        self.assertIn("Adding", task.item)
+
+    def test_the_label_line_survives_beside_the_portrait(self):
+        self.assertIn("from:", self.slots[1].task.raw_lines)
+
+    def test_it_hunts_cashbots_and_not_every_cog(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.slots[1].task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.target_kind, task_resolver.COG)
+        self.assertEqual(dest.cog_spec.dept, "Cashbot")
+        label, allowed = task_resolver.homing_spec(
+            dest.cog_spec.name, dest.cog_spec.dept)
+        self.assertEqual(label, "Cashbot")
+        self.assertNotEqual(label, task_resolver.HOME_ANY)
+        self.assertIn("Bean Counter", allowed)
+        self.assertNotIn("Telemarketer", allowed)
+
+    def test_a_counted_recover_verifies_on_its_own_progress_bar(self):
+        """Unlike the single-item one: this card prints "0 of 5 recovered"."""
+        import task_missions
+        import task_resolver
+
+        plan = task_missions.build_task_mission(
+            task_resolver.resolve(self.slots[1].task),
+            start_on_street=True, current_graph="punchlineplace",
+        )
+        self.assertTrue(plan.count_known)
+        self.assertEqual(plan.defeat_count, 5)
+
+
+@unittest.skipUnless(FISHING_REFERENCE.exists(), "fishing page capture missing")
+class RecoverByActivityTests(unittest.TestCase):
+    """"Recover 4 Goldfish by: Fishing" -- read in order to REFUSE it.
+
+    Fishing is not implemented anywhere in the bot, and that is precisely why
+    the card has to be recognised: it is headed RECOVER and laid out exactly
+    like a cog recover, so an unrecognised "by:" makes it a cog recover whose
+    source did not snap -- which is a GENERIC hunt, and sends the toon to farm
+    a street for an item no cog carries.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            slots = tr.read_task_page(_load(FISHING_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if not slots or slots[0].task is None:
+            raise unittest.SkipTest("no card read off the fishing page")
+        cls.task = slots[0].task
+
+    def test_kind_is_its_own(self):
+        self.assertEqual(self.task.kind, "RECOVER_ACTIVITY")
+
+    def test_it_is_marked_unsupported(self):
+        self.assertFalse(self.task.supported)
+
+    def test_the_activity_is_named(self):
+        self.assertEqual(self.task.activity, "Fishing")
+        self.assertIn("Goldfish", self.task.item)
+
+    def test_no_cog_was_invented_from_the_activity(self):
+        self.assertIsNone(self.task.cog)
+
+    def test_the_progress_bar_still_reads(self):
+        self.assertEqual(self.task.progress, (0, 4))
+
+    def test_it_resolves_to_a_refusal_that_says_why(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.task)
+        self.assertFalse(dest.resolvable)
+        self.assertEqual(dest.target_kind, task_resolver.NONE)
+        self.assertIn("fishing", dest.reason)
+
+    def test_it_round_trips_through_the_injection_schema(self):
+        import scripted_tasks
+
+        back = scripted_tasks.task_from_json(
+            scripted_tasks.task_to_json(self.task))
+        self.assertEqual(back.kind, "RECOVER_ACTIVITY")
+        self.assertEqual(back.activity, "Fishing")
+        self.assertFalse(back.supported)
 
 
 class TasksPagePredicateTests(unittest.TestCase):

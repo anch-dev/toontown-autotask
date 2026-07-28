@@ -723,6 +723,10 @@ def hud_lines(tick: dict) -> list[str]:
             flags.append("LOST")
         if fix.get("used_cached_heading"):
             flags.append("CACHED-H")
+        if fix.get("dead_reckoned"):
+            # Absent in recordings made before the bridge existed, which is
+            # exactly what "this tick was read off the screen" looked like.
+            flags.append(f"RECKONED {fix.get('blind_seconds', 0.0):.1f}s")
     pose += f"  fix: {'/'.join(flags) if flags else '-'}"
     lines.append(pose)
 

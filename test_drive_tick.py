@@ -1,0 +1,558 @@
+"""Tests for the live loop's extracted driving body.
+
+Before the extraction, everything here lived inside ``main()`` as ~150 lines
+of straight-line code reading a dozen closure locals, and none of it was
+reachable from a test: the only way to exercise it was a live run with the
+game open.  Now it is four module-level functions over
+:class:`NavigationResources` and :class:`DrivingState`, so the plan/steer/
+tunnel paths, and the state-invalidation rules that used to be scattered
+assignments, can be asserted directly.
+
+The fakes are deliberately thin -- a real ``PathFollower``/``GraphPlanner``
+over a two-node graph, and stand-ins for the pieces that would otherwise pull
+in dxcam, ONNX or pyautogui.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import networkx as nx
+
+from mission_contracts import PlanFailure
+from navigation import ControlCommand, GraphPlanner
+from navigate_mission import (
+    Directive,
+    DrivingState,
+    Leg,
+    LabelTarget,
+    MissionRunner,
+    NavigationResources,
+    apply_directive_keys,
+    drive_tick,
+    plan_leg,
+    tunnel_tick,
+)
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+class FakeController:
+    """Records the key calls the driving body makes, in order."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.commands: list[ControlCommand] = []
+        self.state = {"up": False, "left": False, "right": False}
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def apply(self, command) -> None:
+        self.calls.append("apply")
+        self.commands.append(command)
+
+
+class FakeFix:
+    def __init__(
+        self,
+        *,
+        ready: bool = True,
+        lost: bool = False,
+        status: str = "OK",
+        position=(1.0, 0.0),
+        heading: float = 270.0,
+        used_cached_heading: bool = False,
+        dead_reckoned: bool = False,
+        blind_seconds: float = 0.0,
+    ) -> None:
+        self.ready = ready
+        self.lost = lost
+        self.status = status
+        self.position = position
+        self.heading = heading
+        self.used_cached_heading = used_cached_heading
+        self.dead_reckoned = dead_reckoned
+        self.blind_seconds = blind_seconds
+        self.smoothed = {"x": position[0], "y": position[1]}
+        self.raw = {}
+
+    @property
+    def real_ready(self) -> bool:
+        return self.ready and not self.dead_reckoned
+
+
+class FakePerceived:
+    def __init__(self, **kwargs) -> None:
+        self.fix = FakeFix(**kwargs)
+        self.frame = object()
+        self.coordinate_frame = None
+        self.coordinate_result = None
+
+
+class FakeCog:
+    """Stands in for CogPipeline; ``bias`` is identity unless told otherwise."""
+
+    def __init__(self, *, active: bool = False, steer: bool = True) -> None:
+        self.active = active
+        self.steer = steer
+        self.mode = "AVOID"
+        self.inference_ms = 0.0
+        self.updates = 0
+        self.state = None
+
+    def update(self, frame, context):
+        self.updates += 1
+        return self.state
+
+    def bias(self, follower, command, avoidance):
+        return command
+
+
+class FakeDoorGuard:
+    def __init__(self, state=None) -> None:
+        self.state = state
+        self.assessed = 0
+
+    def assess(self, graph, position, heading, *, target=None, target_door=None):
+        self.assessed += 1
+        self.last_target_door = target_door
+        return self.state
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+def a_graph() -> nx.Graph:
+    graph = nx.Graph()
+    graph.add_node("start", pos=(0.0, 0.0), label="start")
+    graph.add_node("end", pos=(40.0, 0.0), label="end")
+    graph.add_edge("start", "end", weight=40.0)
+    return graph
+
+
+def a_door_graph() -> nx.Graph:
+    graph = a_graph()
+    graph.add_node("shop", pos=(20.0, 4.0), label="Gag Shop", type="door")
+    graph.add_edge("start", "shop", weight=20.0)
+    return graph
+
+
+def resources(graph: nx.Graph | None = None, target: str = "end"):
+    graph = graph if graph is not None else a_graph()
+    return NavigationResources(
+        graphs={"loopylane": graph},
+        planners={"loopylane": GraphPlanner(graph)},
+        targets=[target],
+    )
+
+
+def a_leg(*, avoidance: bool = True) -> Leg:
+    return Leg("loopylane", LabelTarget("end"), avoidance=avoidance)
+
+
+def a_directive(state: str, leg: Leg, **kwargs) -> Directive:
+    return Directive(
+        state=state,
+        leg_index=0,
+        leg=leg,
+        status=kwargs.pop("status", state),
+        release_keys=kwargs.pop("release_keys", False),
+        hold_forward=kwargs.pop("hold_forward", False),
+        suppress_coordinate_loss=kwargs.pop("suppress_coordinate_loss", False),
+        reset_coordinates=False,
+        graph_changed=False,
+        needs_replan=False,
+        failure=None,
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# DrivingState: the invalidation rules that used to be loose assignments
+# ---------------------------------------------------------------------------
+
+class DrivingStateTests(unittest.TestCase):
+    def full_state(self) -> DrivingState:
+        return DrivingState(
+            follower=object(),
+            route=object(),
+            command=object(),
+            unbiased_command=object(),
+            position=(1.0, 2.0),
+            heading=90.0,
+            smoothed_coordinate={"x": 1.0},
+            avoidance=object(),
+            cog_view_frame=object(),
+            door_state=object(),
+            door_shaped=True,
+            door_masked=True,
+        )
+
+    def test_invalidate_route_drops_the_route_and_its_steering(self) -> None:
+        state = self.full_state()
+        state.invalidate_route()
+        self.assertIsNone(state.follower)
+        self.assertIsNone(state.route)
+        self.assertIsNone(state.command)
+        self.assertIsNone(state.unbiased_command)
+        # ... but NOT the pose: a replan re-plans from where the toon is.
+        self.assertEqual(state.position, (1.0, 2.0))
+        self.assertEqual(state.heading, 90.0)
+
+    def test_clear_perception_drops_the_pose_and_vision(self) -> None:
+        state = self.full_state()
+        state.clear_perception()
+        self.assertIsNone(state.position)
+        self.assertIsNone(state.heading)
+        self.assertIsNone(state.smoothed_coordinate)
+        self.assertIsNone(state.avoidance)
+        self.assertIsNone(state.cog_view_frame)
+
+    def test_begin_tick_resets_only_the_door_readout(self) -> None:
+        state = self.full_state()
+        state.begin_tick()
+        self.assertIsNone(state.door_state)
+        self.assertFalse(state.door_shaped)
+        self.assertFalse(state.door_masked)
+        self.assertIsNotNone(state.follower)
+        self.assertIsNotNone(state.position)
+
+
+# ---------------------------------------------------------------------------
+# apply_directive_keys
+# ---------------------------------------------------------------------------
+
+class ApplyDirectiveKeysTests(unittest.TestCase):
+    def test_a_coordinate_loss_stops_the_keys(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(MissionRunner.DRIVING, a_leg()),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(controller.calls, ["stop"])
+
+    def test_a_suppressed_loss_leaves_the_keys_alone(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(
+                MissionRunner.ENTERING_TUNNEL,
+                a_leg(),
+                suppress_coordinate_loss=True,
+            ),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(controller.calls, [])
+
+    def test_a_wiggle_pulses_forward_with_the_sweep(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(
+                MissionRunner.DRIVING,
+                a_leg(),
+                suppress_coordinate_loss=True,
+                wiggle_forward=True,
+                wiggle_turn=1,
+            ),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(controller.calls, ["apply"])
+        pulse = controller.commands[0]
+        self.assertTrue(pulse.forward)
+        self.assertTrue(pulse.left)
+        self.assertFalse(pulse.right)
+
+    def test_a_handler_command_is_applied_last(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        handler_command = ControlCommand(
+            forward=True, left=False, right=True, arrived=False,
+            heading_error=0.0, lookahead_point=(0.0, 0.0),
+            distance_to_target=0.0, segment_index=0,
+        )
+        apply_directive_keys(
+            controller,
+            a_directive(
+                MissionRunner.RECOVER_DOOR,
+                a_leg(),
+                suppress_coordinate_loss=True,
+                wiggle_forward=True,
+                wiggle_turn=-1,
+                handler_command=handler_command,
+            ),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        # Wiggle first, handler command second: the handler wins the tick.
+        self.assertEqual(controller.calls, ["apply", "apply"])
+        self.assertIs(controller.commands[-1], handler_command)
+
+    def test_a_good_fix_refreshes_the_pose(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(MissionRunner.DRIVING, a_leg()),
+            FakePerceived(position=(3.0, 4.0), heading=180.0),
+            drive,
+        )
+        self.assertEqual(drive.position, (3.0, 4.0))
+        self.assertEqual(drive.heading, 180.0)
+        self.assertIsNotNone(drive.smoothed_coordinate)
+
+    def test_a_lost_fix_keeps_the_last_pose(self) -> None:
+        # Load-bearing: the tunnel hold steers on the last known pose.
+        controller = FakeController()
+        drive = DrivingState(position=(9.0, 9.0), heading=45.0)
+        apply_directive_keys(
+            controller,
+            a_directive(MissionRunner.DRIVING, a_leg()),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(drive.position, (9.0, 9.0))
+        self.assertEqual(drive.heading, 45.0)
+
+
+# ---------------------------------------------------------------------------
+# plan_leg
+# ---------------------------------------------------------------------------
+
+class PlanLegTests(unittest.TestCase):
+    def test_a_good_position_builds_a_follower(self) -> None:
+        nav, drive, controller = resources(), DrivingState(), FakeController()
+        drive.position = (5.0, 1.0)
+        plan_leg(nav, a_leg(), 0, drive, controller, log=lambda *_: None)
+        self.assertIsNotNone(drive.follower)
+        self.assertIsNotNone(drive.route)
+        self.assertIsNone(drive.plan_failure)
+        self.assertEqual(controller.calls, [])
+
+    def test_an_off_graph_position_records_the_refusal_and_stops(self) -> None:
+        nav, drive, controller = resources(), DrivingState(), FakeController()
+        drive.position = (5.0, 500.0)
+        plan_leg(nav, a_leg(), 0, drive, controller, log=lambda *_: None)
+        self.assertIsNone(drive.follower)
+        self.assertIsNone(drive.route)
+        self.assertIsInstance(drive.plan_failure, PlanFailure)
+        self.assertTrue(drive.plan_failure.off_graph)
+        self.assertEqual(drive.plan_failure.graph, "loopylane")
+        self.assertEqual(drive.plan_failure.position, (5.0, 500.0))
+        # Keys off: there is no route to steer along.
+        self.assertEqual(controller.calls, ["stop"])
+
+    def test_the_refusal_does_not_raise(self) -> None:
+        # The whole point of the seam: a refusal is data, not an exception
+        # escaping into the live loop and ending the run.
+        nav, drive, controller = resources(), DrivingState(), FakeController()
+        drive.position = (5.0, 500.0)
+        plan_leg(nav, a_leg(), 0, drive, controller, log=lambda *_: None)  # no raise
+
+    def test_a_missing_target_is_reported_but_not_as_off_graph(self) -> None:
+        nav = resources(target="nowhere")
+        drive, controller = DrivingState(), FakeController()
+        drive.position = (5.0, 1.0)
+        plan_leg(nav, a_leg(), 0, drive, controller, log=lambda *_: None)
+        self.assertIsNotNone(drive.plan_failure)
+        self.assertFalse(drive.plan_failure.off_graph)
+
+
+# ---------------------------------------------------------------------------
+# drive_tick
+# ---------------------------------------------------------------------------
+
+class DriveTickTests(unittest.TestCase):
+    def tick(self, drive, perceived, *, nav=None, cog=None, leg=None, **kw):
+        """One driving tick in the order the live loop runs it.
+
+        apply_directive_keys first (it is what copies the fresh pose onto the
+        DrivingState), then drive_tick -- calling drive_tick alone would test
+        a sequence that never happens.
+        """
+        directive = a_directive(MissionRunner.DRIVING, leg or a_leg())
+        controller = kw.pop("controller", FakeController())
+        apply_directive_keys(controller, directive, perceived, drive)
+        return drive_tick(
+            nav or resources(),
+            directive,
+            drive,
+            controller,
+            cog or FakeCog(),
+            kw.pop("door_guard", FakeDoorGuard()),
+            perceived,
+            dry_run=kw.pop("dry_run", False),
+            log=lambda *_: None,
+        )
+
+    def test_it_plans_then_steers(self) -> None:
+        drive, controller = DrivingState(), FakeController()
+        status = self.tick(
+            drive, FakePerceived(position=(5.0, 1.0)), controller=controller
+        )
+        self.assertEqual(status, "DRIVING")
+        self.assertIsNotNone(drive.follower)
+        self.assertIsNotNone(drive.command)
+        self.assertIn("apply", controller.calls)
+
+    def test_it_reuses_an_existing_follower(self) -> None:
+        nav, drive = resources(), DrivingState()
+        self.tick(drive, FakePerceived(position=(5.0, 1.0)), nav=nav)
+        first = drive.follower
+        self.tick(drive, FakePerceived(position=(9.0, 1.0)), nav=nav)
+        self.assertIs(drive.follower, first)
+
+    def test_a_dry_run_says_so(self) -> None:
+        status = self.tick(
+            DrivingState(), FakePerceived(position=(5.0, 1.0)), dry_run=True
+        )
+        self.assertEqual(status, "DRY RUN")
+
+    def test_a_cached_heading_is_flagged(self) -> None:
+        status = self.tick(
+            DrivingState(),
+            FakePerceived(position=(5.0, 1.0), used_cached_heading=True),
+        )
+        self.assertIn("HEADING CACHED", status)
+
+    def test_a_dead_reckoned_pose_keeps_driving_and_says_so(self) -> None:
+        # The bridge substitutes a ready fix, so the leg plans and steers as
+        # normal; the status is the only place that admits the pose came from
+        # the keys rather than the screen.
+        drive = DrivingState()
+        status = self.tick(
+            drive,
+            FakePerceived(
+                position=(5.0, 1.0), dead_reckoned=True, blind_seconds=1.4
+            ),
+        )
+        self.assertIn("DEAD RECKONING 1.4s", status)
+        self.assertTrue(status.startswith("DRIVING"))
+        self.assertIsNotNone(drive.command)
+
+    def test_without_a_fix_it_reports_the_fix_status(self) -> None:
+        status = self.tick(
+            DrivingState(),
+            FakePerceived(ready=False, status="WAITING FOR COORDINATES"),
+        )
+        self.assertEqual(status, "WAITING FOR COORDINATES")
+
+    def test_an_unroutable_position_says_no_route(self) -> None:
+        # The case that used to read "OK" on the dashboard while the bot sat
+        # there: coordinates are fine, the graph will not accept them.
+        drive = DrivingState()
+        status = self.tick(drive, FakePerceived(position=(5.0, 500.0)))
+        self.assertTrue(status.startswith("NO ROUTE - "))
+        self.assertIsNotNone(drive.plan_failure)
+
+    def test_avoidance_runs_only_when_the_leg_allows_it(self) -> None:
+        cog = FakeCog(active=True)
+        self.tick(
+            DrivingState(), FakePerceived(position=(5.0, 1.0)), cog=cog,
+            leg=a_leg(avoidance=True),
+        )
+        self.assertEqual(cog.updates, 1)
+
+        cog_off = FakeCog(active=True)
+        drive = DrivingState()
+        self.tick(
+            drive, FakePerceived(position=(5.0, 1.0)), cog=cog_off,
+            leg=Leg("loopylane", LabelTarget("end"), avoidance=False),
+        )
+        self.assertEqual(cog_off.updates, 0)
+        self.assertIsNone(drive.avoidance)
+
+    def test_a_door_target_is_whitelisted_for_the_guard(self) -> None:
+        # A VISIT leg walks INTO a door, so the guard must be told not to veto
+        # that one.
+        guard = FakeDoorGuard()
+        nav = NavigationResources(
+            graphs={"loopylane": a_door_graph()},
+            planners={"loopylane": GraphPlanner(a_door_graph())},
+            targets=["shop"],
+        )
+        self.tick(
+            DrivingState(), FakePerceived(position=(5.0, 1.0)), nav=nav,
+            door_guard=guard, leg=Leg("loopylane", LabelTarget("Gag Shop")),
+        )
+        self.assertEqual(guard.last_target_door, "shop")
+
+    def test_a_waypoint_target_is_not_whitelisted(self) -> None:
+        guard = FakeDoorGuard()
+        self.tick(
+            DrivingState(), FakePerceived(position=(5.0, 1.0)),
+            door_guard=guard,
+        )
+        self.assertIsNone(guard.last_target_door)
+
+
+# ---------------------------------------------------------------------------
+# tunnel_tick
+# ---------------------------------------------------------------------------
+
+class TunnelTickTests(unittest.TestCase):
+    def test_it_holds_forward_toward_the_tunnel_node(self) -> None:
+        nav, controller = resources(), FakeController()
+        drive = DrivingState(position=(0.0, 0.0), heading=270.0)
+        tunnel_tick(
+            nav,
+            a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            drive,
+            controller,
+        )
+        self.assertEqual(controller.calls, ["apply"])
+        self.assertTrue(controller.commands[0].forward)
+        self.assertIsNotNone(drive.command)
+
+    def test_it_steers_on_the_last_known_pose(self) -> None:
+        # The pose deliberately survives a coordinate loss so the toon keeps
+        # walking into the tunnel mouth while the panel is unreadable.
+        nav, controller = resources(), FakeController()
+        drive = DrivingState(position=(35.0, 0.0), heading=270.0)
+        tunnel_tick(
+            nav,
+            a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            drive,
+            controller,
+        )
+        self.assertEqual(controller.calls, ["apply"])
+
+    def test_it_does_nothing_without_a_pose(self) -> None:
+        nav, controller = resources(), FakeController()
+        tunnel_tick(
+            nav,
+            a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            DrivingState(),
+            controller,
+        )
+        self.assertEqual(controller.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# NavigationResources
+# ---------------------------------------------------------------------------
+
+class NavigationResourcesTests(unittest.TestCase):
+    def test_it_looks_up_by_leg_and_index(self) -> None:
+        nav = resources()
+        leg = a_leg()
+        self.assertIs(nav.graph_for(leg), nav.graphs["loopylane"])
+        self.assertIs(nav.planner_for_leg(leg), nav.planners["loopylane"])
+        self.assertEqual(nav.target_for(0), "end")
+
+    def test_targets_are_replaceable_for_a_mission_swap(self) -> None:
+        # apply_mission rebinds this wholesale; a stale list drives the new
+        # legs against the old destinations.
+        nav = resources()
+        nav.targets = ["start"]
+        self.assertEqual(nav.target_for(0), "start")
+
+
+if __name__ == "__main__":
+    unittest.main()

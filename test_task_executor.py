@@ -6,6 +6,7 @@ directives/snapshots -- no game, GPU or real MissionRunner needed.
 
 import unittest
 
+from battle_report import BattleReport
 from mission_contracts import HandlerResult
 from task_executor import ExecutorTick, ProgressReading, TaskExecutor
 from task_provider import StaticTaskProvider
@@ -20,10 +21,20 @@ class FakeRunner:
         self.current_task = None
         self.mission = None
         self.park_calls = 0
+        # The wave-2 handler registry. Empty by default on purpose: with no
+        # BATTLE handler there is no battle report, and the tally must behave
+        # exactly as it did before the seam existed.
+        self.handlers = {}
 
     def park(self):
         self.state = "IDLE"
         self.park_calls += 1
+
+    def arm_battle_report(self, report):
+        """Stand in for BattleHandler publishing a report for the last fight."""
+        self.handlers["BATTLE"] = type(
+            "_FakeBattleHandler", (), {"last_battle_report": report}
+        )()
 
 
 class FakeDirective:
@@ -113,11 +124,12 @@ def _visit_dest():
     )
 
 
-def _cog_dest(count=1):
+def _cog_dest(count=1, min_level=None):
     return ResolvedDestination(
         resolvable=True, target_kind=COG, street="loopylane",
         street_name="Loopy Lane",
-        cog_spec=CogSpec(name="Bloodsucker", dept="Lawbot", count=count),
+        cog_spec=CogSpec(name="Bloodsucker", dept="Lawbot", count=count,
+                         min_level=min_level),
     )
 
 
@@ -248,6 +260,98 @@ class ActivationTests(unittest.TestCase):
         ex.pre_update(position=(0.0, 0.0))
         self.assertTrue(ex.active)
         self.assertEqual(ex.plan.kind, "COG")
+
+
+class FinishedTaskStaysFinishedTests(unittest.TestCase):
+    """A task the executor is done with must not restart itself (FM-22).
+
+    ``runner.current_task`` is the runner's display/queue slot and deliberately
+    outlives the ack (the gag-shop hold depends on that).  ``_activate`` read it
+    as its activation source, so with ``auto_start`` on the executor picked the
+    just-acked task straight back off the runner one tick after parking.  Live
+    2026-07-27 a completed Bloodsucker hunt restarted three times, and a parked
+    failure re-entered ACQUIRING every 15 s forever.
+    """
+
+    def _finished_hunt(self):
+        """An auto_start hunt for 1 cog, fought and won: acked and parked."""
+        runner = FakeRunner()
+        cog = object()
+        runner.current_task = cog
+        provider = StaticTaskProvider([cog])
+        ex = _make(runner, provider, resolve_map={cog: _cog_dest(count=1)},
+                   auto_start=True, auto_next=True)
+        ex.pre_update((0.0, 0.0))
+        _win(ex)
+        ex.pre_update((0.0, 0.0))               # applies the pending park
+        return runner, provider, ex, cog
+
+    def test_completed_task_is_not_picked_up_again(self) -> None:
+        runner, provider, ex, cog = self._finished_hunt()
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.state, "IDLE")
+        self.assertEqual(len(provider), 0)      # acked
+        # The runner still carries it -- that is what the dashboard names --
+        # and the executor must nevertheless stay dormant, tick after tick.
+        self.assertIs(runner.current_task, cog)
+        loaded = len(ex._loaded)
+        for _ in range(5):
+            ex.pre_update((0.0, 0.0))
+            self.assertFalse(ex.active)
+            self.assertEqual(runner.state, "IDLE")
+        self.assertEqual(len(ex._loaded), loaded)   # no second mission
+
+    def test_parked_failure_does_not_restart_the_task(self) -> None:
+        runner = FakeRunner()
+        cog = object()
+        runner.current_task = cog
+        provider = StaticTaskProvider([cog])
+        ex = _make(runner, provider, resolve_map={cog: _cog_dest(count=1)},
+                   auto_start=True)
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("FAILED", failure="wedged"), _SNAP, None)
+        self.assertFalse(ex.active)
+        self.assertEqual(len(provider), 1)          # NOT acked
+        loaded = len(ex._loaded)
+        for _ in range(5):
+            ex.pre_update((0.0, 0.0))
+            self.assertFalse(ex.active)
+        self.assertEqual(len(ex._loaded), loaded)
+        self.assertIn("wedged", ex.failure_reason)
+
+    def test_START_can_still_re_run_the_same_task(self) -> None:
+        """The dashboard's re-run path is offer_plan, which _activate honours.
+
+        The guard is against the executor RESURRECTING a task by itself, not
+        against the user asking for it again -- START resolves and loads the
+        plan itself and hands it over, so a deliberate retry still works.
+        """
+        runner, provider, ex, cog = self._finished_hunt()
+        plan = ex._plan_task(cog, (0.0, 0.0))
+        ex.offer_plan(cog, plan)
+        runner.state = "ACQUIRING"                  # runner.start()
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.plan.kind, "COG")
+        self.assertEqual(ex.defeats, 0)
+
+    def test_auto_next_still_chains_into_the_next_task(self) -> None:
+        """The guard is per-task: a queued SECOND task must still start."""
+        runner = FakeRunner()
+        first, second = object(), object()
+        runner.current_task = first
+        provider = StaticTaskProvider([first, second])
+        ex = _make(
+            runner, provider,
+            resolve_map={first: _cog_dest(count=1), second: _visit_dest()},
+            auto_start=True, auto_next=True,
+        )
+        ex.pre_update((0.0, 0.0))
+        _win(ex)
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.plan.kind, "VISIT")
+        self.assertIs(runner.current_task, second)
 
 
 class VisitThenCogEndToEndTests(unittest.TestCase):
@@ -538,6 +642,15 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("not counting", ex.failure_reason)
         self.assertGreaterEqual(runner.park_calls, 1)
 
+    def test_a_card_gone_from_the_page_acks_without_any_n_of_m(self) -> None:
+        """A finished task is not ticked, it is REPLACED by its turn-in card."""
+        verifier = FakeVerifier([ProgressReading(pending=False, error="no bar")])
+        runner, provider, ex = _hunt(1, verifier)
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(provider), 0)
+
     def test_a_visit_is_never_verified(self) -> None:
         """A visit card has no progress bar; the book cannot answer for it.
 
@@ -556,6 +669,93 @@ class VerificationTests(unittest.TestCase):
         ex.post_update(FakeDirective("DONE"), FakeSnapshot(0.0, True), (0.0, 0.0))
         _walk_out(ex, t0=1.0)
         self.assertEqual(verifier.starts, 0)
+        self.assertEqual(len(provider), 0)
+
+
+class CountlessHuntTests(unittest.TestCase):
+    """A RECOVER hunt: the card prints no count, so the tally is not evidence.
+
+    The item drops at random, so ``defeat_count`` is 1 only to bring every won
+    fight back to the book, and only the book -- "is my card still on the
+    page?" -- may end the hunt.  Acking on the tally is the bug this guards:
+    it ended a recover task after the first cog, whatever dropped.
+    """
+
+    def _hunt(self, verifier, **kwargs):
+        runner = FakeRunner()
+        cog = object()
+        runner.current_task = cog
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([cog])
+        ex = _make(
+            runner, provider, resolve_map={cog: _cog_dest(count=None)},
+            verifier=verifier, **kwargs,
+        )
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex
+
+    def _check(self, ex):
+        """Run the two ticks a started-then-answered book read takes."""
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+
+    def test_the_plan_knows_the_count_is_not_evidence(self) -> None:
+        _runner, _provider, ex = self._hunt(FakeVerifier([]))
+        self.assertFalse(ex.plan.count_known)
+        self.assertEqual(ex.required, 1)
+
+    def test_a_card_still_on_the_page_means_keep_hunting(self) -> None:
+        verifier = FakeVerifier([
+            ProgressReading(pending=True, error="no bar"),
+            ProgressReading(pending=False, error="no bar"),
+        ])
+        runner, provider, ex = self._hunt(verifier)
+        _win(ex)
+        self._check(ex)
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertEqual(len(provider), 1)          # NOT acked after one cog
+        # The expected answer while the hunt runs: it must not spend a round.
+        self.assertEqual(ex.verify_rounds, 0)
+        # ... and the next fight checks again, which is where it finally lands.
+        _win(ex)
+        self._check(ex)
+        self.assertEqual(verifier.starts, 2)
+        self.assertEqual(len(provider), 0)
+
+    def test_an_unreadable_book_keeps_hunting_and_spends_a_round(self) -> None:
+        verifier = FakeVerifier([ProgressReading(error="book never opened")] * 2)
+        runner, provider, ex = self._hunt(verifier, max_verify_rounds=2)
+        _win(ex)
+        self._check(ex)
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertEqual(len(provider), 1)          # not acked on the tally
+        self.assertEqual(ex.verify_rounds, 1)
+        # A reader that never works parks the run rather than acking blind.
+        _win(ex)
+        self._check(ex)
+        self.assertFalse(ex.active)
+        self.assertEqual(len(provider), 1)
+        self.assertIn("could not confirm", ex.failure_reason)
+
+    def test_an_empty_page_is_not_read_as_a_finished_task(self) -> None:
+        """``pending`` None is "cannot tell" -- a failed read looks like this."""
+        verifier = FakeVerifier([ProgressReading(pending=None, error="empty")])
+        runner, provider, ex = self._hunt(verifier)
+        _win(ex)
+        self._check(ex)
+        self.assertEqual(len(provider), 1)
+
+    def test_the_status_line_does_not_claim_one_of_one(self) -> None:
+        _runner, _provider, ex = self._hunt(FakeVerifier([]))
+        self.assertNotIn("/1", ex.phase_text)
+
+    def test_a_counted_hunt_still_acks_on_its_own_tally(self) -> None:
+        """Regression guard: WANTED cards are untouched by any of this."""
+        verifier = FakeVerifier([ProgressReading(error="book never opened")])
+        runner, provider, ex = _hunt(1, verifier)
+        self.assertTrue(ex.plan.count_known)
+        _win(ex)
+        self._check(ex)
         self.assertEqual(len(provider), 0)
 
 
@@ -719,6 +919,91 @@ class OfferedPlanTests(unittest.TestCase):
         legs = ex._loaded[0].legs
         self.assertEqual(legs[0].graph_name, "sillystreet")   # walk out first
         self.assertEqual(legs[1].graph_name, "ttc")
+
+
+class DefeatIdentityTests(unittest.TestCase):
+    """FM-20: a won battle only counts if it was a cog the task wants.
+
+    The tally used to increment on the BATTLE -> ACQUIRING edge alone, so a
+    "defeat N level 3+ Cogs" hunt banked whatever wandered into the toon.  The
+    BATTLE handler now publishes what its plates read and the executor asks
+    ``battle_report.hunt_verdict``.  Leniently -- see the unread cases below.
+    """
+
+    def _hunt(self, *, count=3, min_level=None):
+        runner = FakeRunner()
+        cog = object()
+        runner.current_task = cog
+        runner.state = "ACQUIRING"
+        ex = _make(
+            runner, StaticTaskProvider([cog]),
+            resolve_map={cog: _cog_dest(count=count, min_level=min_level)},
+        )
+        ex.pre_update((0.0, 0.0))
+        return runner, ex
+
+    @staticmethod
+    def _report(levels=(), outcome="exited", ran_away=False):
+        return BattleReport(
+            outcome=outcome, ran_away=ran_away, cog_levels=tuple(levels)
+        )
+
+    def test_the_level_floor_reaches_the_gate(self) -> None:
+        """The plan already carried the spec -- this is it being consulted."""
+        _runner, ex = self._hunt(min_level=3)
+        self.assertEqual(ex.plan.home_target.min_level, 3)
+
+    def test_a_cog_below_the_level_floor_does_not_count(self) -> None:
+        runner, ex = self._hunt(min_level=3)
+        runner.arm_battle_report(self._report(levels=(2,)))
+        tick = _win(ex)
+        self.assertEqual(ex.defeats, 0)
+        self.assertFalse(tick.handled)          # keep hunting, do not verify
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+
+    def test_a_cog_at_the_floor_counts(self) -> None:
+        runner, ex = self._hunt(min_level=3)
+        runner.arm_battle_report(self._report(levels=(3,)))
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+
+    def test_an_unread_level_still_counts(self) -> None:
+        """A plate that failed to parse is not evidence of the wrong cog.
+
+        Rejecting here would stall a hunt on an OCR hiccup, and VERIFY already
+        catches a systematic overcount by trusting the book's N/M.
+        """
+        runner, ex = self._hunt(min_level=5)
+        runner.arm_battle_report(self._report(levels=(None,)))
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+
+    def test_a_task_with_no_level_floor_counts_everything(self) -> None:
+        runner, ex = self._hunt(min_level=None)
+        runner.arm_battle_report(self._report(levels=(1,)))
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+
+    def test_no_battle_handler_keeps_the_old_behaviour(self) -> None:
+        """--no-battle, a stub handler, or any fake: count every win."""
+        _runner, ex = self._hunt(min_level=6)       # nothing armed
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+
+    def test_rejected_battles_never_reach_the_requirement(self) -> None:
+        """The whole point: a hunt for 3 high cogs is not met by 3 low ones."""
+        runner, ex = self._hunt(count=3, min_level=4)
+        runner.arm_battle_report(self._report(levels=(2,)))
+        for _ in range(3):
+            ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+            _win(ex)
+        self.assertEqual(ex.defeats, 0)
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+        runner.arm_battle_report(self._report(levels=(4,)))
+        for _ in range(3):
+            ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+            _win(ex)
+        self.assertEqual(ex.defeats, 3)
 
 
 if __name__ == "__main__":

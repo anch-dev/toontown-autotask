@@ -30,6 +30,7 @@ option-building half (:func:`build_task_options`) is pure.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -381,6 +382,8 @@ def run_init(
     playground_graphs: Optional[dict] = None,
     graph_path: Any = task_resolver.GRAPHS_JSON,
     resolve_fn: Callable[..., Any] = task_resolver.resolve,
+    known_playground_graph: Optional[str] = None,
+    known_playground_name: Optional[str] = None,
     log: Callable[..., None] = print,
 ) -> InitReport:
     """Run the four surveys and build the option list.
@@ -388,6 +391,11 @@ def run_init(
     Every reader is optional and individually fault-isolated: a reader that is
     missing or raises records an error and leaves its field None, so INIT always
     returns a usable report (a failed laff read must not cost you the task list).
+
+    ``known_playground_*`` is where a caller that read NO map page states the
+    playground it already knows -- the tasks-only refresh after a finished task.
+    It feeds the Toon HQ pickup option only; the report itself keeps saying it
+    read no location, because it didn't.
     """
     from book_reset import PLAYGROUND_GRAPHS
 
@@ -448,8 +456,8 @@ def run_init(
         json_tasks=json_tasks,
         # Toon HQ lives in the PLAYGROUND, so the pickup option targets the
         # playground graph even when the toon is currently out on a street.
-        playground_graph=report.playground_graph,
-        playground_name=report.area_name,
+        playground_graph=report.playground_graph or known_playground_graph,
+        playground_name=report.area_name or known_playground_name,
         graph_path=graph_path,
         resolve_fn=resolve_fn,
     )
@@ -492,8 +500,15 @@ class InitRunner:
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self, **kwargs) -> bool:
-        """Kick off a survey; False if one is already running."""
+    def start(self, delay: float = 0.0, **kwargs) -> bool:
+        """Kick off a survey; False if one is already running.
+
+        ``delay`` is a settle pause taken ON THE WORKER before the first click,
+        so the loop and the window keep ticking through it. INIT is triggered by
+        a mouse click on the dashboard, and the survey's own first click would
+        otherwise land within a frame of it -- while the game is still taking
+        focus, which eats that click (SURVEY_SETTLE in navigate_mission).
+        """
         import threading
 
         if self.busy:
@@ -503,6 +518,8 @@ class InitRunner:
 
         def work() -> None:
             try:
+                if delay > 0:
+                    time.sleep(delay)
                 self._report = run_init(**kwargs)
             except Exception as exc:            # pragma: no cover - defensive
                 self._error = f"init failed: {exc!r}"

@@ -417,6 +417,26 @@ class VirtualDoorAttachmentTests(unittest.TestCase):
         self.assertNotIn(3, route.node_ids)
         self.assertEqual(route.node_ids[-1], 2)
 
+    def test_degenerate_edge_does_not_capture_the_door_attachment(self) -> None:
+        # A self-loop (graph editors can author one by accident) measures as
+        # a zero-length corridor, whose ``contains`` used to answer True for
+        # every point in the world. Containment is ranked ahead of distance,
+        # so the loop beat the real corridor and the door attached at node 0
+        # — the route then straight-lined from the top of the street into a
+        # door 50 units past the end of it, skipping every intermediate turn.
+        graph = _door_street_graph()
+        graph.add_edge(0, 0, weight=0.0, width=None)
+        route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
+        self.assertEqual(route.points[-1], (50.0, 12.0))
+        # Attachment is the perpendicular foot on the corridor, not node 0.
+        self.assertAlmostEqual(route.points[-2][0], 50.0)
+        self.assertAlmostEqual(route.points[-2][1], 0.0)
+
+    def test_degenerate_corridor_contains_nothing(self) -> None:
+        point = CorridorArea((10.0, 10.0), (10.0, 10.0), 20.0, 20.0)
+        self.assertFalse(point.contains((10.0, 10.0)))
+        self.assertFalse(point.contains((500.0, -300.0)))
+
     def test_follower_reaches_the_edgeless_door(self) -> None:
         graph = _door_street_graph()
         route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)

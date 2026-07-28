@@ -110,5 +110,59 @@ class PerceptionSettleTests(unittest.TestCase):
         capture.wait_for_frame_after.assert_not_called()
 
 
+class PerceptionForegroundGateTests(unittest.TestCase):
+    """F1 goes to the FOCUSED window, so it is only pressed while that is the game."""
+
+    def _capture(self):
+        capture = Mock()
+        capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
+        return capture
+
+    def test_no_press_while_the_game_is_not_foreground(self):
+        capture = self._capture()
+        capture.is_foreground.return_value = False
+        perception = make_perception(capture, f1_settle="auto")
+
+        with patch("street_runtime.pg") as pg:
+            perception.read()
+
+        pg.press.assert_not_called()
+        capture.wait_for_frame_after.assert_not_called()
+        # The frame is still read: a stale panel beats no perception at all.
+        capture.get_screenshot.assert_called_once()
+
+    def test_press_resumes_when_focus_comes_back(self):
+        capture = self._capture()
+        capture.is_foreground.return_value = True
+        perception = make_perception(capture, f1_settle="auto")
+
+        with patch("street_runtime.pg") as pg:
+            perception.read()
+
+        pg.press.assert_called_once_with("f1")
+
+    def test_capture_without_the_probe_still_presses(self):
+        """window_capture has no is_foreground; unknown must mean "press"."""
+        capture = Mock(spec=["get_screenshot"])
+        capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
+        perception = make_perception(capture, f1_settle=0.0)
+
+        with patch("street_runtime.pg") as pg:
+            perception.read()
+
+        pg.press.assert_called_once_with("f1")
+
+    def test_foreground_only_off_presses_regardless(self):
+        capture = self._capture()
+        capture.is_foreground.return_value = False
+        perception = make_perception(capture, f1_settle=0.0)
+        perception.foreground_only = False
+
+        with patch("street_runtime.pg") as pg:
+            perception.read()
+
+        pg.press.assert_called_once_with("f1")
+
+
 if __name__ == "__main__":
     unittest.main()

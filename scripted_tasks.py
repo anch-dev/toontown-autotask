@@ -30,6 +30,7 @@ A task object (every field optional except ``kind``; omitted fields take the
       "npc": null,
       "cog": "Bloodsucker",          # canonical cog / generic 'Cogs' / dept
       "item": null,
+      "activity": null,           # RECOVER_ACTIVITY only ("Fishing")
       "summary": null,
       "count": 6,
       "min_level": null,
@@ -122,8 +123,8 @@ def task_to_json(task: "Task") -> dict[str, Any]:
     Round-trips exactly through :func:`task_from_json`.
     """
     out: dict[str, Any] = {"kind": task.kind}
-    for name in ("npc", "cog", "item", "summary", "count", "min_level",
-                 "stories", "dept", "slot"):
+    for name in ("npc", "cog", "item", "activity", "summary", "count",
+                 "min_level", "stories", "dept", "slot"):
         value = getattr(task, name)
         if value is not None:
             out[name] = value
@@ -159,6 +160,7 @@ def task_from_json(data: dict[str, Any]) -> "Task":
         npc=data.get("npc"),
         cog=data.get("cog"),
         item=data.get("item"),
+        activity=data.get("activity"),
         summary=data.get("summary"),
         count=data.get("count"),
         min_level=data.get("min_level"),

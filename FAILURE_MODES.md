@@ -16,7 +16,402 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
-## FM-20: nothing confirms WHICH cog was fought — every battle counts toward the task — OPEN
+## FM-28: "Recover 4 Goldfish by: Fishing" reads as a DELIVER, then as a generic cog hunt — MITIGATED 2026-07-28
+
+**Symptom:** `reference_ui/tasks_book/toontasks_1_recover_by_fishing.png` came
+back as `DELIVER`. Fishing is not implemented anywhere in the bot, so any
+reading that is not a refusal is a wrong one.
+
+**Root cause:** `by:` was not in the label vocabulary. OCR read it cleanly
+(`'by'` at 0.999) and `_snap` correctly matched nothing — but the label is a
+CLOSED field, so `CompositeReader` fell through to the rendered-line secondary,
+which returns the nearest entry whatever the line says, and it answered `to:`.
+The same hazard as FM-24, one field over.
+
+Worse than the wrong kind is what a *fixed* label vocabulary alone would have
+given: the card is headed RECOVER and laid out exactly like a cog recover, so
+`by:` mapping to plain RECOVER makes "Fishing" a cog source, which snaps onto
+nothing, which leaves `cog=None` — a **generic hunt**, sending the toon to farm
+a street for an item no cog carries.
+
+**Fix:** `vocab.BY_LABEL` + `vocab.ACTIVITIES` (closed, currently just
+`Fishing`), and its own kind `RECOVER_ACTIVITY` carrying `Task.activity` and
+`supported=False`. `KIND_HEADING` maps it back to the `RECOVER` heading it
+prints, so the header still corroborates. `task_resolver` refuses it with the
+reason ("recovering by fishing is not supported"), which parks the run on the
+dashboard instead of driving anywhere.
+
+**Also fixed here:** the card's bar OCRs as `'O of4 recovered'` — a zero read as
+the letter O *and* the space after "of" swallowed. The progress regex rejected
+both, so the line fell through to the rendered-line fallback, which guessed
+`0 of 1`. A wrong N/M is worse than none: VERIFY trusts the book's numbers over
+its own tally. `_PROGRESS_RE` now accepts `O`/`o` as a digit and an absent
+space (`test_task_reader.TestProgressPattern`).
+
+**Verified:** reads `RECOVER_ACTIVITY` / item `4 Goldfish` / activity `Fishing`
+/ `cog=None` / progress `(0, 4)`, resolves to a refusal naming fishing, and
+round-trips through the injection schema. Regression tests:
+`test_tasks_book.RecoverByActivityTests`, `test_task_reader.TestLabelKinds`.
+
+## FM-27: a grey cog portrait costs a RECOVER card its "from:" label, and the bot hunts every cog — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** on
+`reference_ui/tasks_book/toontasks_2_wanted_and_recover.png`, the lower card —
+*RECOVER / 5 Adding Machines / from: / Cashbots / Anywhere / 0 of 5 recovered* —
+read as `DEFEAT_COG cog='Cashbofs 5 AddingMachine'`, and the bot then targeted
+**every** cog on the street instead of Cashbots.
+
+**Evidence:** OCR read every line well (`'Cashbofs'` 0.94, `'5 AddingMachine'`
+0.98). But `find_lines` never produced a `from:` line at all, and
+`normalize_card` found only **one** icon on the card instead of two.
+
+**Root cause: a desaturated portrait is a hole in its own icon square.**
+Icon detection is `(S >= 90) & (V > 60)`, which finds the icon's coloured
+backing square. A Cashbot's head is **grey**: measured over the right-hand
+icon, median S is 28 and only 44% of the square passes the gate (the working
+captures measure 0.62–0.94), so the component failed
+`area > 0.45 * w * h` and no icon box was emitted.
+
+Then the cascade. Icon interiors are excluded from text ink *by their boxes* —
+with no box, the portrait's dark pixels became ink, and the row-profile bander
+merged them with the `from:` label sitting beside them into one 67-row band
+(rows 60–127). `_split_band` only emits bands of `BAND_H_MIN..BAND_H_MAX` =
+6..60 rows, so the whole band was discarded. No label → no kind → the header
+decided `DEFEAT` → a DEFEAT card never groups its icon captions (that branch is
+skipped because their target line sits where a caption would) → the item and cog
+captions were joined by `_read_wrapped_target` into one cog name → `_dept_of`
+found no department → `homing_spec` returned `("any", ())`, which is *every cog*.
+
+**Fix (one line):** `_fill_holes` on the saturation mask before component
+analysis. What is saturated is the backing square; the portrait on it is an
+enclosed hole and belongs to the icon.
+
+**Verified:** the right-hand icon is found, the `from:` label survives, and the
+card reads `RECOVER cog='Cashbot'` → `Punchline Place: defeat 5x Cashbot` with
+homing restricted to the eight Cashbot names. All 16 reference cards across
+both fixture sets are unchanged. It also confirmed the FM-24 `count_known`
+design: this recover card *does* print `0 of 5 recovered`, so it verifies on the
+book's own N/M, while the single-item card (no bar) takes the `pending` path.
+Regression tests: `test_tasks_book.TwoCardPageTests`.
+
+## FM-26: a DELIVER card is read as a cog hunt for "Professor Wiggle A Goldfish Receipi" — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** the card in
+`reference_ui/tasks_book/toontasks_1_deliver.png` — *DELIVER / A Goldfish
+Receipt / to: / Professor Wiggle / Professor Wiggle's House of Giggles /
+Punchline Place / Toontown Central* — came back as
+`DEFEAT_COG cog='Professor Wiggle A Goldfish Receipi'`, resolving to "farm
+Professor Wiggle A Goldfish Receipi on Punchline Place".
+
+**Evidence:** the OCR read every line perfectly (`DELIVER` 0.999, `to` 0.999,
+the building 0.988). Nothing downstream knew the kind existed.
+
+**Root cause, a cascade from one missing word.** `DELIVER` was not in
+`vocab.HEADERS`, so there was no template and the heading fell through to
+`DEFEAT` (0.416). The icon-band label was read against `from:` / `Return to:`
+only, so it could not say otherwise. With the card taken for a DEFEAT, caption
+grouping never ran — that branch is skipped for WANTED/DEFEAT precisely because
+their target line sits where a caption would — so the two icon captions landed
+in `leftover` and `_read_wrapped_target` **joined them into one cog name**, and
+the building line, third in `leftover`, was dropped entirely.
+
+**Fix.** `DELIVER` + `TO_LABEL` in the vocabulary, a harvested `deliver.png`
+header template, and a `VISIT`-shaped parse branch (item caption left, NPC
+right, `claim_building` underneath). `task_resolver` sends `DELIVER` down
+`_resolve_visit`: a delivery is a visit carrying something — same door, and
+handing the item over is part of the NPC conversation, which is the user's half
+either way. `task_missions` / `TaskExecutor` needed no change; a DOOR
+destination already plans a VISIT mission and parks inside for the user.
+
+**The kind now comes from the LABEL, not the heading.** The mid-band label names
+what the right-hand portrait is *for* (`from:` a cog, `to:` an NPC, `Return to:`
+a turn-in), so it identifies the kind outright, and it reads at 0.8–1.0 where
+the slab-font headers read at 0.35–0.6. That mattered immediately: a sixth
+template made the header matcher *worse*, with DELIVER outscoring DEFEAT on the
+DEFEAT fixture 0.411 to 0.405 — a hundredth, on a font that ships only as a
+Panda3D `.bam` and so can only be matched as harvested pixels. `classify` now
+takes the words the card could actually be: one to corroborate when the label
+has settled it, else the three `UNLABELLED_HEADERS`.
+
+**Verified:** all 13 reference cards read the right kind, and the heading in
+`raw_lines[0]` now always agrees with it (it did not before: a DELIVER template
+won the six-way vote on the COMPLETE and RECOVER book cards). The DELIVER card
+resolves to `Punchline Place: enter 'Professor Wiggle's House of Giggles'`.
+Regression tests: `test_tasks_book.DeliverCardTests` and the rewritten
+`test_task_reader.TestHeaderClassifier`, which pins the six-way limitation as
+well as the narrowed question.
+
+## FM-25: a COMPLETE task is unresolvable unless it is handed in at Toon HQ — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** a finished task
+(`reference_ui/tasks_book/toontasks_1_complete_at_building.png`) read
+correctly — kind `COMPLETE`, NPC `Sharky Jones` — and then resolved to
+**unresolved: COMPLETE task: the card names nowhere to turn it in**. Only the
+COMPLETE cards saying `Toon HQ` had ever worked.
+
+**Evidence:** every line was on the Task. `raw_lines` held
+`['COMPLETE', 'Return to:', 'A Goldfish Receipi', 'Sharky Jone',
+'14 Karat Goldfish', 'Loopy Lane', 'Toontown Central']`, and the location came
+back `street='Loopy Lane', playground='Toontown Central', building=None`. The
+building name was read off the card and then dropped on the floor.
+
+**Root cause:** `parse_card` claims the body lines above the recognised
+locations as the building name **in the VISIT branch only**. On a COMPLETE card
+those lines fell through to the trailing "unclaimed lines: keep raw" loop, which
+only applies *locations* — so `14 Karat Goldfish` matched nothing and vanished.
+`_resolve_complete` then saw a card with no building and no `toon_hq` and
+correctly reported that the card named nowhere. The resolver had handled the
+named-building shape since it was written (it routes it through `_resolve_visit`
+exactly like a visit); it was simply never fed one.
+
+**Fix:** the leftover-lines→building block is now a local `claim_building()`
+shared by VISIT and COMPLETE. Plus a fallback in `_resolve_complete`: a building
+that matches no door no longer costs a card the HQ Officer it *also* names —
+Toon HQ is tried before giving up.
+
+**Verified:** the card resolves to `Loopy Lane: enter '14 Karat Goldfish'
+(node 45)` and plans a drivable door mission; the Toon HQ card
+(`toontasks_1_complete.png`) is unchanged. Regression tests:
+`test_tasks_book.CompletedAtANamedBuildingTests` and two resolver tests for the
+unmatched-building fallback.
+
+## FM-24: "Recover <item> from: The Cogs" reads as a hunt for Big Wigs — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** the card in
+`reference_ui/tasks_book/toontasks_1_recover.png` — *RECOVER / A Goldfish
+Receipt / from: The Cogs / Anywhere* — came back as
+`RECOVER cog='Big Wig'`, i.e. a hunt for one specific level-8 Bossbot.
+
+**Evidence:** the OCR was fine (`'The Cog'` at 0.91 confidence — the plural's
+`s` is clipped by the caption's baseline). The damage was downstream: the card's
+`from:` caption was read against `COG_PLURALS + COG_NAMES`, a 64-entry
+vocabulary of *specific suits* with no way to say "any cog". The snap missed
+(cutoff 72), so `CompositeReader` fell through to the rendered-line secondary —
+which returns the NEAREST vocabulary entry whatever the line says — and it
+answered `Big Wigs` at 0.57.
+
+**Root cause, two halves.** (1) The vocabulary could not express the source.
+A RECOVER card's holder is the WANTED target language — specific suit,
+department, generic, level-gated — plus the definite article the game prints on
+the generic and department forms (`The Cogs`, `The Sellbots`) and never on a
+specific one (`Legal Eagles`, see `key_from_legal_eagle.webp`). (2) Nothing
+stopped the reader **inventing** one. A guessed suit name is far worse than no
+name: it picks the street by that suit's department and arms homing on that one
+name, so the toon walks past every cog the item actually drops from. Same
+lesson as FM-14, one field over.
+
+**Fix:** `task_vocab.cog_source_candidates()` (the target language + articled
+forms) and `task_reader._parse_cog_source()`, which strips the article — except
+on the two suits whose NAME starts with one — and runs the rest through
+`_parse_target`, so generic / department / level-gated / specific all land in
+the fields the resolver already reads. The field is now set **only** on an
+`ocr+snap`; anything else leaves `cog` unset and flags it in `raw_fields`, which
+degrades to a generic hunt instead of a wrong specific one.
+
+**Second half — the task could never end.** A RECOVER card prints no count (the
+item drops at random), so `CogSpec.count` was None, `defeat_count` fell back to
+1, and the executor acked the task after the first won fight whatever dropped.
+The book cannot help with an N/M either: a recover card has no progress bar, and
+a finished task is not ticked but **REPLACED** by its turn-in card. So the plan
+now carries `count_known=False` — the tally may never ack on its own,
+`defeat_count=1` exists only to bring every won fight back to the book — and
+`ProgressReading` carries the coarser `pending`: is the task's card still on the
+page (`navigate_mission.task_on_page`)? Gone means done. Still there means keep
+hunting, for free. Unreadable means keep hunting *and* spend a verify round, so
+a reader that never works parks the run instead of acking blind. An EMPTY read
+is "cannot tell", never "gone" — `read_tasks_via_book` returns `[]` both for a
+toon with no tasks and for a page it never reached.
+
+**Verified:** the card reads `RECOVER cog='Cogs'` / item raw / Anywhere and
+resolves to a generic hunt with the homing spec `("any", ())`. Regression tests:
+`test_tasks_book.GenericRecoverCardTests`, `test_task_reader.TestParseCogSource`,
+`test_task_executor.CountlessHuntTests`,
+`test_navigate_mission.TaskOnPageTests`. **Live run still pending** — the
+card-gone verification has only been exercised against fakes.
+
+## FM-23: routing to a Loopy Lane door straight-lines across the street from the wrong end — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** a mission targeting `14 Karat Goldfish` on
+`loopylane` aimed at the door from far too early — the route left the street
+backbone at node 5 and drew one 278-unit segment to the doormat, across every
+turn the toon still had to walk.
+
+**Evidence:** `GraphPlanner.plan((-57.9, 94.3), target_id=45)` returned
+
+```
+__route_start__ -> 1 -> 2 -> 3 -> 4 -> 5 -> __door_attach__ (= node 5's own position) -> 45
+```
+
+The attachment node landed *on top of node 5*, 278 units from the door, instead
+of on the corridor beside it.
+
+**Root cause: a degenerate corridor claims to contain the whole world.**
+`loopylane` carries a stray self-loop, `{"start": 5, "end": 5, "distance": 0.0}`
+— a graph-editor accident, harmless to routing itself and therefore never
+noticed. `_attach_target_door` ranks candidate corridors by
+`(not contains, gap)`, containment first, so that "the corridor whose area
+contains the door" always beats a merely-near one. For the self-loop,
+`corridor_area(pos5, pos5, …)` builds a zero-length `CorridorArea`, whose
+`measure()` returns `(0.0, 0.0)` for **every** point (the `length <= 0` guard in
+`_segment_measurement` short-circuits before projecting), and `contains()` then
+tests `0 <= 0 <= 0` and `-20 <= 0 <= 20` — True, for any point on the map. The
+degenerate edge therefore contained the door, sorted ahead of the genuinely
+nearest corridor (14→15, gap 26.5), and won.
+
+`project_to_segment` on the same edge returns `t = 0.0`, so the attachment
+landed exactly on node 5 and the final-approach edge became the 278-unit
+straight line the user saw. Note the split also collapses: `remove_edge(5, 5)`
+followed by `add_edge(5, ATTACH)` and `add_edge(ATTACH, 5)` is one undirected
+edge written twice.
+
+**Fix (three parts, `navigation.py` + `graphs.json`):**
+- `CorridorArea.contains` returns False when `length <= 0`. A zero-length
+  corridor is a point, not a rectangle; it contains nothing. This is the actual
+  defect — the ranking was right, the predicate lied to it.
+- `_attach_target_door` and `plan`'s start projection both skip zero-length
+  edges. There is nothing to splice a node onto along a point, `t` is
+  meaningless there, and splitting a self-loop mangles the graph as above.
+- The stray `5–5` edge is deleted from `loopylane` (and `loopylane_old`).
+
+Either half of the fix alone is sufficient for this street; both are in because
+the data fix does not generalise (any editor session can author another
+self-loop) and the code fix does not tidy the graph.
+
+**Verified:** the route now runs the full backbone
+`… -> 13 -> 14 -> __door_attach__ (-584.7, 34.6) -> 45`, attaching perpendicular
+to corridor 14→15 and walking the last 26.5 units into the door; the offline
+follower sim drives it to arrival in 707 steps. Re-injecting the self-loop
+in-memory no longer changes the route. Regression tests:
+`VirtualDoorAttachmentTests.test_degenerate_edge_does_not_capture_the_door_attachment`
+and `.test_degenerate_corridor_contains_nothing`.
+
+## FM-22: a finished task restarts itself, then the run dies printing "Stopped." — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-27):** after a task completes the bot reads the task
+page, then runs the *entire* INIT sequence (reading the task page a second
+time), and some time later the console prints a bare `Stopped.` and the
+dashboard stops responding.
+
+**Evidence:** recording `20260727-020833` (a `--task-mission` Bloodsucker hunt
+on Loopy Lane). The state trace shows the completion three times over:
+
+```
+row 5852  ACQUIRING  | hunting 2/2 Bloodsucker      <- believed complete
+row 5853  IDLE       | IDLE - WAITING TO START      <- exactly ONE tick
+row 5854  ACQUIRING  | LEG 1/2 loopylane ...        <- the same task, restarted
+```
+
+and then from row 15890 an unbroken `FAILED ("no coordinate lock within 15s")
+→ ACQUIRING → FAILED` oscillation, ten times, before the telemetry stops
+mid-tick with no terminal record.
+
+**Three independent bugs, in the order they fire.**
+
+1. **The acked task was resurrected.** `TaskExecutor._activate` took its task
+   from `runner.current_task`, which deliberately *outlives* the ack — it is the
+   runner's display/queue slot, and the gag-shop `hold` depends on that
+   (task_executor.py's `hold` docstring). Nothing marked it consumed, so with
+   `auto_start` on (the `--task-mission` flag) the executor re-planned the
+   just-acked task one tick after parking. The same path made `_park_failed`
+   pointless: park, re-activate, fail, forever.
+2. **The after-a-task survey blinded the runner.** `task_finished` starts the
+   book survey on `init_runner`; because of (1) the runner was back in
+   ACQUIRING a tick later, so the Shticker book covered the F1 panel while the
+   FSM was driving. The `panel_blocked` guard that exists for exactly this
+   listed only `progress_reader` and `gag_reread` — `init_runner` was missing.
+   So the runner failed the mission every 15 s on coordinates the bot itself
+   was hiding, which is FM-12's lesson re-learned through a third reader.
+3. **The crash was mute.** `stop_reason` starts as `"Stopped."` and every
+   `break` overwrites it, so that string on the console *means* an exception
+   escaped the loop — but the `finally` printed it, held the dashboard 15 s
+   with a dead loop behind it (the "unresponsive" window), and only then did the
+   interpreter get to print the traceback. A crash was indistinguishable from a
+   clean shutdown followed by a frozen window.
+
+**Fix (landed).**
+
+- `TaskExecutor._done_with` records the task the executor has acked or given up
+  on, and `_activate` refuses it. Per-task, not a latch: `auto_next` still
+  chains into a *different* queued task, and a deliberate re-run still works
+  because the dashboard's START goes through `offer_plan`, which `_activate`
+  honours first.
+- `init_runner.busy` joined the `panel_blocked` term.
+- The loop grew an `except Exception` that prints the traceback *first*, names
+  itself `CRASHED: <exception>` on the console and in the dashboard, and exits
+  non-zero.
+
+**And the survey it runs is now the right size.** A finished task genuinely
+needs a fresh task LIST — an NPC replaces the card rather than ticking it, so
+nothing else is honest — but it does not need the map or gag pages. The toon
+has not moved while parked (and an INIT-sourced area would *overwrite* a zone
+transition observed during the task, which is strictly worse information), and
+gag stock is folded in from each fight's `BattleReport` as it ends. So
+`start_task_refresh` re-reads the ToonTasks page only, and `apply_task_refresh`
+is allowed to touch the picker and nothing else. `run_init` gained
+`known_playground_graph`/`known_playground_name` for it: a survey that read no
+map page must still be able to offer the Toon HQ pickup, which is the only
+option a toon whose last task just finished may have left.
+
+**Verified:** `test_task_executor.FinishedTaskStaysFinishedTests` (5 tests —
+completion, parked failure, START re-run, auto_next chaining) fails without the
+`_done_with` guard and passes with it; `test_bot_init` covers the tasks-only
+survey still offering Toon HQ and a real location still winning. (2) and (3)
+live in `main()`, which has no test harness — they need a live run to confirm,
+and (3) is what will name the fourth bug if one is still there.
+
+## FM-21: an off-graph position ended the run outright — MITIGATED 2026-07-27
+
+**Symptom (user, 2026-07-27):** the planner reports the toon is too far from
+the navigation graph and the run stops with `MISSION FAILED ... cannot plan`.
+No recovery was attempted, and the process exited.
+
+**Mechanism — the failure was on the wrong side of the integration seam.**
+`GraphPlanner.plan` raises when the start position is further from every edge
+than `maximum_start_distance` (45 units). That call lived in `main()`'s tick
+body, *after* `runner.update()` had already returned, and its `except
+ValueError` set `stop_reason` and `break`-ed the loop. So:
+
+- no detector could see it (detectors are polled inside `update()`),
+- there was no `AnomalyKind` for it and no state to map one to,
+- and the `break` ignored the `executor_handled` / `restock_trip` guards that
+  the *other* terminal path (`directive.failure`) carries — so a plan refusal
+  during a gag-shop restock trip killed the process, which is the exact M5
+  failure those guards exist to prevent.
+
+**Why it deserves a recovery at all.** There are two ways to be off-graph and
+they want opposite responses. Either the coordinate was **misread** — the F1
+panel is OCR'd and a squished info bubble produces confident, steady, wrong
+numbers (FM-6; the ~440-unit jump in recording 20260722-042637) — in which case
+nothing is wrong with the toon and moving it slightly is enough. Or the toon
+**really is** somewhere the graph does not cover, and the honest answer is the
+universal one: go back to the playground.
+
+**Fix (landed).** The refusal is reified as `mission_contracts.PlanFailure`,
+reported on `Observation`/`TickSnapshot`, and mapped
+`AnomalyKind.PLAN_FAILED → RECOVER_LOCALIZATION`.
+`localization_recovery.LocalizationRecovery` spends the cheap test first: it
+wiggles (the FM-3 forward-pulse-plus-sweep, now a shared primitive rather than
+a re-derivation), returns DONE, and lets the runner's ordinary
+ACQUIRING → re-lock → re-plan decide whether it worked. Being *re-entered* is
+the failure signal, so the handler counts attempts and escalates to the RESET
+chain after two. `navigation.OffGraphError` (a `ValueError` subclass, so every
+existing caller is unaffected) carries the distance/limit so the detector can
+tell an off-graph refusal from "no route to target" — the latter is a
+graph/mission bug that wiggling cannot fix, so it is deliberately NOT claimed
+and still fails immediately.
+
+**Preserved behaviour.** With no detector registered
+(`--no-localization-recovery`) MissionRunner fails the mission with the
+identical message, one tick later. The plan attempt no longer `break`s, so the
+restock-trip guard bug above is gone as a side effect.
+
+**Verified:** `test_localization_recovery.py` (24 tests) covers the error type,
+the shared wiggle primitives, unclaimed-failure-still-fails, detector routing,
+the attempt budget and its reset, and the end-to-end runner path;
+`test_drive_tick.py` covers the refusal being data rather than an exception.
+Not yet seen live.
+
+## FM-20: nothing confirms WHICH cog was fought — every battle counts toward the task — PARTLY FIXED 2026-07-27 (level yes, name not yet)
 
 **Symptom (user, 2026-07-27):** a cog hunt banks a defeat for any battle that
 ends, including fights the bot did not choose — a joined battle (FM-15), a cog
@@ -43,7 +438,44 @@ path uses: rendered UI text at full size instead of a 30 px world-space tag, so
 it does not sit at the noise floor the way `nametag_classifier`'s level digits do
 (NAMETAG_YOLO.md).
 
-Three pieces are missing:
+**What landed 2026-07-27 — the channel, and the level half of the identity.**
+Piece 3 below is done and piece 1 is what remains. Every resolved fight now
+publishes a structured `battle_report.BattleReport` on
+`BattleHandler.last_battle_report` (`battle_report.py`, a pure module: stdlib +
+`gag_stock`, everything else duck-typed, so the seam unit-tests with no cv2 and
+no game). It carries the levels the cog plates read — which cost nothing, the
+plates are parsed every CHOOSING frame — plus a `cog_names` tuple that is
+present in the shape and always `None` until the click below exists.
+`task_executor._defeat_counts` asks `battle_report.hunt_verdict` whether the
+fight satisfies the plan's own `HomeTarget`, and a battle whose cog was **read**
+below the task's `min_level` no longer increments the tally. So the "defeat N
+level 3+ Cogs" case — the one the user raised — is closed.
+
+Direction of the seam matters and is deliberate: **combat reports, the caller
+judges.** `BattleHandler` stays task-agnostic (and stdlib-only at import, which
+is what keeps it testable without a GPU); the executor owns the judgment,
+because the task's vocabulary and the classifier's are different vocabularies —
+the same distinction `task_resolver.homing_spec` exists for (FM-14).
+
+The verdict is **lenient in the same asymmetric way as the homing lock**
+(FM-18): only evidence actually READ may reject. An unread plate counts, a
+missing report counts (`--no-battle`, a stub handler, any fake), and a
+multi-cog roster counts if *any* of its cogs satisfies the spec. Being strict
+would stall a hunt on an OCR hiccup, and the VERIFY phase is still there to
+catch a systematic overcount by trusting the book's N/M.
+
+Not addressed by this: a battle the bot did not choose still counts if its cog
+happens to pass the level floor (a joined fight, FM-15), and nothing checks the
+cog's *name*. Both need the click.
+
+**Verified:** `test_battle_report.py` (27 tests: the report, the verdict's
+lenient and rejecting cases, the gag reader), `test_task_executor.py`
+`DefeatIdentityTests` (7 tests: the floor reaching the gate, a low cog never
+reaching the requirement, no-handler fallback), `test_battle_handler.py`
+`BattleReportPublicationTests` (publication once per fight, incl. the
+exit-retry). Not yet seen live.
+
+One piece is missing (and one is now moot):
 
 1. **The click that opens it.** `combat_actions.click_cog_target`
    (`combat_actions.py:211`) assumes clicking the status plate selects a cog and
@@ -55,19 +487,19 @@ Three pieces are missing:
 2. **A place in the battle loop to do it.** Naturally at the start of the first
    CHOOSING phase, before any gag click: identity is only useful while the fight
    can still be abandoned via RUN.
-3. **A channel to the task handler.** `BattleHandler` already summarizes the
-   fight (`last_battle_summary`); the executor needs the *structured* verdict —
-   name/level/dept — on the result, and `_step_run` needs to count a defeat only
-   when it matches the plan's `CogSpec`. With that, an accidental fight is fought
-   and simply not counted, and a *deliberate* mismatch (homed into the wrong cog)
-   can RUN instead of wasting gags.
+3. ~~**A channel to the task handler.**~~ **DONE 2026-07-27** — see above.
+   `BattleReport` is the structured result and `hunt_verdict` the judgment;
+   landing the click means filling `cog_names` and nothing at the call sites
+   changes. The remaining upside of the click is the *deliberate* mismatch:
+   with a name read at the first CHOOSING phase the bot could RUN instead of
+   spending gags on a cog that was never going to count.
 
 Related: FM-18 (homing into a wrong-level cog) is the *upstream* half of the same
 problem — this panel read is what would catch it at the last possible moment, and
 is the answer to the residual FM-18 leaves open (a cog whose level was never
 read at all).
 
-## FM-19: a door's forward-block leaves the toon standing still — OPEN
+## FM-19: a door's forward-block leaves the toon standing still — FIXED 2026-07-28
 
 **Symptom (user, 2026-07-27):** when forward is blocked by a **door**, the toon
 stops and stays stopped. When forward is blocked by a **cog** it turns and
@@ -105,20 +537,41 @@ the planner chose, every key is off again — this time with a perfectly large
 bias. Only the inner-radius `block_forward` branch substitutes a definite
 away-turn.
 
-**Fix direction (nothing landed):** make *forward vetoed* imply a definite
-rotation, exactly as *no gap at all* already does. FM-4 established the invariant
-"a blocked tick never releases every key" and pinned it for `blocked`; it was
-simply never extended to `forward_blocked`.
+**Fix (landed 2026-07-28, offline-validated).** *Forward vetoed* now implies a
+definite rotation, exactly as *no gap at all* already did. FM-4 established the
+invariant "a blocked tick never releases every key" and pinned it for `blocked`;
+it was simply never extended to `forward_blocked`. Both seams now carry it:
 
-- In `apply_heading_bias`: when `forward_allowed` is False and neither turn key
-  survived the deadband, hold a turn toward the sign of `target_bearing`, falling
-  back to `away_direction`. Cheap and local.
-- In `apply_door_guard`: if a veto removes the last surviving turn key while
-  forward is already False, command `away_direction` rather than returning a
-  key-free command. The guard may still never grant forward — that part is the
-  irreversibility rule (FM-8) and must not be relaxed.
-- Test invariant to pin, mirroring the existing `--rerun` counter: **no tick may
-  emit zero keys while forward is vetoed**, doors included.
+- `street_runtime.apply_heading_bias`: with `forward_allowed` False and neither
+  turn key surviving the deadband, `forced_turn_direction` holds a rotation
+  toward the sign of the chosen bearing — the wedge is painted relative to the
+  FACING, so rotating toward the free gap is what moves the veto off dead-ahead —
+  falling back to `away_direction` and finally to LEFT, since a bearing of
+  exactly 0 with no commitment may still not emit zero keys.
+- `door_avoidance.apply_door_guard`: when a veto removes the last surviving key
+  while forward is already False, the guard commands
+  `DoorGuardState.escape_direction` (the block's own `away_direction` while
+  latched, else away from the nearest door on a vetoed side — rotating away is
+  what carries it out of the approach cone). That turn may point at a cog the
+  gap planner was steering away from, and that is the accepted trade: rotating in
+  place cannot walk into a cog, whereas a door is irreversible and a frozen toon
+  is a lost run. **Forward is still never granted** — FM-8, untouched.
+
+**Which path it actually was.** A sweep of every forward-vetoed single-door
+geometry (door bearing -60..+60 by 1°, distance 4-12.9 units, nine route pulls;
+3960 vetoed ticks) says the freeze is entirely the SECOND path: **116 key-free
+ticks, every one of them with a large bias** (e.g. a planner target of -44.8°),
+none from the deadband. The mechanism is the pair of reference frames — the
+planner picks the free gap on the door's own side because that is where the route
+pull points, and the guard's ±60° cone is far wider than the ~26-31° door wedge,
+so it vetoes exactly that turn. The deadband story above is real in principle but
+was **not reachable from a lone door**: a wedge wide enough to cover dead ahead
+pushes the gap edge past 7° on its own. 0 key-free ticks after the fix.
+
+Pinned by `test_navigate_street.HeadingBiasTests` (the whole deadband band ×
+every away-side commitment: forward vetoed ⇒ exactly one turn key) and
+`test_door_avoidance.KeyFreeTickTests` (the veto of a last key, an already
+key-free command, both sides vetoed, and that no branch grants forward).
 
 ## FM-18: homing locks before the level is ever read, and never re-checks — MITIGATED
 
@@ -228,6 +681,19 @@ Note the interaction with FM-20: a run-away must NOT count toward a cog hunt, an
 today the `BATTLE -> ACQUIRING` edge is exactly what increments the tally — so
 resuming instead of escalating makes the miscount reachable on a path that
 currently avoids it by accident. The two want landing together.
+
+**Update 2026-07-27 — the missing mechanism now exists; the policy change does
+not.** `HandlerResult.done(reset_graph=, reset_area=)` used to be consulted only
+on a RESET→DONE, so a non-RESET handler had no way to report "recovered, but
+somewhere else": its only options were DONE (resume in a frame the toon may have
+left) or ESCALATE (the full book reset this FM is about). It is now honoured in
+every handler state — a non-RESET DONE records the area as ground truth and lets
+ACQUIRING's leg/area reconciliation follow it (INTEGRATION.md §2).
+
+`battle_handler` was deliberately NOT changed. Flipping the run-away path to
+`done()` is a live behaviour change entangled with FM-20's tally, exactly as the
+paragraph above says, and it wants a live session to confirm the run leaves the
+toon on the same street. The seam is no longer the blocker; the policy call is.
 
 ## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — GAME BUG, recovery known
 
@@ -614,15 +1080,26 @@ dashboard. When the battle UI returns for round 2 the engine then just
 - *Coordinate-based exit (authoritative).* The battle is over when the **F1
   coordinate panel is readable again** — hidden by the game during battle,
   back only while roaming. `run_battle` now takes a `coords_probe`
-  (`frame -> bool`) and exits after `exit_coords_reads` (3) **consecutive**
-  successful reads (~1 s debounce vs an OCR fluke). Measured on the 9 local
+  (`frame -> bool`) and exits after `exit_coords_reads` **consecutive**
+  successful reads. Measured on the 9 local
   battle recordings: **0 of 656 battle frames** read a position, vs 60–100%
-  on genuine street frames — a zero-false-positive signal. The old
+  on genuine street frames — a near-zero-false-positive signal. The old
   toon-panel/phase evidence is downgraded to telemetry on the debug
   snapshot; it no longer triggers exit. `battle_handler._exit_confirmed`
   keys on the same probe, and because exit now *implies* readable
   coordinates, the resume tick immediately has a valid position — the
   coordinate-hunt → book-reset cascade cannot recur.
+
+  **Amended 2026-07-28: the debounce is 8 reads, not 3.** Live, the same
+  false exit came back as `battle over after 1 round(s) (coordinates
+  readable x3)` — the battle camera swings between rounds and some angles
+  briefly uncover the F1 panel, so three *consecutive* reads (~1 s) are
+  reachable mid-fight. The recordings simply never held that camera angle,
+  which is why the offline measurement said zero. 8 reads (~3 s at the
+  default 0.4 s tick) is longer than any inter-round camera swing; the price
+  is ~2 s of extra idling after a genuine win. The signal is still one-sided
+  — a battle frame *can* read a position, a street frame effectively always
+  can — so length of the run, not the reading itself, is what carries it.
 
 - *Multi-round alternation + no silent PASS.* `ThrowSquirtPolicy` alternates
   THROW/SQUIRT each round (parity persists across the attack movie via the

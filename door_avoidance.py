@@ -128,6 +128,33 @@ class DoorGuardState:
             return None
         return min(self.threats, key=lambda threat: threat.distance)
 
+    @property
+    def escape_direction(self) -> float:
+        """A definite rotation side away from the vetoing doors (FM-19).
+
+        ``away_direction`` while the inner block is latched — that one is the
+        planner's own committed side. Otherwise the side away from the
+        nearest door on a vetoed side: a door vetoes the turn TOWARD it, and
+        rotating the other way is what carries it out of the approach cone
+        and releases the veto. Falls back to the lone veto flag and finally
+        LEFT, so a caller with every key off can always name one (+1 = left,
+        -1 = right, as everywhere else).
+        """
+        if self.block_forward and self.away_direction != 0.0:
+            return self.away_direction
+        vetoed = [
+            threat
+            for threat in self.threats
+            if (threat.bearing > 0.0 and self.veto_left)
+            or (threat.bearing < 0.0 and self.veto_right)
+        ]
+        if vetoed:
+            nearest = min(vetoed, key=lambda threat: threat.distance)
+            return -1.0 if nearest.bearing > 0.0 else 1.0
+        if self.veto_left != self.veto_right:
+            return -1.0 if self.veto_left else 1.0
+        return 1.0
+
 
 class DoorGuard:
     """Stateful world-space door keep-out with track memory and hysteresis.
@@ -461,6 +488,17 @@ def apply_door_guard(
     turn key toward a coned door is dropped. The guard never ADDS forward
     or re-enables anything the cog layer vetoed. ``guard`` is None while
     coordinates are not ready — the command passes through untouched.
+
+    It does add a TURN, in one case: when the veto removes the last surviving
+    key and forward was already off, the result would be a key-free tick and
+    a toon standing still until the stall watchdog resets the run (FM-19 —
+    the guard's own half of it, reached with a perfectly large bias when the
+    gap planner chose the very turn a door forbids). It then commands
+    ``escape_direction`` instead. That turn may point at a cog the gap
+    planner was steering away from, which is the accepted trade: rotating in
+    place cannot walk into a cog, whereas a door is irreversible and a frozen
+    toon is a lost run. Forward is still never granted — that part is the
+    irreversibility rule (FM-8) and stays absolute.
     """
     if guard is None or command.arrived or not guard.engaged:
         return command
@@ -474,6 +512,10 @@ def apply_door_guard(
             left = False
         if guard.veto_right:
             right = False
+        if not (forward or left or right):
+            direction = guard.escape_direction
+            left = direction > 0.0
+            right = direction < 0.0
     if (forward, left, right) == (command.forward, command.left, command.right):
         return command
     return replace(command, forward=forward, left=left, right=right)

@@ -199,12 +199,18 @@ committed, so this can never skip to the other track. Retries are bounded by
   (`coords_probe: frame -> bool`, injectable; default built from
   `street_runtime.CoordinateReader`). The game hides that panel for the
   whole battle and only shows it while roaming the street, so a successful
-  position read is a zero-false-positive "battle over" signal. `run_battle`
-  requires `exit_coords_reads` (3) **consecutive** reads (~1 s debounce vs an
-  OCR fluke) before declaring `exited`. Measured 2026-07-24 across the 9
+  position read is a near-zero-false-positive "battle over" signal.
+  `run_battle` requires `exit_coords_reads` (**8**, raised from 3 on
+  2026-07-28) **consecutive** reads (~3 s at the default 0.4 s tick) before
+  declaring `exited`. Measured 2026-07-24 across the 9
   local battle recordings: **0 of 656 battle frames** read a position, vs
   60–100% on genuine street frames (`measure_battle_exit.py --coords`
-  reproduces it). This replaced the old "sustained 4 s absence of all
+  reproduces it) — but the recordings under-sample the camera: live, the
+  battle camera swings between rounds and some angles uncover the F1 panel
+  for a beat, which fired the 3-read debounce mid-fight ("battle over after
+  1 round(s) (coordinates readable x3)") and sent the runner off to a
+  coordinate hunt while the toon was still fighting. The cost of 8 is ~2 s
+  of extra idling after a genuine win. This replaced the old "sustained 4 s absence of all
   battle evidence (phase + toon panels)" rule, which was the live
   FM-11 "battle over after round 1" false-exit — a specific attack movie
   blanked the pale-green toon panels *and* the world-attached plates past
@@ -354,30 +360,38 @@ Remaining gaps:
    valuable half.
 
 1b. **In-battle identity confirmation → the task handler** (user-requested
-   2026-07-27, FAILURE_MODES.md FM-20). Today a cog hunt counts a defeat for
-   *any* battle that ends: `task_executor._step_run` increments on the
-   `BATTLE -> ACQUIRING` edge and nothing in between ever reads which cog was
-   fought — so a joined battle, an accidental bump, or a wrong-level cog homed
-   into all bank progress the task did not earn.
+   2026-07-27, FAILURE_MODES.md FM-20) — **the channel and the LEVEL half
+   landed 2026-07-27; the NAME half still waits on the click.**
 
-   The reader for this **already exists and is TTR-verified**:
+   What exists now: every resolved fight publishes a
+   `battle_report.BattleReport` on `BattleHandler.last_battle_report`, carrying
+   the levels the plates read and a `cog_names` tuple that is always `None`
+   today. `task_executor._defeat_counts` runs it through
+   `battle_report.hunt_verdict` against the plan's `HomeTarget`, so a cog
+   **read** below the task's level floor no longer banks a defeat. Combat
+   reports and the caller judges — `BattleHandler` learns nothing about tasks.
+   The verdict is lenient (only evidence READ may reject), mirroring the homing
+   lock, FM-18.
+
+   The reader for the name **already exists and is TTR-verified**:
    `read_cog_info_panel` returns name / level / department / health off the
    top-right panel, snapped to the closed `task_vocab` vocabulary by whole-word
    suit-font template match. It is a much stronger identity source than the
    nametag classifier the homing path uses — rendered UI text at full size, not
    a 30 px world-space tag whose level digits sit at the noise floor
-   (NAMETAG_YOLO.md). What is missing is everything around it:
+   (NAMETAG_YOLO.md). What is still missing around it:
 
    * **the click that raises the panel** — clicking the cog (nametag? model?
      status plate?) is unverified, and is exactly the capture item 1 needs;
      the panel's close button is already in the region map, so it can be
      opened and dismissed without disturbing the round;
    * **a hook in the battle loop** — read it at the first CHOOSING phase,
-     before any gag click, while RUN is still an option;
-   * **a structured verdict on the handler result** — `BattleHandler` reports a
-     prose `last_battle_summary`; the executor needs name/level/dept as data so
-     `_step_run` can count a defeat only when it matches the plan's `CogSpec`,
-     fight-but-don't-count an accident, and RUN from a deliberate mismatch.
+     before any gag click, while RUN is still an option. That timing is the
+     remaining prize: with a name in hand the bot could RUN from a deliberate
+     mismatch instead of spending gags on a cog that will not count.
+   * ~~a structured verdict on the handler result~~ — **done**; filling
+     `BattleReport.cog_names` is all the click has to do, and no call site
+     changes.
 2. ~~**Non-green health bars**~~ — **CONFIRMED AND FIXED 2026-07-27**, and it
    was not a cosmetic gap: it made the bot blind in every fight from round 2
    onward. `find_health_bars` gated the bar on the width of its *coloured
