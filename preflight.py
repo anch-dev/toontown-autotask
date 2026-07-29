@@ -105,6 +105,17 @@ def evaluate(
     else:
         describe = getattr(gags, "describe", None)
         gag_summary = describe() if callable(describe) else str(gags)
+        if not getattr(gags, "readable", True):
+            # The book page opened and nothing on it parsed. Distinct from
+            # ``gags is None`` (the page was never reached) and worth saying,
+            # because the rule below now declines to call an unread bag LOW --
+            # so without this line a stocked-looking GO and a blind GO are
+            # indistinguishable. The known cause is a two-digit count, which
+            # `gag_reader` cannot read.
+            warnings.append(
+                f"gag counts did not read ({gag_summary}); starting without a "
+                "gag check - counts of ten or more are not calibrated"
+            )
         if not require_gags and not getattr(gags, "sufficient", True):
             # The dashboard's Gags row still says LOW while --no-gag-check is
             # on, so a run that drives straight past a spent inventory looks
@@ -204,6 +215,7 @@ def plan_gag_shop(
 # the dashboard still name it (see building_exit.py for why it counts blackouts
 # and never looks at the coordinate lock).
 import indoor_visit  # noqa: E402
+import npc_interaction  # noqa: E402 - the NPC-screen vocabulary
 from building_exit import (  # noqa: E402 - re-exported for the trip below
     ENTERING,
     EXITED,
@@ -250,13 +262,19 @@ class RestockTrip:
       for the user", which is what this trip did before interiors existed.
     """
 
-    def __init__(self, option: Any, plan: Any, *, confirm_s: float = 1.5) -> None:
+    def __init__(self, option: Any, plan: Any, *, confirm_s: float = 1.5,
+                 max_rounds: int = 2) -> None:
         self.option = option
         self.plan = plan
         self.phase = DRIVING
         self.confirm_s = confirm_s
+        self.max_rounds = max_rounds
         self.indoor: Any = None      # IndoorVisit, from arrival to the exit
         self.rounds = 0          # completed shop visits (i.e. gag re-reads)
+        # Set when the trip has spent its rounds and is still short: there is
+        # something here the bot cannot fix by shopping harder. See
+        # :meth:`restocked`.
+        self.exhausted = False
         self.gags: Any = None
         self._pending_action: Optional[str] = None
 
@@ -366,7 +384,26 @@ class RestockTrip:
             self.interiors,
             outside_graph=getattr(self.plan, "graph_key", None),
             exit_confirm_s=self.confirm_s,
+            # The one NPC in the game whose screen is never in doubt: walking
+            # into a shopkeeper opens the counter, with no dialogue in front of
+            # it. Still only a detector-ordering hint -- `indoor_ui.identify`
+            # never lets an expectation decide.
+            expect_ui=npc_interaction.UI_GAG_SHOP,
         )
+
+    @property
+    def wants_ui(self) -> bool:
+        """Is the bot parked at the counter with a screen worth reading?"""
+        return self.indoor is not None and self.indoor.wants_ui
+
+    @property
+    def expect_ui(self) -> Optional[str]:
+        return None if self.indoor is None else self.indoor.expect_ui
+
+    @property
+    def click_point(self) -> Any:
+        """Where a relayed :data:`ADVANCE_DIALOGUE` should land."""
+        return None if self.indoor is None else self.indoor.click_point
 
     def update(
         self,
@@ -376,6 +413,7 @@ class RestockTrip:
         coords_ready: bool = True,
         position: Any = None,
         mission_done: bool = False,
+        reading: Any = None,
     ) -> bool:
         """Feed one tick; True once the toon is back out and a re-read is due.
 
@@ -401,6 +439,7 @@ class RestockTrip:
             black_screen=black_screen,
             position=position,
             mission_done=mission_done,
+            reading=reading,
         )
         if action == indoor_visit.DONE:
             self.phase = CHECKING
@@ -439,6 +478,17 @@ class RestockTrip:
         :data:`DRIVING` and the caller re-loads the shop mission -- the bot
         walks the toon back in rather than parking on the street waiting for
         the user to do it.
+
+        **But only ``max_rounds`` times.**  A shop trip used to end with the bot
+        parked at the counter waiting for a human, so a toon that could not be
+        restocked was a person's problem within seconds.  Now that the bot works
+        the counter itself (2026-07-29) an unsatisfiable order is a closed loop:
+        walk in, find nothing to buy, click Done, walk out, re-read, still
+        short, walk back in.  The case is real and cheap to hit -- a **full gag
+        pouch** greys out every cell, so a toon carrying 20 level-1 gags cannot
+        buy the level-3s the sufficiency rule wants, and no number of trips will
+        change that.  Past the cap the trip stays parked outside with the
+        still-short message, which is where a human can see it.
         """
         self.gags = gags
         self.rounds += 1
@@ -446,7 +496,10 @@ class RestockTrip:
             self.phase = READY
             return True
         self.wait_again()
-        self.phase = DRIVING
+        if self.rounds < self.max_rounds:
+            self.phase = DRIVING
+        else:
+            self.exhausted = True
         return False
 
 
@@ -473,6 +526,11 @@ CAMERA_IN = indoor_visit.CAMERA_IN
 APPROACH = indoor_visit.APPROACH
 LEAVE = indoor_visit.LEAVE
 CAMERA_OUT = indoor_visit.CAMERA_OUT
+# ...and the NPC's own screen, relayed the same way for the same reason: the
+# loop owns the mouse. Unlike the four above these may repeat -- a shopkeeper
+# gets one BUY_GAGS per appearance of the counter, but a talkative NPC gets an
+# ADVANCE_DIALOGUE per line.
+UI_ACTIONS = indoor_visit.UI_ACTIONS
 
 
 def restock_tick(
@@ -484,6 +542,7 @@ def restock_tick(
     black_screen: bool = False,
     coords_ready: bool = True,
     position: Any = None,
+    reading: Any = None,
 ) -> str:
     """One tick of a live restock trip: runner state in, an action out.
 
@@ -538,6 +597,7 @@ def restock_tick(
         coords_ready=coords_ready,
         position=position,
         mission_done=(state == _DONE),
+        reading=reading,
     ):
         return RECHECK
     action = trip.pending_action()

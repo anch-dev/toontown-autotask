@@ -100,6 +100,108 @@ class IdentificationTests(unittest.TestCase):
             with self.subTest(path.name):
                 self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
 
+    def test_both_dialogue_captures_are_dialogue(self) -> None:
+        for name in ("dialogue_bubble_example.png",
+                     "dialogue_bubble_with_coord_bubble.png"):
+            with self.subTest(name):
+                reading = ui.identify(_load(INDOOR / name))
+                self.assertEqual(reading.kind, ui.UI_DIALOGUE)
+                self.assertIsNotNone(reading.dialogue)
+                self.assertIsNotNone(reading.dialogue.click_point)
+
+
+# ---------------------------------------------------------------------------
+# Golden: the dialogue balloon
+# ---------------------------------------------------------------------------
+
+@needs_refs
+class DialogueReadingTests(unittest.TestCase):
+    """The balloon, the arrow, and the thing that looks exactly like both."""
+
+    def test_the_arrow_lands_inside_the_balloon(self) -> None:
+        for name in ("dialogue_bubble_example.png",
+                     "dialogue_bubble_with_coord_bubble.png"):
+            with self.subTest(name):
+                state = ui.detect_dialogue(_load(INDOOR / name))
+                self.assertTrue(state.present)
+                self.assertTrue(state.has_arrow)
+                x0, y0, x1, y1 = state.box
+                ax, ay = state.arrow_point
+                self.assertTrue(x0 <= ax <= x1 and y0 <= ay <= y1)
+                # Low on the right: that is what the arrow IS, and the two
+                # nametag false positives both failed on this and nothing else.
+                self.assertGreater((ax - x0) / (x1 - x0), 0.6)
+                self.assertGreater((ay - y0) / (y1 - y0), 0.4)
+
+    def test_a_balloon_beside_a_task_panel_has_no_arrow(self) -> None:
+        """The NPC talks while its panel is up, and that balloon is inert.
+
+        Both task captures show one ("Choose a ToonTask.", "Got a ToonTask to
+        turn in?").  Clicking it does nothing -- the panel is the thing to act
+        on -- so the arrow is what must separate them, not mere presence.
+        """
+        for name in ("task_selection_screen.png", "return_task_screen.png"):
+            with self.subTest(name):
+                state = ui.detect_dialogue(_load(INDOOR / name))
+                self.assertFalse(state.has_arrow, state.describe())
+
+    def test_the_task_panel_outranks_the_balloon_beside_it(self) -> None:
+        reading = ui.identify(_load(INDOOR / "return_task_screen.png"))
+        self.assertEqual(reading.kind, ui.UI_TASK_PANEL)
+
+    def test_the_coordinate_panel_is_not_a_speech_balloon(self) -> None:
+        """The F1 thought bubble is the one real impostor.
+
+        White, black-outlined, dark-texted, and it MOVES -- it is anchored over
+        the toon's head, so no fixed exclusion zone can reject it.  These three
+        captures have it in three different places.  Scored 0.715 / 0.846 /
+        0.895 against 0.000 for every speech balloon.
+        """
+        thought = [
+            (INDOOR / "dialogue_bubble_with_coord_bubble.png", (0, 0, 167, 239)),
+            (REF / "return_to_pg" /
+             "ttr-screenshot-Thu-Jul-16-23-27-35-2026-136370.png",
+             (412, 56, 634, 254)),
+            (REF / "combat" / "ttr_waiting_for_other_toons.png",
+             (408, 430, 540, 557)),
+        ]
+        for path, box in thought:
+            frame = cv.imread(str(path))
+            if frame is None:
+                continue
+            with self.subTest(path.name):
+                score = ui.coordinate_panel_score(frame, box)
+                self.assertGreaterEqual(score, ui.COORD_PANEL_MIN_CONFIDENCE)
+
+    def test_a_speech_balloon_scores_nothing_as_a_coordinate_panel(self) -> None:
+        for name, box in (("dialogue_bubble_example.png", (427, 112, 639, 178)),
+                          ("dialogue_bubble_with_coord_bubble.png",
+                           (428, 57, 655, 177))):
+            with self.subTest(name):
+                score = ui.coordinate_panel_score(_load(INDOOR / name), box)
+                self.assertLess(score, ui.COORD_PANEL_MIN_CONFIDENCE)
+
+    def test_the_frame_with_a_visible_coordinate_panel_still_finds_the_balloon(
+            self) -> None:
+        """The capture that motivated the whole module.
+
+        The coordinate panel is FULLY READABLE beside the balloon here, which
+        is why `indoor_visit`'s old "the panel went away" signal could never
+        see a dialogue at all.
+        """
+        state = ui.detect_dialogue(
+            _load(INDOOR / "dialogue_bubble_with_coord_bubble.png"))
+        self.assertTrue(state.present)
+        self.assertLess(state.coord_confidence,
+                        ui.COORD_PANEL_MIN_CONFIDENCE)
+
+    def test_nothing_is_read_out_of_an_empty_frame(self) -> None:
+        self.assertFalse(ui.detect_dialogue(None).present)
+        blank = np.zeros((600, 800, 3), dtype=np.uint8)
+        self.assertFalse(ui.detect_dialogue(blank).present)
+        white = np.full((600, 800, 3), 255, dtype=np.uint8)
+        self.assertFalse(ui.detect_dialogue(white).present)
+
 
 # ---------------------------------------------------------------------------
 # Golden: the gag shop
@@ -556,6 +658,178 @@ class ClickPointTests(unittest.TestCase):
             click_delay=0.0, sleep_fn=lambda _s: None)
         act.click_point((100, 200), "test")
         self.assertEqual(seen, [(140, 260)])
+
+
+# ---------------------------------------------------------------------------
+# The live loop's session: throttled reads, and the action relay
+# ---------------------------------------------------------------------------
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _ScriptedVision:
+    """Just enough of `indoor_ui` for the session, recording what was asked."""
+
+    def __init__(self, kind="NONE") -> None:
+        self.kind = kind
+        self.asked = []
+
+    def identify(self, frame, expect=None):
+        self.asked.append(expect)
+        return ui.UiReading(kind=self.kind)
+
+    def read_gag_shop(self, frame, read_counts=True):
+        return ui.GagShopState(present=False, score=0.0)
+
+
+class NpcUiSessionTests(unittest.TestCase):
+
+    def _session(self, vision=None, **kwargs):
+        clock = _Clock()
+        shop = FakeShop()
+        session = actions.NpcUiSession(
+            _wire(shop),
+            vision=vision if vision is not None else _ScriptedVision(),
+            log=lambda *_: None,
+            time_fn=clock,
+            **kwargs)
+        return session, clock
+
+    def test_a_throttled_tick_returns_none_not_an_empty_screen(self) -> None:
+        """The distinction `npc_interaction` is built on.
+
+        None means "I did not look".  Reporting an empty screen instead would
+        end conversations at the throttle rate rather than at the NPC's.
+        """
+        session, clock = self._session(scan_interval_s=0.3)
+        frame = np.zeros((600, 800, 3), np.uint8)
+        self.assertIsNotNone(session.read(frame))
+        clock.now = 0.1
+        self.assertIsNone(session.read(frame))
+        clock.now = 0.2
+        self.assertIsNone(session.read(frame))
+        clock.now = 0.5
+        self.assertIsNotNone(session.read(frame))
+        self.assertEqual(session.scans, 2)
+
+    def test_no_frame_is_never_a_reading(self) -> None:
+        session, _ = self._session()
+        self.assertIsNone(session.read(None))
+        self.assertEqual(session.scans, 0)
+
+    def test_the_expectation_is_passed_through_to_the_detector(self) -> None:
+        vision = _ScriptedVision()
+        session, _ = self._session(vision=vision)
+        session.read(np.zeros((600, 800, 3), np.uint8), ui.UI_TASK_PANEL)
+        self.assertEqual(vision.asked, [ui.UI_TASK_PANEL])
+
+    def test_advancing_dialogue_clicks_the_point_it_was_given(self) -> None:
+        seen = []
+        session = actions.NpcUiSession(
+            actions.IndoorUiActions(
+                capture_fn=lambda: None,
+                click_fn=lambda x, y: seen.append((x, y)),
+                offset=(10, 20), log=lambda *_: None,
+                click_delay=0.0, sleep_fn=lambda _s: None),
+            log=lambda *_: None)
+        session.perform("ADVANCE_DIALOGUE", (600, 150))
+        self.assertEqual(seen, [(610, 170)])
+
+    def test_an_empty_gag_order_still_closes_the_counter(self) -> None:
+        """The shop's Done button is what puts the coordinate readout back.
+
+        Walking away without pressing it leaves the counter up, and the rest of
+        the run reads a missing readout as a lost toon.
+        """
+        shop = FakeShop()
+        session = actions.NpcUiSession(
+            _wire(shop), order_fn=lambda: {},
+            log=lambda *_: None)
+        line = session.perform("BUY_GAGS")
+        self.assertIn("closed the counter", line)
+        self.assertTrue(shop.confirmed)
+
+    def test_a_failing_action_returns_a_line_rather_than_raising(self) -> None:
+        """A tick body must not die over a click."""
+        def boom():
+            raise RuntimeError("no capture")
+        session = actions.NpcUiSession(
+            actions.IndoorUiActions(capture_fn=boom, log=lambda *_: None),
+            order_fn=boom, log=lambda *_: None)
+        self.assertIn("failed", session.perform("BUY_GAGS"))
+
+    def test_an_unknown_action_is_reported_not_obeyed(self) -> None:
+        session, _ = self._session()
+        self.assertIn("unknown", session.perform("DEFENESTRATE"))
+
+    # -- picking a card: opposite leniencies for the same chrome -----------
+
+    def _panel_session(self, kind, *, task=None, predicate=None):
+        """A session whose screen is one task panel of ``kind``."""
+        offer = ui.TaskOffer(index=0, choose_point=(200, 100),
+                             card_box=(10, 10, 200, 150))
+        offer.task = task
+        panel = ui.TaskPanelState(present=True, kind=kind, offers=[offer])
+        parsed = []
+
+        class _Vision:
+            def read_task_panel(self, frame, parse=True, reader=None):
+                parsed.append(parse)
+                return panel
+
+        clicked = []
+        session = actions.NpcUiSession(
+            actions.IndoorUiActions(
+                capture_fn=lambda: None,
+                click_fn=lambda x, y: clicked.append((x, y)),
+                vision=_Vision(), log=lambda *_: None,
+                click_delay=0.0, sleep_fn=lambda _s: None),
+            choose_predicate=predicate, log=lambda *_: None)
+        return session, clicked, parsed
+
+    def test_a_hand_in_is_taken_without_asking_the_predicate(self) -> None:
+        """A RETURN panel is the task the toon already has, finished.
+
+        Refusing it -- because OCR was unavailable, say -- would strand the bot
+        in front of the NPC it walked across town to reach.  So it is taken
+        unparsed and unjudged, which is the opposite of how a new task is
+        accepted.
+        """
+        session, clicked, parsed = self._panel_session(
+            ui.TASK_RETURN, predicate=lambda offer: False)
+        line = session.perform("CHOOSE_TASK")
+        self.assertEqual(clicked, [(200, 100)])
+        self.assertNotIn(True, parsed, "a hand-in should not pay for OCR")
+        self.assertIn("chose", line)
+
+    def test_a_new_task_is_refused_unless_the_predicate_accepts(self) -> None:
+        """A CHOICE panel is a commitment the game will not take back."""
+        session, clicked, _ = self._panel_session(
+            ui.TASK_CHOICE, predicate=lambda offer: False)
+        session.perform("CHOOSE_TASK")
+        self.assertEqual(clicked, [])
+
+    def test_a_panel_that_closed_first_is_reported_not_clicked(self) -> None:
+        clicked = []
+
+        class _Gone:
+            def read_task_panel(self, frame, parse=True, reader=None):
+                return ui.TaskPanelState(present=False)
+
+        session = actions.NpcUiSession(
+            actions.IndoorUiActions(
+                capture_fn=lambda: None,
+                click_fn=lambda x, y: clicked.append((x, y)),
+                vision=_Gone(), log=lambda *_: None,
+                click_delay=0.0, sleep_fn=lambda _s: None),
+            log=lambda *_: None)
+        self.assertIn("closed", session.perform("CHOOSE_TASK"))
+        self.assertEqual(clicked, [])
 
 
 if __name__ == "__main__":

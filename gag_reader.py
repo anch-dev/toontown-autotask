@@ -30,11 +30,40 @@ every correct read scores >= 0.48.  So :func:`read_cell_count` **abstains**
 (returns None) below :data:`MIN_DIGIT_CONFIDENCE` rather than inventing a
 number, and `GagStock.count` treats a missing cell as 0.
 
-That abstention is deliberately safe for the one decision that matters.  The
-sufficiency rule only asks "is level 3 at or below 1", and a low/zero count is
-exactly the case that reads *well* (a single narrow glyph); a misread high count
-degrades to "unknown -> 0 -> looks low -> route to the gag shop", which wastes a
-trip but never sends an under-gagged toon into a fight.
+That abstention is safe for ONE cell: a low/zero count is exactly the case that
+reads *well* (a single narrow glyph), so a misread high count degrades to
+"unknown -> 0 -> looks low -> route to the gag shop", which wastes a trip but
+never sends an under-gagged toon into a fight.
+
+**It is NOT safe for a whole track, and that is not a hypothetical**
+(2026-07-29).  :func:`read_cell_count` matches the badge against whole numbers
+**0-9**, so a cell holding TEN of something abstains -- and ten level-1 gags is
+an ordinary new toon.  Every level of both tracks then drops out, the bag reads
+empty, and "empty looks low" drove that toon to a shop where a full pouch greys
+out every cell, to buy nothing and come straight back.  So `GagStock` now
+treats a track with *nothing* readable in it as UNKNOWN rather than as zero
+(``GagStock.track_read`` / ``readable``); a genuinely empty cell prints a
+legible ``0``, so silence across a whole track is evidence of a full pouch far
+more often than an empty one.
+
+**The badge box has exactly three pixels of slack, and they were all needed.**
+``gag_page_10_gags.png`` put a number on it: the "1" of a "10" spans +9..+11
+from the cell centre, so the old window starting at +11 clipped it off and left
+a clean "0" -- read at 0.54, a *confident wrong answer* on a full pouch, which
+is far worse than the abstention the design intended.  Moving the start to +8
+reads the 10 and costs nothing: measured over both gag-page captures, every
+count that read correctly before still does, and nothing new reads wrong.  It
+cannot go further -- the gag icon's cream pixels pass the same
+low-saturation/high-value mask, and at +4 the reference page's correct 5 and 0
+become 46 and 48.
+
+What is still missing is HEADROOM, not correctness.  SQUIRT's "10" on that
+capture reads 16 at 0.30 and is dropped, so a two-digit count is roughly a
+coin flip.  Fixing that properly wants per-digit segmentation (the way
+`indoor_ui._match_digits` reads the jellybean jar) rather than whole-number
+matching, or a capture at a higher game resolution.  The sticky note's
+"Total gags N / M" is NOT the way out: its glyphs are the same 6-7 px and dark
+on yellow, and every threshold tried read it wrong at 0.12-0.22.
 
 To improve exact counts, capture the gag page at a higher game resolution --
 the geometry here is all fractional, so it scales, and the digits stop being
@@ -75,7 +104,15 @@ GRID_LEVELS = 7
 # The count badge, as an offset box from the cell centre (measured: the digit
 # occupies in-cell x 36..43, y 22..30 of a 48x38 cell whose origin is
 # centre-(24,19)). Kept tight so the gag ICON's own white pixels stay out.
-BADGE_X0_FRAC, BADGE_X1_FRAC = 11.0 / REF_W, 20.0 / REF_W
+# The count badge, as an offset box from the cell centre.  It starts at +8 and
+# not +11 because a TWO-DIGIT count needs the room: measured on
+# ``gag_page_10_gags.png``, the "1" of a "10" spans +9..+11, so the old window
+# clipped it away and left a clean "0" that matched at 0.54 -- a CONFIDENT
+# WRONG answer on a full pouch, which is worse than the abstention it was
+# designed to give.  It cannot go much further left: the cupcake icon's cream
+# pixels pass the same mask (at +4 the reference page's correct 5 and 0 become
+# 46 and 48).
+BADGE_X0_FRAC, BADGE_X1_FRAC = 8.0 / REF_W, 20.0 / REF_W
 BADGE_Y0_FRAC, BADGE_Y1_FRAC = 2.0 / REF_H, 13.0 / REF_H
 
 # An unlocked cell is blue; hue band and the fraction that must match.
@@ -179,7 +216,9 @@ def read_cell_count(
         (crop.shape[1] * 8, crop.shape[0] * 8),
         interpolation=cv.INTER_NEAREST,
     ).astype(bool)
-    value, score = _Atlas.get().match_number(big, 0, 9)
+    # 0..99, not 0..9: a gag cell holds well over nine of the cheap levels, and
+    # the old ceiling meant a "10" could only ever be abstained on or misread.
+    value, score = _Atlas.get().match_number(big, 0, 99)
     if value is None or score < MIN_DIGIT_CONFIDENCE:
         return None, float(score or 0.0)
     return int(value), float(score)

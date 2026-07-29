@@ -111,6 +111,7 @@ from typing import Any, Callable, Optional
 import battle_report
 from building_exit import BuildingExitWatcher
 import indoor_visit
+import npc_interaction
 from mission_contracts import TickSnapshot
 from navigation import ControlCommand
 import task_missions
@@ -186,8 +187,15 @@ class ExecutorTick:
     ``tap`` is ``(key, times)`` for a one-shot press -- the indoor camera
     change, and nothing else so far.  It is applied INDEPENDENTLY of
     ``controls_enabled``, because the camera is fixed while the bot is parked
-    with the controls deliberately off so the toon cannot wander while the user
-    works the NPC panel (see :func:`street_runtime.tap_key`).
+    with the controls deliberately off so the toon cannot wander while the NPC
+    panel is worked (see :func:`street_runtime.tap_key`).
+
+    ``ui_action`` is one of `npc_interaction`'s NPC-UI actions, relayed for the
+    loop to perform -- clicking a speech balloon, picking a task card, buying
+    gags.  It is relayed rather than done here for the same reason the camera
+    and the indoor missions are: this class owns no mouse, and keeping it that
+    way is what lets the whole executor be tested with no cv2 and no game.
+    ``ui_point`` carries the click for :data:`npc_interaction.ADVANCE_DIALOGUE`.
     """
 
     handled: bool = False
@@ -196,6 +204,8 @@ class ExecutorTick:
     release_keys: bool = False
     controls_enabled: bool = True
     tap: Optional[tuple[str, int]] = None
+    ui_action: Optional[str] = None
+    ui_point: Optional[tuple[int, int]] = None
 
 
 def _forward_command() -> ControlCommand:
@@ -230,6 +240,7 @@ class TaskExecutor:
         verifier: Optional[Any] = None,
         verify_timeout: float = 45.0,
         max_verify_rounds: int = 6,
+        read_ui: Optional[Callable[[Optional[str]], Any]] = None,
         log: Callable[..., None] = print,
     ) -> None:
         self.runner = runner
@@ -248,6 +259,13 @@ class TaskExecutor:
         # How many times the book may CONTRADICT the tally before the run is
         # parked. Deferred checks (a battle, a reset) do not count against it.
         self.max_verify_rounds = max_verify_rounds
+        # ``read_ui(expect) -> indoor_ui.UiReading | None`` -- the loop's
+        # throttled look at the NPC's screen. None (no reader wired, or a tick
+        # it chose to skip) means "I did not look", which `npc_interaction`
+        # treats quite differently from "nothing was there". Without one the
+        # indoor half falls back to the coordinate-panel watcher exactly as it
+        # did before this seam existed.
+        self.read_ui = read_ui
         self.log = log
 
         self.active = False
@@ -842,6 +860,9 @@ class TaskExecutor:
             getattr(self.plan, "interiors", None),
             outside_graph=self._outside_graph(),
             exit_confirm_s=self.exit_confirm_s,
+            expect_ui=npc_interaction.expectation_for(
+                getattr(self.task, "kind", None)
+            ),
         )
         self.phase_text = self._indoor.describe()
         # Name the candidate table on the way in. Which layout the toon walked
@@ -996,6 +1017,7 @@ class TaskExecutor:
             black_screen=black,
             position=where,
             mission_done=(state == _DONE),
+            reading=self._ui_reading(indoor),
         )
         self.phase_text = indoor.describe()
         if indoor.phase_changed:
@@ -1005,6 +1027,13 @@ class TaskExecutor:
             # still in a room the bot could have driven -- and a bot that stops
             # without a reason reads as a hang.
             self.log(f"executor: indoors -- {indoor.describe()}")
+
+        if action in indoor_visit.UI_ACTIONS:
+            # Working the NPC's own screen. Parked, controls off, and the click
+            # itself is the loop's -- see :class:`ExecutorTick`.
+            return self._parked_inside(
+                ui_action=action, ui_point=indoor.click_point
+            )
 
         if action == indoor_visit.CAMERA_IN:
             self.log("executor: switching to the indoor camera")
@@ -1057,12 +1086,33 @@ class TaskExecutor:
             return ExecutorTick(handled=False)
         return self._parked_inside()
 
+    def _ui_reading(self, indoor: Any) -> Any:
+        """This frame's read of the NPC's screen, or None for "did not look".
+
+        Asked only while the indoor machine says it is worth asking
+        (:attr:`indoor_visit.IndoorVisit.wants_ui`) -- the scan walks every
+        white blob in the frame, and the answer means nothing anywhere but
+        parked at an NPC.  A reader that raises is treated as a skipped look
+        rather than as an empty screen: a broken scan must not be allowed to
+        end a conversation.
+        """
+        if self.read_ui is None or not indoor.wants_ui:
+            return None
+        try:
+            return self.read_ui(indoor.expect_ui)
+        except Exception as exc:              # pragma: no cover - defensive
+            self.log(f"executor: could not read the NPC screen ({exc!r})")
+            return None
+
     def _parked_inside(
-        self, *, tap: Optional[tuple[str, int]] = None
+        self, *, tap: Optional[tuple[str, int]] = None,
+        ui_action: Optional[str] = None,
+        ui_point: Optional[tuple[int, int]] = None,
     ) -> ExecutorTick:
         """Stand still indoors: keys released, controls off, optional tap."""
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False, tap=tap,
+            ui_action=ui_action, ui_point=ui_point,
         )
 
     def _load_indoor(

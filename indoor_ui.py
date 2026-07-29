@@ -20,12 +20,44 @@ Three UIs are covered, because three are what the reference captures show
                 stack, same Choose/Cancel buttons -- so they are one detection
                 with the choice/return distinction derived from the cards
                 themselves (see :data:`TASK_CHOICE` below).
+  DIALOGUE      ``dialogue_bubble_example.png`` and
+                ``dialogue_bubble_with_coord_bubble.png`` -- the NPC's speech
+                balloon, which is what an ordinary VISIT or DELIVER task gets
+                instead of a panel, and what follows every hand-in.
 
-Deliberately NOT covered: the NPC **dialogue** boxes.  Choosing a ToonTask puts
-the toon through a few click-to-continue speech balloons before control
-returns, and none of the captures show one, so guessing at their geometry would
-be inventing calibration.  :data:`UI_UNKNOWN` is what a dialogue box reads as
-today, and the caller should treat it as "something is up, not mine".
+Why the dialogue balloon had to become a real detector
+------------------------------------------------------
+It replaces the signal `indoor_visit` used to end a conversation on: the F1
+coordinate panel going away and coming back.  That signal was only ever true
+for ONE of these three UIs.  ``dialogue_bubble_with_coord_bubble.png`` shows a
+balloon up with the coordinate panel **fully readable beside it**, so a
+dialogue-only NPC never produced the opening edge at all and the bot waited at
+the counter forever; and the task panel is anchored at x 5..300, clear of the
+coordinate ROI at x 411..537, so it did not produce one either.  Only the gag
+shop's grid, which spans x 110..750, actually covers the readout.  The same
+capture shows the converse hazard: the balloon itself landed ON the coordinate
+ROI while the real panel had drifted to the top-left corner, so a balloon can
+FAKE the opening edge as easily as it can miss it.
+
+**The one thing that looks like a speech balloon is the coordinate panel.**
+Both are white, both carry a black outline and dark text, and the coordinate
+panel MOVES -- it is a thought bubble anchored over the toon's head, so it is
+not excludable by position (``reference_ui/combat/ttr_waiting_for_other_toons``
+has it low and centre).  Shape does not separate them either: solidity runs
+0.83-0.92 for speech against 0.90-0.96 for thought.  What separates them
+perfectly is the reader the bot already runs every tick -- point
+`coordinate_detector` at the candidate's own box and a thought bubble scores
+0.72-0.90 while all four speech balloons score exactly **0.000**.  So
+:func:`detect_dialogue` rejects on that, and needs no template of its own.
+
+**The blue arrow is the difference between "click me" and "wait".**  A balloon
+carrying the little blue page-forward arrow low on its right is a
+click-to-continue line; a balloon without one is waiting on something else --
+in both task captures the panel is up alongside a balloon reading "Choose a
+ToonTask." with no arrow.  Measured across the four captures the arrow is
+present on exactly the two click-through balloons and absent on the two that
+accompany a panel, which is why :attr:`DialogueState.has_arrow` gates the click
+rather than mere presence.
 
 Conventions this module follows
 -------------------------------
@@ -86,8 +118,8 @@ REF_W, REF_H = 800, 600
 UI_NONE = "NONE"              # no indoor UI detected (the world is visible)
 UI_GAG_SHOP = "GAG_SHOP"
 UI_TASK_PANEL = "TASK_PANEL"  # an NPC's ToonTask panel (choice or return)
+UI_DIALOGUE = "DIALOGUE"      # an NPC speech balloon
 UI_UNKNOWN = "UNKNOWN"        # something is up that this module cannot name
-                              # -- today that includes every dialogue balloon
 
 # What a task panel turned out to BE, once its cards have been looked at.  The
 # chrome is identical either way; only the posters differ, so this is a
@@ -217,6 +249,79 @@ JFF_MIN_PIXELS = 15            # 63 on the marked card, 0 on every other
 # to tell a finished task from an offered one, applied here to tell a return
 # panel from a choice panel without paying for OCR.
 GREEN_CARD_FRAC = 0.25
+
+
+# ---------------------------------------------------------------------------
+# Dialogue balloon geometry
+# ---------------------------------------------------------------------------
+
+# The balloon floats over the NPC's head, so NOTHING about it is a fixed
+# position -- it is found as a white blob and then qualified.  Every bound
+# below is a fraction of the frame, and the measured values from the four
+# reference balloons are quoted beside each.
+
+BALLOON_SAT_MAX = 40           # the balloon is paper white
+BALLOON_VAL_MIN = 215
+# Size is what separates a balloon from a NAMETAG, which is otherwise the same
+# object: a white box with a black stroke and dark text, and there are a dozen
+# on any street and several in any room.  The measured balloons run 8853 ..
+# 21473 px and 189 .. 227 px wide; the nametags that survived every other gate
+# in the recorded sweep were ~4500 px and ~115 px wide.
+BALLOON_MIN_AREA_FRAC = 0.012      # 5760 px at 800x600; smallest balloon 8853
+BALLOON_MAX_AREA_FRAC = 0.30
+BALLOON_MIN_W_FRAC = 0.18          # 144 px at 800x600; measured 0.24 .. 0.28
+BALLOON_MIN_H_FRAC = 0.05          # measured 0.11 .. 0.20
+BALLOON_MAX_W_FRAC = 0.80
+BALLOON_MAX_H_FRAC = 0.70
+BALLOON_MIN_FILL = 0.45            # white / bounding box; measured 0.67 .. 0.79
+# Wider than tall.  Measured 1.89 .. 3.21; the floor is set below the narrowest
+# because the game wraps balloon text at a fixed width, so a long line grows
+# DOWN and a four-line balloon is squarer than any capture shows.  It is worth
+# having at all because the white blobs a street throws up -- signs, nametags,
+# lamps -- cluster near square (a repeated 97x98 offender in the sweep below).
+BALLOON_MIN_ASPECT = 1.35
+# A balloon floats over the NPC's head; it does not run off the screen.  The
+# rule exists for one specific impostor: the F1 thought bubble CLIPPED by a
+# frame edge, which loses the numeric rows that
+# :func:`coordinate_panel_score` recognises it by and so passes that test at
+# 0.000.  Every arrow-bearing false positive in the recorded sweep was one of
+# these.
+BALLOON_EDGE_MARGIN = 3
+
+# The black outline, sampled in a band just outside the filled balloon.  This
+# is what rejects the gag shop's own notepad (0.14) and any flat white surface
+# in the room, both of which are white blobs with no stroke around them.
+BALLOON_RING_PX = 7
+BALLOON_MIN_RING_DARK = 0.30       # measured 0.53 .. 0.63 on the balloons
+BALLOON_RING_MAX_VAL = 80
+
+# Dark text inside.  An empty white slab is not a balloon; a balloon that is
+# mostly dark is something else entirely (a window, a picture frame).
+BALLOON_MIN_INK = 0.015            # measured 0.062 .. 0.110
+BALLOON_MAX_INK = 0.45
+
+# The page-forward arrow: a small saturated-blue glyph low on the balloon's
+# right.  Searched INSIDE the filled balloon only -- the bounding box of a
+# balloon with a tail catches a good deal of scenery, and in
+# ``dialogue_bubble_with_coord_bubble.png`` that scenery is a bright blue wall
+# that puts three much larger blue blobs in the box.
+ARROW_HUE = (95, 125)
+ARROW_MIN_SAT = 120
+ARROW_MIN_VAL = 120
+ARROW_AREA = (10, 160)             # measured 30 and 37
+ARROW_SIDE = (3, 18)               # measured 7x6 and 8x7
+ARROW_MIN_X_FRAC = 0.55            # of the balloon; measured 0.93 and 0.94
+# ...and LOW on it; measured 0.61 and 0.75.  Toontown paints nametags in
+# saturated blue too, and a balloon's filled outline swallows any that overlap
+# it -- a "Mouse: hmm" tag high in the box was the only arrow-bearing false
+# positive in the whole recorded sweep.
+ARROW_MIN_Y_FRAC = 0.45
+
+# How hard `coordinate_detector` has to bite before a candidate is judged to be
+# the F1 thought bubble rather than a speech balloon.  The gap it is placed in
+# is the whole width of the measurement: 0.000 on all four speech balloons,
+# 0.715 / 0.846 / 0.895 on the three thought bubbles.
+COORD_PANEL_MIN_CONFIDENCE = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -357,19 +462,61 @@ class TaskPanelState:
 
 
 @dataclass
+class DialogueState:
+    """An NPC's speech balloon, and whether it is waiting to be clicked.
+
+    ``has_arrow`` is the actionable half.  A balloon carrying the blue
+    page-forward arrow is a click-to-continue line and :attr:`click_point` says
+    where; a balloon without one is the NPC talking *at* a panel that is either
+    already up or about to be, and clicking it achieves nothing.  Both reference
+    task screens show exactly that -- a panel plus an arrow-less balloon.
+    """
+
+    present: bool
+    box: Optional[Tuple[int, int, int, int]] = None   # x0, y0, x1, y1
+    has_arrow: bool = False
+    arrow_point: Optional[Tuple[int, int]] = None
+    confidence: float = 0.0
+    ink: float = 0.0
+    ring_dark: float = 0.0
+    coord_confidence: float = 0.0     # why a rejected candidate was rejected
+
+    @property
+    def click_point(self) -> Optional[Tuple[int, int]]:
+        """Where to click to advance -- the arrow, or nothing."""
+        return self.arrow_point if self.has_arrow else None
+
+    def describe(self) -> str:
+        if not self.present:
+            return "dialogue: none"
+        where = f" at {self.box}" if self.box else ""
+        if self.has_arrow:
+            return f"dialogue: click-to-continue{where}"
+        return f"dialogue: balloon up, no arrow{where}"
+
+
+@dataclass
 class UiReading:
-    """What :func:`identify` made of one frame."""
+    """What :func:`identify` made of one frame.
+
+    ``dialogue`` is only filled in when neither panel matched.  A balloon is
+    routinely up ALONGSIDE a task panel, but the panel is what the caller must
+    act on, so paying for the balloon scan in that case would buy nothing.
+    """
 
     kind: str
     confidence: float = 0.0
     gag_shop: Optional[GagShopState] = None
     task_panel: Optional[TaskPanelState] = None
+    dialogue: Optional[DialogueState] = None
 
     def describe(self) -> str:
         if self.kind == UI_GAG_SHOP and self.gag_shop is not None:
             return self.gag_shop.describe()
         if self.kind == UI_TASK_PANEL and self.task_panel is not None:
             return self.task_panel.describe()
+        if self.kind == UI_DIALOGUE and self.dialogue is not None:
+            return self.dialogue.describe()
         return f"ui: {self.kind.lower()}"
 
 
@@ -887,6 +1034,203 @@ def read_task_panel(frame: Optional[np.ndarray], *, parse: bool = True,
 
 
 # ---------------------------------------------------------------------------
+# Dialogue balloon
+# ---------------------------------------------------------------------------
+
+_COORD_DETECTOR: Any = None
+
+
+def _coordinate_detector() -> Any:
+    """The F1 panel reader, built once and cached.
+
+    Imported lazily and never required: a machine with no font file still gets
+    balloon detection, it just loses the thought-bubble rejection.  Which is
+    the right way round -- the rejection is a refinement, and a caller that
+    cannot load the font would otherwise lose the whole feature.
+    """
+    global _COORD_DETECTOR
+    if _COORD_DETECTOR is None:
+        try:
+            from coordinate_detector import CoordinateDetector
+            _COORD_DETECTOR = CoordinateDetector()
+        except Exception:                      # pragma: no cover - font absent
+            _COORD_DETECTOR = False
+    return _COORD_DETECTOR or None
+
+
+def coordinate_panel_score(frame: np.ndarray,
+                           box: Tuple[int, int, int, int]) -> float:
+    """How much the text inside ``box`` reads as the F1 coordinate panel.
+
+    The one test that separates a thought bubble from a speech balloon, and it
+    costs no new calibration because it is the reader the run already depends
+    on.  Scored on the reference captures at 0.000 for every speech balloon and
+    0.715 / 0.846 / 0.895 for every thought bubble.
+
+    The glyph size gates inside `coordinate_detector` are absolute pixels
+    calibrated at 800x600, so a frame captured at some other size is scaled to
+    the reference before the box is offered to it -- exactly as
+    `street_runtime.CoordinateReader` does for the live read.
+    """
+    detector = _coordinate_detector()
+    if detector is None:
+        return 0.0
+    h, w = frame.shape[:2]
+    image = frame
+    x0, y0, x1, y1 = box
+    if (w, h) != (REF_W, REF_H):
+        sx, sy = REF_W / float(w), REF_H / float(h)
+        image = cv.resize(frame, (REF_W, REF_H), interpolation=cv.INTER_AREA)
+        x0, x1 = int(round(x0 * sx)), int(round(x1 * sx))
+        y0, y1 = int(round(y0 * sy)), int(round(y1 * sy))
+    pad = 6
+    roi = (max(0, x0 - pad), max(0, y0 - pad),
+           min(image.shape[1], x1 + pad), min(image.shape[0], y1 + pad))
+    if roi[2] - roi[0] < 8 or roi[3] - roi[1] < 8:
+        return 0.0
+    try:
+        return float(detector.detect(image, roi).confidence)
+    except Exception:                          # pragma: no cover - defensive
+        return 0.0
+
+
+def _filled(component: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """A component's outer contour, filled -- the balloon including its text.
+
+    The white mask has the balloon's own lettering punched out of it, and the
+    arrow is a hole in it too.  Everything downstream (the ink fraction, the
+    arrow search) wants the SOLID shape, and the solid shape is also what keeps
+    the tail's surrounding scenery out: a bounding box does not.
+    """
+    contours, _ = cv.findContours(component, cv.RETR_EXTERNAL,
+                                  cv.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return component, None
+    outer = max(contours, key=cv.contourArea)
+    solid = np.zeros_like(component)
+    cv.drawContours(solid, [outer], -1, 255, thickness=cv.FILLED)
+    return solid, outer
+
+
+def _find_arrow(hsv: np.ndarray, solid: np.ndarray,
+                box: Tuple[int, int, int, int]) -> Optional[Tuple[int, int]]:
+    """The blue page-forward arrow inside a filled balloon, or None."""
+    x0, y0, x1, y1 = box
+    sub = hsv[y0:y1, x0:x1]
+    inside = solid[y0:y1, x0:x1] > 0
+    if sub.size == 0 or not inside.any():
+        return None
+    blue = ((sub[:, :, 0] >= ARROW_HUE[0]) & (sub[:, :, 0] <= ARROW_HUE[1])
+            & (sub[:, :, 1] > ARROW_MIN_SAT)
+            & (sub[:, :, 2] > ARROW_MIN_VAL) & inside)
+    if not blue.any():
+        return None
+    n, _, stats, centroids = cv.connectedComponentsWithStats(
+        blue.astype(np.uint8))
+    width, height = max(1, x1 - x0), max(1, y1 - y0)
+    best: Optional[Tuple[float, Tuple[int, int]]] = None
+    for i in range(1, n):
+        ax, ay, aw, ah, area = (int(v) for v in stats[i])
+        if not ARROW_AREA[0] <= area <= ARROW_AREA[1]:
+            continue
+        if not (ARROW_SIDE[0] <= aw <= ARROW_SIDE[1]
+                and ARROW_SIDE[0] <= ah <= ARROW_SIDE[1]):
+            continue
+        cx, cy = centroids[i]
+        if cx < ARROW_MIN_X_FRAC * width or cy < ARROW_MIN_Y_FRAC * height:
+            continue
+        # Furthest right wins: the arrow is the rightmost thing on the balloon.
+        if best is None or cx > best[0]:
+            best = (float(cx), (x0 + int(round(cx)), y0 + int(round(cy))))
+    return None if best is None else best[1]
+
+
+def detect_dialogue(frame: Optional[np.ndarray], *,
+                    reject_coordinate_panel: bool = True) -> DialogueState:
+    """Find an NPC speech balloon and say whether it wants a click.
+
+    Colour and geometry only -- no OCR, no template, nothing that has to be
+    re-calibrated when the dialogue text changes.  The balloon is a white blob
+    with a black stroke around it and dark text in it; the whole difficulty is
+    that the F1 coordinate panel is the same description, which is what
+    ``reject_coordinate_panel`` answers (see :func:`coordinate_panel_score`).
+    Pass it False only to see what the geometry alone would have accepted.
+    """
+    if not _usable(frame):
+        return DialogueState(present=False)
+    assert frame is not None
+    h, w = frame.shape[:2]
+    hsv = _hsv(frame)
+    gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    white = ((hsv[:, :, 1] < BALLOON_SAT_MAX)
+             & (hsv[:, :, 2] > BALLOON_VAL_MIN)).astype(np.uint8) * 255
+    white = cv.morphologyEx(white, cv.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels, stats, _ = cv.connectedComponentsWithStats(white)
+
+    frame_area = float(w * h)
+    best: Optional[DialogueState] = None
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if not (BALLOON_MIN_AREA_FRAC * frame_area <= area
+                <= BALLOON_MAX_AREA_FRAC * frame_area):
+            continue
+        if not (BALLOON_MIN_W_FRAC * w <= bw <= BALLOON_MAX_W_FRAC * w):
+            continue
+        if not (BALLOON_MIN_H_FRAC * h <= bh <= BALLOON_MAX_H_FRAC * h):
+            continue
+        if bw < BALLOON_MIN_ASPECT * bh:
+            continue
+        if (x <= BALLOON_EDGE_MARGIN or y <= BALLOON_EDGE_MARGIN
+                or x + bw >= w - BALLOON_EDGE_MARGIN
+                or y + bh >= h - BALLOON_EDGE_MARGIN):
+            continue
+        if area < BALLOON_MIN_FILL * bw * bh:
+            continue
+        component = (labels == i).astype(np.uint8) * 255
+        solid, _outer = _filled(component)
+        inside = solid > 0
+        # The black stroke, in a band just outside the filled shape.
+        ring = (cv.dilate(solid, np.ones((BALLOON_RING_PX,
+                                          BALLOON_RING_PX), np.uint8)) > 0)
+        ring &= ~inside
+        ring_dark = (float((gray[ring] < BALLOON_RING_MAX_VAL).mean())
+                     if ring.any() else 0.0)
+        if ring_dark < BALLOON_MIN_RING_DARK:
+            continue
+        ink = float((gray[inside] < 110).mean()) if inside.any() else 0.0
+        if not BALLOON_MIN_INK <= ink <= BALLOON_MAX_INK:
+            continue
+        box = (x, y, x + bw, y + bh)
+        coord_score = (coordinate_panel_score(frame, box)
+                       if reject_coordinate_panel else 0.0)
+        if coord_score >= COORD_PANEL_MIN_CONFIDENCE:
+            continue                           # the F1 thought bubble
+        arrow = _find_arrow(hsv, solid, box)
+        candidate = DialogueState(
+            present=True,
+            box=box,
+            has_arrow=arrow is not None,
+            arrow_point=arrow,
+            confidence=float(min(1.0, ring_dark)),
+            ink=ink,
+            ring_dark=ring_dark,
+            coord_confidence=coord_score,
+        )
+        # An arrow is decisive; between two arrow-less candidates take the
+        # bigger, which is the balloon rather than any white furniture that
+        # happened to clear the gates.
+        if best is None:
+            best = candidate
+        elif candidate.has_arrow and not best.has_arrow:
+            best = candidate
+        elif candidate.has_arrow == best.has_arrow:
+            assert best.box is not None
+            if area > (best.box[2] - best.box[0]) * (best.box[3] - best.box[1]):
+                best = candidate
+    return best if best is not None else DialogueState(present=False)
+
+
+# ---------------------------------------------------------------------------
 # "What am I looking at?"
 # ---------------------------------------------------------------------------
 
@@ -895,23 +1239,25 @@ GAG_SHOP_ACCEPT = MIN_TRACK_BARS / float(len(GAG_TRACKS))
 
 
 def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
-             parse_tasks: bool = False, reader: Any = None) -> UiReading:
+             parse_tasks: bool = False, reader: Any = None,
+             want_dialogue: bool = True) -> UiReading:
     """Name the UI on screen, cheaply.
 
     ``expect`` is what the caller believes is about to appear -- the bot knows
-    which NPC it walked up to -- and it only reorders the tests, never decides
-    the answer.  That is the point: a wrong expectation costs one extra
-    detector call, where letting it decide would have the bot clicking a gag
-    grid that is really a task panel.
+    which NPC it walked up to and what kind of task sent it there -- and it only
+    reorders the tests, never decides the answer.  That is the point: a wrong
+    expectation costs one extra detector call, where letting it decide would
+    have the bot clicking a gag grid that is really a task panel.
 
     ``parse_tasks`` runs OCR over any task cards found.  Off by default because
     identification happens every tick while a UI is up and parsing does not
     need to.
 
-    A frame that matches nothing comes back as :data:`UI_UNKNOWN` when the
-    coordinate panel is hidden and the caller says a UI is due; this function
-    cannot tell "a dialogue balloon" from "an unremarkable interior", so it
-    reports what it can prove and leaves that judgement to the caller.
+    **The panels outrank the balloon.**  An NPC talks while its panel is up --
+    both reference task screens show one -- so the balloon is not evidence
+    against a panel, and it is only scanned for once neither panel matched.
+    That also makes the ordering above cheap: the balloon scan is the one that
+    walks every white blob in the frame.
     """
     if not _usable(frame):
         return UiReading(kind=UI_NONE)
@@ -934,7 +1280,21 @@ def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
                     parse_offers(frame, panel, reader=reader)
                 return UiReading(kind=UI_TASK_PANEL, confidence=1.0,
                                  task_panel=panel)
-    return UiReading(kind=UI_NONE)
+
+    # DIALOGUE is reported only for a balloon that WANTS A CLICK.  That is not
+    # timidity, it is what the measurement supports: over 1200 recorded frames
+    # the arrow-bearing detection was wrong 0 times, while bare balloon
+    # presence also picks up cog taunts on the street, the coordinate thought
+    # bubble occluded down to one line, and the odd nametag.  Nothing is lost
+    # by it -- an arrow-LESS balloon is the NPC talking at a panel, and both
+    # reference task screens show exactly that, so the panel above is already
+    # the answer on those frames.  ``reading.dialogue`` still carries the bare
+    # detection for the dashboard and the logs.
+    dialogue = detect_dialogue(frame) if want_dialogue else None
+    if dialogue is not None and dialogue.present and dialogue.has_arrow:
+        return UiReading(kind=UI_DIALOGUE, confidence=dialogue.confidence,
+                         dialogue=dialogue)
+    return UiReading(kind=UI_NONE, dialogue=dialogue)
 
 
 # ---------------------------------------------------------------------------
@@ -967,6 +1327,10 @@ def main() -> None:
             for offer in reading.task_panel.offers:
                 print(f"    {offer.describe()}  choose@{offer.choose_point} "
                       f"blue={offer.blue_pixels} green={offer.green_frac:.2f}")
+        if reading.dialogue is not None and reading.dialogue.present:
+            d = reading.dialogue
+            print(f"    arrow={d.arrow_point} ink={d.ink:.3f} "
+                  f"ring={d.ring_dark:.2f} coord={d.coord_confidence:.3f}")
 
 
 if __name__ == "__main__":

@@ -2374,6 +2374,19 @@ def build_parser() -> argparse.ArgumentParser:
         "session. The global --dry-run still overrides this to no-clicks",
     )
     parser.add_argument(
+        "--npc-live",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="actually click the NPC screens indoors -- speech balloons, task "
+        "cards, the gag shop counter (default: on). `--no-npc-live` reads them "
+        "and logs what it WOULD click, which is how to check the picks without "
+        "accepting a task or spending jellybeans. Note what that mode really "
+        "does: the clicks change nothing, so the screen never closes, the bot "
+        "logs its way to its click cap and stands down at the NPC -- walk the "
+        "toon out yourself and the visit finishes as it did before any of this "
+        "existed. The global --dry-run overrides this to no-clicks",
+    )
+    parser.add_argument(
         "--laff-floor",
         type=int,
         default=10,
@@ -2456,6 +2469,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_record_arguments(parser)
     return parser
+
+
+def _task_card_is_routable(offer: object, graph_path: object) -> bool:
+    """May the bot accept this card off an NPC's offer panel?
+
+    Yes when the card parsed AND `task_resolver` can turn it into somewhere to
+    go.  The test is the resolver's rather than a keyword list because it is
+    the same question the run will ask thirty seconds later when it plans the
+    accepted task -- so a card that passes here cannot fail there, and the bot
+    never accepts a task it must then abandon.  Choosing is the one action in a
+    visit that cannot be undone: the game does not hand a ToonTask back.
+
+    Just-for-fun cards never reach this -- `indoor_ui_actions.pick_task` filters
+    them first, and it does so unconditionally because they parse as perfectly
+    ordinary supported tasks (`indoor_ui.is_just_for_fun`).
+
+    An UNPARSED card is refused.  That is the strict direction, and it is the
+    right one here for the same reason the gag badge read is strict: an
+    under-accept costs another lap past the NPC, an over-accept spends the
+    toon's one task slot on something the bot cannot finish.
+    """
+    import task_resolver
+
+    task = getattr(offer, "task", None)
+    if task is None or not getattr(task, "supported", False):
+        return False
+    try:
+        return bool(task_resolver.resolve(task, graph_path).resolvable)
+    except Exception:
+        return False
 
 
 def main() -> None:
@@ -3615,6 +3658,38 @@ def main() -> None:
         if elapsed < frame_period:
             time.sleep(frame_period - elapsed)
 
+    # ---- the NPC's own screens, indoors ---------------------------------
+    # Reading them replaced the coordinate-panel occlusion trick, which was
+    # only ever true of the gag shop: the task panel misses the readout's ROI
+    # entirely and a speech balloon does not cover it at all, so a VISIT or a
+    # DELIVER produced no signal and the bot waited at the NPC forever. See
+    # `npc_interaction` and `indoor_ui.detect_dialogue`.
+    #
+    # The order comes from the gag stock the preflight gate last read -- which
+    # a fight updates (`init_report.gags` is written from every BattleReport),
+    # so the counter is topped up against post-fight reality and not against a
+    # book survey the fight invalidated.
+    import indoor_ui_actions as indoor_ui_actions_mod
+
+    npc_ui_dry_run = args.dry_run or not args.npc_live
+    npc_ui = indoor_ui_actions_mod.NpcUiSession(
+        indoor_ui_actions_mod.IndoorUiActions(
+            capture_fn=capture.get_screenshot,
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=npc_ui_dry_run,
+        ),
+        order_fn=lambda: indoor_ui_actions_mod.restock_order(
+            getattr(init_report, "gags", None)
+        ),
+        choose_predicate=lambda offer: _task_card_is_routable(
+            offer, args.graph
+        ),
+    )
+    if npc_ui_dry_run and not args.dry_run:
+        print("!! NPC screen clicks are DRY-RUN (--no-npc-live): the bot will "
+              "read the balloons, cards and counter and log what it would "
+              "click. Walk the toon out yourself to end a visit.")
+
     # ALWAYS built, not just for --inject-task. The executor is what turns a
     # terminal runner state into "park in IDLE and say why"; without it DONE and
     # FAILED break the live loop and the process exits -- so a task started from
@@ -3641,6 +3716,9 @@ def main() -> None:
         # ToonTasks page agrees, and re-calibrates its count off the page when
         # it does not (see TaskExecutor's VERIFY phase).
         verifier=progress_probe,
+        # Only ever called while parked at an NPC, and rate limited inside the
+        # session: the balloon scan walks every white blob in the frame.
+        read_ui=lambda expect: npc_ui.read(perceived.frame, expect),
     )
     armed_home: HomeTarget | None = None
 
@@ -3826,6 +3904,14 @@ def main() -> None:
                     # behind it identifies WHICH interior the toon walked into.
                     coords_ready=perceived.fix.real_ready,
                     position=current_position,
+                    # The counter itself, once the toon is standing at it. The
+                    # coordinate signal above still runs alongside as the
+                    # fallback -- the shop IS the one UI that covers the
+                    # readout, so it is the case that trick always got right.
+                    reading=(
+                        npc_ui.read(perceived.frame, restock_trip.expect_ui)
+                        if restock_trip.wants_ui else None
+                    ),
                 )
                 if action == preflight_mod.ABORT:
                     # The drive to the shop died (unroutable, wedged). Park
@@ -3863,6 +3949,11 @@ def main() -> None:
                         window.set_message(
                             restock_trip.describe_inside(), DASH_WARN
                         )
+                elif action in preflight_mod.UI_ACTIONS:
+                    line = npc_ui.perform(action, restock_trip.click_point)
+                    print(f"gag shop: {line}")
+                    if window is not None:
+                        window.set_message(line)
                 elif action in (preflight_mod.CAMERA_IN,
                                 preflight_mod.CAMERA_OUT):
                     # The indoor camera. Pressed here rather than through the
@@ -3971,13 +4062,29 @@ def main() -> None:
                         window.set_message("restocked - resuming the task")
                     load_option_mission(option)
                     continue
-                print(f"gag shop: still short ({restock_trip.gag_summary}) "
-                      f"after {restock_trip.rounds} trip(s) - going back in")
-                if window is not None:
-                    window.set_message(
-                        f"still short on gags ({restock_trip.gag_summary}) - "
-                        "buy more", DASH_WARN
-                    )
+                if restock_trip.exhausted:
+                    # Shopping harder will not fix this. The usual cause is a
+                    # FULL gag pouch: every cell greys out, so the level-3s the
+                    # sufficiency rule wants cannot be bought at any price, and
+                    # the bot would otherwise walk in and out of the shop
+                    # forever now that it works the counter itself.
+                    print(f"gag shop: still short ({restock_trip.gag_summary}) "
+                          f"after {restock_trip.rounds} trip(s) - giving up. "
+                          "A FULL gag pouch greys out every cell; use or "
+                          "discard some gags, then press START again.")
+                    if window is not None:
+                        window.set_message(
+                            f"can't restock ({restock_trip.gag_summary}) - "
+                            "pouch may be full; press START again", DASH_DANGER
+                        )
+                else:
+                    print(f"gag shop: still short ({restock_trip.gag_summary}) "
+                          f"after {restock_trip.rounds} trip(s) - going back in")
+                    if window is not None:
+                        window.set_message(
+                            f"still short on gags ({restock_trip.gag_summary}) "
+                            "- buy more", DASH_WARN
+                        )
                 if restock_trip.phase == preflight_mod.DRIVING:
                     # A graphed shop drives itself back in (restocked() put the
                     # trip back on the road); an ungraphed one stays parked at
@@ -4055,6 +4162,14 @@ def main() -> None:
                     sent = tap_key(tap_name, tap_times, dry_run=args.dry_run)
                     print(f"camera: {tap_name} x{tap_times} "
                           f"({sent} sent)")
+                if ex_tick.ui_action is not None:
+                    # The NPC's own screen. Same reasoning as the camera tap:
+                    # this fires while the controls are deliberately off, so it
+                    # cannot go through the controller.
+                    line = npc_ui.perform(ex_tick.ui_action, ex_tick.ui_point)
+                    print(line)
+                    if window is not None:
+                        window.set_message(line)
                 if ex_tick.command is not None:
                     controller.apply(ex_tick.command)
                 elif ex_tick.hold_forward:

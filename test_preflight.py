@@ -58,13 +58,37 @@ class GagStockTests(unittest.TestCase):
         stock = stock_from_pairs(throw={1: 9, 2: 9, 3: 0}, squirt={1: 9, 3: 1})
         self.assertFalse(stock.sufficient)
 
-    def test_missing_track_reads_as_zero(self):
-        stock = stock_from_pairs(throw={3: 4})
+    def test_a_missing_cell_still_counts_as_zero(self):
+        """Unchanged, and still the right default for ONE unreadable cell."""
+        stock = stock_from_pairs(throw={3: 4}, squirt={1: 2})
         self.assertEqual(stock.count(SQUIRT, 3), 0)
-        self.assertTrue(stock.is_track_low(SQUIRT))
 
-    def test_empty_stock_is_insufficient(self):
-        self.assertFalse(GagStock().sufficient)
+    def test_a_track_that_read_NOTHING_is_unknown_not_empty(self):
+        """Reversed 2026-07-29, deliberately, at the TRACK level only.
+
+        The old rule said an absent track reads as zero, i.e. LOW, on the
+        reasoning that erring toward a shop trip is cheap.  It was cheap when a
+        trip ended with the bot parked at the counter for a human.  It is not
+        cheap now the bot works the counter itself: a stocked toon shops
+        forever.
+
+        And absence is not the rare noise it was taken for.
+        `gag_reader.read_cell_count` matches the badge against 0-9, so any
+        count of TEN or more abstains -- while a genuinely empty cell prints a
+        perfectly legible ``0``.  So a track that read nothing at all is far
+        more likely to be FULL than empty.
+        """
+        stock = stock_from_pairs(throw={3: 4}, squirt={})
+        self.assertFalse(stock.is_track_low(SQUIRT))
+        self.assertFalse(stock.track_read(SQUIRT))
+
+    def test_a_bag_that_read_nothing_does_not_block_the_start(self):
+        self.assertTrue(GagStock().sufficient)
+        self.assertFalse(GagStock().readable)
+
+    def test_a_bag_of_readable_zeroes_is_still_insufficient(self):
+        """The case the rule above must not swallow."""
+        self.assertFalse(stock_from_pairs(throw={3: 0}, squirt={3: 0}).sufficient)
 
     def test_describe_shows_the_two_deciding_numbers(self):
         self.assertEqual(stock_from_pairs(throw={3: 2}, squirt={3: 0}).describe(),
@@ -484,3 +508,86 @@ class RestockTickTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestockRoundCapTests(unittest.TestCase):
+    """A trip that cannot be satisfied must stop, not loop.
+
+    A FULL gag pouch greys out every cell in the shop, so the level-3 gags the
+    sufficiency rule asks for cannot be bought at any price.  Before the bot
+    worked the counter itself this ended with it parked at the shop waiting for
+    a human; now it clicks Done and walks out, so without a cap the trip is a
+    closed loop -- in, nothing to buy, out, still short, back in.
+    """
+
+    class _Short:
+        sufficient = False
+
+        def describe(self):
+            return "T3:0 S3:0"
+
+    def _trip(self, **kwargs):
+        return preflight.RestockTrip(object(), object(), **kwargs)
+
+    def test_a_still_short_read_sends_the_bot_back_in(self) -> None:
+        trip = self._trip()
+        self.assertFalse(trip.restocked(self._Short()))
+        self.assertEqual(trip.phase, preflight.DRIVING)
+        self.assertFalse(trip.exhausted)
+
+    def test_it_gives_up_at_the_cap_instead_of_looping(self) -> None:
+        trip = self._trip(max_rounds=2)
+        trip.restocked(self._Short())
+        self.assertFalse(trip.restocked(self._Short()))
+        self.assertTrue(trip.exhausted)
+        self.assertNotEqual(
+            trip.phase, preflight.DRIVING,
+            "a DRIVING phase is what makes the loop re-load the shop mission")
+
+    def test_the_cap_never_fires_on_a_successful_restock(self) -> None:
+        trip = self._trip(max_rounds=1)
+
+        class _Stocked:
+            sufficient = True
+
+        self.assertTrue(trip.restocked(_Stocked()))
+        self.assertEqual(trip.phase, preflight.READY)
+        self.assertFalse(trip.exhausted)
+
+    def test_an_unreadable_bag_still_resumes_the_task(self) -> None:
+        """Unknown stock does not block -- the trip has already been made."""
+        trip = self._trip(max_rounds=1)
+        self.assertTrue(trip.restocked(None))
+        self.assertFalse(trip.exhausted)
+
+
+class UnreadableGagBagTests(unittest.TestCase):
+    """A bag that did not read must not be treated as a bag that is empty.
+
+    `gag_reader` cannot parse a two-digit badge, so a new toon carrying ten
+    level-1 gags reads as nothing at all.  Called LOW, that sends a full toon
+    to a shop whose cells are all greyed out -- and since the bot now works the
+    counter itself, straight back again.
+    """
+
+    def _stock(self, throw, squirt):
+        from gag_stock import stock_from_pairs
+        return stock_from_pairs(throw=throw, squirt=squirt)
+
+    def test_an_unreadable_bag_starts_the_task(self) -> None:
+        result = evaluate(
+            option=FakeOption(), laff=FakeLaff(30), gags=self._stock({}, {}))
+        self.assertEqual(result.verdict, preflight.GO)
+
+    def test_it_says_the_counts_did_not_read(self) -> None:
+        """Otherwise a blind GO and a stocked GO look identical."""
+        result = evaluate(
+            option=FakeOption(), laff=FakeLaff(30), gags=self._stock({}, {}))
+        self.assertTrue(
+            any("did not read" in w for w in result.warnings),
+            result.warnings)
+
+    def test_a_genuinely_spent_bag_still_goes_shopping(self) -> None:
+        result = evaluate(
+            option=FakeOption(), laff=FakeLaff(30), gags=self._stock({1: 1}, {1: 0}))
+        self.assertEqual(result.verdict, preflight.GAG_SHOP)

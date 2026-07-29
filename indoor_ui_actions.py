@@ -32,14 +32,21 @@ refuses silently -- the click simply has no effect.  So a round that issues
 clicks and does not move the badge means STOP, not "click harder".  Without
 that rule the retry loop spends its whole budget hammering a full cell.
 
-Not handled: NPC dialogue
--------------------------
-Choosing a ToonTask drops the toon into a few click-to-continue speech
-balloons.  No reference capture shows one, so there is no calibration for
-where they are or what dismissing one looks like, and this module does not
-pretend otherwise: :meth:`choose_task` returns as soon as the Choose click is
-issued and says in its result that dialogue is pending.  Advancing it is the
-caller's, and wants a capture first.
+NPC dialogue
+------------
+Every one of these flows is bracketed by speech balloons, and a balloon is
+advanced by clicking the little blue arrow low on its right -- as many times as
+the NPC has lines.  :meth:`IndoorUiActions.advance_dialogue` is one such click.
+It is deliberately ONE click and not a loop: how many lines there are is not
+knowable in advance, the caller is a tick-driven state machine
+(`npc_interaction`), and a loop here would block the run for as long as an NPC
+felt like talking.
+
+It clicks the arrow and never the balloon body.  A balloon without an arrow is
+not waiting for a click at all -- it is the NPC talking at a panel that is
+already up (both reference task screens show one) -- so `indoor_ui` refuses to
+call that actionable, and this method inherits the refusal rather than
+second-guessing it.
 """
 
 from __future__ import annotations
@@ -112,24 +119,39 @@ class ChooseResult:
 # Order helpers
 # ---------------------------------------------------------------------------
 
+DEFAULT_STOCK_LEVEL = 3            # only used when the stock says nothing
+
+
 def restock_order(stock: Any = None, *,
                   tracks: Sequence[str] = ("THROW", "SQUIRT"),
-                  level: int = 3, target: int = 5) -> GagOrder:
-    """Build the order that tops ``tracks`` up to ``target`` at ``level``.
+                  level: Optional[int] = None, target: int = 5) -> GagOrder:
+    """Build the order that tops ``tracks`` up to ``target``.
 
     ``stock`` is a `gag_stock.GagStock` (or anything with ``count(track,
     level)``); without one every track is ordered at the full ``target``.
 
-    The defaults are the sufficiency rule's own numbers -- `gag_stock` calls a
-    toon under-gagged when THROW and SQUIRT are both spent at level 3 -- so
-    ``restock_order(stock)`` is the order that answers a GAG_SHOP preflight.
+    **The level is the stock's own, per track** (``stock.stock_level_for`` --
+    highest unlocked, capped at the fight level), because the order has to name
+    a level the toon can actually buy.  A flat level 3 is what sent a toon whose
+    tracks stop at level 1 into a shop where every level-3 cell was greyed out,
+    to buy nothing and walk back in again.  Pass ``level`` to override, which is
+    what a test wants and a caller normally does not.
+
+    This mirrors the sufficiency rule exactly, and has to: `gag_stock` decides
+    the toon is short at a level, and this is what goes and fixes it.  The two
+    naming different levels is how a trip returns still short.
     """
     order: GagOrder = {}
     for track in tracks:
-        have = int(stock.count(track, level)) if stock is not None else 0
+        want_level = level
+        if want_level is None:
+            chooser = getattr(stock, "stock_level_for", None)
+            want_level = (chooser(track) if callable(chooser)
+                          else DEFAULT_STOCK_LEVEL)
+        have = int(stock.count(track, want_level)) if stock is not None else 0
         want = max(0, int(target) - have)
         if want:
-            order[(track, level)] = want
+            order[(track, int(want_level))] = want
     return order
 
 
@@ -243,6 +265,25 @@ class IndoorUiActions:
             if self.dry_run or self.time_fn() >= deadline:
                 return reading
             self.sleep_fn(self.poll_interval)
+
+    # -- dialogue ----------------------------------------------------------
+
+    def advance_dialogue(self, state: Optional[ui.DialogueState] = None,
+                         *, point: Optional[Tuple[int, int]] = None) -> bool:
+        """Click a speech balloon's arrow once.  True if a click went out.
+
+        ``point`` short-circuits the read, which is what a tick-driven caller
+        wants: it already has the reading that told it to call this, and
+        re-capturing here would click a frame nobody looked at.
+        """
+        if point is None:
+            if state is None:
+                state = self.vision.detect_dialogue(self.capture_fn())
+            point = state.click_point
+        if point is None:
+            return False
+        self.click_point(point, "dialogue arrow")
+        return True
 
     # -- gag shop ----------------------------------------------------------
 
@@ -455,3 +496,139 @@ class IndoorUiActions:
             if predicate is None or predicate(offer):
                 return self.choose_task(panel, offer.index)
         return ChooseResult(False, "no offered card matched", panel=panel)
+
+
+# ---------------------------------------------------------------------------
+# The live loop's side of it
+# ---------------------------------------------------------------------------
+
+class NpcUiSession:
+    """Throttled reads and the action relay, for one visit to one NPC.
+
+    `npc_interaction` decides *what* to do and `IndoorUiActions` knows *how*;
+    this is the thin thing between them that the live loop actually holds.  It
+    exists so the loop's tick body stays three lines -- ``read`` on the way in,
+    ``perform`` on the way out -- rather than growing another dozen closure
+    locals in a ``main()`` that has no unit tests.
+
+    **The throttle is the point.**  `indoor_ui.detect_dialogue` walks every
+    white blob in the frame and costs about 10 ms; the identification pass as a
+    whole runs 3-12 ms depending on what it finds.  That is affordable while
+    the toon is parked at an NPC with the controls off and nothing to steer,
+    and it is not affordable every tick of a 30 fps loop.  So the scan is rate
+    limited, and a skipped tick returns **None** -- which `npc_interaction`
+    reads as "I did not look", not as "nothing was there".  Getting that
+    distinction wrong would end conversations at the throttle rate.
+
+    ``order_fn`` supplies the gag order when a counter comes up, and
+    ``choose_predicate`` picks the card off a task panel.  Both are injected
+    because both are policy the caller owns: the order comes from the gag stock
+    the preflight gate just read, and which task to accept is `task_resolver`'s
+    business, not this module's.
+    """
+
+    def __init__(
+        self,
+        actions: IndoorUiActions,
+        *,
+        scan_interval_s: float = 0.3,
+        order_fn: Optional[Callable[[], GagOrder]] = None,
+        choose_predicate: Optional[Callable[[ui.TaskOffer], bool]] = None,
+        log: Callable[[str], None] = print,
+        time_fn: Callable[[], float] = time.monotonic,
+        vision: Any = None,
+    ) -> None:
+        self.actions = actions
+        self.scan_interval_s = scan_interval_s
+        self.order_fn = order_fn
+        self.choose_predicate = choose_predicate
+        self.log = log
+        self.time_fn = time_fn
+        # One vision per session, shared with the click layer by default.  The
+        # two must agree about what is on screen: this class decides a counter
+        # is up and `IndoorUiActions.buy` then re-reads it to verify its own
+        # clicks, so a session reading a different screen from its actions is
+        # not a configuration, it is a bug.
+        self.vision = vision if vision is not None else actions.vision
+        self._last_scan: Optional[float] = None
+        self.last_reading: Optional[ui.UiReading] = None
+        self.scans = 0
+
+    def read(self, frame: Any, expect: Optional[str] = None) -> Any:
+        """Identify the NPC screen in ``frame``, or None if throttled.
+
+        Takes the frame the loop already captured rather than grabbing its own:
+        a second grab would cost another capture and describe a different
+        moment from the one every other reading this tick came from.
+        """
+        if frame is None:
+            return None
+        now = self.time_fn()
+        if (self._last_scan is not None
+                and now - self._last_scan < self.scan_interval_s):
+            return None
+        self._last_scan = now
+        self.scans += 1
+        self.last_reading = self.vision.identify(frame, expect=expect)
+        return self.last_reading
+
+    def perform(self, action: str,
+                point: Optional[Tuple[int, int]] = None) -> str:
+        """Carry out one relayed action; returns a line for the console.
+
+        Every route returns a sentence rather than raising, because the caller
+        is a tick body inside a run that must not die over a click: an NPC
+        screen the bot half-read is a reason to hand the room back to the user,
+        never a reason to end the mission.
+        """
+        try:
+            return self._perform(action, point)
+        except Exception as exc:              # pragma: no cover - defensive
+            return f"NPC UI: {action} failed - {exc!r}"
+
+    def _perform(self, action: str,
+                 point: Optional[Tuple[int, int]]) -> str:
+        import npc_interaction
+
+        if action == npc_interaction.ADVANCE_DIALOGUE:
+            if self.actions.advance_dialogue(point=point):
+                return f"NPC: next line (clicked {point})"
+            return "NPC: nothing to click on that balloon"
+
+        if action == npc_interaction.CHOOSE_TASK:
+            # A RETURN panel and a CHOICE panel are the same chrome and
+            # opposite decisions, so they get opposite leniencies.
+            #
+            # A RETURN panel is a task the toon ALREADY has, finished, being
+            # handed back -- it is what the trip was for, and every card on it
+            # is one.  So it is taken without asking the predicate and without
+            # paying for OCR: refusing here (because PaddleOCR was absent, say,
+            # or the poster read badly) would strand the bot in front of the
+            # very NPC it walked across town to reach.
+            #
+            # A CHOICE panel is a new commitment the game will not take back,
+            # so it is parsed and put to the caller's predicate, and an
+            # unreadable card is refused.  Same asymmetry as the gag badge:
+            # match the leniency to which mistake is recoverable.
+            panel = self.actions.read_task_panel(parse=False)
+            if not panel.present:
+                return "NPC: the task panel closed before I could pick"
+            if panel.kind == ui.TASK_RETURN:
+                return f"NPC: {self.actions.pick_task(None, panel=panel).describe()}"
+            result = self.actions.pick_task(self.choose_predicate, parse=True)
+            return f"NPC: {result.describe()}"
+
+        if action == npc_interaction.BUY_GAGS:
+            order = self.order_fn() if self.order_fn is not None else {}
+            if not order:
+                # Nothing wanted. Close the counter anyway: its Done button is
+                # what puts the coordinate readout back, and the readout coming
+                # back is how the rest of the run knows the toon is free.
+                state = self.vision.read_gag_shop(self.actions.capture_fn(),
+                                                  read_counts=False)
+                if state.present and self.actions.click_confirm(state):
+                    return "gag shop: nothing to buy - closed the counter"
+                return "gag shop: nothing to buy"
+            return f"gag shop: {self.actions.buy(order).describe()}"
+
+        return f"NPC UI: unknown action {action!r}"

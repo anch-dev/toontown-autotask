@@ -377,19 +377,32 @@ Perception → planning → keys, one tick at a time:
   (`graph_io.interior_candidates` / `interior_problems`, GRAPH_SCHEMA.md
   "Interior graphs"), so graphing a building's inside enables it with no code
   change, and a half-graphed one is refused with a reason rather than driven.
-  **How "the conversation is over" is known is the other load-bearing part: the
-  F1 coordinate panel.** Every NPC UI in the game is anchored over the left of
-  the screen, on top of the coordinate readout
-  (`reference_ui/indoor_ui/gag_selection_ui.png`, `return_task_screen.png`), so
-  the panel going unreadable IS the UI opening and its return IS the close — a
-  signal the loop already computes, needing no new reader, template or click. It
-  must be the SCREEN's answer (`CoordinateFix.real_ready`), never the
-  dead-reckoning bridge's: the bridge exists to report a pose while the panel is
-  unreadable, which is the very thing being read. That makes three consumers
-  that must see through the bridge.
+  **How "the conversation is over" is known: the UI is READ** (2026-07-29,
+  `npc_interaction.py`). It used to be the F1 coordinate panel — every NPC UI
+  covers the readout, so the readout returning IS the close — and that claim was
+  **wrong for two of the three screens**. The task panel is anchored at x 5..300
+  and the coord ROI is x 411..537 (`filters.json` `coord-detector`), so it never
+  touched it; and `dialogue_bubble_with_coord_bubble.png` shows a speech balloon
+  up with the panel *fully readable beside it*, so a VISIT or DELIVER — an NPC
+  that only talks — produced no signal at all and the bot stood there until a
+  human walked it out. The same capture shows the converse: the balloon landed ON
+  the coord ROI while the real panel had drifted to a corner, i.e. a balloon can
+  fake the opening edge as easily as miss it. Only the gag shop's grid (x 110..750)
+  ever covered the readout, which is why the trick survived a live shop trip.
+  So `indoor_ui.identify` names the screen each tick and `npc_interaction`
+  decides what to do about it; the conversation ends when nothing actionable has
+  been up for `quiet_hold_s` **having recognised at least one thing** — that
+  clause is the whole safety, since a machine that has seen nothing has no
+  evidence a conversation started. The old watcher is kept as the FALLBACK and
+  runs only while nothing has been recognised (running both had it end a
+  conversation the reader was mid-click on). It still must be the SCREEN's answer
+  (`CoordinateFix.real_ready`), never the dead-reckoning bridge's: the bridge
+  exists to report a pose while the panel is unreadable, which is the very thing
+  it reads. That is still three consumers that must see through the bridge.
   **Everything degrades to "park and wait for the user"** — an unidentifiable
   spawn, a panel that never comes back, a route that will not build, an indoor
-  mission that FAILS, an NPC whose UI does not cover the readout. None of them
+  mission that FAILS, an NPC screen `indoor_ui` cannot name, every exhausted
+  click cap and the `npc_interaction` timeout. None of them
   fail the task: the toon has already travelled here and stepped inside, and the
   user's own walk-out still ends the visit because the exit watcher runs in every
   phase from ENTERING onwards. The camera is restored on every one of those
@@ -415,17 +428,46 @@ Perception → planning → keys, one tick at a time:
   (which `restock_tick` reads as a cancelled detour); on the way out it is
   `adopt_area(outside_graph)` on the confirmed exit, or the next mission plans
   believing the toon is still in the shop.
-- **The indoor UI itself** (2026-07-28): `indoor_ui.py` reads the panel that
-  opens while that coordinate readout is hidden, and `indoor_ui_actions.py`
+- **The indoor UI itself** (2026-07-28, dialogue + the click loop 2026-07-29):
+  `indoor_ui.py` reads the NPC's screen and `indoor_ui_actions.py`
   clicks it — the `combat_vision`/`combat_actions` split again, so both test
-  against stills with no game. Two UIs are calibrated from
+  against stills with no game. Three UIs are calibrated from
   `reference_ui/indoor_ui/` (800x600): the **gag shop** (7 tracks × 7 levels,
-  jellybean jar, info notepad, confirm tick, discard bin) and the **task panel**,
+  jellybean jar, info notepad, confirm tick, discard bin), the **task panel**,
   whose choice and return screens share one chrome and are told apart by their
-  posters (pale green = COMPLETE = a hand-in), not by anything panel-level.
+  posters (pale green = COMPLETE = a hand-in), not by anything panel-level, and
+  the **dialogue balloon**.
   `identify(frame, expect=…)` names what is up; `expect` only reorders the
   detectors and never decides, so a wrong guess costs a detector call instead of
-  clicking a gag grid that is really a task panel. Four things are load-bearing:
+  clicking a gag grid that is really a task panel. The **panels outrank the
+  balloon** and the balloon is only scanned for once neither matched — an NPC
+  talks *while* its panel is up (both task captures show one), so a balloon is
+  never evidence against a panel, and the balloon scan is the expensive one.
+  Four things are load-bearing about the balloon, and three of them are about
+  the same impostor:
+  **the F1 coordinate panel is a white, black-outlined, dark-texted balloon
+  too**, and it MOVES (it is a thought bubble over the toon's head, low-centre in
+  `ttr_waiting_for_other_toons.png`), so no exclusion zone can reject it and
+  shape does not either (solidity 0.83-0.92 speech vs 0.90-0.96 thought). What
+  does is pointing `coordinate_detector` at the candidate's own box —
+  0.000 on all four speech balloons against 0.715/0.846/0.895 on the three
+  thought bubbles, and no new calibration because it is the reader the run
+  already depends on every tick; **a CLIPPED or occluded thought bubble beats
+  that test** (its numeric rows are what gets recognised, and a frame edge or a
+  battle panel eats them), so a balloon must not touch a frame edge — every
+  arrow-bearing false positive in a 1200-frame recorded sweep was one of these;
+  **a nametag is the same object at a smaller size**, white box, black stroke,
+  dark text, a dozen per street, so the size floors (0.012 of frame area, 0.18
+  of frame width; balloons measure 8853-21473 px and 189-227 px wide against
+  ~4500 px and ~115 px) are doing real work; and **the blue page-forward arrow
+  is what makes a balloon actionable**, low on its right — present on exactly
+  the two click-through captures and absent on the two that accompany a panel,
+  where the panel is the thing to click. `identify` reports `UI_DIALOGUE` only
+  for an arrow-bearing balloon: measured over 1200 recorded street frames that
+  was wrong **0 times**, where bare balloon presence also catches cog taunts and
+  occluded coordinate bubbles at 2%. Nothing is lost, because an arrow-less
+  balloon always has a panel beside it. Four more things are load-bearing about
+  the panels:
   **the confirm tick is a hard gate on the gag shop**, because the Shticker
   book's gag page is the same seven track bars and scored 0.71 on them alone
   (as did the MAP page) — bars are evidence of *gags*, the tick is evidence of
@@ -447,11 +489,80 @@ Perception → planning → keys, one tick at a time:
   read). A cap or an empty purse is proved by clicks that do not move the badge,
   which ends the retry loop rather than extending it. Card *parsing* is
   `task_reader.parse_card` on this module's crops (imported lazily, torch-free
-  discipline as in `live_task_reader`). **NPC dialogue is NOT handled** — no
-  capture shows a balloon, so `choose_task` reports `dialogue_pending` and stops
-  rather than guessing geometry; that is the next capture to take.
-- **START gate + restock**: `gag_stock.py` (the sufficiency rule: both
-  level-3 attack tracks at or below 1) + `gag_reader.py` (book → GAG tab) +
+  discipline as in `live_task_reader`).
+- **Working the NPC's screen**: `npc_interaction.py` is the pure decision layer
+  (stdlib only, the reading is handed in duck-typed, so it tests with no cv2) and
+  `indoor_ui_actions.NpcUiSession` is the live loop's side — a throttled
+  `read()` and a `perform()`. Actions are RELAYED, never taken by the state
+  machines: `indoor_visit.UI_ACTIONS` → `ExecutorTick.ui_action`/`ui_point` and
+  `preflight.UI_ACTIONS`, both performed in `main()`, because the loop is the
+  only thing in the run that owns a mouse — which is what keeps `task_executor`
+  testable with no cv2 and no game. Gated by `--npc-live`, default ON like
+  `--battle-live`. Four rules:
+  **one action per APPEARANCE of a UI, not per tick** (a panel stays up for
+  several ticks after Choose lands; re-firing picks a second task), armed again
+  only once the UI has been off screen, with a hard cap on top;
+  **`reading=None` means "I did not look", not "nothing is there"** — the scan
+  is rate-limited because it walks every white blob (~10 ms), and letting a
+  skipped tick advance the quiet clock would end conversations at the throttle
+  rate; **a RETURN panel and a CHOICE panel get opposite leniencies** — a
+  hand-in is the task the toon already has finished, so it is taken unparsed and
+  unjudged (refusing it, because PaddleOCR was absent say, strands the bot in
+  front of the NPC it crossed town for), while accepting a NEW task is a
+  commitment the game will not take back, so the card must parse AND
+  `task_resolver.resolve` must route it (`navigate_mission._task_card_is_routable`
+  — the same question the run asks 30 s later, so a card that passes here cannot
+  fail there); and **an empty gag order still clicks the shop's Done button**,
+  because that button is what puts the coordinate readout back and the rest of
+  the run reads a missing readout as a lost toon. The task's kind picks what
+  screen to expect (`expectation_for`: COMPLETE → panel first then dialogue,
+  VISIT/DELIVER → dialogue only, a shop trip → the counter), and as everywhere
+  else that is a detector-ordering hint that never decides.
+- **START gate + restock**: `gag_stock.py` (the sufficiency rule: both attack
+  tracks at or below 1 — **at a level that is per-track and depends on the
+  toon**, `stock_level_for` = highest unlocked capped at `fight_level` 3, fixed
+  2026-07-29. A flat level 3 is right for a developed toon and wrong for every
+  new one: a toon whose tracks stop at level 1 can never own a level-3 gag, so
+  the gate called it under-gagged permanently and sent it to a shop where a
+  full pouch — and 20 level-1 gags IS a full starter pouch — greys out every
+  cell, so it bought nothing and went round again. The cap matters as much as
+  the floor: uncapped, a developed toon would be judged on level 6-7 gags that
+  cost thousands of jellybeans and that `ThrowSquirtPolicy` would never reach
+  for, since it matches the gag to the COG's level and TTC cogs are 1-3.
+  `indoor_ui_actions.restock_order` reads the same `stock_level_for`, and has
+  to — the rule decides the toon is short at a level and the order goes and
+  fixes it, so the two naming different levels is precisely how a trip comes
+  back still short. Ad hoc and knowingly so; the real version knows what it is
+  about to fight.
+  **A track that read NOTHING is UNKNOWN, not zero** — reversed 2026-07-29, and
+  it contradicts what `gag_reader`'s docstring used to say, so read this before
+  flipping it back. One unreadable CELL still counts as 0, which is the safe
+  direction and unchanged. But `read_cell_count` matches the badge against
+  whole numbers **0-9**, so a cell holding TEN abstains — and ten level-1 gags
+  is an ordinary new toon, whose every level then drops out and whose bag reads
+  empty. A genuinely empty cell prints a legible `0`, so silence across a whole
+  track is evidence of a FULL pouch far more often than an empty one. The old
+  "absent → 0 → looks low → route to the shop" was reasoned as "wastes a trip
+  but never sends an under-gagged toon into a fight" — true when a trip ended
+  with the bot parked at the counter for a human, false since the bot works the
+  counter itself, where it is an unbounded loop. `describe()` prints `T?:?` for
+  an unread track rather than the fallback level with a zero beside it, which
+  is what put "expects level 3" on the dashboard of a level-1 toon and kept the
+  reading failure invisible. The **badge window** was then fixed against
+  `gag_page_10_gags.png`: it starts at +8 from the cell centre, not +11, because
+  the "1" of a "10" spans +9..+11 and the old box clipped it off and read the
+  leftover "0" at 0.54 — a confident WRONG answer, worse than the abstention
+  intended. It cannot go further left; the gag icon's cream pixels pass the same
+  mask and at +4 the reference page's correct 5 and 0 become 46 and 48. The
+  matcher's range went 0-9 → 0-99 with it. Every previously-correct count still
+  reads and nothing new reads wrong, but **headroom is still thin** — SQUIRT's
+  "10" on that capture reads 16 at 0.30 and abstains, so a two-digit count is
+  about a coin flip, which is exactly why the unread-track rule above is what
+  the safety rests on rather than the reader. Per-digit segmentation (as
+  `indoor_ui._match_digits` does for the jellybean jar) is the real fix. The
+  sticky note's "Total gags N / M" is NOT a way round it: same 6-7 px glyphs,
+  dark on yellow, read wrong at 0.12-0.22 on every threshold tried)
+  + `gag_reader.py` (book → GAG tab) +
   `preflight.py` (`evaluate` → GO / GAG_SHOP / REFUSE, `plan_gag_shop`,
   and the whole gag-shop detour as pure state: `RestockTrip` + `restock_tick`,
   the per-tick decision the live loop applies).
@@ -545,12 +656,17 @@ Next, in order:
    worth doing: the `--f1-settle 0` vs `0.02` vs `auto` A/B (handoff §2 — it is
    about steering *staleness*, not frame rate, and fps cannot show it).
 3. Missing captures: battle target-selection UI (blocks 2+-cog fighting),
-   non-green health bars, sad state, book non-map pages, **NPC dialogue
-   balloons** (the last gap in the indoor UI: a chosen ToonTask goes through a
-   few click-to-continue boxes and `indoor_ui` has no calibration for them), and
+   non-green health bars, sad state, book non-map pages,
    a gag shop with a **non-empty cart** and with SOUND/DROP unlocked — every
    cart badge in the one reference capture reads 0, and no capture shows an
-   unlocked cell on a track whose bar is itself blue or cyan.
+   unlocked cell on a track whose bar is itself blue or cyan — and, new with
+   the dialogue reader (2026-07-29): a **gag shop immediately after Done is
+   clicked** (the assumption is that the counter closes and the coordinates come
+   back; if it does not, `BUY_GAGS` needs an explicit dismiss), a **shopkeeper
+   balloon** if one exists at all, the **post-Choose dialogue chain**, and a
+   **tall multi-line balloon** to widen the aspect floor, which is currently set
+   below the narrowest of four measured captures rather than on real evidence
+   of the extreme.
 4. Door targeting (`navigate_street --target-door <id>`) and homing
    (`--home-cog any`) as standalone street tests.
 
@@ -560,7 +676,7 @@ only doors has no backbone for GraphPlanner, so the whole layout was refused as
 a candidate. `test_graph_io.ShippedInteriorTests.KNOWN_INCOMPLETE` is empty —
 which is what it is for; half-graph a new interior and it says so there.
 
-Known deferred: NPC dialogue, **a battle the bot didn't start ends the
+Known deferred: **a battle the bot didn't start ends the
 run** (FM-15: joining another toon's fight shows no gag panel, so it reads as a
 lost toon, escalates to a book reset that cannot run mid-battle, and the click
 opens Settings — joined battles are inevitable and fine to fight; the fix is to

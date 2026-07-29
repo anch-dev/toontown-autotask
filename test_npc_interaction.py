@@ -1,0 +1,224 @@
+"""Tests for `npc_interaction` -- what to do about an NPC's UI.
+
+Pure state over a clock, so everything here is a scripted sequence of readings
+fed at chosen times.  No game, no cv2, no captures: the reading is duck-typed,
+which is the same seam `indoor_visit` uses to stay stdlib-only.
+
+The cases worth having are the ones that cost something when they are wrong:
+acting twice on one panel, ending a conversation that never started, and
+standing down instead of looping.
+"""
+
+import unittest
+
+import npc_interaction as npc
+
+
+class _Dialogue:
+    def __init__(self, point=(600, 150)):
+        self.click_point = point
+
+
+class _Reading:
+    """The duck-typed shape of an `indoor_ui.UiReading`."""
+
+    def __init__(self, kind, *, point=(600, 150)):
+        self.kind = kind
+        self.dialogue = _Dialogue(point) if kind == npc.UI_DIALOGUE else None
+
+
+NONE = _Reading(npc.UI_NONE)
+DIALOGUE = _Reading(npc.UI_DIALOGUE)
+PANEL = _Reading(npc.UI_TASK_PANEL)
+SHOP = _Reading(npc.UI_GAG_SHOP)
+
+
+def _run(machine, script):
+    """Feed ``(time, reading)`` pairs; return the actions raised."""
+    return [machine.update(now, reading) for now, reading in script]
+
+
+class DialogueTests(unittest.TestCase):
+
+    def test_a_balloon_with_an_arrow_is_clicked(self) -> None:
+        machine = npc.NpcInteraction()
+        self.assertEqual(machine.update(0.0, DIALOGUE), npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.click_point, (600, 150))
+
+    def test_a_balloon_without_an_arrow_is_left_alone(self) -> None:
+        """`indoor_ui` only calls an arrow-bearing balloon DIALOGUE, but a
+        reading with no click point must not produce a click either way."""
+        machine = npc.NpcInteraction()
+        self.assertEqual(
+            machine.update(0.0, _Reading(npc.UI_DIALOGUE, point=None)),
+            npc.WAIT)
+        self.assertEqual(machine.advances, 0)
+
+    def test_the_same_line_is_not_clicked_twice_in_a_row(self) -> None:
+        """The next line takes a moment to render; a second click skips it."""
+        machine = npc.NpcInteraction(advance_cooldown_s=0.7)
+        self.assertEqual(machine.update(0.0, DIALOGUE), npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.update(0.1, DIALOGUE), npc.WAIT)
+        self.assertEqual(machine.update(0.5, DIALOGUE), npc.WAIT)
+        self.assertEqual(machine.update(0.8, DIALOGUE), npc.ADVANCE_DIALOGUE)
+
+    def test_many_rounds_of_dialogue_are_clicked_through(self) -> None:
+        machine = npc.NpcInteraction(advance_cooldown_s=0.5)
+        actions = _run(machine, [(i * 0.6, DIALOGUE) for i in range(8)])
+        self.assertEqual(actions.count(npc.ADVANCE_DIALOGUE), 8)
+
+    def test_endless_dialogue_stands_down_rather_than_looping(self) -> None:
+        machine = npc.NpcInteraction(advance_cooldown_s=0.0, max_advances=3)
+        actions = _run(machine, [(i * 1.0, DIALOGUE) for i in range(5)])
+        self.assertEqual(actions[:3], [npc.ADVANCE_DIALOGUE] * 3)
+        self.assertEqual(actions[3], npc.GIVE_UP)
+        self.assertTrue(machine.stood_down)
+        self.assertFalse(machine.active)
+
+
+class TaskPanelTests(unittest.TestCase):
+
+    def test_the_panel_is_picked_once(self) -> None:
+        machine = npc.NpcInteraction(act_cooldown_s=0.0)
+        actions = _run(machine, [(i * 0.5, PANEL) for i in range(6)])
+        self.assertEqual(actions.count(npc.CHOOSE_TASK), 1)
+
+    def test_a_second_panel_is_picked_after_the_first_goes_away(self) -> None:
+        """A hand-in is panel, dialogue, then a fresh offer panel.
+
+        The dialogue in between is what proves the first panel is gone -- an
+        NPC does not talk over its own panel -- so the second one is a new
+        appearance and gets its own pick.
+        """
+        machine = npc.NpcInteraction(act_cooldown_s=0.0, advance_cooldown_s=0.0)
+        actions = _run(machine, [
+            (0.0, PANEL), (0.5, PANEL),
+            (1.0, DIALOGUE), (1.5, DIALOGUE),
+            (2.0, PANEL), (2.5, PANEL),
+        ])
+        self.assertEqual(actions.count(npc.CHOOSE_TASK), 2)
+
+    def test_a_panel_that_never_closes_stands_down(self) -> None:
+        machine = npc.NpcInteraction(act_cooldown_s=0.0, max_chooses=2)
+        script = []
+        for i in range(6):
+            script += [(i * 2.0, PANEL), (i * 2.0 + 0.5, NONE)]
+        actions = _run(machine, script)
+        self.assertEqual(actions.count(npc.CHOOSE_TASK), 2)
+        self.assertIn(npc.GIVE_UP, actions)
+
+
+class GagShopTests(unittest.TestCase):
+
+    def test_the_counter_is_bought_from_once(self) -> None:
+        machine = npc.NpcInteraction(act_cooldown_s=0.0)
+        actions = _run(machine, [(i * 0.5, SHOP) for i in range(6)])
+        self.assertEqual(actions.count(npc.BUY_GAGS), 1)
+
+    def test_the_shop_closing_ends_the_visit(self) -> None:
+        """Clicking the shop's Done button closes it and the coordinates come
+        back; nothing else happens, so quiet is the whole signal."""
+        machine = npc.NpcInteraction(act_cooldown_s=0.0, quiet_hold_s=2.0)
+        actions = _run(machine, [
+            (0.0, SHOP), (0.5, SHOP),
+            (1.0, NONE), (2.0, NONE), (3.5, NONE),
+        ])
+        self.assertEqual(actions[0], npc.BUY_GAGS)
+        self.assertEqual(actions[-1], npc.DONE)
+        self.assertTrue(machine.finished)
+
+
+class EndOfConversationTests(unittest.TestCase):
+
+    def test_quiet_after_a_ui_ends_the_conversation(self) -> None:
+        machine = npc.NpcInteraction(quiet_hold_s=3.0, advance_cooldown_s=0.0)
+        actions = _run(machine, [
+            (0.0, DIALOGUE), (1.0, NONE), (2.0, NONE), (4.5, NONE),
+        ])
+        self.assertEqual(actions[-1], npc.DONE)
+
+    def test_quiet_without_ever_seeing_a_ui_never_ends_it(self) -> None:
+        """The one rule that keeps this safe.
+
+        With no UI ever recognised there is no evidence a conversation started,
+        so DONE would walk the toon out of a room it may not have reached the
+        NPC in.  The caller's own fallback covers that case instead.
+        """
+        machine = npc.NpcInteraction(quiet_hold_s=1.0)
+        actions = _run(machine, [(i * 1.0, NONE) for i in range(20)])
+        self.assertEqual(set(actions), {npc.WAIT})
+        self.assertFalse(machine.finished)
+        self.assertFalse(machine.seen_any)
+
+    def test_a_gap_between_screens_does_not_end_it_early(self) -> None:
+        machine = npc.NpcInteraction(quiet_hold_s=3.0, act_cooldown_s=0.0,
+                                     advance_cooldown_s=0.0)
+        actions = _run(machine, [
+            (0.0, DIALOGUE),
+            (1.0, NONE), (2.0, NONE),      # the panel is loading
+            (2.5, PANEL),
+            (3.0, NONE), (4.0, NONE),
+        ])
+        self.assertNotIn(npc.DONE, actions)
+        self.assertEqual(actions.count(npc.CHOOSE_TASK), 1)
+
+    def test_a_skipped_scan_is_not_evidence_of_quiet(self) -> None:
+        """None means "I did not look", which is not "nothing is there".
+
+        The caller throttles the scan because it walks every white blob in the
+        frame.  If a skipped tick advanced the quiet clock, conversations would
+        end at the throttle rate instead of at the NPC's.
+        """
+        machine = npc.NpcInteraction(quiet_hold_s=2.0, advance_cooldown_s=0.0)
+        actions = _run(machine, [
+            (0.0, DIALOGUE),
+            (1.0, None), (2.0, None), (3.0, None), (10.0, None),
+        ])
+        self.assertNotIn(npc.DONE, actions)
+        self.assertFalse(machine.finished)
+
+
+class StandDownTests(unittest.TestCase):
+
+    def test_seeing_nothing_at_all_times_out_into_a_stand_down(self) -> None:
+        machine = npc.NpcInteraction(timeout_s=60.0)
+        self.assertEqual(machine.update(0.0, NONE), npc.WAIT)
+        self.assertEqual(machine.update(61.0, NONE), npc.GIVE_UP)
+        self.assertTrue(machine.stood_down)
+        self.assertIn("60", machine.reason)
+
+    def test_a_stood_down_machine_stays_stood_down(self) -> None:
+        machine = npc.NpcInteraction(timeout_s=10.0)
+        machine.update(0.0, NONE)
+        machine.update(11.0, NONE)
+        self.assertEqual(machine.update(12.0, DIALOGUE), npc.GIVE_UP)
+        self.assertEqual(machine.advances, 0)
+
+    def test_a_finished_machine_keeps_reporting_done(self) -> None:
+        machine = npc.NpcInteraction(quiet_hold_s=1.0, advance_cooldown_s=0.0)
+        _run(machine, [(0.0, DIALOGUE), (1.0, NONE), (3.0, NONE)])
+        self.assertTrue(machine.finished)
+        self.assertEqual(machine.update(4.0, DIALOGUE), npc.DONE)
+
+
+class ExpectationTests(unittest.TestCase):
+
+    def test_a_hand_in_expects_the_panel_first(self) -> None:
+        self.assertEqual(npc.expectation_for("COMPLETE"), npc.UI_TASK_PANEL)
+
+    def test_a_visit_or_delivery_expects_only_dialogue(self) -> None:
+        self.assertEqual(npc.expectation_for("VISIT"), npc.UI_DIALOGUE)
+        self.assertEqual(npc.expectation_for("DELIVER"), npc.UI_DIALOGUE)
+
+    def test_an_unknown_kind_expects_nothing(self) -> None:
+        self.assertIsNone(npc.expectation_for("DEFEAT_COG"))
+        self.assertIsNone(npc.expectation_for(None))
+
+    def test_the_expectation_never_changes_what_is_acted_on(self) -> None:
+        """It is a hint for the detector order and nothing more."""
+        machine = npc.NpcInteraction(expect=npc.UI_GAG_SHOP)
+        self.assertEqual(machine.update(0.0, PANEL), npc.CHOOSE_TASK)
+
+
+if __name__ == "__main__":
+    unittest.main()

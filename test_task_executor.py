@@ -10,6 +10,7 @@ from battle_report import BattleReport
 from mission_contracts import HandlerResult
 from task_executor import ExecutorTick, ProgressReading, TaskExecutor
 import indoor_visit
+import npc_interaction
 from task_provider import StaticTaskProvider
 from task_resolver import COG, DOOR, CogSpec, ResolvedDestination
 
@@ -554,7 +555,9 @@ class IndoorVisitTests(unittest.TestCase):
 
     def _visit(self, dest=None, **kwargs):
         runner = FakeRunner()
-        visit = object()
+        # Carries a kind, because the executor derives the screen it expects
+        # the NPC to open from it (`npc_interaction.expectation_for`).
+        visit = type("_VisitTask", (), {"kind": "VISIT"})()
         runner.current_task = visit
         runner.state = "ACQUIRING"
         provider = StaticTaskProvider([visit])
@@ -1522,6 +1525,105 @@ class DefeatIdentityTests(unittest.TestCase):
             ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
             _win(ex)
         self.assertEqual(ex.defeats, 3)
+
+
+class _Reading:
+    """The duck-typed shape of an `indoor_ui.UiReading`."""
+
+    def __init__(self, kind, point=(600, 150)):
+        self.kind = kind
+        self.dialogue = (
+            type("D", (), {"click_point": point})()
+            if kind == npc_interaction.UI_DIALOGUE else None
+        )
+
+
+class NpcScreenRelayTests(IndoorVisitTests):
+    """The executor reads the NPC screen and relays what to click.
+
+    It relays rather than clicks for the same reason it relays the camera taps
+    and the indoor missions: this class owns no mouse, and keeping it that way
+    is what lets the whole thing be tested with no cv2 and no game.
+    """
+
+    def _visit_with_screen(self, script, dest=None):
+        """``script`` is a list of readings, handed out one per look."""
+        seen = []
+
+        def read_ui(expect):
+            seen.append(expect)
+            return script.pop(0) if script else _Reading(
+                npc_interaction.UI_NONE)
+
+        runner, provider, ex, visit = self._visit(dest=dest, read_ui=read_ui)
+        return runner, provider, ex, visit, seen
+
+    def test_a_dialogue_balloon_is_relayed_as_a_click(self):
+        script = [_Reading(npc_interaction.UI_DIALOGUE)]
+        _, _, ex, _, _ = self._visit_with_screen(script)
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        tick = self._tick(ex, 12.0)
+        self.assertEqual(tick.ui_action, npc_interaction.ADVANCE_DIALOGUE)
+        self.assertEqual(tick.ui_point, (600, 150))
+        # Parked while it happens: the toon must not wander mid-conversation.
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+
+    def test_the_conversation_ending_walks_the_toon_out(self):
+        """The whole point: a talking NPC now finishes its own visit."""
+        script = [_Reading(npc_interaction.UI_DIALOGUE)]
+        _, _, ex, _, _ = self._visit_with_screen(script)
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._tick(ex, 12.0)                    # click the balloon
+        self._tick(ex, 13.0)                    # the NPC falls quiet
+        self._tick(ex, 17.0)                    # ...for long enough
+        self.assertTrue(ex._indoor.leaving)
+
+    def test_the_task_kind_sets_what_screen_is_expected(self):
+        _, _, ex, _, seen = self._visit_with_screen([])
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._tick(ex, 12.0)
+        # A VISIT to Toon HQ: the NPC talks, it does not open a panel.
+        self.assertEqual(ex._indoor.expect_ui, npc_interaction.UI_DIALOGUE)
+        self.assertEqual(seen[-1], npc_interaction.UI_DIALOGUE)
+
+    def test_the_screen_is_never_read_while_driving(self):
+        """The scan walks every white blob in the frame; keep it off the road."""
+        _, _, ex, _, seen = self._visit_with_screen([])
+        self._enter(ex)
+        self._locate(ex)
+        self.assertEqual(seen, [], "read while walking to the NPC")
+        self._arrive(ex)
+        self._tick(ex, 12.0)
+        self.assertEqual(len(seen), 1)
+
+    def test_a_reader_that_raises_does_not_break_the_visit(self):
+        def boom(_expect):
+            raise RuntimeError("capture died")
+
+        runner, provider, ex, _ = self._visit(read_ui=boom)
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self.assertEqual(self._tick(ex, 12.0).ui_action, None)
+        # And the old coordinate-panel fallback still finishes the visit.
+        self.assertIsNotNone(self._talk(ex))
+        self.assertTrue(ex._indoor.leaving)
+
+    def test_with_no_reader_wired_nothing_changes(self):
+        """Every caller that does not pass one keeps the old machine."""
+        _, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        self.assertTrue(ex._indoor.leaving)
 
 
 if __name__ == "__main__":

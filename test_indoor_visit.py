@@ -7,6 +7,7 @@ stream: no game, no cv2, no graphs.
 import unittest
 
 import indoor_visit
+import npc_interaction
 from indoor_visit import (
     APPROACH,
     CAMERA_IN,
@@ -135,10 +136,10 @@ class _Visit:
         self.actions: list[str] = []
 
     def tick(self, now, *, ready=True, black=False, position=None,
-             mission_done=False) -> str:
+             mission_done=False, reading=None) -> str:
         action = self.visit.update(
             now, coords_ready=ready, black_screen=black, position=position,
-            mission_done=mission_done,
+            mission_done=mission_done, reading=reading,
         )
         if action != WAIT:
             self.actions.append(action)
@@ -406,4 +407,148 @@ class WalkOutTests(unittest.TestCase):
 
 
 if __name__ == "__main__":       # pragma: no cover
+    unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Reading the NPC's screen instead of inferring it from the coordinate panel
+# ---------------------------------------------------------------------------
+
+class _Reading:
+    """The duck-typed shape of an `indoor_ui.UiReading`."""
+
+    def __init__(self, kind, point=(600, 150)):
+        self.kind = kind
+        self.dialogue = (
+            type("D", (), {"click_point": point})()
+            if kind == npc_interaction.UI_DIALOGUE else None
+        )
+
+
+NO_UI = _Reading(npc_interaction.UI_NONE)
+BALLOON = _Reading(npc_interaction.UI_DIALOGUE)
+PANEL = _Reading(npc_interaction.UI_TASK_PANEL)
+COUNTER = _Reading(npc_interaction.UI_GAG_SHOP)
+
+
+def _at_npc(**kwargs) -> _Visit:
+    """A visit already parked at the NPC, ready to be talked at."""
+    drive = _visit(**kwargs)
+    drive.enter()
+    drive.locate((0.3, -1.6))
+    drive.tick(9.0, mission_done=True)
+    assert drive.visit.phase == indoor_visit.AT_NPC
+    drive.actions.clear()
+    return drive
+
+
+class NpcScreenTests(unittest.TestCase):
+    """The half of the visit this bot used to hand to the user."""
+
+    def test_a_dialogue_only_npc_finishes_the_visit(self) -> None:
+        """The bug the whole feature exists for.
+
+        A VISIT or DELIVER NPC only talks, and a speech balloon does not cover
+        the coordinate readout -- ``dialogue_bubble_with_coord_bubble.png``
+        shows both on screen at once.  So the old watcher never saw a UI open,
+        never saw one close, and the bot stood at the NPC until a human walked
+        it out.  Reading the balloon is what ends it now.
+        """
+        drive = _at_npc()
+        for i in range(4):
+            drive.tick(10.0 + i, reading=BALLOON)
+        self.assertEqual(
+            drive.actions.count(indoor_visit.ADVANCE_DIALOGUE), 4)
+        self.assertEqual(drive.visit.click_point, (600, 150))
+        # The NPC runs out of things to say and nothing replaces it.
+        drive.tick(15.0, reading=NO_UI)
+        self.assertEqual(drive.tick(19.0, reading=NO_UI), LEAVE)
+        self.assertTrue(drive.visit.leaving)
+
+    def test_a_hand_in_picks_the_card_then_clicks_through(self) -> None:
+        """A COMPLETE task: the return panel first, the dialogue after it."""
+        drive = _at_npc()
+        drive.tick(10.0, reading=PANEL)
+        drive.tick(11.0, reading=PANEL)
+        self.assertEqual(
+            drive.actions.count(indoor_visit.CHOOSE_TASK), 1,
+            "the panel stays up for several ticks after Choose is clicked")
+        drive.tick(13.0, reading=BALLOON)
+        self.assertEqual(drive.actions[-1], indoor_visit.ADVANCE_DIALOGUE)
+        drive.tick(14.0, reading=NO_UI)
+        self.assertEqual(drive.tick(18.0, reading=NO_UI), LEAVE)
+
+    def test_the_counter_is_bought_from_once(self) -> None:
+        drive = _at_npc()
+        for i in range(5):
+            drive.tick(10.0 + i * 0.2, reading=COUNTER)
+        self.assertEqual(drive.actions.count(indoor_visit.BUY_GAGS), 1)
+
+    def test_the_coordinate_fallback_still_runs_for_an_unknown_screen(self) -> None:
+        """An NPC whose screen `indoor_ui` cannot name loses nothing.
+
+        This is exactly what the bot did before the reader existed, and it is
+        still right when the reader recognises nothing: the readout going away
+        and coming back is weak evidence, but it beats none.
+        """
+        drive = _at_npc()
+        for offset in (0.0, 1.0, 2.0):
+            drive.tick(10.0 + offset, ready=False, reading=NO_UI)
+        drive.tick(13.0, reading=NO_UI)
+        self.assertEqual(drive.tick(15.0, reading=NO_UI), LEAVE)
+
+    def test_the_fallback_stands_aside_once_a_screen_is_recognised(self) -> None:
+        """Otherwise the watcher ends a conversation the reader is working.
+
+        A gag shop DOES cover the readout, so a bot running both would have the
+        watcher call the visit over while the reader was still buying.
+        """
+        drive = _at_npc()
+        drive.tick(10.0, reading=COUNTER)              # -> BUY_GAGS
+        for offset in (1.0, 2.0, 3.0):
+            drive.tick(10.0 + offset, ready=False, reading=COUNTER)
+        drive.tick(14.0, ready=True, reading=COUNTER)
+        self.assertEqual(drive.tick(16.0, ready=True, reading=COUNTER), WAIT)
+        self.assertNotIn(LEAVE, drive.actions)
+
+    def test_no_reading_at_all_behaves_exactly_as_before(self) -> None:
+        """Every caller that does not pass a reading keeps the old machine."""
+        drive = _at_npc()
+        self.assertEqual(drive.talk(), LEAVE)
+
+    def test_the_expectation_is_carried_for_the_caller_to_use(self) -> None:
+        drive = _visit(expect_ui=npc_interaction.UI_TASK_PANEL)
+        self.assertEqual(drive.visit.expect_ui, npc_interaction.UI_TASK_PANEL)
+
+    def test_the_screen_is_only_worth_reading_at_the_npc(self) -> None:
+        """The scan walks every white blob in the frame; keep it off the road."""
+        drive = _visit()
+        self.assertFalse(drive.visit.wants_ui)         # ENTERING
+        drive.enter()
+        self.assertFalse(drive.visit.wants_ui)         # CAMERA / LOCATING
+        drive.locate((0.3, -1.6))
+        self.assertFalse(drive.visit.wants_ui)         # APPROACHING
+        drive.tick(9.0, mission_done=True)
+        self.assertTrue(drive.visit.wants_ui)          # AT_NPC
+        drive.tick(10.0, reading=BALLOON)
+        drive.tick(11.0, reading=NO_UI)
+        drive.tick(15.0, reading=NO_UI)                # -> LEAVE
+        self.assertFalse(drive.visit.wants_ui)         # LEAVING
+
+    def test_an_unreachable_npc_reads_nothing(self) -> None:
+        """Parked on the doormat because the room could not be identified.
+
+        The bot is not at the NPC, so a UI on screen is the user's doing and
+        acting on it would be clicking over them.
+        """
+        drive = _visit(candidates={})
+        drive.enter()
+        drive.tick(3.0)
+        drive.tick(20.0, position=(0.0, 0.0))          # locate times out
+        self.assertIsNone(drive.visit.interior)
+        self.assertFalse(drive.visit.wants_ui)
+        self.assertEqual(drive.tick(21.0, reading=BALLOON), WAIT)
+
+
+if __name__ == "__main__":
     unittest.main()

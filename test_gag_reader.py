@@ -174,13 +174,95 @@ class SufficiencyIntegrationTests(unittest.TestCase):
         result = preflight.evaluate(option=option, laff=laff, gags=stock)
         self.assertEqual(result.verdict, preflight.GO)
 
-    def test_abstention_degrades_toward_restocking_not_fighting(self):
+    def test_one_unread_cell_still_degrades_toward_restocking(self):
         """A cell that cannot be read counts as 0, i.e. 'low', never 'fine'."""
         from gag_stock import GagStock
 
-        stock = GagStock(counts={THROW: {}, SQUIRT: {}})
+        stock = GagStock(counts={THROW: {1: 5, 3: 0}, SQUIRT: {1: 5, 3: 0}})
         self.assertFalse(stock.sufficient)
+
+    def test_a_track_that_read_NOTHING_does_not_degrade_that_way(self):
+        """Reversed 2026-07-29 -- see the module docstring.
+
+        The whole-track case is not abstention noise, it is a systematic
+        failure with a known cause: this reader matches the badge against 0-9,
+        so ten of anything abstains.  A genuinely empty cell prints a legible
+        ``0``, so a track with nothing readable in it is evidence of a FULL
+        pouch far more often than an empty one -- and calling it low sends a
+        stocked toon shopping in a loop.
+        """
+        from gag_stock import GagStock
+
+        stock = GagStock(counts={THROW: {}, SQUIRT: {}})
+        self.assertTrue(stock.sufficient)
+        self.assertFalse(stock.readable)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TwoDigitCountTests(unittest.TestCase):
+    """``gag_page_10_gags.png`` -- a new toon, THROW 1 = 10, SQUIRT 1 = 10.
+
+    The capture that exposed the whole chain, 2026-07-29.  Nothing above level 1
+    is unlocked in either track, and both hold ten, which is a FULL 20/20 pouch
+    (the sticky note says so).
+
+    The old reader could not represent it twice over: the badge window started
+    at +11 and clipped the "1" off the "10", and the matcher only knew whole
+    numbers 0-9.  SQUIRT read a **confident 0 at 0.54** off the leftover glyph
+    and THROW abstained, so the bag looked spent, the START gate sent the toon
+    to a shop where a full pouch greys out every cell, and -- now that the bot
+    works the counter itself -- it did that on a loop.
+    """
+
+    CAPTURE = _REF_DIR / "gag_page_10_gags.png"
+
+    def setUp(self):
+        if not self.CAPTURE.is_file():
+            self.skipTest(f"missing reference capture: {self.CAPTURE}")
+        self.frame = _load(self.CAPTURE)
+
+    def test_only_level_one_is_unlocked(self):
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            self.assertTrue(gag_reader.is_cell_unlocked(self.frame, row, 1))
+            for level in range(2, 8):
+                with self.subTest(track=track, level=level):
+                    self.assertFalse(
+                        gag_reader.is_cell_unlocked(self.frame, row, level))
+
+    def test_a_count_of_ten_is_read_not_misread_as_zero(self):
+        row = gag_reader.TRACK_ROWS.index(THROW)
+        value, score = gag_reader.read_cell_count(self.frame, row, 1)
+        self.assertEqual(value, 10)
+        self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
+
+    def test_no_cell_reads_a_confident_wrong_number(self):
+        """The failure that mattered: not abstention, but a confident 0.
+
+        SQUIRT level 1 still abstains here (0.30) -- which is safe, because a
+        track with nothing readable in it is treated as UNKNOWN.  What must
+        never come back is a high-confidence value that is not 10.
+        """
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            value, score = gag_reader.read_cell_count(self.frame, row, 1)
+            with self.subTest(track=track):
+                if score >= gag_reader.MIN_DIGIT_CONFIDENCE:
+                    self.assertEqual(value, 10)
+
+    def test_this_toon_is_not_sent_to_the_gag_shop(self):
+        import preflight
+
+        stock = gag_reader.read_gag_stock_from_frame(self.frame)
+        option = type("O", (), {"runnable": True, "destination": None})()
+        laff = type("L", (), {"current": 42, "maximum": 45})()
+        result = preflight.evaluate(option=option, laff=laff, gags=stock)
+        self.assertEqual(result.verdict, preflight.GO, result.reason)
+
+    def test_the_rule_judges_it_on_level_one(self):
+        stock = gag_reader.read_gag_stock_from_frame(self.frame)
+        self.assertEqual(stock.stock_level_for(THROW), 1)
+        self.assertFalse(stock.is_track_low(THROW))

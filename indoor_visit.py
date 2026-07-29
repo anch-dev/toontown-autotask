@@ -26,31 +26,45 @@ The sequence, and every step of it exists for a reason:
                :meth:`IndoorVisit._step_locating`.
   APPROACHING  the caller has loaded the walk-to-the-NPC mission and the runner
                is driving it.
-  AT_NPC       parked in front of the NPC with the controls off.  The user
-               talks / buys.
+  AT_NPC       parked in front of the NPC with the controls off, working the
+               NPC's own UI through :mod:`npc_interaction` -- the speech
+               balloons, the task panel, the shop counter.
   LEAVING      the conversation is over; the caller has loaded the exit mission
                and the runner is driving back to the door.
   EXITED       the door blackout has been crossed and confirmed.  The camera is
                put back (Tab three more times, completing the cycle) and the
                caller may re-read gags / tasks.
 
-**How "the conversation is over" is known: the F1 coordinate panel.**  Every
-NPC UI in the game -- the gag shop's counter, Toon HQ's task cards -- is a panel
-anchored over the left of the screen, and the coordinate readout lives
-underneath it (``reference_ui/indoor_ui/gag_selection_ui.png`` shows the panel
-eating all but a sliver of it).  So the panel going unreadable is the UI
-opening, and its coming back is the UI closing.  That is a *cheap* signal the
-bot already computes every tick, and it needs no new reader, no new template
-and no click.  It is also honest about its limits: an NPC whose UI never covers
-the readout never fires it, and the toon simply waits -- which is what the bot
-did before, so nothing regresses.
+**How "the conversation is over" is known: the UI itself.**  It used to be the
+F1 coordinate panel -- the UI covers the readout, so the readout coming back is
+the UI closing -- and that turned out to be true of exactly ONE of the three
+NPC screens.  The gag shop's grid does cover it.  The task panel is anchored at
+x 5..300 while the readout sits at x 411..537, so it never touched it.  And
+``reference_ui/indoor_ui/dialogue_bubble_with_coord_bubble.png`` shows a
+dialogue balloon up with the coordinate panel *fully readable beside it*: an
+NPC who only talks -- which is every VISIT and every DELIVER -- produced no
+signal at all, and the bot waited at the counter until a human came along.  The
+same capture shows the trick failing the other way too, the balloon sitting ON
+the readout's ROI while the real panel had drifted to a corner.
 
-**Dead reckoning must not be believed here.**  ``dead_reckoning`` exists to
-report a pose while the panel is unreadable, which is precisely the signal this
-module reads -- so the caller passes the *screen's* answer
-(``coordinates_ready and not dead_reckoned``, i.e. ``CoordinateFix.real_ready``)
-and never the bridged one.  This is the third consumer that must see through
-the bridge; the other two are named in CLAUDE.md.
+So the UI is now READ (`indoor_ui`) and acted on (:mod:`npc_interaction`), and
+the conversation ends when nothing actionable has been on screen for a few
+seconds having seen at least one thing.
+
+**The coordinate watcher is kept, demoted to a fallback.**  It runs only while
+:mod:`npc_interaction` has recognised nothing at all -- an NPC whose screen this
+bot has never been shown, where "the readout went away and came back" is still
+better than nothing, and where it is exactly what the bot did before.  Once a
+UI has been recognised the fallback is suppressed, because then a momentary
+coordinate dropout is noise and the UI is evidence.
+
+**Dead reckoning must not be believed by that fallback.**  ``dead_reckoning``
+exists to report a pose while the panel is unreadable, which is precisely what
+:class:`NpcInteractionWatcher` reads -- so the caller passes the *screen's*
+answer (``coordinates_ready and not dead_reckoned``, i.e.
+``CoordinateFix.real_ready``) and never the bridged one.  This is the third
+consumer that must see through the bridge; the other two are named in
+CLAUDE.md.
 
 **Everything degrades to "wait for the user".**  An interior nobody has
 graphed, a spawn that matches nothing, a coordinate lock that never comes, a
@@ -69,8 +83,9 @@ here -- so it unit-tests with no game, no cv2 and no graphs.
 from __future__ import annotations
 
 from math import dist
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
+import npc_interaction
 from building_exit import BuildingExitWatcher
 
 # Phases.
@@ -90,6 +105,15 @@ APPROACH = "APPROACH"        # load the walk-to-the-NPC mission (see `interior`)
 LEAVE = "LEAVE"              # load the exit mission
 CAMERA_OUT = "CAMERA_OUT"    # tap Tab `CAMERA_OUT_PRESSES` times
 DONE = "DONE"                # confirmed back outside; the visit is over
+
+# The NPC's own UI, relayed verbatim from `npc_interaction` so there is exactly
+# one vocabulary for them -- the same trick `preflight` plays with the camera
+# and mission actions above.  Unlike those, these can repeat: an NPC has as
+# many lines as it likes.
+ADVANCE_DIALOGUE = npc_interaction.ADVANCE_DIALOGUE
+CHOOSE_TASK = npc_interaction.CHOOSE_TASK
+BUY_GAGS = npc_interaction.BUY_GAGS
+UI_ACTIONS = (ADVANCE_DIALOGUE, CHOOSE_TASK, BUY_GAGS)
 
 # The camera cycle.  Five presses from the default reaches the angle that reads
 # well indoors; three more come back round to the default for the street.
@@ -265,6 +289,8 @@ class IndoorVisit:
         locate_timeout_s: float = DEFAULT_LOCATE_TIMEOUT_S,
         max_spawn_distance: float = DEFAULT_MAX_SPAWN_DISTANCE,
         spawn_margin: float = DEFAULT_SPAWN_MARGIN,
+        expect_ui: Optional[str] = None,
+        npc_ui: Optional[Any] = None,
     ) -> None:
         self.candidates = dict(candidates or {})
         self.outside_graph = outside_graph
@@ -281,6 +307,16 @@ class IndoorVisit:
         # are fixed in completely different places.
         self.reads = 0
         self._last_position: Optional[tuple[float, float]] = None
+        # What the NPC is expected to put up, from the task that sent the toon
+        # here.  Handed to the caller's `indoor_ui.identify` as a detector
+        # ordering hint and nothing more -- see :attr:`expect_ui`.
+        self.expect_ui = expect_ui
+        self.npc_ui = npc_ui if npc_ui is not None else \
+            npc_interaction.NpcInteraction(expect=expect_ui)
+        # Where an :data:`ADVANCE_DIALOGUE` should land, for the tick it is
+        # raised on.
+        self.click_point: Optional[tuple[int, int]] = None
+        # The fallback, for an NPC whose screen `indoor_ui` cannot name.
         self.npc = NpcInteractionWatcher(
             open_hold_s=open_hold_s, close_hold_s=close_hold_s
         )
@@ -321,6 +357,18 @@ class IndoorVisit:
         """
         return self.phase in (APPROACHING, LEAVING)
 
+    @property
+    def wants_ui(self) -> bool:
+        """Should the caller scan this frame for an NPC UI?
+
+        Only while parked at an NPC the bot actually reached, and only while
+        :mod:`npc_interaction` is still interested.  The scan walks every white
+        blob in the frame (~10 ms), so it is not something to run down a
+        street: this property is what keeps it off the driving path entirely.
+        """
+        return (self.phase == AT_NPC and self.interior is not None
+                and self.npc_ui.active)
+
     def describe(self) -> str:
         """One line for the dashboard's task-phase row."""
         if self.phase == ENTERING:
@@ -339,6 +387,10 @@ class IndoorVisit:
             # Never identified: the bot cannot drive, so say so rather than
             # promise a walk-out that is not coming.
             return f"inside - {self.reason or 'cannot navigate'}; walk out when done"
+        if self.npc_ui.seen_any or not self.npc_ui.active:
+            # The UI machine has something to say, or has stood down and its
+            # reason is the only actionable thing on the screen.
+            return self.npc_ui.describe()
         if self.npc.talking:
             return "at the NPC - go ahead, I'll leave when you're done"
         return "at the NPC - talk to them, I'll walk out after"
@@ -374,12 +426,17 @@ class IndoorVisit:
         black_screen: bool = False,
         position: Optional[tuple[float, float]] = None,
         mission_done: bool = False,
+        reading: Any = None,
     ) -> str:
         """Feed one tick and get the action for it.
 
         ``coords_ready`` is the SCREEN's lock (never the dead-reckoning
         bridge's); ``position`` the pose behind it; ``mission_done`` says the
         runner has finished whatever mission this machine last asked for.
+        ``reading`` is an `indoor_ui.UiReading` for this frame, or None for "I
+        did not look" -- which is NOT the same as "nothing was there", and
+        :meth:`npc_interaction.NpcInteraction.update` is careful about the
+        difference.  Ask :attr:`wants_ui` whether it is worth producing.
 
         The exit watcher is fed FIRST and in EVERY phase, which is what makes
         the user's own walk-out work at any moment -- while the camera is being
@@ -388,7 +445,7 @@ class IndoorVisit:
         """
         before = self.phase
         action = self._step(now, coords_ready, black_screen, position,
-                            mission_done)
+                            mission_done, reading)
         self.phase_changed = self.phase != before
         return action
 
@@ -399,6 +456,7 @@ class IndoorVisit:
         black_screen: bool,
         position: Optional[tuple[float, float]],
         mission_done: bool,
+        reading: Any = None,
     ) -> str:
         if self.phase == EXITED:
             return DONE
@@ -416,7 +474,7 @@ class IndoorVisit:
             return WAIT
         if self.phase == LEAVING:
             return WAIT
-        return self._step_at_npc(now, coords_ready, black_screen)
+        return self._step_at_npc(now, coords_ready, black_screen, reading)
 
     def _step_entering(self, now: float, black_screen: bool) -> str:
         """Wait out the loading screen, then ask for the camera change."""
@@ -530,15 +588,37 @@ class IndoorVisit:
         return APPROACH
 
     def _step_at_npc(
-        self, now: float, coords_ready: bool, black_screen: bool
+        self, now: float, coords_ready: bool, black_screen: bool,
+        reading: Any = None,
     ) -> str:
-        """Parked at the NPC (or parked because we never got there)."""
+        """Parked at the NPC (or parked because we never got there).
+
+        Two machines, and which one has the say is decided by evidence rather
+        than by configuration.  :mod:`npc_interaction` reads the NPC's screen
+        and works it; :class:`NpcInteractionWatcher` infers a conversation from
+        the coordinate readout coming and going.  The watcher runs ONLY while
+        the reader has recognised nothing at all -- the case it was always
+        honest about, an NPC screen nobody has calibrated -- because once a UI
+        has been named, a momentary coordinate dropout is noise and the UI is
+        evidence.  Running both would have the watcher end a conversation the
+        reader is halfway through clicking.
+        """
         if self.interior is None:
             # Nothing to drive: the user walks out, and the exit watcher above
-            # is what notices. Do NOT run the panel watcher -- there is no
-            # walk-out to trigger, and its "UI closed" edge would be a lie.
+            # is what notices. Do NOT run either watcher -- there is no
+            # walk-out to trigger, and an "it closed" edge would be a lie.
             return WAIT
-        if self.npc.update(
+        if self.npc_ui.active:
+            action = self.npc_ui.update(now, reading)
+            if action == npc_interaction.DONE:
+                self.phase = LEAVING
+                return LEAVE
+            if action in UI_ACTIONS:
+                self.click_point = self.npc_ui.click_point
+                return action
+            # WAIT, or a stand-down: fall through to the fallback below, which
+            # declines by itself once anything has been recognised.
+        if not self.npc_ui.seen_any and self.npc.update(
             now, coords_ready=coords_ready, black_screen=black_screen
         ):
             self.phase = LEAVING
