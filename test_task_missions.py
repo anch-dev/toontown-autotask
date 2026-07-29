@@ -1,18 +1,29 @@
 """Golden tests for the task -> legs mission builder (task_missions)."""
 
 import contextlib
+import copy
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 
-from door_avoidance import DoorGuard
+from door_avoidance import DoorGuard, apply_door_guard
 from graph_io import load_graph
 from navigate_mission import AdjacentTarget, HomeTarget, NodeTarget
-from navigation import game_heading_to_math  # noqa: F401  (ensures import graph)
+from navigation import (  # noqa: F401  (game_heading_to_math ensures import graph)
+    GraphPlanner,
+    NodeArea,
+    PathFollower,
+    game_heading_to_math,
+)
+import task_missions as tm
 from task_missions import (
     UnsupportedTaskError,
     _return_leg,
+    build_approach_mission,
+    build_exit_mission,
     build_task_mission,
     shuttle_labels,
     street_playgrounds,
@@ -426,13 +437,16 @@ class PlaygroundDoorMissionTests(unittest.TestCase):
             **kwargs,
         )
 
-    def test_single_leg_on_the_playground_graph(self) -> None:
+    def test_a_single_leg_to_the_door(self) -> None:
+        """The mission ends on the DOORMAT; the indoor half is loaded later."""
         plan = build_task_mission(self._hq(), start_on_street=False)
         self.assertEqual(plan.kind, "VISIT")
         self.assertEqual(len(plan.mission.legs), 1)
-        leg = plan.mission.legs[0]
-        self.assertEqual(leg.graph_name, "ttc")
-        self.assertTrue(leg.drive_through)
+        door = plan.mission.legs[0]
+        self.assertEqual(door.graph_name, "ttc")
+        self.assertTrue(door.drive_through)
+        # ...but it knows where that door can lead.
+        self.assertEqual(set(plan.interiors), {"toonhq"})
 
     def test_no_playground_approach_leg_is_prepended(self) -> None:
         """start_on_street=False must NOT add the ttc->loopylane tunnel leg."""
@@ -520,6 +534,7 @@ class CurrentGraphApproachTests(unittest.TestCase):
         )
         plan = build_task_mission(dest, current_graph="loopylane")
         legs = plan.mission.legs
+        # street -> playground -> the HQ door. The indoor half is not a leg.
         self.assertEqual(len(legs), 2)
         self.assertEqual(legs[0].graph_name, "loopylane")
         self.assertEqual(legs[1].graph_name, "ttc")
@@ -570,6 +585,230 @@ class BookTeleportShortcutTests(unittest.TestCase):
         ):
             for leg in plan.mission.legs:
                 self.assertIsNone(leg.teleport_to, leg.description)
+
+
+# ---------------------------------------------------------------------------
+# Indoors
+# ---------------------------------------------------------------------------
+
+_INSIDE = _entry(
+    [
+        _node(0, 0.0, 0.0, label="exit", type="door"),
+        _node(1, 0.0, 19.0, label="npc", area_size=0.0),
+    ],
+    [(0, 1)],
+)
+
+
+def _playground_with_shop(**door_extra):
+    """A stand-in for ttc: one tunnel out, one shop door. Freshly built."""
+    return {
+        "ttc": _entry(
+            [
+                _tunnel(0, "loopylane"),
+                _node(1, 5.0, 5.0, type="door", building="Gag Shop",
+                      **door_extra),
+                _node(2, 9.0, 9.0, type="door", building="Some Toon"),
+            ],
+            [(0, 1)],
+        ),
+        "shop": copy.deepcopy(_INSIDE),
+    }
+
+
+def _shop_dest(door_node=1):
+    return ResolvedDestination(
+        resolvable=True, target_kind=DOOR, playground="Toontown Central",
+        street="ttc", street_name="Toontown Central", door_node=door_node,
+        building="Gag Shop", reason="the shop",
+    )
+
+
+def _labelled(graph, label):
+    return next(n for n, d in graph.nodes(data=True) if d.get("label") == label)
+
+
+def _spawn_of(graph):
+    """Where the toon actually lands: the recorded marker, else the doormat."""
+    for node, data in graph.nodes(data=True):
+        if data.get("label") == "expected-spawn":
+            return tuple(data["pos"])
+    return tuple(graph.nodes[_labelled(graph, "exit")]["pos"])
+
+
+class _DriveResult(NamedTuple):
+    arrived: bool
+    ticks: int
+    distance: float
+    keyless: int
+
+
+def _drive(graph, planner, start, target, heading, *, radius, limit=900):
+    """Walk the real follower + door guard from ``start`` to ``target``.
+
+    The motion model is ``dead_reckoning``'s, measured against the recordings:
+    20.5 units/s forward, 91.5 deg/s of turn, positive heading = LEFT.  The
+    node-area override mirrors ``navigate_mission.plan_leg`` -- the leg's
+    arrival radius is authoritative, so the final area is zeroed to hand
+    arrival over to it.
+    """
+    dt, speed, turn_rate = 1.0 / 30.0, 20.5, 91.5
+    route = planner.plan(start, target_id=target)
+    areas, kwargs = route.node_areas, {}
+    if radius is not None:
+        areas = areas[:-1] + (NodeArea(areas[-1].center, 0.0),)
+        kwargs["arrival_radius"] = radius
+    follower = PathFollower(route.points, corridors=route.corridors,
+                            node_areas=areas, **kwargs)
+    guard = DoorGuard()
+    is_door = graph.nodes[target].get("type") == "door"
+    position, keyless = list(start), 0
+    for ticks in range(limit):
+        command = follower.update(tuple(position), heading)
+        if command.arrived:
+            return _DriveResult(
+                True, ticks,
+                math.dist(position, graph.nodes[target]["pos"]), keyless,
+            )
+        command = apply_door_guard(command, guard.assess(
+            graph, tuple(position), heading,
+            target=target, target_door=target if is_door else None,
+        ))
+        if not (command.forward or command.left or command.right):
+            keyless += 1
+        turn = (turn_rate if command.left else 0.0) - (
+            turn_rate if command.right else 0.0)
+        heading = (heading + turn * dt) % 360.0
+        if command.forward:
+            angle = math.radians((heading + 90.0) % 360.0)
+            position[0] += speed * dt * math.cos(angle)
+            position[1] += speed * dt * math.sin(angle)
+    return _DriveResult(
+        False, limit, math.dist(position, graph.nodes[target]["pos"]), keyless
+    )
+
+
+class InteriorCandidateTests(unittest.TestCase):
+    """A DOOR mission ends on the DOORMAT and carries a candidate table.
+
+    Which interior the toon walked into is settled indoors, from its first pose
+    -- a street's buildings share layouts, so the door cannot name it.  What
+    ``build_task_mission`` decides is only which interiors are even possible.
+    """
+
+    def test_the_mission_stops_at_the_door(self) -> None:
+        with _graphs_file(_playground_with_shop(interior="shop")) as path:
+            plan = build_task_mission(
+                _shop_dest(), current_graph="ttc", graphs_path=path
+            )
+        self.assertEqual(len(plan.mission.legs), 1)
+        self.assertTrue(plan.mission.legs[0].drive_through)
+
+    def test_a_named_interior_is_the_only_candidate(self) -> None:
+        with _graphs_file(_playground_with_shop(interior="shop")) as path:
+            plan = build_task_mission(
+                _shop_dest(), current_graph="ttc", graphs_path=path
+            )
+        self.assertEqual(set(plan.interiors), {"shop"})
+
+    def test_an_unbound_door_offers_the_unclaimed_layouts(self) -> None:
+        """Every NPC building: the door names nothing, so anything with a
+        recorded spawn that no door claims is on the table."""
+        graphs = _playground_with_shop(interior="shop")
+        graphs["shop"]["nodes"].append(
+            _node(9, 0.5, 0.5, label="expected-spawn", avoid=True)
+        )
+        graphs["layout"] = _entry(
+            [
+                _node(0, 0.0, 0.0, label="exit", type="door"),
+                _node(1, 0.0, 19.0, label="npc", area_size=0.0),
+                _node(2, 4.0, 4.0, label="expected-spawn", avoid=True),
+            ],
+            [(0, 1)],
+        )
+        with _graphs_file(graphs) as path:
+            plan = build_task_mission(
+                _shop_dest(door_node=2), current_graph="ttc", graphs_path=path
+            )
+        # 'shop' is claimed by node 1's `interior`, so it is NOT offered here
+        # even though it now has a spawn -- a named door has already answered.
+        self.assertEqual(set(plan.interiors), {"layout"})
+        self.assertEqual(plan.interiors["layout"], (4.0, 4.0))
+
+    def test_an_unbound_door_with_nothing_graphed_offers_nothing(self) -> None:
+        with _graphs_file(_playground_with_shop()) as path:
+            plan = build_task_mission(
+                _shop_dest(), current_graph="ttc", graphs_path=path
+            )
+        self.assertEqual(plan.interiors, {})
+        self.assertEqual(len(plan.mission.legs), 1)
+
+    def test_an_unlabelled_interior_is_not_offered(self) -> None:
+        graphs = _playground_with_shop(interior="shop")
+        graphs["shop"]["nodes"][1]["label"] = None      # no "npc" to steer at
+        with _graphs_file(graphs) as path:
+            plan = build_task_mission(
+                _shop_dest(), current_graph="ttc", graphs_path=path
+            )
+        self.assertEqual(plan.interiors, {})
+
+    def test_the_approach_mission_walks_to_the_npc(self) -> None:
+        mission = build_approach_mission("shop")
+        self.assertEqual(len(mission.legs), 1)
+        leg = mission.legs[0]
+        self.assertEqual(leg.graph_name, "shop")
+        self.assertEqual(leg.target.describe(), "npc")
+        # The NPC is a place to STAND, not a door to cross.
+        self.assertFalse(leg.drive_through)
+        # No cogs indoors, and NPC nametags false-positive the detector.
+        self.assertFalse(leg.avoidance)
+        # The street's 7-unit contact radius is most of a small room.
+        self.assertIsNotNone(leg.arrival_radius)
+        self.assertLess(leg.arrival_radius, 5.0)
+
+
+class ShippedInteriorDriveTests(unittest.TestCase):
+    """Every graphed interior is walkable, end to end, for real.
+
+    Three ways this has already broken are structural and all three are silent
+    until a live run: an interior whose nodes are ALL doors is refused by
+    GraphPlanner outright (an NPC stand is a place to STAND); a spawn marker
+    left typed ``door`` puts a DoorGuard keep-out on the doormat, straight
+    across the walk in; and a node area big enough to swallow the room reports
+    the toon arrived at the counter the moment it walks in.  None of them show
+    up in a leg-shape assertion, so this walks the follower.
+    """
+
+    def test_every_graphed_interior_drives_in_and_out(self) -> None:
+        interiors = [
+            key for key, entry in json.loads(
+                Path("graphs.json").read_text()
+            ).items()
+            if not tm.interior_problems_for(entry)
+        ]
+        self.assertTrue(interiors, "no graphed interiors found at all")
+        for key in interiors:
+            graph = load_graph(Path("graphs.json"), key)
+            planner = GraphPlanner(graph)
+            npc = _labelled(graph, "npc")
+            door = _labelled(graph, "exit")
+            spawn = _spawn_of(graph)
+            for heading in (0.0, 90.0, 180.0, 270.0):
+                with self.subTest(interior=key, heading=heading, leg="in"):
+                    result = _drive(graph, planner, spawn, npc, heading,
+                                    radius=tm.INTERIOR_ARRIVAL_RADIUS)
+                    self.assertTrue(result.arrived)
+                    # Close enough for the user to click the NPC.
+                    self.assertLess(result.distance,
+                                    tm.INTERIOR_ARRIVAL_RADIUS + 0.5)
+                    # A key-free tick indoors is a frozen toon (FM-19).
+                    self.assertEqual(result.keyless, 0)
+                with self.subTest(interior=key, heading=heading, leg="out"):
+                    result = _drive(graph, planner,
+                                    tuple(graph.nodes[npc]["pos"]), door,
+                                    heading, radius=None)
+                    self.assertTrue(result.arrived)
+                    self.assertEqual(result.keyless, 0)
 
 
 if __name__ == "__main__":

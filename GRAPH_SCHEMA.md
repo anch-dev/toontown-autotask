@@ -11,6 +11,7 @@ default, so untouched graphs stay diff-clean.
 | `label`     | `null`       | Machine name used as a `--target` (e.g. `mml-tunnel`). |
 | `type`      | `"waypoint"` | `waypoint`, `tunnel`, or `door`. |
 | `building`  | `null`       | Human-readable building name on `door` nodes; task OCR text is matched against it (e.g. `Toon HQ`). |
+| `interior`  | `null`       | graphs.json key of the INTERIOR graph behind a `door` node (e.g. `gagshop`). What makes indoor navigation routable — see "Interior graphs" below. |
 | `avoid`     | `false`      | Hazard position (e.g. a cog building door). Never routed through, never a target. Avoid nodes may be isolated — no edges needed. |
 | `area_size` | `null`       | Full side length of the node's navigation square, in world units. When omitted, the effective size is `0` for `door` nodes (a point target) and `40` (`DEFAULT_NODE_AREA_SIZE`) for everything else. |
 
@@ -44,6 +45,65 @@ persists `area_size: 10` (see GRAPH_STUDIO.md).
   --target-door <node_id>` drives a single street to a door and holds forward
   briefly on arrival (`--door-walk-in` seconds) so the toon steps onto the
   mat; transition detection is the mission layer's job.
+
+## Interior graphs
+
+A building's inside is an ordinary graph in its own coordinate frame (interiors
+have their own, and the F1 panel reads them fine -- once the bot has switched to
+the indoor camera, which it does before reading anything; see CLAUDE.md
+"Indoors"). What makes one drivable is `graph_io.interior_problems`, which
+returns the reasons it is not; empty means it is. Every "no" is a supported
+answer that degrades to the pre-interiors behaviour -- park on the doormat and
+let the user do the indoor half -- never an error.
+
+Three labelled nodes, and the role of each is a rule the loader does **not**
+enforce, so getting one wrong is silent until a live run:
+
+| Label            | Type       | Why |
+|------------------|------------|-----|
+| `exit`           | `door`     | The door back out; the target of the walk-out mission. |
+| `npc`            | `waypoint` | Where the toon stands to talk. **Not a door** -- nothing teleports there, and `GraphPlanner` strips doors before checking the graph has a routable backbone, so an interior of nothing but doors is refused outright with "no routable street-backbone nodes". |
+| `expected-spawn` | `avoid`    | Where the toon LANDS coming in, used to identify which interior it walked into. A marker, not topology: `avoid` is what lets it be isolated *and* keeps it out of the routable set. Left a `door` it becomes a `DoorGuard` keep-out on the doormat, 8.5 units of hard block straight across the walk in; left a plain waypoint it is an isolated node and fails the connectivity check instead. |
+
+### Which interior did the toon walk into?
+
+Two shapes, and `graph_io.interior_candidates` returns both as
+`{graph key: spawn point}`:
+
+- **A door that names its interior.** A playground's Gag Shop / Toon HQ door
+  carries `interior: "<key>"`, so there is nothing to choose and the recorded
+  spawn is never consulted.
+- **A door that names nothing.** Every NPC building: a street's buildings share
+  a handful of layouts rather than having one graph each, so the door *cannot*
+  name what is behind it. The candidates are every drivable interior that no
+  door names and that recorded a real `expected-spawn`, and
+  `indoor_visit.match_interior` picks the nearest to the toon's first indoor
+  pose.
+
+Interiors a door names are deliberately kept OUT of the unnamed pool: the gag
+shop's doormat is 2.6 units from `indoor0`'s spawn, which no matcher could
+separate.
+
+The match refuses rather than guesses, on two counts -- a pose more than 12
+units from everything, and one that fails to beat the runner-up by 2 units.
+The second is the real constraint: `indoor0` and `indoor1` are only 4.2 units
+apart. `test_graph_io.ShippedInteriorTests` checks every offered spawn still
+identifies itself, so a newly graphed layout that lands on top of another fails
+there rather than driving the toon through the wrong room.
+
+### Arrival
+
+How close "arrived" is comes from the LEG, not the node
+(`task_missions.INTERIOR_ARRIVAL_RADIUS`, 2.5 units): `plan_leg` zeroes the
+final node area whenever a leg sets `arrival_radius`, so a node stamped with
+Graph Studio's default waypoint area of 40 cannot swallow the room and report
+the toon arrived at the counter the moment it walks in.
+
+`test_task_missions.ShippedInteriorDriveTests` drives **every** graphed
+interior offline, in and out, from four starting headings -- run it after
+graphing a new one. `test_graph_io.ShippedInteriorTests` pins which interiors
+are still half-graphed (today: `indoor1`, which has a second door nobody has
+labelled `npc`).
 
 ## Building graphs
 

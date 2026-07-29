@@ -3235,7 +3235,8 @@
                 "label": null,
                 "type": "door",
                 "building": "Toon HQ",
-                "area_size": 0.0
+                "area_size": 0.0,
+                "interior": "toonhq"
             },
             {
                 "id": 12,
@@ -3258,7 +3259,8 @@
                 "y": -89.27456999551929,
                 "label": null,
                 "type": "door",
-                "building": "Gag Shop"
+                "building": "Gag Shop",
+                "interior": "gagshop"
             },
             {
                 "id": 15,
@@ -4132,6 +4134,173 @@
                 "start": 32,
                 "end": 33,
                 "distance": 18.791679189213607
+            }
+        ]
+    },
+    "toonhq": {
+        "nodes": [
+            {
+                "id": 0,
+                "x": -4.5,
+                "y": -16.666666666666668,
+                "label": "exit",
+                "type": "door"
+            },
+            {
+                "id": 1,
+                "x": -11.166666666666666,
+                "y": 22.666666666666668,
+                "label": "npc",
+                "area_size": 0.0
+            }
+        ],
+        "edges": [
+            {
+                "start": 0,
+                "end": 1,
+                "distance": 39.894304801005816,
+                "width": 1.0
+            }
+        ]
+    },
+    "gagshop": {
+        "nodes": [
+            {
+                "id": 0,
+                "x": 0.3025000000000029,
+                "y": -1.5750000000000002,
+                "label": "exit",
+                "type": "door"
+            },
+            {
+                "id": 1,
+                "x": -5.922499999999998,
+                "y": 16.275,
+                "label": "npc",
+                "area_size": 0.0
+            }
+        ],
+        "edges": [
+            {
+                "start": 0,
+                "end": 1,
+                "distance": 18.904314983622122,
+                "width": 1.0
+            }
+        ]
+    },
+    "indoor0": {
+        "nodes": [
+            {
+                "id": 0,
+                "x": 0.2500696485156518,
+                "y": -2.529621561295335,
+                "label": "exit",
+                "type": "door"
+            },
+            {
+                "id": 1,
+                "x": -0.24686070296869644,
+                "y": 16.595424360781255,
+                "label": "npc",
+                "area_size": 0.0
+            },
+            {
+                "id": 2,
+                "x": 1.184866586191439,
+                "y": 0.8621212924157504,
+                "label": "expected-spawn",
+                "avoid": true,
+                "area_size": 0.0
+            }
+        ],
+        "edges": [
+            {
+                "start": 0,
+                "end": 1,
+                "distance": 19.131500759108388,
+                "width": 1.0
+            }
+        ]
+    },
+    "indoor1": {
+        "nodes": [
+            {
+                "id": 0,
+                "x": 1.1295000000000002,
+                "y": -6.84,
+                "label": "exit",
+                "type": "door"
+            },
+            {
+                "id": 1,
+                "x": 0.9544999999999995,
+                "y": 5.86,
+                "label": null,
+                "area_size": 0.0
+            },
+            {
+                "id": 2,
+                "x": 12.5045,
+                "y": 8.985,
+                "label": "npc",
+                "area_size": 0.0
+            },
+            {
+                "id": 3,
+                "x": 2.2169999999999996,
+                "y": -3.2025000000000006,
+                "label": "expected-spawn",
+                "avoid": true,
+                "area_size": 0.0
+            }
+        ],
+        "edges": [
+            {
+                "start": 0,
+                "end": 1,
+                "distance": 12.701205651433252,
+                "width": 1.0
+            },
+            {
+                "start": 1,
+                "end": 2,
+                "distance": 11.96528833752033,
+                "width": 1.0
+            }
+        ]
+    },
+    "indoor2": {
+        "nodes": [
+            {
+                "id": 0,
+                "x": -5.1659069100598245,
+                "y": -13.592121561295333,
+                "label": "exit",
+                "type": "door"
+            },
+            {
+                "id": 1,
+                "x": -2.5909069100598243,
+                "y": 8.582878438704666,
+                "label": "npc",
+                "area_size": 0.0
+            },
+            {
+                "id": 2,
+                "x": -3.8272636801182007,
+                "y": -10.181440712574894,
+                "label": "expected-spawn",
+                "avoid": true,
+                "area_size": 0.0
+            }
+        ],
+        "edges": [
+            {
+                "start": 0,
+                "end": 1,
+                "distance": 22.324006136892184,
+                "width": 1.0
             }
         ]
     }

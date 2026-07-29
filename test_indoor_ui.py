@@ -1,0 +1,562 @@
+"""Tests for the indoor NPC UIs: reading them (`indoor_ui`) and clicking them
+(`indoor_ui_actions`).
+
+Two halves, deliberately different in kind:
+
+* the **golden** tests run the real detectors over the real reference captures
+  in ``reference_ui/`` -- including the frames that must NOT match, since the
+  Shticker book's gag page is the one thing in the game that looks like a gag
+  shop and every false positive found while building this module was a book
+  page;
+* the **click** tests use a scripted fake screen, so the buy/choose logic is
+  exercised with no game, no clicks and no OCR.  The fake is a *state machine*
+  rather than a still: `buy` verifies by re-reading, so a static frame would
+  test nothing about the retry rules.
+
+Card PARSING is not tested here.  It is `task_reader`'s, it needs PaddleOCR,
+and this module's contribution to it is the crop -- which the golden tests
+cover by checking the card boxes land where the cards are.
+"""
+
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+import indoor_ui as ui
+import indoor_ui_actions as actions
+
+REF = Path(__file__).resolve().parent / "reference_ui"
+INDOOR = REF / "indoor_ui"
+
+_HAVE_CV = True
+try:
+    import cv2 as cv
+except Exception:                                    # pragma: no cover
+    _HAVE_CV = False
+
+
+def _load(path: Path):
+    frame = cv.imread(str(path))
+    if frame is None:
+        raise unittest.SkipTest(f"missing reference capture: {path}")
+    return frame
+
+
+needs_refs = unittest.skipUnless(
+    _HAVE_CV and INDOOR.is_dir(), "reference captures / cv2 unavailable")
+
+
+# ---------------------------------------------------------------------------
+# Golden: identification
+# ---------------------------------------------------------------------------
+
+@needs_refs
+class IdentificationTests(unittest.TestCase):
+    """Every reference frame must be named correctly, or named NONE."""
+
+    def test_gag_shop_capture_is_the_gag_shop(self) -> None:
+        reading = ui.identify(_load(INDOOR / "gag_selection_ui.png"))
+        self.assertEqual(reading.kind, ui.UI_GAG_SHOP)
+        self.assertEqual(reading.confidence, 1.0)
+
+    def test_task_selection_capture_is_a_choice_panel(self) -> None:
+        reading = ui.identify(_load(INDOOR / "task_selection_screen.png"))
+        self.assertEqual(reading.kind, ui.UI_TASK_PANEL)
+        self.assertIsNotNone(reading.task_panel)
+        self.assertEqual(reading.task_panel.kind, ui.TASK_CHOICE)
+
+    def test_return_capture_is_a_return_panel(self) -> None:
+        reading = ui.identify(_load(INDOOR / "return_task_screen.png"))
+        self.assertEqual(reading.kind, ui.UI_TASK_PANEL)
+        self.assertEqual(reading.task_panel.kind, ui.TASK_RETURN)
+
+    def test_expectation_never_decides_the_answer(self) -> None:
+        """A wrong ``expect`` reorders the tests and nothing else."""
+        frame = _load(INDOOR / "task_selection_screen.png")
+        reading = ui.identify(frame, expect=ui.UI_GAG_SHOP)
+        self.assertEqual(reading.kind, ui.UI_TASK_PANEL)
+
+    def test_the_shticker_gag_page_is_not_the_gag_shop(self) -> None:
+        """The book's gag page has the same seven track bars as the shop.
+
+        It scored 0.71 on the bars alone -- comfortably over the accept
+        threshold -- and only the confirm tick tells them apart.
+        """
+        frame = _load(REF / "gag_page_schticker_book.png")
+        self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
+        self.assertLess(ui.confirm_tick_score(frame), ui.CONFIRM_MIN_FRAC)
+
+    def test_no_reference_frame_without_a_ui_matches_one(self) -> None:
+        quiet = sorted((REF / "interior").glob("*.png")) \
+            + sorted((REF / "return_to_pg").glob("*.png")) \
+            + sorted((REF / "tasks").glob("*.png"))
+        if not quiet:
+            self.skipTest("no non-UI reference frames present")
+        for path in quiet:
+            frame = cv.imread(str(path))
+            if frame is None:
+                continue
+            with self.subTest(path.name):
+                self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
+
+
+# ---------------------------------------------------------------------------
+# Golden: the gag shop
+# ---------------------------------------------------------------------------
+
+@needs_refs
+class GagShopReadingTests(unittest.TestCase):
+    """The reference capture shows THROW 1-3 and SQUIRT 1-3, 40 jellybeans."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.frame = _load(INDOOR / "gag_selection_ui.png")
+        cls.state = ui.read_gag_shop(cls.frame)
+
+    def test_the_shop_is_present(self) -> None:
+        self.assertTrue(self.state.present)
+
+    def test_exactly_the_six_stocked_cells_are_unlocked(self) -> None:
+        got = {(c.track, c.level) for c in self.state.unlocked()}
+        self.assertEqual(got, {("THROW", 1), ("THROW", 2), ("THROW", 3),
+                               ("SQUIRT", 1), ("SQUIRT", 2), ("SQUIRT", 3)})
+
+    def test_the_blue_sound_bar_does_not_read_as_unlocked(self) -> None:
+        """SOUND's own track bar is blue, which a naive tile test believes.
+
+        Measured before the fix: all seven locked SOUND cells returned a 1.00
+        blue fraction.  This is the regression that guards it.
+        """
+        for level in range(1, ui.GAG_LEVELS + 1):
+            with self.subTest(level=level):
+                self.assertFalse(self.state.cell("SOUND", level).unlocked)
+
+    def test_every_grid_cell_is_reported(self) -> None:
+        self.assertEqual(len(self.state.cells),
+                         len(ui.GAG_TRACKS) * ui.GAG_LEVELS)
+
+    def test_cell_click_points_land_inside_their_cells(self) -> None:
+        for cell in self.state.cells.values():
+            x0, y0, x1, y1 = cell.box
+            with self.subTest(cell.key):
+                self.assertTrue(x0 <= cell.centre[0] <= x1)
+                self.assertTrue(y0 <= cell.centre[1] <= y1)
+
+    def test_the_jellybean_balance_reads_forty(self) -> None:
+        self.assertEqual(self.state.jellybeans, 40)
+
+    def test_an_empty_cart_reads_as_zero_or_abstains(self) -> None:
+        """Nothing is in the cart, so no badge may claim otherwise.
+
+        Abstention (None) is allowed and expected -- the glyph is ~6 px -- but
+        a confident WRONG count is what would make `buy` misbehave.
+        """
+        for cell in self.state.unlocked():
+            with self.subTest(cell.key):
+                self.assertIn(cell.cart, (0, None))
+
+    def test_controls_have_click_points(self) -> None:
+        self.assertIsNotNone(self.state.confirm_point)
+        self.assertIsNotNone(self.state.discard_point)
+
+
+# ---------------------------------------------------------------------------
+# Golden: the task panel
+# ---------------------------------------------------------------------------
+
+@needs_refs
+class TaskPanelReadingTests(unittest.TestCase):
+
+    def test_three_offers_are_found(self) -> None:
+        panel = ui.detect_task_panel(_load(INDOOR / "task_selection_screen.png"))
+        self.assertTrue(panel.present)
+        self.assertEqual(len(panel.offers), 3)
+        self.assertIsNotNone(panel.cancel_point)
+
+    def test_offers_come_back_top_to_bottom(self) -> None:
+        panel = ui.detect_task_panel(_load(INDOOR / "task_selection_screen.png"))
+        ys = [o.choose_point[1] for o in panel.offers]
+        self.assertEqual(ys, sorted(ys))
+
+    def test_only_the_marked_card_is_just_for_fun(self) -> None:
+        panel = ui.detect_task_panel(_load(INDOOR / "task_selection_screen.png"))
+        self.assertEqual([o.just_for_fun for o in panel.offers],
+                         [True, False, False])
+
+    def test_the_just_for_fun_card_is_not_selectable(self) -> None:
+        panel = ui.detect_task_panel(_load(INDOOR / "task_selection_screen.png"))
+        self.assertEqual([o.index for o in panel.selectable], [1, 2])
+
+    def test_the_marker_separates_by_a_wide_margin(self) -> None:
+        """63 blue pixels against 0 -- the threshold is not on a knife edge."""
+        panel = ui.detect_task_panel(_load(INDOOR / "task_selection_screen.png"))
+        marked = [o for o in panel.offers if o.just_for_fun][0]
+        others = [o for o in panel.offers if not o.just_for_fun]
+        self.assertGreater(marked.blue_pixels, 3 * ui.JFF_MIN_PIXELS)
+        for offer in others:
+            self.assertEqual(offer.blue_pixels, 0)
+
+    def test_card_boxes_stay_inside_the_frame(self) -> None:
+        frame = _load(INDOOR / "task_selection_screen.png")
+        h, w = frame.shape[:2]
+        for offer in ui.detect_task_panel(frame).offers:
+            x0, y0, x1, y1 = offer.card_box
+            with self.subTest(offer.index):
+                self.assertTrue(0 <= x0 < x1 <= w)
+                self.assertTrue(0 <= y0 < y1 <= h)
+
+    def test_card_boxes_contain_their_choose_buttons(self) -> None:
+        frame = _load(INDOOR / "task_selection_screen.png")
+        for offer in ui.detect_task_panel(frame).offers:
+            x0, y0, x1, y1 = offer.card_box
+            cx, cy = offer.choose_point
+            with self.subTest(offer.index):
+                self.assertTrue(x0 <= cx <= x1 and y0 <= cy <= y1)
+
+    def test_the_return_card_is_a_green_complete_poster(self) -> None:
+        panel = ui.detect_task_panel(_load(INDOOR / "return_task_screen.png"))
+        self.assertEqual(len(panel.offers), 1)
+        self.assertTrue(panel.offers[0].complete_card)
+        self.assertFalse(panel.offers[0].just_for_fun)
+
+
+# ---------------------------------------------------------------------------
+# Degenerate input
+# ---------------------------------------------------------------------------
+
+class BadInputTests(unittest.TestCase):
+    """Nothing here may raise on a frame the capture layer hiccuped on."""
+
+    def test_none_frame(self) -> None:
+        self.assertEqual(ui.identify(None).kind, ui.UI_NONE)
+        self.assertEqual(ui.detect_gag_shop(None), 0.0)
+        self.assertFalse(ui.detect_task_panel(None).present)
+        self.assertFalse(ui.read_gag_shop(None).present)
+
+    @unittest.skipUnless(_HAVE_CV, "cv2 unavailable")
+    def test_empty_and_flat_frames(self) -> None:
+        for frame in (np.zeros((0, 0, 3), np.uint8),
+                      np.zeros((600, 800, 3), np.uint8),
+                      np.full((600, 800, 3), 255, np.uint8)):
+            with self.subTest(shape=frame.shape):
+                self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
+
+
+# ---------------------------------------------------------------------------
+# The click layer, against a scripted fake screen
+# ---------------------------------------------------------------------------
+
+class FakeShop:
+    """A gag shop that responds to clicks, so retry logic can be tested.
+
+    Only the parts `buy` touches are modelled: a cart per cell, a per-cell
+    cap, and whether each badge is legible.  ``illegible`` is the interesting
+    knob -- it is what turns a cell into the "the badge abstains" case that
+    must NOT trigger a re-click.
+    """
+
+    def __init__(self, *, unlocked=(("THROW", 3), ("SQUIRT", 3)),
+                 caps=None, illegible=(), jellybeans=40) -> None:
+        self.unlocked = set(unlocked)
+        self.caps = dict(caps or {})
+        self.illegible = set(illegible)
+        self.jellybeans = jellybeans
+        self.cart = {key: 0 for key in self.unlocked}
+        self.clicks = []
+        self.confirmed = 0
+        self.discarded = 0
+        self.present = True
+
+    # -- the geometry the actions layer asks for ---------------------------
+
+    def _cell(self, track, level):
+        key = (track, level)
+        unlocked = key in self.unlocked
+        cart = self.cart.get(key)
+        if key in self.illegible:
+            cart = None
+        return ui.GagCell(
+            track=track, level=level, unlocked=unlocked,
+            centre=(300 + 47 * (level - 1), 180 + 35 * ui.GAG_TRACKS.index(track)),
+            box=(0, 0, 1, 1),
+            cart=cart if unlocked else None,
+            cart_confidence=0.0 if cart is None else 0.9,
+        )
+
+    def state(self, read_counts=True):
+        if not self.present:
+            return ui.GagShopState(present=False, score=0.0)
+        cells = {(t, l): self._cell(t, l)
+                 for t in ui.GAG_TRACKS for l in range(1, ui.GAG_LEVELS + 1)}
+        return ui.GagShopState(
+            present=True, score=1.0, cells=cells,
+            jellybeans=self.jellybeans if read_counts else None,
+            confirm_point=(687, 380), discard_point=(112, 382))
+
+    # -- the click sink ----------------------------------------------------
+
+    def click(self, sx, sy):
+        self.clicks.append((sx, sy))
+        if (sx, sy) == (687, 380):
+            self.confirmed += 1
+            return
+        if (sx, sy) == (112, 382):
+            self.discarded += 1
+            self.cart = {k: 0 for k in self.cart}
+            return
+        for key in self.unlocked:
+            cell = self._cell(*key)
+            if cell.centre == (sx, sy):
+                cap = self.caps.get(key)
+                if cap is None or self.cart[key] < cap:
+                    self.cart[key] += 1
+                return
+
+
+class FakeVision:
+    """The `indoor_ui` surface `IndoorUiActions` uses, backed by a FakeShop."""
+
+    def __init__(self, shop: FakeShop) -> None:
+        self.shop = shop
+
+    def read_gag_shop(self, frame, read_counts=True):
+        return self.shop.state(read_counts=read_counts)
+
+
+def _wire(shop, **kwargs):
+    """An IndoorUiActions whose screen IS ``shop``."""
+    return actions.IndoorUiActions(
+        capture_fn=lambda: np.zeros((600, 800, 3), np.uint8),
+        click_fn=shop.click,
+        vision=FakeVision(shop),
+        log=lambda *_: None,
+        click_delay=0.0, settle_s=0.0,
+        sleep_fn=lambda _s: None,
+        **kwargs)
+
+
+class BuyTests(unittest.TestCase):
+
+    def test_five_gags_is_five_clicks(self) -> None:
+        shop = FakeShop()
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 5})
+        self.assertTrue(result.ok)
+        self.assertEqual(result.clicked[("THROW", 3)], 5)
+        self.assertEqual(shop.cart[("THROW", 3)], 5)
+        self.assertTrue(result.confirmed)
+        self.assertEqual(shop.confirmed, 1)
+
+    def test_two_tracks_are_both_filled(self) -> None:
+        shop = FakeShop()
+        self.act = _wire(shop)
+        self.act.buy({("THROW", 3): 5, ("SQUIRT", 3): 4})
+        self.assertEqual(shop.cart[("THROW", 3)], 5)
+        self.assertEqual(shop.cart[("SQUIRT", 3)], 4)
+
+    def test_a_locked_cell_is_reported_not_clicked(self) -> None:
+        shop = FakeShop(unlocked=(("THROW", 3),))
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 2, ("SQUIRT", 3): 2})
+        self.assertIn(("SQUIRT", 3), result.unavailable)
+        self.assertNotIn(("SQUIRT", 3), result.clicked)
+        self.assertEqual(shop.cart[("THROW", 3)], 2)
+
+    def test_a_dropped_click_is_topped_up(self) -> None:
+        """The badge reads low, so the shortfall is real and is re-clicked."""
+        shop = FakeShop(caps={("THROW", 3): 5})
+        self.act = _wire(shop)
+        # Swallow the third click, so only 4 of 5 land the first time round.
+        real_click = shop.click
+        state = {"n": 0}
+
+        def lossy(sx, sy):
+            state["n"] += 1
+            if state["n"] == 3:
+                return
+            real_click(sx, sy)
+
+        self.act._click_fn = lossy
+        result = self.act.buy({("THROW", 3): 5})
+        self.assertEqual(shop.cart[("THROW", 3)], 5)
+        self.assertGreater(result.clicked[("THROW", 3)], 5)
+
+    def test_an_unreadable_badge_is_never_re_clicked(self) -> None:
+        """The whole point: abstention must not look like a shortfall.
+
+        The cart really does hold 5, but the badge cannot be read.  A verifier
+        that treated None as 0 would click five more and double-buy.
+        """
+        shop = FakeShop(illegible={("THROW", 3)})
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 5})
+        self.assertEqual(shop.cart[("THROW", 3)], 5)
+        self.assertEqual(result.clicked[("THROW", 3)], 5)
+        self.assertIsNone(result.verified.get(("THROW", 3)))
+
+    def test_a_cap_stops_the_retry_loop(self) -> None:
+        """Clicks that do not move the badge mean the shop is refusing."""
+        shop = FakeShop(caps={("THROW", 3): 2})
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 5}, max_rounds=3)
+        self.assertEqual(shop.cart[("THROW", 3)], 2)
+        # It gave up rather than spending every round on a full cell.
+        self.assertLess(result.clicked[("THROW", 3)], 15)
+
+    def test_buy_refuses_when_the_shop_is_not_up(self) -> None:
+        shop = FakeShop()
+        shop.present = False
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 5})
+        self.assertFalse(result.ok)
+        self.assertEqual(shop.clicks, [])
+
+    def test_confirm_can_be_withheld(self) -> None:
+        shop = FakeShop()
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 1}, confirm=False)
+        self.assertFalse(result.confirmed)
+        self.assertEqual(shop.confirmed, 0)
+
+    def test_dry_run_issues_no_clicks(self) -> None:
+        shop = FakeShop()
+        self.act = _wire(shop, dry_run=True)
+        result = self.act.buy({("THROW", 3): 5})
+        self.assertTrue(result.ok)
+        self.assertEqual(shop.clicks, [])
+        self.assertEqual(shop.cart[("THROW", 3)], 0)
+
+
+class RestockOrderTests(unittest.TestCase):
+
+    def test_without_a_stock_everything_is_ordered_in_full(self) -> None:
+        self.assertEqual(restock := actions.restock_order(target=5),
+                         {("THROW", 3): 5, ("SQUIRT", 3): 5})
+        self.assertEqual(sum(restock.values()), 10)
+
+    def test_a_stock_is_topped_up_not_refilled(self) -> None:
+        from gag_stock import stock_from_pairs
+        stock = stock_from_pairs(throw={3: 4}, squirt={3: 0})
+        self.assertEqual(actions.restock_order(stock, target=5),
+                         {("THROW", 3): 1, ("SQUIRT", 3): 5})
+
+    def test_a_full_track_is_left_out_entirely(self) -> None:
+        from gag_stock import stock_from_pairs
+        stock = stock_from_pairs(throw={3: 9}, squirt={3: 5})
+        self.assertEqual(actions.restock_order(stock, target=5), {})
+
+
+# ---------------------------------------------------------------------------
+# The click layer: task panels
+# ---------------------------------------------------------------------------
+
+def _offer(index, *, just_for_fun=False, kind=None, green=0.0):
+    task = None
+    if kind is not None:
+        task = type("T", (), {"kind": kind, "cog": None, "item": None,
+                              "npc": None, "summary": None, "count": None})()
+    return ui.TaskOffer(
+        index=index, choose_point=(231, 34 + 157 * index),
+        card_box=(33, 22 + 157 * index, 264, 188 + 157 * index),
+        just_for_fun=just_for_fun, blue_pixels=63 if just_for_fun else 0,
+        green_frac=green, task=task)
+
+
+def _panel(*offers, kind=ui.TASK_CHOICE):
+    return ui.TaskPanelState(present=True, kind=kind, panel_box=(7, 10, 296, 580),
+                             offers=list(offers), cancel_point=(195, 538))
+
+
+class ChooseTaskTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.clicks = []
+        self.act = actions.IndoorUiActions(
+            capture_fn=lambda: np.zeros((600, 800, 3), np.uint8),
+            click_fn=lambda x, y: self.clicks.append((x, y)),
+            log=lambda *_: None, click_delay=0.0, settle_s=0.0,
+            sleep_fn=lambda _s: None)
+
+    def test_choosing_clicks_that_cards_button(self) -> None:
+        panel = _panel(_offer(0), _offer(1))
+        result = self.act.choose_task(panel, 1)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.clicks, [(231, 191)])
+        self.assertTrue(result.dialogue_pending)
+
+    def test_a_just_for_fun_card_is_refused(self) -> None:
+        panel = _panel(_offer(0, just_for_fun=True))
+        result = self.act.choose_task(panel, 0)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.clicks, [])
+        self.assertIn("fun", result.reason)
+
+    def test_pick_skips_the_just_for_fun_card(self) -> None:
+        panel = _panel(_offer(0, just_for_fun=True), _offer(1), _offer(2))
+        result = self.act.pick_task(panel=panel)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.index, 1)
+        self.assertEqual(self.clicks, [(231, 191)])
+
+    def test_a_loose_predicate_still_cannot_reach_a_fun_card(self) -> None:
+        """Filtering happens before the predicate, not inside it."""
+        panel = _panel(_offer(0, just_for_fun=True, kind="VISIT"),
+                       _offer(1, kind="DEFEAT_COG"))
+        result = self.act.pick_task(lambda o: True, panel=panel)
+        self.assertEqual(result.index, 1)
+
+    def test_a_predicate_can_hold_out_for_a_kind(self) -> None:
+        panel = _panel(_offer(0, kind="VISIT"), _offer(1, kind="DEFEAT_COG"))
+        result = self.act.pick_task(
+            lambda o: o.task.kind == "DEFEAT_COG", panel=panel)
+        self.assertEqual(result.index, 1)
+
+    def test_no_match_chooses_nothing(self) -> None:
+        panel = _panel(_offer(0, kind="VISIT"))
+        result = self.act.pick_task(lambda o: o.task.kind == "DEFEAT_COG",
+                                    panel=panel)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.clicks, [])
+
+    def test_an_all_fun_panel_reports_why(self) -> None:
+        panel = _panel(_offer(0, just_for_fun=True), _offer(1, just_for_fun=True))
+        result = self.act.pick_task(panel=panel)
+        self.assertFalse(result.ok)
+        self.assertIn("just-for-fun", result.reason)
+        self.assertEqual(self.clicks, [])
+
+    def test_a_return_panel_picks_its_hand_in(self) -> None:
+        panel = _panel(_offer(0, kind="COMPLETE", green=0.74),
+                       kind=ui.TASK_RETURN)
+        result = self.act.pick_task(panel=panel)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.clicks, [(231, 34)])
+
+    def test_cancel_clicks_cancel(self) -> None:
+        panel = _panel(_offer(0))
+        self.assertTrue(self.act.cancel_task_panel(panel))
+        self.assertEqual(self.clicks, [(195, 538)])
+
+    def test_absent_panel_is_a_no_op(self) -> None:
+        panel = ui.TaskPanelState(present=False)
+        self.assertFalse(self.act.choose_task(panel, 0).ok)
+        self.assertFalse(self.act.cancel_task_panel(panel))
+        self.assertEqual(self.clicks, [])
+
+
+class ClickPointTests(unittest.TestCase):
+
+    def test_frame_points_are_offset_into_screen_points(self) -> None:
+        seen = []
+        act = actions.IndoorUiActions(
+            capture_fn=lambda: None,
+            click_fn=lambda x, y: seen.append((x, y)),
+            offset=(40, 60), log=lambda *_: None,
+            click_delay=0.0, sleep_fn=lambda _s: None)
+        act.click_point((100, 200), "test")
+        self.assertEqual(seen, [(140, 260)])
+
+
+if __name__ == "__main__":
+    unittest.main()

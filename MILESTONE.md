@@ -918,6 +918,232 @@ the intended ordering (a gap the bot can drive through is not an anomaly).
 Not yet live-validated — the fps and `reckon %` on a real street leg are the
 things to read on the next run.
 
+## The hunt tally started at zero on a half-done card (2026-07-28, from a live report)
+
+INIT reads a card the game prints as "4 of 6 defeated", the dashboard shows
+`0 / 6`, and the toon goes after six more cogs. The card's N was never used:
+`TaskExecutor._start_plan` set `defeats = 0` on every activation and
+`required = plan.defeat_count`, so the only thing that ever looked at the
+book's N was VERIFY — which does not run until the tally is *full*. A task
+picked up mid-flight therefore over-fought by exactly the number already
+banked, and the dashboard's progress row (`current_progress()` → `(defeats,
+required)` while the executor is active) reported the tally, not the game.
+
+`_banked_on_the_card()` seeds it from `task.progress[0]`. This is the same
+reading VERIFY already trusts (`defeats = banked`, straight off the book), just
+taken at activation from the card INIT had already read. It is a seed, not a
+commitment: an N read too high only reaches VERIFY early, where the book
+overrides it and sends the toon back to hunting. Two refusals — a plan whose
+count is not evidence (a RECOVER's `defeat_count` is 1 whatever its bar says,
+so seeding it would ack on the first fight) and an N above the plan's
+requirement, which is a misread bar rather than a nearly-finished task.
+Regressions: `test_task_executor.BankedProgressTests` (six, including "two more
+wins finish a four-of-six" and "the book still overrides the seed").
+
+## A part-filled progress bar broke its whole card (2026-07-28, two live captures)
+
+`1_of_3_defeated.png` and `2_of_3_defeated.png` are the same "3 Cashbots" hunt
+at two fills of the SAME bar, and the first captures of a bar part way along —
+every earlier one was empty or full. Live the card read as **`Defeat 3 Cashbots
+ToontownCentral`**, hunted every cog on the street, and showed no progress.
+Three symptoms, two causes, both *positional layout rules* meeting evidence
+they had never seen:
+
+**The `bar_box` is the FILL, not the bar.** The unfilled remainder is the same
+cream as the card, so nothing detects it. At 1 of 3 only the left third is
+painted and the centred "1 of 3 defeated" has its centre outside the box, so
+the centre-in-box test missed it; at 2 of 3 the fill reaches past the middle
+and the identical card worked. `_on_the_bar()` matches on the ROW (the fill is
+exactly as tall as the bar) and asks only for horizontal overlap.
+
+**The scroll's bottom-left roll survives the ink filters as a 26 px "line"
+below the text block** — a shadow blob, not text. Both body-layout rules are
+positional and a stray line beneath the block breaks them: the progress probe
+takes the bottom-most line (so it read the blob), and the location scan runs
+bottom-up until the first non-location (so the blob ended it *before*
+"Toontown Central"). That left the location in `leftover`, where the
+wrapped-DEFEAT-target join — which exists for genuinely wrapped targets like
+"7 Five+ Story Lawbot / Buildings" — glued it onto the target as "3 Cashbots
+ToontownCentral". A cog name like that snaps to nothing, and a hunt with no
+name is `HOME_ANY`: the generic hunt the user saw. `_reaches_middle()` drops
+lines that never reach the card's central half; every line the layout puts on a
+card (header, target, location, caption, bar) is centred or spans the text
+column, and the roll shadows hug the edges.
+
+Both cards now read `cog='Cashbot'`, `count=3`, `progress=(1,3)`/`(2,3)`,
+`playground='Toontown Central'`, and resolve to a Cashbot-only homing
+allow-list on Punchline Place. Regressions:
+`test_tasks_book.PartlyFilledProgressBarTests` (six, run against both fills).
+
+Noted while measuring, NOT hit by these captures: the digit sweep itself is
+weaker over the fill. `read_number` thresholds at `0.62 × background`, which on
+cream (≈230) keeps the antialiased glyph edges and on the fill (≈159 grey)
+erodes the glyph toward a skeleton. Compositing a realistic fill onto
+`toontasks_2_wanted_and_recover.png` turns a correct `0 of 2 defeated` into
+`0 of 7`. It did not fire on either real capture, and Otsu and adaptive-threshold
+variants each fixed the composite while regressing a real unfilled bar — so it
+stays as it is until a real capture actually shows it.
+
+## Indoors — the bot walks in and out (2026-07-28, offline)
+
+Every building the bot can enter now drives its own indoor half: through the
+door, switch the camera, work out *which* building this is, walk to the NPC,
+park while the user does the dialogue, walk back out, put the camera back. What
+stays the user's is the UI and only the UI, and gag/task status is still read on
+the STREET after the exit, exactly as before.
+
+**There is no new state machine in the FSM, and that is the whole trick.** An
+interior is just another graph in its own coordinate frame, so the indoor half
+is two ordinary missions (`build_approach_mission` / `build_exit_mission`)
+loaded over the visit's own, which ends on the doormat. They are separate
+missions rather than legs because the toon must WAIT at the NPC for as long as
+the user needs, and a leg cannot wait — it would drive straight from the counter
+to the door. `indoor_visit.py` sequences it and is shared by
+`TaskExecutor.INSIDE` and `preflight.RestockTrip`; it emits ACTIONS and never
+presses a key or loads a mission itself.
+
+### The camera comes first
+
+The default camera angle reads the F1 panel badly indoors, and *everything*
+downstream of walking in is a coordinate read — which building this is, the
+route to the NPC, and the panel-occlusion trick that spots the conversation
+ending. So the order is: wait out the loading screen, **tab ×5**, and only then
+look at a coordinate. On the way out, **tab ×3** completes the 8-cycle back to
+the street angle.
+
+Three things that are easy to get wrong here and are all handled:
+
+- **The keys wait for the load screen.** A press into a blackout is dropped, and
+  a dropped press does not just lose the angle — it leaves the camera an odd
+  number of steps round the cycle, so the restore lands somewhere else again.
+- **They do not go through `KeyController`.** That gates on `enabled`, which
+  means "may the bot drive the toon", and it is deliberately OFF on exactly the
+  ticks the camera fires (the bot is parked so the toon cannot wander while the
+  user clicks). `street_runtime.tap_key` is the one-shot path; only `--dry-run`
+  suppresses it.
+- **The camera is restored on EVERY route out** — the bot's own walk, the user
+  walking out instead, and every give-up path. The bot pressed Tab, so it owes
+  the presses back whether or not it managed to drive a step.
+
+### Which building did the toon walk into?
+
+A playground door names its interior outright (`interior:` on the door node).
+An NPC building **cannot**: a street's buildings share a handful of layouts
+(`indoor0/1/2`) rather than having one graph each. So every interior records an
+`expected-spawn` node, and the toon's first pose after the camera change —
+before it has moved — picks the nearest (`indoor_visit.match_interior`).
+
+The interesting part is what it refuses, and **the first live run in an
+`indoor1` building found that the original answer was too strict** (FM-33,
+2026-07-29). `indoor0` and `indoor1` are only **4.2 units apart**, so a
+nearest-wins match with no margin would be a coin flip on a bad read; but
+demanding the runner-up be beaten by 2 units leaves just **1.10 units** of read
+error, and the bot committed to the very first pose it got a lock on — the worst
+frame in the run, straight after a zone change AND a camera change. One noisy
+read parked the visit permanently and silently.
+
+The margin is now treated as what it is: a **confidence** test, not a statement
+about which room this is. A refusal is retried (the toon is standing still, so
+asking again is free), and at `locate_timeout_s` it stands down and drives the
+nearest with "check me" in the reason. Being wrong walks the toon to a spot in
+the room it is already standing in, with the user right there and nothing acked
+by walking; refusing is the feature not working. The **distance cap does not
+stand down** — nothing within 12 units means this layout is not graphed, and the
+nearest of a set that does not contain the answer is a different room.
+
+Two things worth remembering from how this presented. Before `indoor1` was
+drivable at all, an `indoor1` pose cleared both tests against
+`indoor0`/`indoor2` and the bot confidently drove the **wrong room** — enabling
+the third layout is what turned a silent wrong answer into a visible refusal.
+And the refusal was invisible: every give-up route reported its reason to
+`describe()` and to nothing else, so the console said nothing and a bot that had
+decided to stop looked exactly like a bot that had hung. `phase_changed` now
+puts every phase boundary on the console, the reason carries the read pose, and
+the candidate table is logged with its spawns on the way in.
+
+Interiors a door NAMES are kept out of the unnamed pool entirely: the gag shop's
+doormat is 2.6 units from `indoor0`'s spawn, which nothing could separate.
+`test_graph_io` checks every offered spawn still identifies itself, so a newly
+graphed layout landing on top of another fails there rather than live.
+
+### Three graph-shape traps, all silent until a live run
+
+Found by driving the real follower through the graphs offline:
+
+1. **`GraphPlanner` refuses an all-`door` interior** ("no routable
+   street-backbone nodes") — it strips doors before checking for a backbone. An
+   NPC stand is a place to STAND, so `npc` is a `waypoint`.
+2. **A spawn marker left as a `door` puts a `DoorGuard` keep-out on the
+   doormat** — 8.5 units of hard block straight across the walk in. Left a plain
+   waypoint it is an isolated node and fails the connectivity check instead. It
+   is `avoid`: not topology, allowed to be isolated, never a target.
+3. **A node area big enough to swallow the room** reports the toon arrived at
+   the counter the moment it walks in. Arrival comes from the LEG
+   (`INTERIOR_ARRIVAL_RADIUS`, 2.5) and `plan_leg` zeroes the final node area to
+   make that authoritative — Graph Studio stamps waypoints an area of 40.
+
+`graph_io.interior_problems` now names all three, so a half-graphed interior is
+refused with a reason instead of driven. It caught `indoor1` twice: first for
+having no `npc` label at all, then — once the label went on — for trap 1, the
+node still being TYPED `door` from having been graphed as one. Retyped
+2026-07-29, and all three NPC layouts drive.
+
+### Nothing indoors may fail the task
+
+An unidentifiable spawn, a panel that never comes back, a route that will not
+build, an indoor mission that FAILS, an NPC whose UI does not cover the readout
+— each parks the bot with the controls off and waits, which is exactly what it
+did before interiors existed. The toon has already travelled here and stepped
+inside; escalating would throw that away. The exit watcher runs in every phase
+from ENTERING onwards, so the user's own walk-out still ends the visit in all of
+them.
+
+Two seams the FSM does not cover on its own, both found by reasoning through the
+live loop rather than by a test — and **the first live run broke on both**
+(FM-32, fixed 2026-07-29). They have one root: the door leg is the visit
+mission's LAST leg, so walking through it ends the mission in DONE rather than
+in another leg, and `MissionRunner._advance` returns down the terminal branch
+before it does any of its usual bookkeeping.
+
+1. **The indoor missions are driven by the LOOP.** The caller hands
+   `handled=False` back while one is running and claims every TERMINAL tick —
+   the loop ends the run on an unclaimed DONE, and both indoor missions reach
+   DONE before the visit is over (the exit one on the blackout's first frame).
+   *What the reasoning missed:* the tick that LOADS an indoor mission is itself
+   terminal, because its directive still describes the mission just replaced.
+   Handing it back printed `Mission complete.` and ended the run on the exact
+   tick the bot decided to walk to the NPC — camera fixed, building identified,
+   route built, and then out. The load tick now parks; the loop drives from the
+   next one, when the directive finally describes the new mission.
+2. **`CurrentArea` is moved by the CALLER at BOTH ends**, because nothing else
+   can. *What the reasoning missed:* walking in does not move it either. Which
+   interior the toon is in is only knowable from the spawn match, so the adopt
+   belongs at the APPROACH action — and without it `_reconcile_leg_with_area`
+   quite correctly refuses a mission with no leg on the street it still believes
+   the toon is standing on, parks in IDLE, and `restock_tick` reads that as a
+   cancelled detour ("press START again to retry", with the toon in the shop).
+   On the way out it is `adopt_area(outside_graph)`, or the next mission plans
+   believing the toon is still at the counter.
+
+Verified offline by driving the real follower + door guard through every graphed
+interior, in and out, from four starting headings: arrives every time ~2 units
+from the NPC with zero key-free ticks. ~110 new tests across `test_indoor_visit`,
+`test_task_executor`, `test_preflight`, `test_task_missions`, `test_graph_io`,
+plus a `test_neither_indoor_load_hands_back_a_terminal_tick` that walks the whole
+doormat → NPC → doormat sequence asserting every tick is claimed. Three existing
+tests asserted `handled=False` on the two load ticks — they encoded FM-32 and
+were inverted.
+
+**Live status:** first run 2026-07-29 got as far as the camera in both a gag shop
+and an NPC building, which confirms tab ×5 is right and the loading-screen wait
+holds. Everything past it was FM-32; the walk to the NPC has still never run
+live.
+
+Also landed: a still-short gag re-read now sends the bot back INTO the shop
+instead of parking outside for the user to walk in again; and a `failure` aborts
+the restock detour only while driving TO the shop, so an indoor route that dies
+hands over to the user rather than sending a still-unstocked toon at the task.
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.
@@ -1089,24 +1315,41 @@ Once through a door, the toon must reach the NPC and click through dialogue.
 Gates BOTH task turn-in (visit-NPC tasks) and task pickup at Toon HQ, so it
 sits between task acquisition and combat. Note that the F1 coordinate panel works inside.
 
-**Handed to the user, cleanly, 2026-07-27.** Until M4 lands, a VISIT / Toon HQ
-task parks the bot INSIDE the building with the controls off
-(`TaskExecutor.INSIDE`) and waits for the user to do the indoor half. The visit
-is over when the *user* walks back out — one door blackout in, one out
-(`building_exit`) — and the run then parks in IDLE and re-surveys the book, so
+**Handed to the user, cleanly, 2026-07-27; half taken back 2026-07-28.** For a
+building whose interior is NOT graphed, this still describes exactly what
+happens. A VISIT / Toon HQ task parks the bot INSIDE the building with the
+controls off (`TaskExecutor.INSIDE`) and waits for the user to do the indoor
+half. The visit is over when the *user* walks back out — one door blackout in,
+one out (`building_exit`) — and the run then parks in IDLE and re-surveys the book, so
 the picker shows whatever the NPC handed over and the user presses START again.
 The bug this replaced treated *entering* as *finishing*: the executor drove a
 `DoorRecoveryHandler` back out of the door and acked the moment the toon was
 inside, so a Toon HQ task read complete before the NPC had said a word — and the
 loop opened the Shticker book over the conversation on the same edge.
 
-- [ ] Interior navigation: interiors are small standardized rooms — per-type
-      micro-graph or fixed walk-to-NPC script; NPC nametags as a beacon if
-      needed.
+**Navigation landed 2026-07-28** (see "Indoors — the bot walks in and out"
+above); the dialogue is still the user's, by design for now.
+
+- [x] Interior navigation for a door whose interior is NAMED (the playground's
+      Gag Shop and Toon HQ): the bot loads a walk-to-the-NPC mission on the
+      interior graph once it is through the door.
+- [x] Interior navigation for **NPC buildings**, where a door cannot name its
+      interior because a street's buildings share a handful of layouts
+      (`indoor0/1/2`) rather than having one graph each. Each layout records an
+      `expected-spawn` and the toon's first pose — taken after the camera change
+      and before it moves — picks the nearest, refusing rather than guessing
+      when two are within 2 units of each other.
+- [x] The indoor camera: tab ×5 on the way in (the default angle reads the F1
+      panel badly indoors, and every step after walking in is a coordinate
+      read), tab ×3 on the way out.
+- [ ] `indoor1` is still half-graphed — a second door nobody has labelled
+      `npc`, so a toon that walks into that layout parks for the user.
 - [ ] Dialogue detection + click-through (speech panel region, next/exit
-      buttons, task-choice selection at HQ).
-- [ ] Exit the building reliably (door back onto the street/playground).
-      Detecting the exit is done (`building_exit`); *driving* it is not.
+      buttons, task-choice selection at HQ). Note what indoor navigation gets
+      for free here: the NPC panel opening and closing is already DETECTED (it
+      covers the F1 readout) — what is missing is only the clicking.
+- [x] Exit the building reliably (door back onto the street/playground):
+      `build_exit_mission` drives it, `building_exit` still confirms it.
 - [ ] "Auto" mode: chain straight into the next task instead of parking for a
       START. The seam exists (`TaskExecutor(auto_next=...)`, on today for
       `--task-mission` only) — what it needs is the confidence that a finished

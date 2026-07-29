@@ -33,13 +33,23 @@ PLAYGROUND_MAP_IMG = os.path.join(REF_DIR, "map_page_in_playground.png")
 # Synthetic frame builders (BGR, matching the live capture convention)
 # --------------------------------------------------------------------------
 
-def make_frame(*, is_open: bool, is_map: bool) -> np.ndarray:
+# The yellow the in-playground map page draws: "Go Home" only, i.e. the part
+# of BUTTON_BAND_FRAC left of the Back-to-Playground button.
+GO_HOME_ONLY_BAND = (405 / 800, 445 / 600, 480 / 800, 475 / 600)
+
+
+def make_frame(*, is_open: bool, is_map: bool,
+               has_back: bool = True) -> np.ndarray:
     """Build a fake 800x600 BGR frame with the requested book cues.
 
     The backdrop is deliberately LIGHTER than ``br.LOCATION_INK_LEVEL`` so it
     cannot be mistaken for the "You are in:" text; a map frame paints real ink
     bars into the location box, because the map page now needs both a yellow
     button AND location text (see br.detect_book_state).
+
+    ``has_back=False`` is the map page as seen FROM a playground: only the
+    "Go Home" button is drawn, so the band is yellow but the Back-to-Playground
+    button's own strip is not.
     """
     f = np.full((600, 800, 3), 140, np.uint8)     # neutral grey backdrop
     if is_open:
@@ -49,7 +59,8 @@ def make_frame(*, is_open: bool, is_map: bool) -> np.ndarray:
             f[round(y0 * 600):round(y1 * 600),
               round(x0 * 800):round(x1 * 800)] = sage
     if is_map:
-        x0, y0, x1, y1 = br.BUTTON_BAND_FRAC
+        x0, y0, x1, y1 = (br.BUTTON_BAND_FRAC if has_back
+                          else GO_HOME_ONLY_BAND)
         f[round(y0 * 600):round(y1 * 600),
           round(x0 * 800):round(x1 * 800)] = (60, 190, 225)   # BGR yellow
         # "You are in: ..." ink: two dark bars covering ~1/3 of the box.
@@ -75,18 +86,54 @@ class FakeOcr:
         return list(self.lines)
 
 
-class FakeGame:
-    """A tiny state machine that reacts to clicks like the real book UI."""
+class ScriptedOcr:
+    """Location OCR that returns a different line set per call, last repeating.
 
-    def __init__(self):
+    The Go Home detour re-reads the map page at the ESTATE, which names no
+    playground; this is how a test can tell whether the pre-detour reading was
+    kept.
+    """
+
+    def __init__(self, *line_sets):
+        self.line_sets = [list(ls) for ls in line_sets]
+        self.calls = 0
+
+    def read_lines(self, roi):
+        lines = self.line_sets[min(self.calls, len(self.line_sets) - 1)]
+        self.calls += 1
+        return list(lines)
+
+
+class FakeGame:
+    """A tiny state machine that reacts to clicks like the real book UI.
+
+    ``in_playground`` draws the map page WITHOUT its Back-to-Playground button
+    (there is nowhere to go back to) and makes that button's click a no-op,
+    which is exactly what the live game does; "Go Home" then teleports to the
+    estate -- a loading blackout of ``load_frames`` captures -- where the button
+    exists again.
+    """
+
+    def __init__(self, in_playground=False, load_frames=3):
         self.state = "closed"      # closed / other / map / black
+        self.in_playground = in_playground
+        self.load_frames = load_frames
         self.clicks = []
+        self.went_home = False
+        self._black_left = 0
+        self._after_black = None
 
     def capture(self):
         if self.state == "black":
-            return black_frame()
+            if self._black_left > 0:
+                self._black_left -= 1
+                return black_frame()
+            if self._after_black is None:
+                return black_frame()          # terminal (the real reset ends)
+            self.state, self._after_black = self._after_black, None
         return make_frame(is_open=self.state in ("other", "map"),
-                          is_map=self.state == "map")
+                          is_map=self.state == "map",
+                          has_back=not self.in_playground)
 
     def click(self, sx, sy):
         self.clicks.append((sx, sy))
@@ -97,8 +144,19 @@ class FakeGame:
             self.state = "closed" if self.state != "closed" else "other"
         elif near(br.MAP_TAB_FRAC) and self.state in ("other", "map"):
             self.state = "map"
-        elif near(br.BACK_TO_PLAYGROUND_FRAC) and self.state == "map":
+        elif near(br.GO_HOME_FRAC) and self.state == "map":
+            # Teleport to the estate: the book closes and the zone loads.
+            self.went_home = True
+            self.in_playground = False
             self.state = "black"
+            self._black_left = self.load_frames
+            self._after_black = "closed"
+        elif near(br.BACK_TO_PLAYGROUND_FRAC) and self.state == "map":
+            if self.in_playground:
+                return                        # no button there: nothing happens
+            self.state = "black"
+            self._black_left = 0
+            self._after_black = None
 
 
 # --------------------------------------------------------------------------
@@ -271,6 +329,18 @@ class TestActionsFakeGame(unittest.TestCase):
         self.assertEqual(game.state, "black")
         self.assertEqual(result.location.playground, "Toontown Central")
 
+    def test_blocking_reset_goes_home_first_in_the_playground(self):
+        game = FakeGame(in_playground=True)
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Playground"]),
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        result = acts.run_book_reset()
+        self.assertTrue(result.teleport_initiated)
+        self.assertTrue(game.went_home)
+        self.assertEqual(result.location.playground, "Toontown Central")
+
     def test_open_failure_reports_not_opened(self):
         # A game whose clicks never open the book (capture stuck on grey).
         stuck = make_frame(is_open=False, is_map=False)
@@ -409,12 +479,13 @@ class TestBookResetHandler(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 class TestBookResetMachine(unittest.TestCase):
-    def _actions(self, game):
+    def _actions(self, game, ocr=None, **kwargs):
         return br.BookResetActions(
             capture_fn=game.capture, click_fn=game.click,
-            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            ocr=ocr or FakeOcr(["You are in: Toontown Central",
+                                "Punchline Place"]),
             dry_run=False, click_delay=0, poll_interval=0,
-            sleep_fn=lambda s: None, log=lambda *a: None)
+            sleep_fn=lambda s: None, log=lambda *a: None, **kwargs)
 
     def _drive(self, machine, limit=40):
         for _ in range(limit):
@@ -448,6 +519,84 @@ class TestBookResetMachine(unittest.TestCase):
             if abs(x - br.MAP_TAB_FRAC[0] * 800) < 40
             and abs(y - br.MAP_TAB_FRAC[1] * 600) < 40]
         self.assertEqual(map_tab_clicks, [], "map tab should not be clicked")
+
+    def test_in_the_playground_it_goes_home_before_going_back(self):
+        # The live bug: in the playground the map page draws no "Back to
+        # Playground" button, so that click hits empty page and the reset
+        # silently never happens. Go Home first, then reset from the estate.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(self._actions(game, home_settle=0.0))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertTrue(game.went_home)
+        order = [self._label(x, y) for x, y in game.clicks]
+        self.assertIn("go-home", order)
+        self.assertIn("back", order)
+        self.assertLess(order.index("go-home"), order.index("back"))
+        # The book was re-opened and re-paged at the estate.
+        self.assertGreater(order.count("map-tab"), 1)
+
+    def test_the_pre_detour_location_survives_the_trip_home(self):
+        # The reading taken at the estate names no playground; the one taken
+        # before Go Home is what the runner localizes against (FM-10).
+        game = FakeGame(in_playground=True)
+        ocr = ScriptedOcr(["You are in: Toontown Central", "Playground"],
+                          ["You are in: Estate"])
+        machine = br.BookResetMachine(
+            self._actions(game, ocr=ocr, home_settle=0.0))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertEqual(result.location.playground, "Toontown Central")
+
+    def test_on_a_street_it_never_clicks_go_home(self):
+        # The detour is for the playground only: a street map page has the
+        # button, so the reset stays the one-click flow it has always been.
+        game = FakeGame()
+        machine = br.BookResetMachine(self._actions(game))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertFalse(game.went_home)
+        self.assertNotIn("go-home", [self._label(x, y) for x, y in game.clicks])
+
+    def test_a_go_home_that_never_teleports_gives_up_instead_of_looping(self):
+        # The detour is one-shot by construction: a Go Home whose blackout
+        # never comes ends the reset (ESCALATE upstream) rather than cycling
+        # between the map page and the estate forever.
+        class NoGoHomeGame(FakeGame):
+            def click(self, sx, sy):
+                if (abs(sx - br.GO_HOME_FRAC[0] * 800) < 40
+                        and abs(sy - br.GO_HOME_FRAC[1] * 600) < 40):
+                    self.clicks.append((sx, sy))   # swallowed by the game
+                    return
+                super().click(sx, sy)
+
+        game = NoGoHomeGame(in_playground=True)
+        t = {"v": 0.0}
+
+        def clock():
+            t["v"] += 0.5
+            return t["v"]
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Playground"]),
+            dry_run=False, click_delay=0, poll_interval=0, retries=2,
+            step_timeout=1.0, home_settle=0.0, time_fn=clock,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        result = self._drive(machine, limit=200)
+        self.assertFalse(result.teleport_initiated)
+        self.assertIn("Go Home", result.detail)
+        go_homes = [1 for x, y in game.clicks if self._label(x, y) == "go-home"]
+        self.assertEqual(sum(go_homes), 1, "Go Home must be one-shot")
+
+    def _label(self, sx, sy, tol=40):
+        for frac, name in ((br.BOOK_TOGGLE_FRAC, "toggle"),
+                           (br.MAP_TAB_FRAC, "map-tab"),
+                           (br.GO_HOME_FRAC, "go-home"),
+                           (br.BACK_TO_PLAYGROUND_FRAC, "back")):
+            if (abs(sx - frac[0] * 800) < tol and abs(sy - frac[1] * 600) < tol):
+                return name
+        return "?"
 
     def test_advance_does_one_stage_per_call(self):
         # A single advance() never runs the whole flow: it returns BUSY for the
@@ -533,6 +682,26 @@ class GagPageIsNotTheMapPage(unittest.TestCase):
         self.assertTrue(state.is_open)
         self.assertTrue(state.is_map)
         self.assertLess(state.button_score, 0.30)   # one button, not two
+
+    @unittest.skipUnless(
+        os.path.exists(PLAYGROUND_MAP_IMG) and os.path.exists(MAP_IMG),
+        "map captures missing",
+    )
+    def test_the_back_to_playground_button_is_seen_only_on_a_street(self):
+        """The narrow band answers what the wide one cannot: is it DRAWN?
+
+        In the playground there is no Back-to-Playground button, so clicking
+        where it would be does nothing and the reset never happens -- the whole
+        reason for the Go Home detour. Measured 0.575 (street) vs exactly 0.000
+        (playground), so this is not a marginal call.
+        """
+        street = self._state(MAP_IMG)
+        playground = self._state(PLAYGROUND_MAP_IMG)
+        self.assertTrue(street.has_back_to_playground)
+        self.assertFalse(playground.has_back_to_playground)
+        self.assertEqual(playground.back_button_score, 0.0)
+        self.assertGreaterEqual(street.back_button_score,
+                                br.BACK_BUTTON_YELLOW_THRESHOLD * 2)
 
     def test_map_tab_is_the_third_and_gag_the_fourth(self):
         self.assertEqual(br.MAP_TAB_FRAC, br._tab_frac(3))

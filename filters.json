@@ -2906,5 +2906,47 @@
                 "min_extent": 0.8
             }
         }
+    ],
+    "npc-nametag": [
+        {
+            "type": "HSVFilter",
+            "config": {
+                "HSV_ranges": [
+                    {
+                        "center": [
+                            10,
+                            237,
+                            101
+                        ],
+                        "thresholds": [
+                            0,
+                            34,
+                            4
+                        ]
+                    }
+                ]
+            }
+        }
+    ],
+    "npc-arrow": [
+        {
+            "type": "HSVFilter",
+            "config": {
+                "HSV_ranges": [
+                    {
+                        "center": [
+                            7,
+                            204,
+                            190
+                        ],
+                        "thresholds": [
+                            0,
+                            0,
+                            0
+                        ]
+                    }
+                ]
+            }
+        }
     ]
 }

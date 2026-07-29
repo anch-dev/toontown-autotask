@@ -19,11 +19,29 @@ there is still no inter-playground router.
 Leg shapes
 ----------
 * **DOOR (VISIT)** -- ``[playground?, street -> door (drive-through)]``, a
-  NON-cycling mission.  Driving through the door fires the black-screen zone
-  transition, so the mission reaches DONE once the toon is inside the building;
-  the executor then walks it back out (its own exit phase) to finish the visit.
-  The door leg is drive-through, so the ``WrongInteriorDetector`` exempts it
-  (its black screen is the intended entry, not an accident).
+  NON-cycling mission that ends on the DOORMAT.  Driving through the door fires
+  the black-screen zone transition and the mission reaches DONE on its first
+  frame; the door leg is drive-through, so the ``WrongInteriorDetector`` exempts
+  it (its black screen is the intended entry, not an accident).
+
+  **The indoor half is two more missions, built later, not legs on this one.**
+  Which interior the toon walked into cannot be known when the visit is
+  planned: a street's buildings share a handful of layouts rather than having
+  one graph each, so the door cannot name what is behind it and the answer
+  comes from the toon's first pose inside (``indoor_visit.match_interior``,
+  against the spawn table this plan carries in ``interiors``).  Once it is
+  known, :func:`build_approach_mission` walks to the NPC and
+  :func:`build_exit_mission` walks back out -- and they stay separate because
+  the toon has to WAIT at the NPC for as long as the user needs, which no leg
+  can express.  A door with no graphed interior at all carries an empty table,
+  the mission simply ends on the doormat, and the user does the indoor half as
+  the bot always did.
+
+  Interior legs run with ``avoidance=False`` -- there are no cogs indoors and
+  NPC/toon nametags false-positive the detector, the same reasoning as the
+  playground legs -- and a tightened ``arrival_radius``, because the graphed
+  rooms are 19-40 units deep and the street default would stop the toon well
+  short of the counter.
 
 * **COG (DEFEAT_COG / RECOVER)** -- ``[playground?, shuttle-A, shuttle-B]``
   cycling over the street's two tunnel-adjacent waypoints (on Loopy Lane,
@@ -49,10 +67,16 @@ dataclasses) and :mod:`task_resolver` constants.  No cv2/torch/paddle.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from graph_io import (
+    INTERIOR_EXIT_LABEL,
+    INTERIOR_NPC_LABEL,
+    interior_candidates,
+    interior_problems,
+)
 from navigate_mission import (
     AdjacentTarget,
     AnyLabelTarget,
@@ -72,6 +96,12 @@ GRAPHS_JSON = tr.GRAPHS_JSON
 # truth for the name->key mapping is book_reset.PLAYGROUND_GRAPHS; this is the
 # set of its values, kept local so task_missions stays import-light.
 PLAYGROUND_GRAPHS: frozenset[str] = frozenset({"ttc"})
+
+# How close an indoor leg must get before it calls itself arrived. PathFollower
+# defaults to 7.0, which is calibrated for streets; the graphed interiors are
+# 19-21 units from doormat to NPC, so 7 leaves the toon a third of the room
+# away from the shopkeeper the leg exists to stand in front of.
+INTERIOR_ARRIVAL_RADIUS = 2.5
 
 
 def _load_graphs(graphs_path: Path | str) -> dict[str, Any]:
@@ -183,6 +213,89 @@ def _return_leg(street: str, playground: str) -> Leg:
                drive_through=True, avoidance=True, teleport_to=playground)
 
 
+# ---------------------------------------------------------------------------
+# Indoors
+# ---------------------------------------------------------------------------
+
+def interior_candidates_for_door(
+    street: str, door_node: Any, graphs_path: Path | str = GRAPHS_JSON
+) -> dict[str, tuple[float, float]]:
+    """Which interiors this door could lead to: ``{graph key: spawn point}``.
+
+    A thin wrapper over :func:`graph_io.interior_candidates` so the mission
+    layer names the question it is asking.  Empty means "no indoor navigation
+    for this door" and the visit parks for the user, exactly as it did before
+    interiors were graphed.
+    """
+    if door_node is None:
+        return {}
+    return interior_candidates(Path(graphs_path), street, door_node)
+
+
+def interior_problems_for(entry: dict[str, Any]) -> list[str]:
+    """Re-export of :func:`graph_io.interior_problems` for callers here.
+
+    Kept so "is this graph drivable as an interior, and if not why" has one
+    answer, reachable from the mission layer without a second import.
+    """
+    return interior_problems(entry)
+
+
+def build_approach_mission(interior: str) -> Mission:
+    """Walk from the doormat to the NPC, inside ``interior``.
+
+    A mission of its own rather than a leg appended to the visit, because
+    WHICH interior this is cannot be known when the visit is planned: a
+    street's buildings share a handful of layouts, so the graph is chosen from
+    the toon's first indoor pose (``indoor_visit.match_interior``) and the
+    mission is built here, at that moment.
+
+    Not drive-through: the NPC is a place to STAND, not a door to cross, so the
+    leg ends by arriving and the mission goes DONE with the toon in front of
+    whoever it came to see.
+    """
+    return Mission(
+        name=f"interior-npc-{interior}",
+        legs=(
+            Leg(
+                interior,
+                LabelTarget(INTERIOR_NPC_LABEL),
+                drive_through=False,
+                avoidance=False,
+                arrival_radius=INTERIOR_ARRIVAL_RADIUS,
+            ),
+        ),
+        cycle_from=None,
+    )
+
+
+def build_exit_mission(interior: str) -> Mission:
+    """The walk back out: doormat, then through the door.
+
+    Separate from the approach for the same reason the approach is separate
+    from the visit, plus one of its own: the toon must WAIT at the NPC for as
+    long as the user needs, and a leg cannot wait -- it would drive straight
+    from the counter to the door.  The caller loads this once
+    :class:`indoor_visit.IndoorVisit` says the conversation is over.
+
+    Drive-through, so the runner holds forward into the door and the mission
+    reaches DONE on the first frame of the exit blackout -- the same shape as
+    the door leg that brought the toon in, and what the exit watcher counts.
+    """
+    return Mission(
+        name=f"interior-exit-{interior}",
+        legs=(
+            Leg(
+                interior,
+                LabelTarget(INTERIOR_EXIT_LABEL),
+                drive_through=True,
+                avoidance=False,
+            ),
+        ),
+        cycle_from=None,
+    )
+
+
 def home_target_for(spec: Any) -> HomeTarget:
     """Turn a :class:`task_resolver.CogSpec` into an armable homing spec.
 
@@ -221,6 +334,12 @@ class TaskMissionPlan:
     # DOOR / VISIT
     door_node: Any = None
     building: str | None = None
+    # Which interiors this door could lead to, ``{graph key: spawn point}``.
+    # NOT a decision: a street's buildings share a handful of layouts, so which
+    # one the toon walked into is settled indoors, from its first pose
+    # (``indoor_visit.match_interior``). Empty means the mission stops on the
+    # doormat and the indoor half is the user's, as before interiors existed.
+    interiors: dict[str, tuple[float, float]] = field(default_factory=dict)
     # COG
     defeat_count: int | None = None
     home_target: HomeTarget | None = None
@@ -322,6 +441,9 @@ def build_task_mission(
             describe=dest.describe(),
             door_node=dest.door_node,
             building=dest.building,
+            interiors=interior_candidates_for_door(
+                street, dest.door_node, graphs_path
+            ),
         )
 
     if street not in supported_streets(graphs_path):
@@ -349,6 +471,9 @@ def build_task_mission(
             describe=dest.describe(),
             door_node=dest.door_node,
             building=dest.building,
+            interiors=interior_candidates_for_door(
+                street, dest.door_node, graphs_path
+            ),
         )
 
     if dest.target_kind == tr.COG:

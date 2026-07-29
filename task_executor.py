@@ -31,6 +31,10 @@ Phases of a single task
       an unread plate counts, a name is not checked at all yet (that needs the
       info-panel click, COMBAT.md TODO 1b) -- so the belief is still checked
       against the book before the ack (VERIFY below).
+      The tally does NOT start at zero: it is seeded from the card's own "N of
+      M" (:meth:`TaskExecutor._banked_on_the_card`), because a task picked up
+      mid-flight has already banked N.  Starting from 0 showed "0 / 6" on the
+      dashboard for a book that read 4 of 6 and hunted six more cogs.
 * **VERIFY** (COG only) -- the bot believes the task is done, so it stands
   still and reads the ToonTasks page.  The book's "N of M defeated" is the
   game's own ground truth and OVERRIDES the executor: N becomes the defeat
@@ -52,18 +56,37 @@ Phases of a single task
   Still there means keep hunting, for free; an unreadable page also means keep
   hunting, but spends a verify round, so a reader that never works parks the
   run rather than acking a task the toon may not have finished.
-* **INSIDE** (VISIT only) -- the runner is parked in DONE inside the building
-  and the executor holds still with the controls off, because **the indoor half
-  is the user's**: walking to the NPC and clicking through the dialogue is what
-  actually completes a visit, and the bot cannot do either yet.  It waits for
-  the user to walk back OUT (``building_exit.BuildingExitWatcher``, one door
-  blackout in, one out) and only then treats the visit as over.
+* **INSIDE** (VISIT only) -- the mission has reached DONE on the doormat (its
+  last leg drives THROUGH the door, so DONE is the entry blackout's first
+  frame) and :class:`indoor_visit.IndoorVisit` takes over for the whole indoor
+  half: fix the camera, work out which building this is from the toon's first
+  pose, walk to the NPC, wait out the user's dialogue, walk back out.  What is
+  left for the user is **the dialogue and nothing else**.
 
-  *Entering the building is not completing the task.*  The executor used to
-  drive a :class:`~door_recovery.DoorRecoveryHandler` straight back out of the
-  door and ack, so a Toon HQ task was "complete" the moment the toon stepped
-  inside -- before the NPC had said a word, and with the bot walking the toon
-  out from under the user.  A visit is never verified against the book (a visit
+  Two rules the executor adds on top of that machine, both about not throwing
+  away a task the toon has already travelled to and stepped inside:
+
+    - **The tick is handed BACK to the loop only while an indoor mission is
+      actually being driven**, and never on a terminal state -- the loop ends
+      the run on an unclaimed DONE, and both indoor missions reach DONE before
+      the visit is over.  Every other tick the executor owns with the controls
+      OFF, so the toon cannot wander while the user clicks.
+    - **A FAILED indoor mission does not fail the task.**  Nor does one that
+      will not build, nor an interior that cannot be identified, nor a
+      coordinate panel that never comes back.  Each of them falls back to the
+      pre-interiors behaviour -- park with the controls off and wait for the
+      USER to walk out -- which the exit watcher inside the machine is running
+      the whole time to catch.
+
+  Either way the visit is over on the confirmed exit blackout, never before.
+
+  *Entering the building is not completing the task, and neither is reaching
+  the NPC.*  The executor used to drive a
+  :class:`~door_recovery.DoorRecoveryHandler` straight back out of the door and
+  ack, so a Toon HQ task was "complete" the moment the toon stepped inside --
+  before the NPC had said a word, and with the bot walking the toon out from
+  under the user.  The indoor leg walks the toon TO the NPC and then stops; the
+  conversation still has to happen, and the walk out waits on it.  A visit is never verified against the book (a visit
   card carries no progress bar, and a finished one is usually *replaced* by the
   next stage of the chain), so the honest signal is the task list itself: on the
   way out the run parks and the caller re-reads the tasks (``on_finished``).
@@ -87,6 +110,7 @@ from typing import Any, Callable, Optional
 
 import battle_report
 from building_exit import BuildingExitWatcher
+import indoor_visit
 from mission_contracts import TickSnapshot
 from navigation import ControlCommand
 import task_missions
@@ -158,6 +182,12 @@ class ExecutorTick:
     ``handled`` True means the executor owns the tick entirely: the loop applies
     the command/hold/release below and skips its own driving + DONE/FAILED
     handling.  ``handled`` False means "carry on as a normal driving tick".
+
+    ``tap`` is ``(key, times)`` for a one-shot press -- the indoor camera
+    change, and nothing else so far.  It is applied INDEPENDENTLY of
+    ``controls_enabled``, because the camera is fixed while the bot is parked
+    with the controls deliberately off so the toon cannot wander while the user
+    works the NPC panel (see :func:`street_runtime.tap_key`).
     """
 
     handled: bool = False
@@ -165,6 +195,7 @@ class ExecutorTick:
     hold_forward: bool = False
     release_keys: bool = False
     controls_enabled: bool = True
+    tap: Optional[tuple[str, int]] = None
 
 
 def _forward_command() -> ControlCommand:
@@ -230,6 +261,10 @@ class TaskExecutor:
         self.verify_rounds = 0
         self._verify_started = False
         self._verify_since: Optional[float] = None
+        # A battle interrupted the book check and the toon is on its way back to
+        # the playground (see :meth:`_step_verify`): when the reset lands, go
+        # straight back to VERIFY there instead of resuming the hunt.
+        self._verify_after_reset = False
         self.resets = 0
         self.failure_reason: Optional[str] = None
         self.phase_text: Optional[str] = None
@@ -249,8 +284,13 @@ class TaskExecutor:
         # detour). See :meth:`hold`.
         self._held_reason: Optional[str] = None
         # Armed when a VISIT mission parks the toon inside its building; counts
-        # the door blackout back out (INSIDE phase).
+        # the door blackout back out (INSIDE phase). Used only for a building
+        # whose interior is NOT graphed -- when it is, ``_indoor`` owns the
+        # phase and holds an exit watcher of its own.
         self._exit_watcher: Optional[BuildingExitWatcher] = None
+        # The indoor half of a visit into a GRAPHED interior: parked at the
+        # NPC, watching for the UI to close, then driving back to the door.
+        self._indoor: Optional[indoor_visit.IndoorVisit] = None
 
     # ------------------------------------------------------------------
     # Pre-update: activation + deferred mission swaps (must precede update)
@@ -344,19 +384,58 @@ class TaskExecutor:
         self.plan = plan
         self.active = True
         self.phase = self.RUN
-        self.defeats = 0
         self.required = plan.defeat_count
+        self.defeats = self._banked_on_the_card()
         self.verify_rounds = 0
         self._verify_started = False
         self._verify_since = None
+        self._verify_after_reset = False
         self.resets = 0
         self.failure_reason = None
         self._prev_state = None
         self.runner.current_task = self.task
         self.phase_text = self._run_phase_text()
         self.log(f"executor: starting task {plan.kind} -- {plan.describe}")
+        if self.defeats:
+            self.log(
+                f"executor: the card already banks {self.defeats} of "
+                f"{self.required} -- starting the tally there"
+            )
         if load:
             self.on_load(plan.mission)
+
+    def _banked_on_the_card(self) -> int:
+        """The ``N`` of the task card's own "N of M" -- what is ALREADY done.
+
+        A task is rarely picked up at zero: the toon has usually beaten some of
+        the cogs already, and the card says exactly how many.  Starting every
+        plan at 0 made the dashboard read "0 / 6" for a hunt the book showed as
+        4 of 6, and sent the toon after six MORE cogs -- VERIFY only corrects
+        the tally once the tally is full, so nothing looked at the card's N
+        until four surplus fights later.
+
+        This is the same reading VERIFY trusts (:meth:`_step_verify` sets
+        ``defeats = banked`` straight off the book), taken at activation from
+        the card INIT already read.  It is a seed, not a commitment: an N read
+        too high just reaches VERIFY early, and the book overrides it there.
+
+        Only for a plan whose count is evidence.  A RECOVER's ``defeat_count``
+        is 1 regardless of what its bar says (the item drops at random, so the
+        1 exists only to bring every won fight back to the book) -- seeding
+        that tally from the card would ack the task on its first fight.
+        """
+        if not self._count_is_evidence():
+            return 0
+        progress = getattr(self.task, "progress", None)
+        try:
+            banked = int(progress[0])
+        except (TypeError, ValueError, IndexError, KeyError):
+            return 0
+        # A card that claims more than the plan requires is a misread bar, not
+        # a nearly-finished task; trust neither number and start clean.
+        if banked < 0 or (self.required is not None and banked > self.required):
+            return 0
+        return banked
 
     def _apply_pending(self, position: Any) -> None:
         pending, self._pending = self._pending, None
@@ -371,6 +450,7 @@ class TaskExecutor:
             self.active = False
             self.phase = None
             self._exit_watcher = None
+            self._indoor = None
             self.runner.park()
             self._notify_finished(pending[1] if len(pending) > 1 else None)
         elif kind == "park_fail":
@@ -380,9 +460,25 @@ class TaskExecutor:
             # along with anything a book verification already calibrated.
             defeats, resets = self.defeats, self.resets
             required, rounds = self.required, self.verify_rounds
+            verify_next = self._verify_after_reset
             self._start_plan(pending[1])
             self.defeats, self.resets = defeats, resets
             self.required, self.verify_rounds = required, rounds
+            if verify_next:
+                # The reset was the way OUT of a battle that interrupted the
+                # book check, so the check is what still has to happen -- not
+                # the hunt. The fresh plan is loaded and ready underneath, so a
+                # book that disagrees just drops into RUN and drives it from the
+                # playground; a book that agrees acks and the plan never runs.
+                self._verify_after_reset = False
+                self.phase = self.VERIFY
+                self._verify_started = False
+                self._verify_since = None
+                self.phase_text = "re-checking the book from the playground"
+                self.log(
+                    "executor: back in the playground -- retrying the book check"
+                )
+                return
             self.phase_text = self._run_phase_text()
 
     # ------------------------------------------------------------------
@@ -422,6 +518,32 @@ class TaskExecutor:
             return None
         return getattr(handler, "last_battle_report", None)
 
+    def _battle_handler(self) -> Any:
+        """The registered BATTLE handler, or None.
+
+        Same duck-typed reach through the runner as :meth:`_battle_report`, and
+        for the same reason: the handler is a wave-2 seam registration that
+        ``--no-battle``, a stub, or any of this module's fakes may not provide.
+        """
+        handlers = getattr(self.runner, "handlers", None) or {}
+        try:
+            return handlers.get(_BATTLE)
+        except AttributeError:          # pragma: no cover - exotic fake
+            return None
+
+    def _request_flee(self, reason: str) -> bool:
+        """Ask the BATTLE handler to run from this fight rather than win it.
+
+        Best-effort by design: with no handler (or an older one without the
+        hook) the fight simply proceeds as it always did, which is the previous
+        behaviour and is never worse than not asking.
+        """
+        request = getattr(self._battle_handler(), "request_flee", None)
+        if not callable(request):
+            return False
+        request(reason)
+        return True
+
     def _defeat_counts(self) -> tuple[bool, str]:
         """Does the fight that just ended count toward this hunt? (FM-20)
 
@@ -452,6 +574,14 @@ class TaskExecutor:
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
         state = getattr(directive, "state", None)
+
+        # The fight that interrupted a book check ended on the street instead of
+        # in the playground: the flee never took (the RUN roll failed, or no
+        # handler honoured the request) and the toon won it where it stood. No
+        # reset is coming, so drop the pending "verify from the playground" --
+        # otherwise a later, unrelated reset would inherit it.
+        if self._prev_state == _BATTLE and state not in (_BATTLE, _RESET):
+            self._verify_after_reset = False
 
         # A won battle (BATTLE -> ACQUIRING) while hunting counts one defeat --
         # but only if it was a cog this task actually wants (see _defeat_counts).
@@ -538,9 +668,18 @@ class TaskExecutor:
             # A cog walked into the toon, or a watchdog escalated, while the
             # book was open. Whatever the read comes back with was taken over
             # somebody else's screen -- and a book RESET must never race a book
-            # read. Drop the check and let the handler run; a won battle
-            # re-triggers it, and a completed reset resumes the hunt.
+            # read. Drop the check and let the handler run.
             self.log(f"executor: {state} during verification -- deferring the check")
+            if state == _BATTLE:
+                # Don't fight it: the tally already says this task is done, so
+                # winning buys a defeat nobody needs and several minutes of
+                # clicking, and the fight is happening on a street the toon has
+                # no further business on. RUN drops the toon straight into the
+                # playground -- a better place to re-open the book than the spot
+                # the cog picked -- so ask for the flee and come back to VERIFY
+                # once the recovery chain has parked.
+                self._request_flee("the task is believed done")
+                self._verify_after_reset = True
             self._resume_run()
             return ExecutorTick(handled=False)
         if state == _FAILED:
@@ -621,6 +760,13 @@ class TaskExecutor:
 
     def _verify_wait(self, now: Optional[float], position: Any) -> ExecutorTick:
         """Stand still while the read runs -- unless it has run too long."""
+        if self._verify_since is None:
+            # VERIFY was entered from somewhere with no clock to start it from
+            # (the post-reset re-check runs off a pending action, not a tick),
+            # so start it on the first tick that has one. Without this the
+            # timeout below can never fire and a read that never lands parks
+            # nothing -- it just waits forever.
+            self._verify_since = now
         if (
             now is not None
             and self._verify_since is not None
@@ -680,17 +826,36 @@ class TaskExecutor:
     def _begin_inside(
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
-        """Park inside the building and start watching for the walk back out."""
+        """Through the door: hand the tick to the indoor machine.
+
+        The mission ends on the DOORMAT -- its DONE is the entry blackout's
+        first frame -- so everything from here is
+        :class:`indoor_visit.IndoorVisit`: fix the camera, work out which
+        building this is, walk to the NPC, wait out the user's dialogue, walk
+        back out.  It is armed even for a door with no graphed interior at all
+        (an empty ``interiors`` table): the camera still needs fixing and
+        putting back, and the user's own walk out still has to be spotted.
+        """
         self.phase = self.INSIDE
-        self.phase_text = "inside - talk to the NPC, I'll wait"
-        # Armed mid-entry-blackout: DONE lands on the entry blackout's FIRST
-        # frame, so that blackout is already on screen and must not be counted
-        # as the way out.
-        self._exit_watcher = BuildingExitWatcher(
-            confirm_s=self.exit_confirm_s, entering=True
+        self._exit_watcher = None
+        self._indoor = indoor_visit.IndoorVisit(
+            getattr(self.plan, "interiors", None),
+            outside_graph=self._outside_graph(),
+            exit_confirm_s=self.exit_confirm_s,
+        )
+        self.phase_text = self._indoor.describe()
+        # Name the candidate table on the way in. Which layout the toon walked
+        # into is decided from ONE number against this list, so when the answer
+        # is "I could not place it" the list is half of what has to be checked
+        # -- and an empty one (a door with nothing graphed behind it) otherwise
+        # looks identical to a coordinate panel that never read.
+        offered = ", ".join(
+            f"{key} at ({spawn[0]:.1f}, {spawn[1]:.1f})"
+            for key, spawn in sorted(self._indoor.candidates.items())
         )
         self.log(
-            "executor: inside the building -- waiting for you to come back out"
+            "executor: through the door -- taking over indoors; "
+            f"could be {offered or 'nothing graphed for this door'}"
         )
         return self._step_inside(directive, snapshot, position)
 
@@ -698,17 +863,20 @@ class TaskExecutor:
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
         state = getattr(directive, "state", None)
-        if state == _FAILED:
-            self._park_failed(
-                getattr(directive, "failure", None) or "mission failed"
-            )
-            return ExecutorTick(handled=True, release_keys=True)
         if state == _IDLE:
             # STOP (or a reset) while the toon was inside: hand back to the RUN
             # handling, which knows the difference. Not acked either way.
             self.phase = self.RUN
             self._exit_watcher = None
+            self._indoor = None
             return self._step_run(directive, snapshot, position)
+        if self._indoor is not None:
+            return self._step_indoor(directive, snapshot, position)
+        if state == _FAILED:
+            self._park_failed(
+                getattr(directive, "failure", None) or "mission failed"
+            )
+            return ExecutorTick(handled=True, release_keys=True)
         now = getattr(snapshot, "now", None)
         if now is not None and self._exit_watcher is not None:
             black = bool(getattr(snapshot, "black_screen", False))
@@ -720,6 +888,202 @@ class TaskExecutor:
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False
         )
+
+    def _outside_graph(self) -> Optional[str]:
+        """The graph the toon walks back out ONTO -- the door leg's graph.
+
+        The visit's own mission is the authority, and its last leg IS the door
+        leg: the mission stops on the doormat, and the indoor missions are
+        loaded later over the top of it.
+        """
+        legs = getattr(getattr(self.plan, "mission", None), "legs", ())
+        if not legs:
+            return None
+        return legs[-1].graph_name
+
+    def _adopt_area(self, graph_key: Optional[str]) -> None:
+        """Tell the runner which coordinate frame the toon is standing in.
+
+        Called at BOTH ends of the indoor half, and for the same reason: the
+        door leg is the last leg of the visit, so walking in ends the mission
+        in DONE rather than in another leg and the runner's own transition
+        never fires.  Going in, the frame is the interior the spawn match just
+        named; coming out, the graph the door was on.
+
+        Duck-typed through the runner because the executor's fakes -- and any
+        stub runner -- need not implement it; nothing here depends on the
+        write landing, it only keeps the next mission planning in the frame it
+        will run in.
+        """
+        adopt = getattr(self.runner, "adopt_area", None)
+        if graph_key is None or not callable(adopt):
+            return
+        try:
+            adopt(graph_key, None, source="transition")
+        except Exception as exc:      # pragma: no cover - defensive
+            self.log(f"executor: could not adopt area {graph_key!r}: {exc!r}")
+
+    def _step_indoor(
+        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
+    ) -> ExecutorTick:
+        """One tick of the indoor half.  See :mod:`indoor_visit` for the order.
+
+        Ownership of the tick flips with the phase, and both halves matter:
+
+        * **Parked** (settling, camera, locating, at the NPC) -- the executor
+          owns it with the controls OFF, so the toon cannot wander and the
+          user's clicking is never fought over.
+        * **Driving** (to the NPC, back to the door) -- the executor gives the
+          tick BACK so the loop plans and steers those missions normally; there
+          is no second follower here.  The exception is a TERMINAL state, which
+          it must keep claiming: the loop ends the run on an unclaimed DONE,
+          and both indoor missions reach DONE well before this machine is
+          finished with them -- the exit one on the blackout's first frame, a
+          good second before the toon is really back on the street.
+        * **The tick that LOADS one** is parked, not handed back, and that is
+          the same rule seen from the other side: the directive it would be
+          handed back with describes the mission just REPLACED, and both loads
+          happen on a terminal one -- the doormat's DONE when the walk to the
+          NPC goes in, the approach mission's DONE (parked at the counter) when
+          the walk out does.  Handing either back printed "Mission complete."
+          and ended the run on the very tick the bot decided to drive.  Nothing
+          is lost by waiting: the loop drives the new mission from the next
+          tick, when the directive finally describes it.
+
+        A FAILED indoor mission does NOT fail the task.  It means one route
+        would not build; the user is standing right there, and their own walk
+        out still ends the visit.  Escalating it would throw away a task the
+        toon has already travelled to and stepped inside.
+        """
+        indoor = self._indoor
+        assert indoor is not None
+        state = getattr(directive, "state", None)
+        now = getattr(snapshot, "now", None)
+        if now is None:
+            # No clock (a fake tick in the tests): hold still rather than guess.
+            return self._parked_inside()
+
+        if state == _FAILED and indoor.driving:
+            failure = getattr(directive, "failure", None) or "the route failed"
+            if indoor.approaching:
+                indoor.abandon_approach()
+                self.log(
+                    f"executor: could not walk to the NPC ({failure}) -- "
+                    "over to you, I'll spot you leaving"
+                )
+            else:
+                indoor.abandon_exit()
+                self.log(
+                    f"executor: could not walk back out ({failure}) -- "
+                    "walk out and I'll pick it up"
+                )
+            self.phase_text = indoor.describe()
+            return self._parked_inside()
+
+        black = bool(getattr(snapshot, "black_screen", False))
+        # The SCREEN's answer, never the dead-reckoning bridge's: the bridge
+        # reports a pose precisely while the panel is unreadable, which is the
+        # signal the NPC watcher is reading (see indoor_visit's module docs).
+        ready = bool(getattr(snapshot, "coordinates_ready", False)) and not bool(
+            getattr(snapshot, "dead_reckoned", False)
+        )
+        where = position if position is not None else getattr(
+            snapshot, "position", None
+        )
+        action = indoor.update(
+            now,
+            coords_ready=ready,
+            black_screen=black,
+            position=where,
+            mission_done=(state == _DONE),
+        )
+        self.phase_text = indoor.describe()
+        if indoor.phase_changed:
+            # Say it on the console, not only on the dashboard. Every give-up
+            # route through this machine parks quietly -- an unplaceable spawn
+            # most of all, which is the one that ends with the toon standing
+            # still in a room the bot could have driven -- and a bot that stops
+            # without a reason reads as a hang.
+            self.log(f"executor: indoors -- {indoor.describe()}")
+
+        if action == indoor_visit.CAMERA_IN:
+            self.log("executor: switching to the indoor camera")
+            return self._parked_inside(
+                tap=(indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_IN_PRESSES)
+            )
+
+        if action == indoor_visit.APPROACH:
+            self.log(f"executor: {indoor.reason} -- walking to the NPC")
+            # Tell the runner where the toon IS before handing it a mission
+            # that only plans there. The visit's door leg was the LAST leg, so
+            # it ended in DONE rather than in another leg and nothing moved
+            # CurrentArea off the street/playground the door was on -- which is
+            # only knowable HERE, because which interior this is comes from the
+            # spawn match. Left alone the runner reconciles the interior
+            # mission against an area it has no leg for and parks in IDLE.
+            self._adopt_area(indoor.interior)
+            self._load_indoor(
+                task_missions.build_approach_mission(indoor.interior),
+                indoor.abandon_approach,
+                "walk to the NPC",
+            )
+            return self._parked_inside()
+
+        if action == indoor_visit.LEAVE:
+            self.log("executor: the NPC panel closed -- walking back out")
+            self._load_indoor(
+                task_missions.build_exit_mission(indoor.interior),
+                indoor.abandon_exit,
+                "walk back out",
+            )
+            return self._parked_inside()
+
+        if action == indoor_visit.CAMERA_OUT:
+            self.log("executor: back outside -- restoring the camera")
+            return self._parked_inside(
+                tap=(indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+            )
+
+        if action == indoor_visit.DONE:
+            self._adopt_area(indoor.outside_graph)
+            self._indoor = None
+            self.log("executor: back outside -- the visit is over")
+            self._complete_task(position)
+            return ExecutorTick(handled=True, release_keys=True)
+
+        # WAIT. Hand the tick back only while a mission this machine asked for
+        # is actually being driven -- never on a terminal state (see above).
+        if indoor.driving and state not in (_DONE, _FAILED):
+            return ExecutorTick(handled=False)
+        return self._parked_inside()
+
+    def _parked_inside(
+        self, *, tap: Optional[tuple[str, int]] = None
+    ) -> ExecutorTick:
+        """Stand still indoors: keys released, controls off, optional tap."""
+        return ExecutorTick(
+            handled=True, release_keys=True, controls_enabled=False, tap=tap,
+        )
+
+    def _load_indoor(
+        self, mission: Any, on_failure: Callable[[], None], what: str
+    ) -> None:
+        """Load an indoor mission, falling back if it will not build.
+
+        Not a task failure for the same reason a FAILED indoor mission is not:
+        the visit can still be finished by the user walking out, and the exit
+        watcher is running the whole time to catch it.  Which is why the caller
+        does the same thing either way -- park for this tick -- and this reports
+        the outcome by calling ``on_failure`` rather than by returning it.
+        """
+        try:
+            self.on_load(mission)
+        except Exception as exc:
+            on_failure()
+            self.log(f"executor: cannot {what} ({exc!r}) -- over to you")
+            self.phase_text = (
+                self._indoor.describe() if self._indoor is not None else what
+            )
 
     # ------------------------------------------------------------------
     # Task lifecycle

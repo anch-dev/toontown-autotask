@@ -28,14 +28,26 @@ handler / RESET / IDLE state.
 
 *The "known cause" proxy (StallDetector).*  ``TickSnapshot`` carries no
 avoidance / gap-planner state and no held-key information -- only the pose
-(``position`` / ``heading``), ``coordinates_ready``, ``black_screen`` and
-``battle``.  So "avoidance is actively engaged" cannot be read directly.  We
-approximate it from the pose alone: if the toon is *moving around* a lot
-(large positional spread) without net progress, it is most likely manoeuvring
-around a threat -- a known cause -- and the fast soft stall is suppressed; the
-slow hard stall still fires.  A coordinate loss is likewise a known cause
-(CoordsLostDetector owns it), so a lost lock resets the stall tracker rather
-than counting as "stuck".
+(``position`` / ``heading``), ``coordinates_ready``, ``black_screen``,
+``battle`` and ``leg_index``.  So "avoidance is actively engaged" cannot be
+read directly.  We approximate it from the pose alone: if the toon is *moving
+around* a lot (large positional spread) without net progress, it is most
+likely manoeuvring around a threat -- a known cause -- and the fast soft stall
+is suppressed.  A coordinate loss is likewise a known cause (CoordsLostDetector
+owns it), so a lost lock resets the stall tracker rather than counting as
+"stuck".
+
+*Net displacement is not the mission's progress (FM-29).*  A cog hunt is a
+``task_missions`` **shuttle**: two legs that walk the length of a street in
+opposite directions, cycling forever.  Half a shuttle cycle puts the toon back
+where it was 45 s ago having covered hundreds of units, and the hard stall --
+which measures the distance between the window's endpoints -- read that as
+"2.2 units moved in 45s" and reset a perfectly healthy hunt.  Two facts the
+snapshot already carries fix it: a **leg change** is the mission demonstrably
+advancing, so it re-bases the tracker exactly as a stale gap does; and the
+hard stall now takes the same *spread* escape the soft one does, at a much
+higher bar (``hard_spread_units``) that a wedged toon or a cog standoff cannot
+reach but any real traverse clears several times over.
 
 Imports stay light (stdlib + mission_contracts): the laff reader is imported
 lazily on first use, so ``import watchdogs`` never pulls cv2/PIL, and the two
@@ -94,19 +106,26 @@ class StallDetector:
     """Fire ``STALLED`` when route progress dries up while driving.
 
     Two thresholds share one ``min_progress_units`` (default 3 units of net
-    displacement):
+    displacement), and each has its own "the toon is plainly still moving"
+    escape measured as positional *spread* over the same window:
 
       * **hard** -- less than that over ``hard_window_s`` (default 45 s) of
-        continuous locked driving, regardless of cause.  A cog standoff that
-        genuinely traps the toon is still a failure once it lasts this long.
+        continuous locked driving, unless the spread reaches
+        ``hard_spread_units`` (default 30, ~1.5 s of walking).  A cog standoff
+        that genuinely traps the toon shuffles inside a few units and is still
+        a failure once it lasts this long; a shuttle turnaround or a homing
+        excursion covers hundreds and is not (FM-29).
       * **soft** -- less than that over ``soft_window_s`` (default 15 s), but
         only when the toon is *not* manoeuvring: the "known cause" proxy.  If
-        the positional spread over the window is at least
-        ``engaged_spread_units`` (default 6) the toon is moving around (very
-        likely dodging a threat) and the soft stall is held off.
+        the spread over the window is at least ``engaged_spread_units``
+        (default 6) the toon is moving around (very likely dodging a threat)
+        and the soft stall is held off.
 
     A lost coordinate lock resets the tracker (that is CoordsLostDetector's
-    job, a known cause).  One fire per episode: after firing, the detector
+    job, a known cause), and so does a **leg change** -- arriving at a leg's
+    target is the mission advancing, which is the very thing this detector
+    exists to miss the absence of, and it makes the pre-arrival samples a
+    different journey's.  One fire per episode: after firing, the detector
     re-arms only once net progress of at least ``min_progress_units`` is seen
     again.
     """
@@ -118,16 +137,21 @@ class StallDetector:
         soft_window_s: float = 15.0,
         hard_window_s: float = 45.0,
         engaged_spread_units: float = 6.0,
+        hard_spread_units: float = 30.0,
     ) -> None:
         self.min_progress_units = min_progress_units
         self.soft_window_s = soft_window_s
         self.hard_window_s = hard_window_s
         self.engaged_spread_units = engaged_spread_units
+        self.hard_spread_units = hard_spread_units
         self._samples: Deque[Tuple[float, Point]] = deque()
         self._fired = False
         # Wall-clock of the last DRIVING poll, to spot a blocking-handler gap
         # (kept across ``_reset`` so the gap is measured, not erased).
         self._last_seen: Optional[float] = None
+        # Leg the samples belong to, likewise kept across ``_reset`` so the
+        # change is still spotted after a coordinate loss cleared the window.
+        self._last_leg: Optional[int] = None
 
     def _reset(self) -> None:
         self._samples.clear()
@@ -153,14 +177,22 @@ class StallDetector:
         full = (now - self._samples[0][0]) >= window
         return _dist(start, end), full
 
+    def _spread(self, now: float, window: float) -> float:
+        """How far the toon got from where the window started.
+
+        Distance from the window's ORIGIN rather than the widest pair, because
+        that is the quantity both callers want: a toon that walked away and
+        came back is not stuck, however its endpoints line up.
+        """
+        in_window = [s for s in self._samples if s[0] >= now - window]
+        if len(in_window) < 2:
+            return 0.0
+        origin = in_window[0][1]
+        return max(_dist(p, origin) for _, p in in_window)
+
     def _engaged(self, now: float) -> bool:
         """Known-cause proxy: is the toon moving around without net progress?"""
-        in_window = [s for s in self._samples if s[0] >= now - self.soft_window_s]
-        if len(in_window) < 2:
-            return False
-        origin = in_window[0][1]
-        spread = max(_dist(p, origin) for _, p in in_window)
-        return spread >= self.engaged_spread_units
+        return self._spread(now, self.soft_window_s) >= self.engaged_spread_units
 
     def _fire(self, now: float, kind: str, net: float,
               window: float) -> AnomalyEvent:
@@ -197,6 +229,15 @@ class StallDetector:
         if self._last_seen is not None and now - self._last_seen > _STALE_GAP_S:
             self._reset()
         self._last_seen = now
+        # The leg advanced: the toon ARRIVED somewhere, which is the loudest
+        # possible statement that the mission is not stalled, and the samples
+        # from before it belong to a journey that is over. Re-base for the same
+        # reason a stale gap does (FM-29: a cog-hunt shuttle turns around every
+        # leg, and a window straddling the turn reads ~0 net displacement over
+        # a full street's walk).
+        if self._last_leg is not None and snapshot.leg_index != self._last_leg:
+            self._reset()
+        self._last_leg = snapshot.leg_index
         self._samples.append((now, snapshot.position))
         while self._samples and now - self._samples[0][0] > self.hard_window_s:
             self._samples.popleft()
@@ -208,7 +249,9 @@ class StallDetector:
             self._fired = False
         if self._fired:
             return None
-        if full_hard and net_hard < self.min_progress_units:
+        if (full_hard and net_hard < self.min_progress_units
+                and self._spread(now, self.hard_window_s)
+                < self.hard_spread_units):
             return self._fire(now, "hard", net_hard, self.hard_window_s)
         if (full_soft and net_soft < self.min_progress_units
                 and not self._engaged(now)):

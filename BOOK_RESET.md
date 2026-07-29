@@ -21,10 +21,13 @@ detect_book_state(frame)          # open? which page?
   ├─ open_book()                  # click bottom-right toggle, verify open
   ├─ goto_map_page()              # click the 3rd page-tab, verify map page
   ├─ read_location(frame)         # OCR "You are in:" → (playground, street)
+  ├─ needs_go_home_first()        # is the Back-to-Playground button DRAWN?
+  ├─ click_go_home()              # click button, verify black-screen teleport
+  ├─ wait_for_zone_loaded()       # blackout cleared: the estate has drawn
   ├─ click_back_to_playground()   # click button, verify black-screen teleport
   └─ close_book()                 # click toggle again, verify closed
 
-run_book_reset()        = open → map → read → Back to Playground
+run_book_reset()        = open → map → read → [Go Home → map] → Back to Playground
 read_location_via_book() = open → map → read → close   (no teleport)
 ```
 
@@ -45,14 +48,53 @@ is skipped, and if a page never reads as map after the click, retries exhaust
 and the reset escalates. Before this, the reader assumed the map page and read
 the "You are in:" box off a non-map page (garbage OCR, wrong-frame teleport).
 
+### Resetting while already in the playground: Go Home first (2026-07-29)
+
+In a playground the map page draws **only "Go Home"** — there is nowhere to go
+*back* to, so the Back-to-Playground button is simply not there. Clicking where
+it would be lands on empty page: no blackout, no teleport, and the reset — the
+bot's terminal escalation — reports failure without having done anything. That
+is not a rare corner: a toon stuck *in* the playground is exactly when a stall
+watchdog fires the reset.
+
+The fix is the round trip the button layout forces: **Go Home** (teleport to the
+estate, where the map page has the button again) → wait out the loading blackout
+→ re-open the book on the map page → **Back to Playground**. It is also the only
+version of a reset that actually relocates a toon already standing in the
+playground, which is the point of the escalation.
+
+"Is the button drawn?" is a pixel question, not an OCR one:
+`BACK_BUTTON_BAND_FRAC` is a narrow band over that button alone, and
+`BookState.has_back_to_playground` gates it at 0.20 —
+measured **0.575 on a street map page vs exactly 0.000 in the playground**. This
+is the question the wide `BUTTON_BAND_FRAC` deliberately cannot answer (it is
+sized to accept *either* layout, so it stays a page test).
+
+Three properties are load-bearing:
+
+* **The detour is one-shot** (`_went_home`). A second pass that still sees no
+  button clicks it anyway, so a detector wrong in some unforeseen way degrades
+  to the old behaviour rather than to a refusal — and a Go Home that never
+  blacks out ends the reset instead of cycling.
+* **The pre-detour location reading is kept.** The re-read happens at the
+  *estate*, which snaps onto no playground; the reading taken before Go Home
+  names the playground the toon was in — which is where the book's own Back to
+  Playground returns it — and is what the runner localizes against (FM-10).
+* **The zone load gets its own clock.** `zone_load_timeout` (30 s) and
+  `home_settle` (1.5 s) are separate from `step_timeout`: a teleport is much
+  slower than a click settling, and the estate needs a moment after the blackout
+  clears before the book is usable.
+
 ### Tick-based `BookResetMachine` (the structural core)
 
 `BookResetMachine.advance()` does **one unit of work per call** — one click OR
 one capture-check — and returns `BUSY`/`DONE`, mirroring
 `combat_controller.BattleMachine`. Stages, each with a per-stage `time_fn`
 deadline (never a `sleep`): `OPEN` → `MAP_TAB` (the explicit tab click above)
-→ `READ` (the "You are in:" OCR) → `BACK` (click Back to Playground, confirm the
-teleport blackout). `run_book_reset()` remains the equivalent blocking flow for
+→ `READ` (the "You are in:" OCR, and whether the Back-to-Playground button is
+drawn) → `BACK` (click Back to Playground, confirm the teleport blackout). With
+no button drawn, `READ` detours through `GO_HOME` → `HOME_LOAD` and re-enters
+`OPEN` at the estate (above). `run_book_reset()` remains the equivalent blocking flow for
 the CLI and its direct tests; both share the same primitives and produce the
 same `BookResetResult`.
 
@@ -134,17 +176,26 @@ trusted (same basis as the combat/task calibration).
 | `BOOK_TOGGLE_FRAC` | (0.953, 0.933) | (762, 560) corner icon | both |
 | `LOCATION_ROI_FRAC` | (0.198, 0.737, 0.30, 0.06) | x 158–398, y 442–478 | Jul-24 map |
 | `LEFT_BORDER_FRAC` / `RIGHT_BORDER_FRAC` | rails x 95–120 / 690–715, y 80–470 | green frame rails | Jul-24 map |
-| `BUTTON_BAND_FRAC` | x 490–640, y 445–475 | Back-to-Playground button only | Jul-24 map |
+| `BUTTON_BAND_FRAC` | x 405–640, y 445–475 | both buttons (either layout) | Jul-24 map |
+| `BACK_BUTTON_BAND_FRAC` | x 500–640, y 445–475 | Back-to-Playground button only | Jul-24 map + playground map |
 | `GAG_TAB_FRAC` | (0.853, 0.249) | (682, 150) cupcake tab centre | gag captures |
 | `TASKS_TAB_FRAC` | (0.853, 0.292) | (682, 175) tasks tab centre | gag captures |
 
 **Detector thresholds** (measured separation, min of the two rails / yellow
 fraction in the button band):
 
-| Feature | MAP capture | GAG page | STREET capture | Threshold |
-|---|---|---|---|---|
-| border-green `min(L,R)` | 0.069 | 0.061 | 0.005 | `BORDER_OPEN_THRESHOLD` 0.03 |
-| button-yellow fraction | 0.571 | 0.053 | 0.000 | `BUTTON_YELLOW_THRESHOLD` 0.15 |
+| Feature | MAP capture | MAP (playground) | GAG page | STREET capture | Threshold |
+|---|---|---|---|---|---|
+| border-green `min(L,R)` | 0.069 | — | 0.061 | 0.005 | `BORDER_OPEN_THRESHOLD` 0.03 |
+| button-yellow fraction | 0.571 | 0.200 | 0.313 | 0.000 | `BUTTON_YELLOW_THRESHOLD` 0.10 |
+| location-ink fraction | 0.120 | 0.120 | 0.0014 | — | `LOCATION_TEXT_THRESHOLD` 0.05 |
+| back-button yellow | 0.575 | **0.000** | 0.056 | 0.000 | `BACK_BUTTON_YELLOW_THRESHOLD` 0.20 |
+
+Note the ordering in row 2: the gag page's sticky note **outscores** a
+legitimate in-playground map page, so yellow alone cannot identify the map page
+in either direction — the ink row is what actually does it (~87× separation).
+The back-button row is not a page test at all; it is asked only once the map
+page is confirmed, and answers "which of the two map layouts is this?".
 
 ### The gag-page false positive (fixed 2026-07-26)
 
@@ -161,9 +212,17 @@ page for "You are in:", found nothing, and clicked Back-to-Playground on empty
 space. The universal reset — the bot's last line of defence — silently
 depended on which page you last left the book on.
 
-The fix narrows the band to the **Back-to-Playground button only** (x 490–640),
-which the sticky note cannot reach. Separation goes from 1.8× (and failing) to
-**11×**. Regression: `test_book_reset.GagPageIsNotTheMapPage`, including an
+The first fix narrowed the band to the **Back-to-Playground button only**, which
+the sticky note cannot reach — and then the in-playground map page turned up
+live, which draws no such button and so was rejected as `PAGE_OTHER` while the
+reset clicked the MAP tab three times. So the band went back to covering both
+buttons (x 405–640) and the real discriminator became the **"You are in:" ink**:
+the map page is the only page that states your location, which is precisely what
+the reset reads it for. Yellow is now only a "some button exists" sanity check.
+
+The narrow band survives with a different job — `BACK_BUTTON_BAND_FRAC`, which
+tells the two *map* layouts apart so a reset in the playground goes Home first
+(above). Regression: `test_book_reset.GagPageIsNotTheMapPage`, including an
 end-to-end case that starts on the gag page and asserts the MAP tab is clicked.
 
 Colour gates compare the green channel against the max/min of the other two,
@@ -221,9 +280,12 @@ on a map page, the OCR'd location. A calibration aid — offline only.
 - **Post-teleport landing frame.** We confirm the teleport *starts* (black
   screen); reacquiring the destination playground afterwards is the caller's
   job (the runner re-enters ACQUIRING / parks in IDLE).
-- **"Go Home" button.** Calibrated (`GO_HOME_FRAC`) but unused — Back to
-  Playground is the reset primitive. Left available for a future "go to
-  estate" flow.
+- **The estate.** `GO_HOME_FRAC` is now used (the in-playground detour above),
+  but no capture shows the estate's own map page. The assumption it rests on is
+  that Back to Playground is drawn there and returns the toon to the playground
+  it came from. If it is not, the machine says so rather than hanging
+  ("clicked Back to Playground, which was not drawn on the page"), and the
+  estate's map page is the capture to take next.
 - **Non-800×600 live resolution.** Geometry is fractional and scales, but the
   yellow/green thresholds are fraction-of-area and were only measured at
   800×600; a quick live sanity check at the bot's real resolution is

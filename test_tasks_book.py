@@ -32,6 +32,13 @@ References, both captured live at 800x600:
   Goldfish on Loopy Lane.  Only the COMPLETE cards that say "Toon HQ" were ever
   resolvable, because the building line under the icons was read on a VISIT
   card and dropped on a COMPLETE one.
+* ``reference_ui/tasks_book/{1,2}_of_3_defeated.png`` (2026-07-28) -- one
+  "3 Cashbots" hunt photographed at two fills of the SAME progress bar, and the
+  first captures of a bar part way along.  Every earlier bar was empty or full,
+  which hid two positional layout bugs at once (the bar box is the FILL, and a
+  roll-shadow blob below the text block); live the card read as
+  ``Defeat 3 Cashbots ToontownCentral`` with no progress and hunted every cog on
+  the street.
 
 Why this reader exists: pressing End was verified live to do NOTHING in TTR
 (the overlay `detect_slot_markers` targets is a Realms feature), and that
@@ -53,6 +60,12 @@ COMPLETE_BUILDING_REFERENCE = _BOOK_DIR / "toontasks_1_complete_at_building.png"
 DELIVER_REFERENCE = _BOOK_DIR / "toontasks_1_deliver.png"
 TWO_CARD_REFERENCE = _BOOK_DIR / "toontasks_2_wanted_and_recover.png"
 FISHING_REFERENCE = _BOOK_DIR / "toontasks_1_recover_by_fishing.png"
+# The same page at two fills of the same bar -- the first captures of a
+# progress bar part way along.  See PartlyFilledProgressBarTests.
+PART_FILLED_REFERENCES = (
+    _BOOK_DIR / "1_of_3_defeated.png",
+    _BOOK_DIR / "2_of_3_defeated.png",
+)
 
 
 def _load(path: Path = REFERENCE):
@@ -476,6 +489,98 @@ class TwoCardPageTests(unittest.TestCase):
         )
         self.assertTrue(plan.count_known)
         self.assertEqual(plan.defeat_count, 5)
+
+
+@unittest.skipUnless(
+    PART_FILLED_REFERENCES[0].exists(), "part-filled bar captures missing"
+)
+class PartlyFilledProgressBarTests(unittest.TestCase):
+    """The same "3 Cashbots" hunt at 1 of 3 and at 2 of 3.
+
+    The first real captures of a progress bar PART WAY along, and they broke
+    the card two ways at once -- live the dashboard read
+    ``Defeat 3 Cashbots ToontownCentral``, hunted every cog on the street, and
+    showed no progress at all.
+
+    Both traced to layout rules that are POSITIONAL:
+
+    * ``Card.bar_box`` is the bar's coloured FILL, not the bar (the unfilled
+      remainder is the same cream as the card).  At 1 of 3 only the left third
+      is painted, so the centred bar text has its centre outside the box and
+      the old centre-in-box test missed it; at 2 of 3 the fill reaches past the
+      middle and the very same card worked.  Hence :func:`task_reader._on_the_bar`.
+    * the scroll's bottom-left roll shades into a 26 px blob that survives the
+      ink filters as a "line" BELOW the text block.  The progress probe takes
+      the bottom-most line, so it read the blob; and the location scan runs
+      bottom-up until the first non-location, so the blob ended it before
+      "Toontown Central" -- which left the location in ``leftover``, where the
+      wrapped-DEFEAT-target join glued it onto "3 Cashbots".  A cog name of
+      "Cashbots ToontownCentral" snaps to nothing, and a hunt with no name is
+      HOME_ANY.  Hence :func:`task_reader._reaches_middle`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            cls.pages = [
+                tr.read_task_page(_load(p)) for p in PART_FILLED_REFERENCES
+            ]
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if any(len(s) < 2 or s[1].task is None for s in cls.pages):
+            raise unittest.SkipTest("the WANTED card did not read")
+        cls.wanted = [page[1].task for page in cls.pages]
+
+    def test_the_bar_reads_at_every_fill(self):
+        self.assertEqual(
+            [t.progress for t in self.wanted], [(1, 3), (2, 3)]
+        )
+
+    def test_the_target_is_not_glued_to_the_location(self):
+        for task in self.wanted:
+            self.assertEqual(task.cog, "Cashbot")
+            self.assertEqual(task.count, 3)
+            self.assertIn("3 Cashbots", task.raw_lines)
+
+    def test_the_location_survives_as_a_location(self):
+        for task in self.wanted:
+            self.assertEqual(task.location.playground, "Toontown Central")
+
+    def test_the_roll_shadow_is_not_read_as_a_line(self):
+        """Four lines on the card, and none of them scroll furniture."""
+        for task in self.wanted:
+            self.assertEqual(
+                task.raw_lines[:2], ["WANTED", "3 Cashbots"], task.raw_lines
+            )
+            self.assertEqual(len(task.raw_lines), 4, task.raw_lines)
+
+    def test_it_hunts_cashbots_and_not_every_cog(self):
+        import task_resolver
+
+        for task in self.wanted:
+            dest = task_resolver.resolve(task)
+            self.assertTrue(dest.resolvable, dest.reason)
+            label, allowed = task_resolver.homing_spec(
+                dest.cog_spec.name, dest.cog_spec.dept)
+            self.assertEqual(label, "Cashbot")
+            self.assertNotEqual(label, task_resolver.HOME_ANY)
+            self.assertIn("Bean Counter", allowed)
+
+    def test_the_hunt_starts_from_what_the_card_already_banks(self):
+        """The executor's tally is seeded from the bar, not from zero."""
+        import task_missions
+        import task_resolver
+
+        for task, banked in zip(self.wanted, (1, 2)):
+            plan = task_missions.build_task_mission(
+                task_resolver.resolve(task),
+                start_on_street=True, current_graph="punchlineplace",
+            )
+            self.assertEqual(plan.defeat_count, 3)
+            self.assertTrue(plan.count_known)
+            self.assertEqual(task.progress[0], banked)
 
 
 @unittest.skipUnless(FISHING_REFERENCE.exists(), "fishing page capture missing")

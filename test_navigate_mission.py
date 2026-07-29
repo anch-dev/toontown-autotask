@@ -761,6 +761,30 @@ class CoordinateLossTimerTests(unittest.TestCase):
         runner.update(observation(77.0))
         self.assertEqual(runner.state, MissionRunner.FAILED)
 
+    def test_a_battle_preempts_the_bot_held_book(self) -> None:
+        """A cog can bump the toon while the bot has its own book open.
+
+        Live 2026-07-28: the battle check used to sit BELOW the panel_blocked
+        early return, so a fight that started during the executor's VERIFY read
+        was invisible to the FSM for the whole read -- long enough for the
+        coords-lost watchdog to escalate into a book reset the game will not
+        serve mid-battle (FM-15's ending, down the VERIFY path).
+        """
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        for t in (1.0, 1.2, 1.4, 1.6):
+            runner.update(observation(t, panel_blocked=True, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+
+    def test_a_held_book_without_a_battle_still_pauses_the_clocks(self) -> None:
+        """The battle signal is what preempts -- a plain book read is untouched."""
+        runner = MissionRunner(loopylane_loop())
+        runner.update(observation(0.0, ready=True))
+        for t in (1.0, 1.2, 1.4, 1.6, 30.0, 60.0):
+            runner.update(observation(t, panel_blocked=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
     def test_park_clears_a_standing_failure(self) -> None:
         """The live loop breaks on any tick with an unhandled directive.failure.
 
@@ -847,6 +871,25 @@ class SpeedGateTests(unittest.TestCase):
         self.assertFalse(fix.lost)  # a short burst only degrades
         after = smoother.update(self.sample(-458.6, -119.1), 0.233)
         self.assertAlmostEqual(after.position[0], before[0], delta=1.0)
+
+    def test_a_rejection_is_flagged_even_though_the_fix_stays_ready(self) -> None:
+        """The window is still full, so ``ready`` says nothing about this tick.
+
+        The pose published through a rejection is the FROZEN median from before
+        the misread. ``teleported`` is how the dead-reckoning bridge tells that
+        apart from a genuine read and steers on an estimate instead -- see
+        test_dead_reckoning.PerceptionBridgeTests.
+        """
+        smoother = self.locked_smoother()
+        fix = smoother.update(self.sample(-33.9, -0.4), 0.2)
+        self.assertTrue(fix.teleported)
+        self.assertTrue(fix.ready)
+        # An incomplete read is a different fault: nothing was offered at all.
+        blank = smoother.update({"h": 10.0}, 0.233)
+        self.assertFalse(blank.teleported)
+        self.assertEqual(blank.status, "COORDINATES DEGRADED")
+        good = smoother.update(self.sample(-458.6, -119.1), 0.266)
+        self.assertFalse(good.teleported)
 
     def test_sustained_relocation_relocks_after_loss(self) -> None:
         smoother = self.locked_smoother()
@@ -1428,6 +1471,60 @@ class BookProgressProbeTests(unittest.TestCase):
     def test_an_untyped_task_cannot_be_verified(self) -> None:
         self.assertTrue(self.probe.can_verify(_Task("DEFEAT_COG")))
         self.assertFalse(self.probe.can_verify(None))
+
+
+class PerfCounterClosureTests(unittest.TestCase):
+    """The perf line's counters must be declared ``nonlocal`` in render_tick.
+
+    ``main()`` has no test coverage and cannot easily get any, so this reads it
+    statically instead.  A counter that ``main()`` initialises and
+    ``render_tick`` increments becomes a render_tick LOCAL the moment the
+    ``nonlocal`` is forgotten -- ``main()``'s copy is never touched, and the
+    first read before that call's own ``+= 1`` raises ``UnboundLocalError``.
+    Live that means the run dies at the first perf report (``PERF_REPORT_S``,
+    10 s) or the first counted event, whichever comes first; ``perf_teleports``
+    shipped exactly like that.  Nothing else can catch it: it is invisible to
+    import, to a syntax check and to every test that does not run ``main()``.
+    """
+
+    def test_every_perf_counter_render_tick_writes_is_nonlocal(self) -> None:
+        import ast
+
+        tree = ast.parse(Path("navigate_mission.py").read_text())
+        main = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        render_tick = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef) and node.name == "render_tick"
+        )
+        declared = {
+            name
+            for node in ast.walk(render_tick)
+            if isinstance(node, ast.Nonlocal)
+            for name in node.names
+        }
+
+        class Bound(ast.NodeVisitor):
+            """Names STORED in this function's own body, ignoring nested defs."""
+
+            def __init__(self) -> None:
+                self.names: set[str] = set()
+
+            def visit_FunctionDef(self, node) -> None:      # noqa: N802
+                pass
+
+            def visit_Name(self, node) -> None:             # noqa: N802
+                if isinstance(node.ctx, ast.Store):
+                    self.names.add(node.id)
+
+        bound = Bound()
+        for statement in render_tick.body:
+            bound.visit(statement)
+        written = {name for name in bound.names if name.startswith("perf_")}
+        self.assertTrue(written, "render_tick stopped writing perf counters?")
+        self.assertEqual(sorted(written - declared), [])
 
 
 if __name__ == "__main__":

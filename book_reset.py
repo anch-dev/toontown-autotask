@@ -97,6 +97,17 @@ RIGHT_BORDER_FRAC = (690 / 800, 80 / 600, 715 / 800, 470 / 600)
 # in-playground map page, and widening it accepts both. The page test therefore
 # needs a SECOND, independent signal: see LOCATION_TEXT_THRESHOLD.
 BUTTON_BAND_FRAC = (405 / 800, 445 / 600, 640 / 800, 475 / 600)
+# The NARROW band over the "Back to Playground" button alone -- the one thing
+# the wide band deliberately cannot answer: is that button DRAWN?  It is not,
+# in the playground, and clicking where it would be does nothing at all (the
+# whole "reset while already in the playground" failure).  Measured yellow:
+#
+#     map (street) 0.575 | map (playground) 0.000 | GAG page 0.056 | street 0.000
+#
+# This band is NOT a page test -- it is asked only after the map page is
+# already confirmed -- so the gag page's 0.056 is incidental; the live
+# separation is 0.575 vs exactly 0.
+BACK_BUTTON_BAND_FRAC = (500 / 800, 445 / 600, 640 / 800, 475 / 600)
 
 # Detection thresholds (see BOOK_RESET.md for the measured separation:
 # border-green min(L,R) MAP 0.068 vs STREET 0.005; button-yellow MAP 0.57
@@ -105,6 +116,9 @@ BORDER_OPEN_THRESHOLD = 0.03
 # Any yellow button present at all (0.10 clears the one-button in-playground
 # map page at 0.200 and rejects a page with no buttons at 0.000).
 BUTTON_YELLOW_THRESHOLD = 0.10
+# The Back-to-Playground button specifically: 0.20 sits between the street map
+# page's 0.575 and the in-playground map page's 0.000.
+BACK_BUTTON_YELLOW_THRESHOLD = 0.20
 # Black text in the "You are in:" box. THIS is what actually identifies the map
 # page -- it is the only page that states your location, which is precisely
 # what the reset reads it for. Ink = ALL THREE channels dark (same trick as the
@@ -189,10 +203,22 @@ class BookState:
     border_score: float       # min(left, right) green rail fraction
     button_score: float       # yellow fraction in the button band
     location_score: float = 0.0   # dark-text fraction in the "You are in:" box
+    back_button_score: float = 0.0  # yellow over the Back-to-Playground button
 
     @property
     def is_map(self) -> bool:
         return self.page == PAGE_MAP
+
+    @property
+    def has_back_to_playground(self) -> bool:
+        """Is the "Back to Playground" button actually DRAWN on this page?
+
+        False in the playground, where the map page draws only "Go Home" --
+        there is nowhere to go back to.  Deliberately not gated on
+        :attr:`is_map`: the button's own pixels are the evidence, and the
+        callers only ask after the map page is already confirmed.
+        """
+        return self.back_button_score >= BACK_BUTTON_YELLOW_THRESHOLD
 
 
 @dataclass
@@ -285,6 +311,8 @@ def detect_book_state(frame: Optional[np.ndarray]) -> BookState:
         return BookState(False, PAGE_NONE, border_score, 0.0, 0.0)
     button_score = float(_button_yellow_mask(
         _crop_frac(frame, BUTTON_BAND_FRAC)).mean())
+    back_score = float(_button_yellow_mask(
+        _crop_frac(frame, BACK_BUTTON_BAND_FRAC)).mean())
     location_score = _location_text_score(frame)
     page = (
         PAGE_MAP
@@ -292,7 +320,8 @@ def detect_book_state(frame: Optional[np.ndarray]) -> BookState:
         and location_score >= LOCATION_TEXT_THRESHOLD
         else PAGE_OTHER
     )
-    return BookState(True, page, border_score, button_score, location_score)
+    return BookState(True, page, border_score, button_score, location_score,
+                     back_score)
 
 
 def black_screen_fraction(frame: Optional[np.ndarray]) -> float:
@@ -522,6 +551,7 @@ class BookResetActions:
                  dry_run: bool = False, click_delay: float = 0.3,
                  step_timeout: float = 6.0, poll_interval: float = 0.25,
                  retries: int = 3, log=print,
+                 zone_load_timeout: float = 30.0, home_settle: float = 1.5,
                  sleep_fn: Callable[[float], None] = time.sleep,
                  time_fn: Callable[[], float] = time.monotonic) -> None:
         self.capture_fn = capture_fn
@@ -535,6 +565,10 @@ class BookResetActions:
         self.poll_interval = poll_interval
         self.retries = retries
         self.log = log
+        # A zone teleport is much slower than a click settling, and the estate
+        # needs a moment after the blackout clears before the book is usable.
+        self.zone_load_timeout = zone_load_timeout
+        self.home_settle = home_settle
         self.sleep_fn = sleep_fn
         self.time_fn = time_fn
 
@@ -561,16 +595,19 @@ class BookResetActions:
     # -- polling -----------------------------------------------------------
 
     def _wait_until(self, predicate: Callable[[np.ndarray], bool],
-                    label: str) -> bool:
-        """Poll capture_fn until predicate holds or step_timeout elapses.
+                    label: str, timeout: Optional[float] = None) -> bool:
+        """Poll capture_fn until predicate holds or ``timeout`` elapses.
 
-        In dry-run there is no live game to change state, so the wait is
-        treated as instantly satisfied (the sequence is what's under test).
+        ``timeout`` defaults to ``step_timeout`` (a click settling); a zone
+        load is given ``zone_load_timeout`` instead.  In dry-run there is no
+        live game to change state, so the wait is treated as instantly
+        satisfied (the sequence is what's under test).
         """
         if self.dry_run:
             self.log(f"[dry-run] assume {label}")
             return True
-        deadline = self.time_fn() + self.step_timeout
+        deadline = self.time_fn() + (self.step_timeout if timeout is None
+                                     else timeout)
         while self.time_fn() < deadline:
             frame = self.capture_fn()
             if predicate(frame):
@@ -613,6 +650,23 @@ class BookResetActions:
         self._click(BACK_TO_PLAYGROUND_FRAC, "Back to Playground")
         return self._wait_until(is_black_screen, "teleport blackout")
 
+    def click_go_home(self) -> bool:
+        """Click "Go Home" (teleport to the estate) and confirm the blackout."""
+        self._click(GO_HOME_FRAC, "Go Home")
+        return self._wait_until(is_black_screen, "Go Home blackout")
+
+    def wait_for_zone_loaded(self) -> bool:
+        """Wait out a teleport blackout: the destination zone has drawn."""
+        return self._wait_until(lambda f: not is_black_screen(f),
+                                "zone loaded", timeout=self.zone_load_timeout)
+
+    def needs_go_home_first(self) -> bool:
+        """Is the toon already in a playground (no Back-to-Playground button)?
+
+        Ask only with the book confirmed on the map page.
+        """
+        return not detect_book_state(self.capture_fn()).has_back_to_playground
+
     # -- composites --------------------------------------------------------
 
     def read_location_via_book(self) -> Optional[LocationReading]:
@@ -624,7 +678,15 @@ class BookResetActions:
         return loc
 
     def run_book_reset(self) -> BookResetResult:
-        """Open -> map page -> (read location) -> Back to Playground."""
+        """Open -> map page -> (read location) -> Back to Playground.
+
+        With the toon ALREADY in a playground the map page draws no "Back to
+        Playground" button, so that click lands on empty page and the reset
+        never happens.  The detour is "Go Home" first (teleport to the estate,
+        where the button exists again), then the ordinary reset -- which is
+        also the only way a reset can unstick a toon wedged in the playground
+        itself.
+        """
         opened = self.open_book()
         if not opened:
             return BookResetResult(False, False, False, None,
@@ -633,6 +695,21 @@ class BookResetActions:
             return BookResetResult(False, False, True, None,
                                    "could not reach map page")
         location = read_location(self.capture_fn(), self.ocr)
+        if self.needs_go_home_first():
+            self.log("no Back to Playground button (already in a playground): "
+                     "going Home first")
+            if not self.click_go_home():
+                return BookResetResult(False, False, True, location,
+                                       "already in a playground and Go Home "
+                                       "did not teleport")
+            if not self.wait_for_zone_loaded():
+                return BookResetResult(False, False, True, location,
+                                       "estate never finished loading")
+            if self.home_settle > 0 and not self.dry_run:
+                self.sleep_fn(self.home_settle)
+            if not self.goto_map_page():
+                return BookResetResult(False, False, True, location,
+                                       "could not reach map page after Go Home")
         teleport = self.click_back_to_playground()
         detail = ("teleport initiated" if teleport
                   else "clicked Back to Playground; blackout not confirmed")
@@ -664,12 +741,25 @@ class BookResetMachine:
     confirm the teleport blackout.  In ``dry_run`` (no live game to change
     state) each wait is treated as instantly satisfied, exactly as
     ``BookResetActions._wait_until`` does.
+
+    **Already in the playground** the map page draws only "Go Home" -- there is
+    nowhere to go back TO -- so the Back-to-Playground click lands on empty page
+    and nothing at all happens.  READ therefore checks whether that button is
+    drawn (``BookState.has_back_to_playground``) and, when it is not, detours
+    through GO_HOME + HOME_LOAD: teleport to the estate, wait out its loading
+    blackout, then re-run OPEN -> MAP_TAB from there, where the button exists
+    again.  The round trip is also what makes a reset able to unstick a toon
+    that is wedged in the playground itself.  It is attempted ONCE
+    (``_went_home``); a second pass with the button still missing clicks it
+    anyway, so a detector that is wrong somewhere unforeseen degrades to the
+    old behaviour rather than to a refusal.
     """
 
     BUSY = "BUSY"
     DONE = "DONE"
 
     OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
+    GO_HOME, HOME_LOAD = "go-home", "home-load"
 
     def __init__(self, actions: "BookResetActions", *, time_fn=None) -> None:
         self.a = actions
@@ -678,6 +768,12 @@ class BookResetMachine:
         self._attempts = 0
         self._deadline: Optional[float] = None
         self._clicked_back = False
+        self._clicked_home = False
+        self._settle_until: Optional[float] = None
+        # Journey-level (survive _reset_stage): the Go Home detour is one-shot,
+        # and whether the button was drawn is the useful half of a failure.
+        self._went_home = False
+        self._saw_back_button = True
         # Outputs (mirror run_book_reset's BookResetResult fields).
         self.book_opened = False
         self.location: Optional[LocationReading] = None
@@ -690,6 +786,8 @@ class BookResetMachine:
         self._attempts = 0
         self._deadline = None
         self._clicked_back = False
+        self._clicked_home = False
+        self._settle_until = None
 
     def _finish(self, result: BookResetResult) -> str:
         self.result = result
@@ -754,8 +852,62 @@ class BookResetMachine:
             return self.BUSY
 
         if self._stage == self.READ:
-            self.location = read_location(self.a.capture_fn(), self.a.ocr)
-            self._stage = self.BACK
+            frame = self.a.capture_fn()
+            # Second pass (post-Go-Home) reads the ESTATE, which snaps onto no
+            # playground: keep the reading taken before the detour, which names
+            # the playground the toon was in -- and is where the book's own
+            # "Back to Playground" returns it to.
+            if self.location is None or not self.location.resolved:
+                fresh = read_location(frame, self.a.ocr)
+                if fresh is not None:
+                    self.location = fresh
+            self._saw_back_button = \
+                detect_book_state(frame).has_back_to_playground
+            if not self._saw_back_button and not self._went_home:
+                self.a.log("no Back to Playground button (already in a "
+                           "playground): going Home first")
+                self._stage = self.GO_HOME
+            else:
+                self._stage = self.BACK
+            self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.GO_HOME:
+            if not self._clicked_home:
+                self.a._click(GO_HOME_FRAC, "Go Home")
+                self._clicked_home = True
+                self._went_home = True
+                self._deadline = now + self.a.step_timeout
+                if self.a.dry_run:
+                    # No live blackout to observe -> assume the teleport
+                    # started and the estate is up; re-run the book flow.
+                    self._stage = self.OPEN
+                    self._reset_stage()
+                return self.BUSY
+            if is_black_screen(self.a.capture_fn()):
+                self._stage = self.HOME_LOAD
+                self._reset_stage()
+                self._deadline = now + self.a.zone_load_timeout
+                return self.BUSY
+            if now >= (self._deadline or now):
+                return self._finish(BookResetResult(
+                    False, False, True, self.location,
+                    "already in a playground and Go Home did not teleport"))
+            return self.BUSY
+
+        if self._stage == self.HOME_LOAD:
+            if is_black_screen(self.a.capture_fn()):
+                if now >= (self._deadline or now):
+                    return self._finish(BookResetResult(
+                        False, False, True, self.location,
+                        "estate never finished loading"))
+                return self.BUSY
+            # The estate has drawn; give it a moment before touching the book.
+            if self._settle_until is None:
+                self._settle_until = now + self.a.home_settle
+            if now < self._settle_until:
+                return self.BUSY
+            self._stage = self.OPEN
             self._reset_stage()
             return self.BUSY
 
@@ -778,8 +930,13 @@ class BookResetMachine:
         return self.BUSY
 
     def _finish_back(self) -> str:
-        detail = ("teleport initiated" if self.teleport_initiated
-                  else "clicked Back to Playground; blackout not confirmed")
+        if self.teleport_initiated:
+            detail = "teleport initiated"
+        elif not self._saw_back_button:
+            detail = ("clicked Back to Playground, which was not drawn on the "
+                      "page (still in a playground after Go Home?)")
+        else:
+            detail = "clicked Back to Playground; blackout not confirmed"
         return self._finish(BookResetResult(
             self.teleport_initiated, self.teleport_initiated, True,
             self.location, detail))

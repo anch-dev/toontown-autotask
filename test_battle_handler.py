@@ -245,6 +245,66 @@ class BattleHandlerTests(unittest.TestCase):
         self.assertEqual(result.status, HandlerResult.ESCALATE)
         self.assertIn("ran away", result.detail)
 
+    def test_request_flee_makes_a_winnable_fight_run(self) -> None:
+        """The caller wants OUT, so RUN even against a lone cog.
+
+        ``_GagPolicy`` would happily fight this one; the flee request replaces
+        it, the tracking wrapper sees a RUN, and the handler escalates into the
+        RESET chain that parks the toon in the playground.
+        """
+        def run(*a, **k):
+            action = k["policy"].choose(SimpleNamespace(cogs=[FakeCog(1)]))
+            return fake_summary(
+                outcome="exited", cogs=(1,), actions=[action.kind]
+            )
+
+        h = BattleHandler(
+            None, run_battle_fn=run, actions_factory=lambda c: None,
+            policy=_GagPolicy(), escape_fn=lambda: False,
+            coords_probe=lambda _f: True,
+            log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        h.request_flee("the task is believed done")
+        result = drive(h)
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+        self.assertIn("ran away", result.detail)
+
+    def test_a_flee_request_mid_fight_swaps_the_live_policy(self) -> None:
+        """The request normally arrives after the attempt is already built."""
+        h = BattleHandler(
+            None, run_battle_fn=lambda *a, **k: fake_summary(outcome="exited"),
+            actions_factory=lambda c: None, policy=_GagPolicy(),
+            escape_fn=lambda: False, log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        h._start_attempt()
+        self.assertEqual(
+            h._wrapped_policy.choose(SimpleNamespace(cogs=[FakeCog(1)])).kind,
+            "gag",
+        )
+        h.request_flee("out")
+        self.assertEqual(
+            h._wrapped_policy.choose(SimpleNamespace(cogs=[FakeCog(1)])).kind,
+            "run",
+        )
+        self.assertTrue(h._wrapped_policy.ran_away)
+
+    def test_a_flee_request_does_not_outlive_its_fight(self) -> None:
+        h = BattleHandler(
+            None, run_battle_fn=lambda *a, **k: fake_summary(outcome="exited"),
+            actions_factory=lambda c: None, policy=_GagPolicy(),
+            escape_fn=lambda: False, log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        h.request_flee("out")
+        h.enter(snap())                      # the NEXT, unrelated bump-fight
+        h._start_attempt()
+        self.assertEqual(
+            h._wrapped_policy.choose(SimpleNamespace(cogs=[FakeCog(1)])).kind,
+            "gag",
+        )
+
     def test_timeout_or_stall_escalates(self) -> None:
         def run(*a, **k):
             return fake_summary(outcome="stalled")

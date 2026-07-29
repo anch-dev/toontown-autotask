@@ -9,6 +9,7 @@ import unittest
 from battle_report import BattleReport
 from mission_contracts import HandlerResult
 from task_executor import ExecutorTick, ProgressReading, TaskExecutor
+import indoor_visit
 from task_provider import StaticTaskProvider
 from task_resolver import COG, DOOR, CogSpec, ResolvedDestination
 
@@ -25,6 +26,10 @@ class FakeRunner:
         # BATTLE handler there is no battle report, and the tally must behave
         # exactly as it did before the seam existed.
         self.handlers = {}
+        self.adopted = []
+
+    def adopt_area(self, graph_key, name, *, source="init"):
+        self.adopted.append((graph_key, name, source))
 
     def park(self):
         self.state = "IDLE"
@@ -36,6 +41,23 @@ class FakeRunner:
             "_FakeBattleHandler", (), {"last_battle_report": report}
         )()
 
+    def arm_battle_handler(self, report=None):
+        """A BATTLE handler that records flee requests, as the real one does."""
+        handler = FakeBattleHandler(report)
+        self.handlers["BATTLE"] = handler
+        return handler
+
+
+class FakeBattleHandler:
+    """Just enough BattleHandler for the executor's two duck-typed reaches."""
+
+    def __init__(self, report=None):
+        self.last_battle_report = report
+        self.flee_requests = []
+
+    def request_flee(self, reason=""):
+        self.flee_requests.append(reason)
+
 
 class FakeDirective:
     def __init__(self, state, failure=None):
@@ -45,26 +67,38 @@ class FakeDirective:
 
 
 class FakeSnapshot:
-    """Just the two fields the INSIDE phase reads off a TickSnapshot."""
+    """The fields the INSIDE phase reads off a TickSnapshot.
 
-    def __init__(self, now=0.0, black_screen=False):
+    ``coordinates_ready``/``dead_reckoned`` matter only for a visit into a
+    GRAPHED interior, where the NPC panel covering the coordinate readout is
+    how the executor knows the conversation is over.  A readable panel is the
+    resting state, so that is the default.
+    """
+
+    def __init__(self, now=0.0, black_screen=False, coordinates_ready=True,
+                 dead_reckoned=False):
         self.now = now
         self.black_screen = black_screen
+        self.coordinates_ready = coordinates_ready
+        self.dead_reckoned = dead_reckoned
 
 
 def _walk_out(ex, t0=0.0, state="DONE"):
-    """The user's half of a visit: time inside, then the walk back out.
+    """The USER's half of a visit: time inside, then the walk back out.
 
     The entry blackout clears (the toon is in the building), the NPC
     conversation happens, and then the door blacks the screen out and back in
-    one more time -- which is the only signal the executor waits for.
+    one more time -- which is the signal the executor waits for.  The last tick
+    is the camera restore: the bot switched to the indoor angle on the way in,
+    so it owes the presses back before the visit is over.
     """
     ex.post_update(FakeDirective(state), FakeSnapshot(t0, False), None)
     ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 5.0, False), None)
     ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 20.0, True), None)
     ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 21.0, False), None)
+    ex.post_update(FakeDirective(state), FakeSnapshot(t0 + 23.0, False), None)
     return ex.post_update(
-        FakeDirective(state), FakeSnapshot(t0 + 23.0, False), None
+        FakeDirective(state), FakeSnapshot(t0 + 23.1, False), None
     )
 
 
@@ -121,6 +155,14 @@ def _visit_dest():
     return ResolvedDestination(
         resolvable=True, target_kind=DOOR, street="loopylane",
         street_name="Loopy Lane", door_node=32, building="Bottled Cans",
+    )
+
+
+def _hq_dest():
+    """Toon HQ: a playground door whose interior IS graphed (``toonhq``)."""
+    return ResolvedDestination(
+        resolvable=True, target_kind=DOOR, street="ttc",
+        street_name="Toontown Central", door_node=11, building="Toon HQ",
     )
 
 
@@ -501,6 +543,349 @@ class VisitInsideTests(unittest.TestCase):
         self.assertEqual(ex.phase, TaskExecutor.INSIDE)
 
 
+class IndoorVisitTests(unittest.TestCase):
+    """The bot drives the indoor half: camera, walk in, wait, walk out.
+
+    The mission itself ends on the doormat, so everything here is the executor
+    driving ``indoor_visit`` and turning its actions into key taps and loaded
+    missions.  Toon HQ is used because its door NAMES its interior, so the
+    identification step has exactly one candidate and cannot wobble.
+    """
+
+    def _visit(self, dest=None, **kwargs):
+        runner = FakeRunner()
+        visit = object()
+        runner.current_task = visit
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([visit])
+        ex = _make(runner, provider,
+                   resolve_map={visit: dest or _hq_dest()}, **kwargs)
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex, visit
+
+    # -- tick helpers, mirroring what the live loop feeds ------------------
+
+    def _tick(self, ex, now, *, state="DONE", ready=True, black=False,
+              position=(0.0, 0.0), failure=None):
+        return ex.post_update(
+            FakeDirective(state, failure),
+            FakeSnapshot(now, black, coordinates_ready=ready),
+            position,
+        )
+
+    def _enter(self, ex, t0=0.0):
+        """Through the door: DONE lands on the entry blackout's first frame."""
+        self._tick(ex, t0, ready=False, black=True)
+        self._tick(ex, t0 + 1.0, ready=False)
+        return self._tick(ex, t0 + 2.5, ready=False)      # -> camera tap
+
+    def _locate(self, ex, position=(-4.5, -16.7), t0=3.0):
+        self._tick(ex, t0)
+        return self._tick(ex, t0 + 0.5, position=position)
+
+    def _arrive(self, ex, t0=9.0):
+        """The approach mission reaches the NPC."""
+        return self._tick(ex, t0, state="DONE")
+
+    def _talk(self, ex, t0=12.0):
+        for offset in (0.0, 1.0, 2.0):
+            self._tick(ex, t0 + offset, ready=False)
+        self._tick(ex, t0 + 3.0)
+        return self._tick(ex, t0 + 5.0)                   # -> LEAVE
+
+    def _walk_out(self, ex, t0=25.0):
+        self._tick(ex, t0, ready=False, black=True)
+        self._tick(ex, t0 + 1.0, ready=False)
+        self._tick(ex, t0 + 2.5)                          # -> camera restore
+        return self._tick(ex, t0 + 2.6)                   # -> ack
+
+    # -- the mission stops at the door ------------------------------------
+
+    def test_the_mission_ends_on_the_doormat(self):
+        _, _, ex, _ = self._visit()
+        self.assertEqual(
+            [leg.graph_name for leg in ex.plan.mission.legs], ["ttc"]
+        )
+        self.assertEqual(set(ex.plan.interiors), {"toonhq"})
+
+    # -- camera ------------------------------------------------------------
+
+    def test_the_camera_is_tapped_once_the_loading_screen_clears(self):
+        _, provider, ex, _ = self._visit()
+        # Still black: no keys, they would be swallowed by the load screen.
+        tick = self._tick(ex, 0.0, ready=False, black=True)
+        self.assertTrue(tick.handled)
+        self.assertIsNone(tick.tap)
+        tick = self._enter(ex)
+        self.assertEqual(tick.tap, (indoor_visit.CAMERA_KEY, 5))
+        # Parked with the controls OFF while it happens.
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(provider), 1)          # nothing acked yet
+
+    def test_the_camera_is_tapped_exactly_once(self):
+        _, _, ex, _ = self._visit()
+        self._enter(ex)
+        for now in (4.0, 5.0, 6.0):
+            self.assertIsNone(self._tick(ex, now).tap)
+
+    def test_the_camera_is_restored_on_the_way_out(self):
+        _, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        self._tick(ex, 25.0, ready=False, black=True)
+        self._tick(ex, 26.0, ready=False)
+        tick = self._tick(ex, 27.5)
+        self.assertEqual(tick.tap, (indoor_visit.CAMERA_KEY, 3))
+
+    def test_the_camera_is_restored_even_when_nothing_could_be_driven(self):
+        """The bot pressed Tab, so it owes the presses back."""
+        _, _, ex, _ = self._visit()
+        ex.plan.interiors = {}                  # nothing graphed for this door
+        self.assertEqual(self._enter(ex).tap, (indoor_visit.CAMERA_KEY, 5))
+        self._locate(ex)
+        self._tick(ex, 25.0, ready=False, black=True)
+        self._tick(ex, 26.0, ready=False)
+        self.assertEqual(self._tick(ex, 27.5).tap, (indoor_visit.CAMERA_KEY, 3))
+
+    # -- identifying the interior + walking in ------------------------------
+
+    def test_the_spawn_loads_the_walk_to_the_npc(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        tick = self._locate(ex)
+        self.assertEqual(ex._loaded[-1].name, "interior-npc-toonhq")
+        # The tick that LOADS it is still the doormat's DONE, and an unclaimed
+        # DONE ends the run -- so this one is claimed and the loop starts
+        # driving on the next tick, when the directive describes the new
+        # mission. Handing it back reported "Mission complete." on the very
+        # tick the bot decided to walk to the NPC.
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(provider), 1)
+
+    def test_the_walk_in_moves_the_area_into_the_interior(self):
+        """The door leg was the mission's LAST leg, so no transition moved
+        CurrentArea inside; the runner would park in IDLE on a mission whose
+        only leg runs on a graph it does not believe the toon is standing on."""
+        runner, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self.assertEqual(runner.adopted, [("toonhq", None, "transition")])
+
+    def test_driving_in_hands_the_tick_to_the_loop(self):
+        _, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        for now in (6.0, 7.0, 8.0):
+            self.assertFalse(self._tick(ex, now, state="DRIVING").handled)
+
+    def test_arriving_at_the_npc_parks_with_the_controls_off(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        tick = self._arrive(ex)
+        # The approach mission's DONE must be CLAIMED or the loop ends the run.
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(provider), 1)          # arriving is not finishing
+
+    def test_it_waits_indefinitely_for_the_conversation(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        for now in (12.0, 60.0, 300.0, 900.0):
+            tick = self._tick(ex, now)
+            self.assertTrue(tick.handled)
+            self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(provider), 1)
+
+    def test_an_unidentifiable_interior_parks_for_the_user(self):
+        """Nothing drives, but the visit still finishes when the user walks."""
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex, position=(400.0, 400.0))
+        loaded = len(ex._loaded)
+        for now in (10.0, 20.0, 30.0):
+            tick = self._tick(ex, now)
+            self.assertTrue(tick.handled)
+            self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(ex._loaded), loaded)   # never tried to drive
+        self._walk_out(ex, t0=40.0)
+        self.assertEqual(len(provider), 0)          # ...and still acked
+
+    # -- walking back out ---------------------------------------------------
+
+    def test_the_panel_closing_loads_the_exit_mission(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        tick = self._talk(ex)
+        self.assertEqual(ex._loaded[-1].name, "interior-exit-toonhq")
+        # Claimed for the same reason the walk-in's load tick is: this
+        # directive is the APPROACH mission's DONE (parked at the NPC), and an
+        # unclaimed DONE ends the run.
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertEqual(len(provider), 1)
+
+    def test_neither_indoor_load_hands_back_a_terminal_tick(self):
+        """The whole indoor half must never leak a DONE to the loop.
+
+        Every tick from the doormat to the street is either claimed or handed
+        back while a mission is genuinely being driven; a DONE that reaches the
+        loop unclaimed prints "Mission complete." and exits the process.
+        """
+        _, _, ex, _ = self._visit()
+        ticks = []
+        ticks.append(self._tick(ex, 0.0, ready=False, black=True))
+        ticks.append(self._tick(ex, 1.0, ready=False))
+        ticks.append(self._tick(ex, 2.5, ready=False))       # camera in
+        ticks.append(self._tick(ex, 3.0))
+        ticks.append(self._tick(ex, 3.5, position=(-4.5, -16.7)))   # APPROACH
+        ticks.append(self._arrive(ex))                       # at the NPC
+        for offset in (0.0, 1.0, 2.0):
+            ticks.append(self._tick(ex, 12.0 + offset, ready=False))
+        ticks.append(self._tick(ex, 15.0))
+        ticks.append(self._tick(ex, 17.0))                   # LEAVE
+        ticks.append(self._tick(ex, 25.0, ready=False, black=True))
+        ticks.append(self._tick(ex, 26.0, ready=False))
+        ticks.append(self._tick(ex, 27.5))                   # camera out
+        ticks.append(self._tick(ex, 27.6))                   # ack
+        # Every one of these was fed state="DONE" or a blackout on a DONE.
+        self.assertTrue(all(tick.handled for tick in ticks))          # still not acked
+
+    def test_the_exit_missions_DONE_does_not_end_the_run(self):
+        """DONE is the exit blackout's FIRST frame -- a second early to ack."""
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        tick = self._tick(ex, 25.0, ready=False, black=True)
+        self.assertTrue(tick.handled)
+        self.assertEqual(len(provider), 1)
+
+    def test_the_confirmed_exit_acks_the_task(self):
+        _, provider, ex, visit = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        self._walk_out(ex)
+        self.assertEqual(len(provider), 0)
+        self.assertIs(ex._done_with, visit)
+
+    def test_the_confirmed_exit_hands_the_area_back(self):
+        """Walking in moved CurrentArea into the interior; walking out must
+        move it back, or the next mission plans in the wrong frame."""
+        runner, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        self._walk_out(ex)
+        self.assertEqual(
+            runner.adopted,
+            [("toonhq", None, "transition"), ("ttc", None, "transition")],
+        )
+
+    def test_the_user_walking_out_instead_still_finishes_it(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._walk_out(ex, t0=40.0)             # no panel ever opened
+        self.assertEqual(len(provider), 0)
+
+    # -- nothing indoors may fail the task ---------------------------------
+
+    def test_a_failed_walk_in_does_not_fail_the_task(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        tick = self._tick(ex, 8.0, state="FAILED", failure="off graph")
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertTrue(ex.active)                  # NOT parked as a failure
+        self.assertIsNone(ex.failure_reason)
+        self._walk_out(ex, t0=40.0)
+        self.assertEqual(len(provider), 0)          # the user finished it
+
+    def test_a_failed_walk_out_does_not_fail_the_task(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        tick = self._tick(ex, 20.0, state="FAILED", failure="off graph")
+        self.assertTrue(tick.handled)
+        self.assertTrue(ex.active)
+        self.assertIsNone(ex.failure_reason)
+        self._walk_out(ex, t0=40.0)
+        self.assertEqual(len(provider), 0)
+
+    def test_a_mission_that_will_not_load_does_not_fail_the_task(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+
+        def boom(mission):
+            raise ValueError("cannot route")
+
+        ex.on_load = boom
+        tick = self._locate(ex)
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)
+        self.assertTrue(ex.active)
+        self._walk_out(ex, t0=40.0)
+        self.assertEqual(len(provider), 0)
+
+    def test_a_stop_at_the_npc_does_not_ack(self):
+        _, provider, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._tick(ex, 20.0, state="IDLE")
+        self.assertFalse(ex.active)
+        self.assertIsNone(ex._indoor)
+        self.assertEqual(len(provider), 1)          # kept for a re-START
+
+    # -- the coordinate panel is the ONLY conversation signal ---------------
+
+    def test_a_dead_reckoned_pose_is_not_a_readable_panel(self):
+        """The bridge reports a pose exactly while the panel is unreadable.
+
+        Believing it would read the shop UI's whole lifetime as "panel fine"
+        and the visit would never end on its own.
+        """
+        _, _, ex, _ = self._visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        for now in (12.0, 13.0, 14.0):
+            ex.post_update(
+                FakeDirective("DONE"),
+                FakeSnapshot(now, coordinates_ready=True, dead_reckoned=True),
+                (0.0, 0.0),
+            )
+        self.assertTrue(ex._indoor.npc.talking)
+
+    def test_a_runner_without_adopt_area_still_works(self):
+        """Duck-typed: a stub runner must not break the visit."""
+        runner, provider, ex, _ = self._visit()
+        runner.adopt_area = None
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex)
+        self._walk_out(ex)
+        self.assertEqual(len(provider), 0)
+
+
 class VerificationTests(unittest.TestCase):
     """The book, not the executor's tally, decides when a hunt is done."""
 
@@ -604,6 +989,63 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(ex.phase, ex.VERIFY)
         # Deferring is not a disagreement and must not spend a verify round.
         self.assertEqual(ex.verify_rounds, 0)
+
+    def test_a_battle_mid_check_asks_to_flee_not_to_fight(self) -> None:
+        """The tally already says done -- winning buys a defeat nobody needs.
+
+        Clicking RUN drops the toon in the playground, which is a better place
+        to re-open the book than the spot the cog picked.
+        """
+        verifier = FakeVerifier([ProgressReading(progress=(1, 1))], delay=5)
+        runner, provider, ex = _hunt(1, verifier)
+        handler = runner.arm_battle_handler()
+        _win(ex)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(handler.flee_requests), 1)
+
+    def test_a_flee_reset_comes_back_to_the_check_not_the_hunt(self) -> None:
+        verifier = FakeVerifier([
+            ProgressReading(progress=(1, 1)),   # abandoned by the battle
+            ProgressReading(progress=(1, 1)),   # read again in the playground
+        ], delay=5)
+        runner, provider, ex = _hunt(1, verifier)
+        runner.arm_battle_handler()
+        _win(ex)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))      # bumped
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))       # ran
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))        # parked
+        ex.pre_update((0.0, 0.0))               # the reset's re-plan lands
+        self.assertEqual(ex.phase, ex.VERIFY)   # not RUN: check, don't re-hunt
+        self.assertEqual(ex.defeats, 1)         # the defeat survived the reset
+        self.assertEqual(len(provider), 1)      # nothing acked yet
+        # ...and the playground read finishes the job.
+        verifier.delay = 0
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(verifier.starts, 2)
+        self.assertEqual(len(provider), 0)
+        self.assertEqual(ex.verify_rounds, 0)   # a deferral is not a disagreement
+
+    def test_a_fight_won_in_place_does_not_leave_the_flee_flag_armed(self) -> None:
+        """The RUN roll can fail and the toon wins where it stands.
+
+        No reset follows, so a LATER unrelated reset must not inherit the
+        pending "verify from the playground".
+        """
+        verifier = FakeVerifier([
+            ProgressReading(progress=(0, 2)),   # abandoned by the battle
+            ProgressReading(progress=(0, 2)),   # the book still disagrees
+        ], delay=5)
+        runner, provider, ex = _hunt(2, verifier)
+        runner.arm_battle_handler()
+        _win(ex)
+        _win(ex)
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # start
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))      # bumped
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))   # won it
+        self.assertFalse(ex._verify_after_reset)
 
     def test_a_reset_mid_check_defers_it_and_resumes_the_hunt(self) -> None:
         # A book RESET must never race a book read.
@@ -757,6 +1199,82 @@ class CountlessHuntTests(unittest.TestCase):
         _win(ex)
         self._check(ex)
         self.assertEqual(len(provider), 0)
+
+
+class BankedProgressTests(unittest.TestCase):
+    """The tally starts at the card's own N, not at zero.
+
+    A task is rarely picked up at zero.  Starting every plan at 0 made the
+    dashboard read "0 / 6" for a card the book showed as 4 of 6, and sent the
+    toon after six MORE cogs -- VERIFY never looks at the card's N until the
+    tally is already full.
+    """
+
+    class Card:
+        """Just enough of a ``task_reader.Task``: a card with a progress bar."""
+
+        def __init__(self, progress):
+            self.progress = progress
+
+    def _hunt(self, progress, count=6, verifier=None):
+        runner = FakeRunner()
+        task = self.Card(progress)
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(
+            runner, provider, resolve_map={task: _cog_dest(count=count)},
+            verifier=verifier,
+        )
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex
+
+    def test_the_tally_starts_where_the_card_says(self) -> None:
+        _runner, _provider, ex = self._hunt((4, 6))
+        self.assertEqual(ex.defeats, 4)
+        self.assertEqual(ex.required, 6)
+        self.assertIn("4/6", ex.phase_text)
+
+    def test_two_more_wins_finish_a_four_of_six(self) -> None:
+        verifier = FakeVerifier([ProgressReading(progress=(6, 6))])
+        _runner, provider, ex = self._hunt((4, 6), verifier=verifier)
+        _win(ex)
+        self.assertEqual(ex.phase, ex.RUN)       # 5/6 -- not believed done yet
+        _win(ex)
+        self.assertEqual(ex.phase, ex.VERIFY)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(provider), 0)       # acked after TWO fights, not six
+
+    def test_no_progress_bar_starts_at_zero(self) -> None:
+        _runner, _provider, ex = self._hunt(None)
+        self.assertEqual(ex.defeats, 0)
+
+    def test_a_bar_claiming_more_than_the_plan_wants_is_a_misread(self) -> None:
+        _runner, _provider, ex = self._hunt((9, 6))
+        self.assertEqual(ex.defeats, 0)
+
+    def test_a_countless_hunt_ignores_its_bar(self) -> None:
+        """A RECOVER's ``defeat_count`` is 1 whatever its bar reads.
+
+        The item drops at random, so seeding that tally from the card would
+        ack the task before the first fight.
+        """
+        _runner, _provider, ex = self._hunt((3, 5), count=None)
+        self.assertFalse(ex.plan.count_known)
+        self.assertEqual(ex.defeats, 0)
+
+    def test_the_book_still_overrides_the_seed(self) -> None:
+        """The seed is a seed: a card read too high just verifies early."""
+        verifier = FakeVerifier([ProgressReading(progress=(1, 6))])
+        _runner, provider, ex = self._hunt((5, 6), verifier=verifier)
+        _win(ex)
+        self.assertEqual(ex.phase, ex.VERIFY)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(ex.defeats, 1)          # the book wins
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertEqual(len(provider), 1)       # back to hunting, not acked
 
 
 class FailurePathTests(unittest.TestCase):

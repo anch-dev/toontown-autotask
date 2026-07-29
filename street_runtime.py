@@ -322,6 +322,31 @@ class KeyController:
         self.enabled = enabled
 
 
+
+def tap_key(
+    key: str, times: int = 1, *, interval: float = 0.06, dry_run: bool = False
+) -> int:
+    """Press and release ``key`` ``times``; returns how many were sent.
+
+    Separate from :class:`KeyController` on purpose.  That class owns the three
+    HELD movement keys and gates them on ``enabled``, which is the "may the bot
+    drive the toon" switch — and the one tap the bot needs is the indoor camera
+    change (:mod:`indoor_visit`), pressed while parked with the controls
+    deliberately off so the toon cannot wander while the user works the NPC
+    panel.  Routing it through the movement gate would mean it never fired.
+
+    ``dry_run`` is the only thing that suppresses it, exactly as it suppresses
+    every other synthetic key.
+    """
+    if dry_run or times <= 0:
+        return 0
+    for index in range(times):
+        if index:
+            time.sleep(interval)
+        pg.press(key)
+    return times
+
+
 class HeadingCache:
     """Persist the last observed heading while position OCR remains valid."""
 
@@ -436,6 +461,12 @@ class CoordinateFix:
     every steering consumer keeps driving, which is the entire point of the
     bridge. The two extra fields exist so the handful of consumers that must
     NOT be fooled can ask -- see :attr:`real_ready`.
+
+    ``teleported`` says the screen DID offer a complete pose this tick and it
+    was refused as physically impossible -- by the smoother's own
+    ``_plausible`` or, once the smoother has lost its reference, by the
+    reckoner's :meth:`~dead_reckoning.DeadReckoner._is_teleport`. It is
+    reporting only; what stands in for the refused pose is the bridge.
     """
 
     raw: dict[str, float]
@@ -449,6 +480,7 @@ class CoordinateFix:
     smoothed: dict[str, float] | None
     dead_reckoned: bool = False
     blind_seconds: float = 0.0
+    teleported: bool = False
 
     @property
     def real_ready(self) -> bool:
@@ -564,7 +596,8 @@ class CoordinateSmoother:
         )
         lost = False
         complete = all(key in coordinate for key in ("x", "y", "h"))
-        if complete and self._plausible(coordinate, now):
+        teleported = complete and not self._plausible(coordinate, now)
+        if complete and not teleported:
             self.samples.append(coordinate)
             self.lost_since = None
             self._last_accepted = (now, coordinate["x"], coordinate["y"])
@@ -613,6 +646,7 @@ class CoordinateSmoother:
             position=position,
             heading=heading,
             smoothed=smoothed,
+            teleported=teleported,
         )
 
 
@@ -698,11 +732,21 @@ class Perception:
         still. Same rule as ``KeyController.motion`` -- only keys the game can
         actually receive may move the estimate -- and the bridge still holds
         the last pose, which is the honest answer for an alt-tabbed run.
+
+        A tick the smoother marked ``teleported`` is offered to the reckoner
+        as NOT ready, whatever ``fix.ready`` says. The smoother keeps
+        reporting ready through a rejection -- the sample window is still full,
+        so the pose it publishes is the FROZEN median from before the misread
+        -- and re-anchoring the bridge on that every tick both stands a stale
+        pose in front of the follower and restarts the runway, so the blind
+        window only begins once the smoother gives up 0.25 s later. The
+        estimate is the same anchor advanced by the keys, which is strictly
+        better than the same anchor held still.
         """
         if self.dead_reckoning is None:
             return fix
         estimate = self.dead_reckoning.update(
-            ready=fix.ready,
+            ready=fix.ready and not fix.teleported,
             position=fix.position,
             heading=fix.heading,
             now=now,
@@ -714,9 +758,12 @@ class Perception:
         )
         if estimate is None:
             return fix
+        status = f"DEAD RECKONING {estimate.elapsed:.1f}s"
+        if estimate.rejected or fix.teleported:
+            status += " (teleport)"
         return replace(
             fix,
-            status=f"DEAD RECKONING {estimate.elapsed:.1f}s",
+            status=status,
             lost=False,
             ready=True,
             position=estimate.position,
@@ -728,6 +775,7 @@ class Perception:
             },
             dead_reckoned=True,
             blind_seconds=estimate.elapsed,
+            teleported=fix.teleported or estimate.rejected,
         )
 
     def _game_has_focus(self) -> bool:
@@ -974,6 +1022,7 @@ def fix_record(fix: CoordinateFix | None) -> dict | None:
         # absent and read as "never bridged", which is what they were.
         "dead_reckoned": bool(fix.dead_reckoned),
         "blind_seconds": float(fix.blind_seconds),
+        "teleported": bool(fix.teleported),
     }
 
 

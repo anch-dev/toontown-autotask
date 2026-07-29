@@ -191,162 +191,295 @@ STOCKED = stock_from_pairs(throw={3: 5}, squirt={3: 5})
 SPENT = stock_from_pairs(throw={3: 0}, squirt={3: 0})
 
 
-class RestockTripTests(unittest.TestCase):
-    def _trip(self):
-        return RestockTrip("option", "plan", confirm_s=1.0)
+class _ShopPlan:
+    """A GagShopPlan whose shop interior has been graphed."""
 
-    def _walk_in_and_out(self, trip, t0=0.0):
-        """The door blackout in, time inside, the door blackout back out."""
-        trip.update(t0, True)                     # entry blackout (or the way in)
-        trip.update(t0 + 1.0, False)              # loading screen ends
-        trip.update(t0 + 2.0, False)              # inside the shop, shopping
-        trip.update(t0 + 30.0, True)              # exit blackout
-        trip.update(t0 + 31.0, False)             # loading screen ends
-        return trip.update(t0 + 33.0, False)
+    available = True
+    graph_key = "ttc"
+    door_node = 14
+    building = "Gag Shop"
+    interiors = {"gagshop": (0.3, -1.58)}
+    reason = ""
+
+
+class _UngraphedShopPlan(_ShopPlan):
+    """...and one whose interior nobody has walked yet."""
+
+    interiors = {}
+
+
+class _Trip:
+    """Drives ``restock_tick`` the way the live loop does, logging actions."""
+
+    def __init__(self, plan=None, **kwargs):
+        self.trip = RestockTrip("option", plan or _ShopPlan(), confirm_s=1.0,
+                                **kwargs)
+        self.actions = []
+
+    def tick(self, now, *, state="DONE", black=False, ready=True,
+             position=(0.3, -1.58), failure=None):
+        action = preflight.restock_tick(
+            self.trip, state=state, failure=failure, now=now,
+            black_screen=black, coords_ready=ready, position=position,
+        )
+        if action != preflight.CONTINUE:
+            self.actions.append(action)
+        return action
+
+    def drive_there(self, now=0.0):
+        return self.tick(now, state="DRIVING")
+
+    def enter(self, t0=0.0):
+        """Arrive at the door: DONE is the entry blackout's first frame."""
+        first = self.tick(t0, black=True, ready=False)
+        self.tick(t0 + 1.0, ready=False)
+        self.tick(t0 + 2.5, ready=False)              # -> CAMERA_IN
+        return first
+
+    def locate(self, position=(0.3, -1.58), t0=3.0):
+        self.tick(t0)
+        return self.tick(t0 + 0.5, position=position)  # -> APPROACH
+
+    def arrive(self, t0=9.0):
+        return self.tick(t0, state="DONE")
+
+    def shop(self, t0=12.0):
+        """The shop panel covers the coordinate readout, then closes."""
+        for offset in (0.0, 1.0, 2.0):
+            self.tick(t0 + offset, ready=False)
+        self.tick(t0 + 3.0)
+        return self.tick(t0 + 5.0)                    # -> LEAVE
+
+    def walk_out(self, t0=25.0):
+        self.tick(t0, black=True, ready=False)
+        self.tick(t0 + 1.0, ready=False)
+        self.tick(t0 + 2.5)                           # -> CAMERA_OUT
+        return self.tick(t0 + 2.6)                    # -> RECHECK
+
+    def whole_visit(self):
+        self.enter()
+        self.locate()
+        self.arrive()
+        self.shop()
+        return self.walk_out()
+
+
+class RestockTripTests(unittest.TestCase):
+    """The detour end to end, over the shared indoor machine."""
 
     def test_drive_there_does_not_watch_for_an_exit(self):
         """The tunnel back into the playground is not a shop visit.
 
-        Feeding the watcher from START is what let a blackout en route -- the
+        Feeding the watchers from START is what let a blackout en route -- the
         tunnel, a teleport -- 'confirm' an exit from a shop nobody had entered,
         abandoning the detour mid-drive.
         """
-        trip = self._trip()
-        self.assertFalse(self._walk_in_and_out(trip))
-        self.assertEqual(trip.phase, preflight.DRIVING)
+        drive = _Trip()
+        for now in (0.0, 1.0, 2.0, 20.0, 30.0, 33.0):
+            self.assertEqual(drive.tick(now, state="DRIVING",
+                                        black=now in (0.0, 20.0)),
+                             preflight.CONTINUE)
+        self.assertEqual(drive.trip.phase, preflight.DRIVING)
+        self.assertIsNone(drive.trip.indoor)
 
-    def test_exit_after_arriving_asks_for_a_re_read(self):
-        trip = self._trip()
-        trip.arrive()
-        self.assertTrue(trip.waiting)
-        self.assertTrue(self._walk_in_and_out(trip))
-        self.assertEqual(trip.phase, preflight.CHECKING)
+    def test_arriving_hands_over_to_the_indoor_machine(self):
+        drive = _Trip()
+        self.assertEqual(drive.tick(0.0, black=True, ready=False),
+                         preflight.ARRIVED)
+        self.assertIsNotNone(drive.trip.indoor)
+        self.assertTrue(drive.trip.waiting)
+
+    def test_the_whole_visit_in_order(self):
+        drive = _Trip()
+        self.assertEqual(drive.whole_visit(), preflight.RECHECK)
+        self.assertEqual(drive.trip.phase, preflight.CHECKING)
+        self.assertEqual(
+            drive.actions,
+            [preflight.ARRIVED, preflight.CAMERA_IN, preflight.APPROACH,
+             preflight.LEAVE, preflight.CAMERA_OUT, preflight.RECHECK],
+        )
+        self.assertEqual(drive.trip.interior, "gagshop")
+
+    def test_it_waits_at_the_counter_until_the_panel_closes(self):
+        drive = _Trip()
+        drive.enter()
+        drive.locate()
+        drive.arrive()
+        for now in (12.0, 60.0, 300.0):
+            self.assertEqual(drive.tick(now), preflight.CONTINUE)
+
+    def test_the_watchers_keep_running_while_the_bot_drives(self):
+        """Out here the runner is ACQUIRING/DRIVING, not DONE.
+
+        A ``if state != DONE: return CONTINUE`` gate would swallow every tick
+        of the walk-out and the exit blackout would never be counted.
+        """
+        drive = _Trip()
+        drive.enter()
+        drive.locate()
+        drive.arrive()
+        drive.shop()
+        drive.tick(20.0, state="ACQUIRING")
+        drive.tick(21.0, state="DRIVING")
+        self.assertEqual(drive.walk_out(t0=25.0), preflight.RECHECK)
+
+    def test_an_ungraphed_shop_still_fixes_and_restores_the_camera(self):
+        drive = _Trip(_UngraphedShopPlan())
+        drive.enter()
+        drive.locate()
+        loaded_anything = {preflight.APPROACH, preflight.LEAVE} & set(drive.actions)
+        self.assertEqual(loaded_anything, set())      # nothing to drive
+        self.assertEqual(drive.walk_out(t0=40.0), preflight.RECHECK)
+        self.assertIn(preflight.CAMERA_IN, drive.actions)
+        self.assertIn(preflight.CAMERA_OUT, drive.actions)
+
+    def test_the_user_walking_out_instead_still_re_reads(self):
+        drive = _Trip()
+        drive.enter()
+        drive.locate()
+        drive.arrive()
+        self.assertEqual(drive.walk_out(t0=40.0), preflight.RECHECK)
+
+    # -- the gag read ------------------------------------------------------
 
     def test_a_stocked_re_read_resumes_the_task(self):
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        self.assertTrue(trip.restocked(STOCKED))
-        self.assertEqual(trip.phase, preflight.READY)
-        self.assertEqual(trip.rounds, 1)
+        drive = _Trip()
+        drive.whole_visit()
+        self.assertTrue(drive.trip.restocked(STOCKED))
+        self.assertEqual(drive.trip.phase, preflight.READY)
+        self.assertEqual(drive.trip.rounds, 1)
 
-    def test_a_still_short_re_read_goes_back_to_waiting(self):
-        """Coming back out is not coming back stocked."""
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        self.assertFalse(trip.restocked(SPENT))
-        self.assertTrue(trip.waiting)
-        self.assertIn("T3:0", trip.gag_summary)
+    def test_a_still_short_re_read_drives_back_in(self):
+        """Coming back out is not coming back stocked -- and the bot walks the
+        toon back in rather than parking for the user to do it."""
+        drive = _Trip()
+        drive.whole_visit()
+        self.assertFalse(drive.trip.restocked(SPENT))
+        self.assertEqual(drive.trip.phase, preflight.DRIVING)
+        self.assertIsNone(drive.trip.indoor)
+        self.assertIn("T3:0", drive.trip.gag_summary)
 
     def test_a_second_trip_is_watched_from_scratch(self):
-        """Standing outside after a still-short read is not an exit."""
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        trip.restocked(SPENT)
-        for t in (40.0, 45.0, 90.0):
-            self.assertFalse(trip.update(t, False))
-        # Only a real second visit counts.
-        self.assertTrue(self._walk_in_and_out(trip, t0=100.0))
-        self.assertTrue(trip.restocked(STOCKED))
-        self.assertEqual(trip.rounds, 2)
+        drive = _Trip()
+        drive.whole_visit()
+        drive.trip.restocked(SPENT)
+        # Back on the street: nothing here is a visit.
+        for now in (40.0, 45.0, 90.0):
+            self.assertEqual(drive.tick(now, state="DRIVING"),
+                             preflight.CONTINUE)
+        self.assertEqual(drive.tick(100.0, black=True, ready=False),
+                         preflight.ARRIVED)
+        drive.tick(101.0, ready=False)
+        drive.tick(102.5, ready=False)
+        drive.locate(t0=103.0)
+        drive.arrive(t0=109.0)
+        drive.shop(t0=112.0)
+        self.assertEqual(drive.walk_out(t0=125.0), preflight.RECHECK)
+        self.assertTrue(drive.trip.restocked(STOCKED))
+        self.assertEqual(drive.trip.rounds, 2)
 
     def test_an_unreadable_gag_page_does_not_strand_the_trip(self):
         """Unknown stock never blocks -- the same rule evaluate() applies."""
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        self.assertTrue(trip.restocked(None))
+        drive = _Trip()
+        drive.whole_visit()
+        self.assertTrue(drive.trip.restocked(None))
 
     def test_the_gag_read_itself_is_not_an_exit(self):
         """CHECKING is inert: a read in flight must not re-trigger a read."""
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        self.assertEqual(trip.phase, preflight.CHECKING)
-        self.assertFalse(self._walk_in_and_out(trip, t0=50.0))
+        drive = _Trip()
+        drive.whole_visit()
+        self.assertEqual(drive.trip.phase, preflight.CHECKING)
+        for now in (50.0, 51.0, 53.0):
+            self.assertEqual(drive.tick(now, black=now == 50.0),
+                             preflight.CONTINUE)
 
     def test_wait_again_rearms_after_an_aborted_check(self):
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        trip.wait_again()
-        self.assertTrue(trip.waiting)
-        self.assertFalse(trip.update(40.0, False))
-        self.assertTrue(self._walk_in_and_out(trip, t0=50.0))
+        drive = _Trip()
+        drive.whole_visit()
+        drive.trip.wait_again()
+        self.assertTrue(drive.trip.waiting)
+        self.assertIsNone(drive.trip.indoor)
 
     def test_arrive_is_latched(self):
-        trip = self._trip()
-        trip.arrive()
-        self._walk_in_and_out(trip)
-        trip.arrive()                       # a second DONE tick
-        self.assertEqual(trip.phase, preflight.CHECKING)
+        drive = _Trip()
+        drive.whole_visit()
+        drive.trip.arrive()                    # a second DONE tick
+        self.assertEqual(drive.trip.phase, preflight.CHECKING)
 
     def test_the_option_is_carried_to_the_resume(self):
         trip = RestockTrip("the-task-option", "the-plan")
         self.assertEqual(trip.option, "the-task-option")
         self.assertEqual(trip.plan, "the-plan")
+        self.assertEqual(trip.interiors, {})   # a bare plan offers nothing
 
-
-# ---------------------------------------------------------------------------
-# The per-tick decision the live loop applies
-# ---------------------------------------------------------------------------
 
 class RestockTickTests(unittest.TestCase):
     """The loop wiring, which is where this feature has actually broken."""
 
-    def setUp(self):
-        self.trip = RestockTrip("option", "plan", confirm_s=1.0)
-
-    def _tick(self, state, t, black=False, failure=None):
-        return preflight.restock_tick(
-            self.trip, state=state, failure=failure, now=t, black_screen=black,
-        )
-
     def test_driving_there_is_a_no_op(self):
-        self.assertEqual(self._tick("DRIVING", 0.0), preflight.CONTINUE)
-        self.assertEqual(self.trip.phase, preflight.DRIVING)
+        drive = _Trip()
+        self.assertEqual(drive.drive_there(), preflight.CONTINUE)
+        self.assertEqual(drive.trip.phase, preflight.DRIVING)
 
-    def test_arrival_is_announced_once_then_the_exit_is_watched_for(self):
+    def test_arrival_is_announced_exactly_once(self):
         """DONE is TERMINAL: every parked tick reports it, not just the first.
 
         The first wiring chained the arrival and the watcher as `if DONE ...
         elif watcher`, so the watcher was never fed and the toon could stand in
         the shop forever.
         """
-        # The mission reaches DONE on the entry blackout's first frame.
-        self.assertEqual(self._tick("DONE", 0.0, black=True), preflight.ARRIVED)
-        self.assertEqual(self._tick("DONE", 0.5, black=True), preflight.CONTINUE)
-        self._tick("DONE", 2.0)                       # loading screen ends
-        for t in (3.0, 10.0, 60.0):                   # inside, shopping
-            self.assertEqual(self._tick("DONE", t), preflight.CONTINUE)
-        # The user walks out: the second blackout, then a settled clear screen.
-        self._tick("DONE", 70.0, black=True)
-        self._tick("DONE", 71.0)
-        self.assertEqual(self._tick("DONE", 73.0), preflight.RECHECK)
-        self.assertEqual(self.trip.phase, preflight.CHECKING)
-
-    def test_the_re_read_does_not_wait_for_a_coordinate_lock(self):
-        """Issue 1: it deadlocked. The panel needs the wiggle recovery, which
-        needs the run to resume, which was waiting on the panel."""
-        self._tick("DONE", 0.0, black=True)           # in
-        self._tick("DONE", 2.0)
-        self._tick("DONE", 3.0)                       # settled inside
-        self._tick("DONE", 30.0, black=True)          # out
-        self._tick("DONE", 31.0)
-        # No coordinates anywhere in this test -- and it still re-reads.
-        self.assertEqual(self._tick("DONE", 33.0), preflight.RECHECK)
+        drive = _Trip()
+        drive.whole_visit()
+        self.assertEqual(drive.actions.count(preflight.ARRIVED), 1)
 
     def test_a_reset_or_stop_cancels_the_trip(self):
-        self._tick("DONE", 0.0, black=True)
-        self.assertEqual(self._tick("IDLE", 5.0), preflight.CANCEL)
+        drive = _Trip()
+        drive.tick(0.0, black=True, ready=False)
+        self.assertEqual(drive.tick(5.0, state="IDLE"), preflight.CANCEL)
 
-    def test_a_failed_drive_aborts_rather_than_ending_the_run(self):
+    def test_a_failed_drive_there_aborts_rather_than_ending_the_run(self):
+        drive = _Trip()
         self.assertEqual(
-            self._tick("DRIVING", 1.0, failure="cannot plan leg 1"),
+            drive.tick(1.0, state="DRIVING", failure="cannot plan leg 1"),
             preflight.ABORT,
         )
+
+    def test_a_failed_indoor_route_does_not_abort_the_detour(self):
+        """One route that would not build, with the user standing right there.
+
+        Killing the detour over it would send a still-unstocked toon at the
+        task, which is the very thing the gate exists to prevent.
+        """
+        drive = _Trip()
+        drive.enter()
+        drive.locate()
+        self.assertTrue(drive.trip.driving_inside)
+        self.assertEqual(
+            drive.tick(8.0, state="FAILED", failure="off graph"),
+            preflight.CONTINUE,
+        )
+        self.assertNotEqual(drive.trip.phase, preflight.DRIVING)
+        # ...and the user's own walk-out still earns the re-read.
+        self.assertEqual(drive.walk_out(t0=40.0), preflight.RECHECK)
+
+    def test_each_indoor_action_is_relayed_once(self):
+        drive = _Trip()
+        drive.whole_visit()
+        for action in (preflight.CAMERA_IN, preflight.APPROACH,
+                       preflight.LEAVE, preflight.CAMERA_OUT):
+            self.assertEqual(drive.actions.count(action), 1, action)
+
+    def test_the_exit_carries_the_area_to_hand_back(self):
+        """Entering moved CurrentArea into the shop; the loop must undo it."""
+        drive = _Trip()
+        drive.enter()
+        self.assertEqual(drive.trip.outside_graph, "ttc")
+        drive.locate()
+        drive.arrive()
+        drive.shop()
+        self.assertEqual(drive.walk_out(), preflight.RECHECK)
+        # Still readable on the RECHECK tick, which is when the loop uses it.
+        self.assertEqual(drive.trip.outside_graph, "ttc")
 
 
 if __name__ == "__main__":

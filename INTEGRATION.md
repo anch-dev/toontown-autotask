@@ -262,8 +262,10 @@ fixed duration). The two production recovery handlers follow this exactly:
   that spins the same machine to completion for the CLI/tests.
 * **RESET** — `BookResetHandler.step` advances a `book_reset.BookResetMachine`
   one stage-step per tick (open → click MAP tab → read location → Back to
-  Playground), each stage with its own `time_fn` deadline; `run_book_reset()`
-  is the equivalent blocking wrapper for the CLI/tests.
+  Playground, detouring through Go Home + the estate when the toon is already in
+  a playground and that button is not drawn — FM-31), each stage with its own
+  `time_fn` deadline; `run_book_reset()` is the equivalent blocking wrapper for
+  the CLI/tests.
 
 Example (correct) tick-based handler:
 ```python

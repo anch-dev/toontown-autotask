@@ -33,7 +33,20 @@ Perception → planning → keys, one tick at a time:
   `cog_tracker.py` + `cog_detector.py` (ONNX YOLO on cog nametags);
   `dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
-  instead of reporting it lost. Armed by a real lock, expires after
+  instead of reporting it lost. **It also REFUSES fixes**: the smoother's own
+  `_plausible` judges a sample only against the previous one and drops that
+  reference the moment coordinates go lost, so a row-shift misread outlasting
+  `LOST_AFTER` re-locks the window with nothing left to contradict it and the
+  run teleports hundreds of units mid-street (FM-33). The reckoner is the only
+  thing still holding the last real pose, so `_is_teleport` rejects a reported
+  pose more than `8 units + 3× walk speed × elapsed` from its **anchor** — the
+  last real position, never the current estimate, because a toon wedged on
+  geometry reckons 60 units up the street and measuring against the estimate
+  would refuse the truth forever. A refusal neither re-anchors nor restarts the
+  runway, so a misread that persists is bridged for `max_seconds` and then
+  wins; that expiry is the safety valve for a relocation the bot did not cause.
+  Scored the same way the motion model is: 255 refusals over 46 200 recorded
+  ticks, **all of them in DRIVING**. Armed by a real lock, expires after
   `--dead-reckoning` seconds, default 3.0. Applied at ONE seam,
   `Perception._bridge`, which substitutes a `ready`/un-`lost` `CoordinateFix`
   so the follower, gap planner, door guard and FSM keep driving without knowing
@@ -135,7 +148,16 @@ Perception → planning → keys, one tick at a time:
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
   (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
-  (stall / coords-lost / laff-floor-10 detectors → RESET);
+  (stall / coords-lost / laff-floor-10 detectors → RESET. `StallDetector` may
+  only count evidence the toon really is or is not getting anywhere, and net
+  displacement is not that evidence: a cog hunt is a **shuttle** whose every
+  turnaround puts the toon back where it was 45 s and 900 units ago, which the
+  hard threshold read as `2.2 units moved in 45s` and reset a healthy run over,
+  FM-29. Two guards, because they cover different halves: a **leg change**
+  re-bases the tracker — arrival is the mission advancing, by definition — and
+  the hard threshold takes the same *spread* escape the soft one always had, at
+  `hard_spread_units` 30, which a homing excursion inside a single leg clears
+  and a cog standoff shuffling in 8 units does not);
   `localization_recovery.py` (the planner refused the position as off-graph →
   wiggle → re-plan → escalate after 2 attempts, FM-21. The cheap explanation is
   an **OCR misread**, so it is tested before the expensive one; verification is
@@ -144,12 +166,29 @@ Perception → planning → keys, one tick at a time:
   `book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
-  BOOK_RESET.md). Every completed RESET parks in IDLE with controls off.
+  BOOK_RESET.md). **In a playground that button is not drawn** — there is
+  nowhere to go back to — so the click lands on empty page and the reset that a
+  stall watchdog just fired does nothing at all (FM-31). A narrow band over the
+  button alone (`BookState.has_back_to_playground`, 0.575 on a street vs exactly
+  0.000 in a playground) is what the wide page-test band cannot answer, and an
+  absent button detours through **Go Home** → estate → the ordinary reset from
+  there. It is one-shot and the pre-detour location reading is the one kept: the
+  re-read happens at the estate, which names no playground, while the first one
+  names where the toon was — which is where the book returns it and what the
+  runner localizes against.
+  Every completed RESET parks in IDLE with controls off.
   **Any bot-driven book read must appear in the loop's `panel_blocked` term**
   (`progress_reader` / `gag_reread` / `init_runner`): an open book covers the F1
   panel, and a reader missing from that list makes the runner fail the mission
   for coordinates the bot itself is hiding. `init_runner` was the one that was
   missing (FM-22); FM-12 is the same lesson through a different reader.
+  **`panel_blocked` pauses clocks, it does not blind the FSM**: the battle
+  check is resolved ABOVE that branch and preempts it, because a cog can bump
+  the toon while the bot holds its own book open and the FSM used to be unable
+  to notice for the whole read — long enough for the coords-lost watchdog to
+  escalate into a book reset the game will not serve mid-battle (FM-30). It is
+  safe to trust the signal there because `is_battle_frame` gates on the RED gag
+  panel and a book page is cream.
 - **Combat (recalibrated on real TTR captures 2026-07-24)**:
   `combat_vision.py` (BattleState: phase, gag grid, per-cog level plates +
   health bars, laff, timer, total gags; `read_cog_info_panel`,
@@ -222,7 +261,20 @@ Perception → planning → keys, one tick at a time:
   saturated is the coloured backing square and the portrait on it need not be,
   so a Cashbot's grey head dropped its whole icon; a missed icon turns the
   portrait into text INK, which merged with the `from:` label into one band too
-  tall for the line finder and cost the card its kind, FM-27);
+  tall for the line finder and cost the card its kind, FM-27).
+  **The card's body layout is read POSITIONALLY, and two things break that**
+  (both fixed 2026-07-28 on the first captures of a part-filled bar): `bar_box`
+  is the bar's coloured FILL, not the bar — the unfilled remainder is the same
+  cream as the card — so the bar's text is matched on the fill's ROW
+  (`_on_the_bar`), never by centre-in-box, which finds a 2-of-3 bar and misses
+  a 1-of-3 one; and the scroll's roll shadows survive as small "lines" hugging
+  the card's edges, which is fatal *below* the text block because the progress
+  probe takes the bottom-most line and the location scan runs bottom-up until
+  the first non-location. One such blob cost a WANTED card its location, which
+  the wrapped-target join then glued onto the target as "3 Cashbots
+  ToontownCentral" — a name that snaps to nothing, i.e. a GENERIC hunt.
+  `_reaches_middle` drops them: every line the layout puts on a card is centred
+  or spans the text column);
   `task_executor.py` (task → legs → **verify** → ack; **always constructed**,
   dormant with no task — it is what turns a terminal DONE/FAILED into "park in
   IDLE", and without it those states break the live loop and the process exits;
@@ -233,6 +285,17 @@ Perception → planning → keys, one tick at a time:
   sends the toon back to hunting, agreement acks. The book is opened once per
   believed completion, **not** after every defeated cog, which is what it used
   to do purely to refresh a dashboard number.
+  A battle that interrupts the check is **fled, not fought** (FM-30): the tally
+  already says done, so winning buys a defeat nobody needs, and clicking RUN
+  drops the toon in the playground — a better place to re-open the book than the
+  spot the cog picked. `BattleHandler.request_flee` swaps in an always-RUN
+  policy (live, since the fight is usually already running by the time anyone
+  notices it started) and its existing ran-away escalation carries the toon home
+  through the RESET chain; `_verify_after_reset` then lands the resumed task in
+  VERIFY rather than RUN, with the re-plan loaded underneath so a disagreeing
+  book just drives it from the playground. The flag is dropped whenever a fight
+  ends anywhere but a reset, so a failed RUN roll cannot leave it armed for some
+  later, unrelated reset to inherit.
   A **RECOVER** hunt has no N/M to read — the card prints no count because the
   item drops at random — so its plan is `count_known=False`: the tally may never
   ack on its own, `defeat_count=1` exists only to bring every won fight back to
@@ -267,10 +330,126 @@ Perception → planning → keys, one tick at a time:
 - **Doors the user walks back out of**: `building_exit.py`
   (`BuildingExitWatcher`) — shared by the gag-shop detour and task visits.
   Counts door **blackouts and nothing else**: one in, one out, parity seeded
-  by `arm()` (called mid-entry-blackout). Never look at the coordinate lock
-  here — it cannot tell the two sides of a door apart (interiors have their
-  own frame), and *waiting* for one deadlocks: the F1 panel only returns via
-  the runner's wiggle recovery, which never runs while the bot is parked.
+  by `arm()` (called mid-entry-blackout) or `arm_inside()` (the toon is already
+  in, past the entry — what an indoor leg's arrival needs). Never look at the
+  coordinate lock here — it cannot tell the two sides of a door apart (interiors
+  have their own frame), and *waiting* for one deadlocks: the F1 panel only
+  returns via the runner's wiggle recovery, which never runs while the bot is
+  parked.
+- **Indoors** (2026-07-28): the bot drives the whole indoor half of a building
+  visit — through the door, up to the NPC, back out — and **the dialogue / shop
+  UI stays the user's**. There is no new FSM state: an interior is just another
+  graph, so the indoor half is two ordinary missions
+  (`task_missions.build_approach_mission` / `build_exit_mission`) loaded over
+  the visit's own, which ends on the DOORMAT. `indoor_visit.py` is the pure
+  state machine that sequences it, shared by `TaskExecutor`'s INSIDE phase and
+  `preflight.RestockTrip`, and it emits ACTIONS (camera, approach, leave,
+  camera, done) that the caller performs — it never presses a key or loads a
+  mission itself.
+  **Order matters and the camera is first.** ENTERING (wait out the loading
+  screen) → CAMERA (tab ×5: the default angle reads the F1 panel badly indoors,
+  and everything downstream is a coordinate read) → LOCATING (identify the
+  building from the pose, *before the toon moves*) → APPROACHING → AT_NPC
+  → LEAVING → EXITED (tab ×3, completing the 8-cycle). The camera keys go
+  through `street_runtime.tap_key`, NOT the `KeyController`: that gates on "may
+  the bot drive", which is deliberately OFF on exactly the ticks this fires.
+  **Which building this is comes from the toon's spawn point.** A playground
+  door names its interior outright (`interior:` on the door node); an NPC
+  building cannot, because a street's buildings share a handful of layouts
+  rather than having one graph each. So every interior records an
+  `expected-spawn` and `indoor_visit.match_interior` takes the nearest, with
+  **two refusals of different strengths** (FM-33, and the difference is the
+  whole design). Nothing within 12 units is FINAL: the nearest of a set that
+  does not contain the answer is a different room, so the bot parks. A
+  runner-up within 2 units is a statement about CONFIDENCE, not about the room
+  — indoor0 and indoor1 are 4.2 apart, so the margin leaves only 1.1 units of
+  read error, and a toon whose real spawn sits slightly off its recorded one is
+  ambiguous on every frame. So an ambiguous read is **retried** (the toon is
+  standing still; the first frame after a zone change AND a camera change is the
+  worst one to trust) and then, at `locate_timeout_s`, the nearest is driven
+  anyway with "check me" in the reason. Being wrong walks the toon to a spot in
+  the room it is already standing in; refusing is the feature not working.
+  Every give-up route says so on the CONSOLE — `phase_changed` + the read pose
+  in the reason + the candidate table logged on the way in — because they raise
+  no action, and a bot that stops driving without a reason reads as a hang.
+  Interiors a door NAMES are kept out of the unnamed pool:
+  the gag shop's doormat is 2.6 units from indoor0's spawn. It is all graph data
+  (`graph_io.interior_candidates` / `interior_problems`, GRAPH_SCHEMA.md
+  "Interior graphs"), so graphing a building's inside enables it with no code
+  change, and a half-graphed one is refused with a reason rather than driven.
+  **How "the conversation is over" is known is the other load-bearing part: the
+  F1 coordinate panel.** Every NPC UI in the game is anchored over the left of
+  the screen, on top of the coordinate readout
+  (`reference_ui/indoor_ui/gag_selection_ui.png`, `return_task_screen.png`), so
+  the panel going unreadable IS the UI opening and its return IS the close — a
+  signal the loop already computes, needing no new reader, template or click. It
+  must be the SCREEN's answer (`CoordinateFix.real_ready`), never the
+  dead-reckoning bridge's: the bridge exists to report a pose while the panel is
+  unreadable, which is the very thing being read. That makes three consumers
+  that must see through the bridge.
+  **Everything degrades to "park and wait for the user"** — an unidentifiable
+  spawn, a panel that never comes back, a route that will not build, an indoor
+  mission that FAILS, an NPC whose UI does not cover the readout. None of them
+  fail the task: the toon has already travelled here and stepped inside, and the
+  user's own walk-out still ends the visit because the exit watcher runs in every
+  phase from ENTERING onwards. The camera is restored on every one of those
+  routes out too — the bot pressed Tab, so it owes the presses back.
+  Two seams the FSM does not cover on its own, and **FM-32 was one bug from
+  each, reported as two unrelated symptoms** (the first live run of the whole
+  thing). Both trace to the same fact: the door leg is the visit mission's LAST
+  leg, so walking through it ends the mission in DONE rather than in another
+  leg, and `MissionRunner._advance` — which reads the new area off the leg it
+  advances TO — returns before it touches anything.
+  *(1) The indoor missions are driven by the LOOP*, so the caller hands
+  `handled=False` back while one is running and claims every TERMINAL tick: the
+  loop ends the run on an unclaimed DONE, and that includes the tick that LOADS
+  an indoor mission, whose directive still describes the mission just replaced
+  (the doormat's DONE, then the approach's). Handing that back printed "Mission
+  complete." on the tick the bot decided to walk; the load tick parks and the
+  loop drives from the next one.
+  *(2) `CurrentArea` is moved by the CALLER at both ends*, because nothing else
+  can: on the way in it is `adopt_area(interior)` at the APPROACH action — the
+  first moment the interior is known at all, since it comes from the spawn match
+  — without which `_reconcile_leg_with_area` correctly refuses a mission with no
+  leg on the street it still thinks the toon is standing on, and parks in IDLE
+  (which `restock_tick` reads as a cancelled detour); on the way out it is
+  `adopt_area(outside_graph)` on the confirmed exit, or the next mission plans
+  believing the toon is still in the shop.
+- **The indoor UI itself** (2026-07-28): `indoor_ui.py` reads the panel that
+  opens while that coordinate readout is hidden, and `indoor_ui_actions.py`
+  clicks it — the `combat_vision`/`combat_actions` split again, so both test
+  against stills with no game. Two UIs are calibrated from
+  `reference_ui/indoor_ui/` (800x600): the **gag shop** (7 tracks × 7 levels,
+  jellybean jar, info notepad, confirm tick, discard bin) and the **task panel**,
+  whose choice and return screens share one chrome and are told apart by their
+  posters (pale green = COMPLETE = a hand-in), not by anything panel-level.
+  `identify(frame, expect=…)` names what is up; `expect` only reorders the
+  detectors and never decides, so a wrong guess costs a detector call instead of
+  clicking a gag grid that is really a task panel. Four things are load-bearing:
+  **the confirm tick is a hard gate on the gag shop**, because the Shticker
+  book's gag page is the same seven track bars and scored 0.71 on them alone
+  (as did the MAP page) — bars are evidence of *gags*, the tick is evidence of
+  the *shop*, and the book is reachable at any moment via `book_reset` /
+  `gag_reader`; **a locked cell is not "not blue"** — it is painted in its own
+  track bar's colour, and SOUND's bar IS blue, so occupancy compares each cell
+  against its own row's hue (a fixed blue band read all seven locked SOUND cells
+  as stocked; `gag_reader` carries the same latent bug and never trips it
+  because it only reads THROW and SQUIRT); **"Just for fun!" is a pixel count,
+  not OCR** — ~8 px of blue handwriting rotated 30° in the card's top-left
+  corner, above and left of every icon a card can carry (63 blue px on the
+  marked card, 0 on the other three), and it is checked BEFORE the parse because
+  that card's "CATCH" header is in no vocabulary and `task_reader` reads it as a
+  confident, `supported=True` VISIT that nothing downstream would catch; and
+  **buy() never re-clicks an unread badge** — the cart digit is ~6 px and
+  abstains often, so only a badge actually READ low is topped up, because an
+  under-buy costs a second trip and an over-buy silently spends jellybeans that
+  cannot be refunded (the same strict/lenient split as `battle_report`'s gag
+  read). A cap or an empty purse is proved by clicks that do not move the badge,
+  which ends the retry loop rather than extending it. Card *parsing* is
+  `task_reader.parse_card` on this module's crops (imported lazily, torch-free
+  discipline as in `live_task_reader`). **NPC dialogue is NOT handled** — no
+  capture shows a balloon, so `choose_task` reports `dialogue_pending` and stops
+  rather than guessing geometry; that is the next capture to take.
 - **START gate + restock**: `gag_stock.py` (the sufficiency rule: both
   level-3 attack tracks at or below 1) + `gag_reader.py` (book → GAG tab) +
   `preflight.py` (`evaluate` → GO / GAG_SHOP / REFUSE, `plan_gag_shop`,
@@ -280,6 +459,13 @@ Perception → planning → keys, one tick at a time:
   executor (`TaskExecutor.hold`) and disables the loop's terminal-state
   break; skipping either is how a low-gag START drove to the task anyway /
   exited the process at the shop door (DASHBOARD.md, MILESTONE.md M5).
+  The trip drives the indoor half through the shared `indoor_visit` machine
+  (above) rather than parking on the doormat, so `AT_DOOR` now spans the whole
+  visit and `restock_tick` RELAYS that machine's actions to the loop. Two
+  consequences worth knowing: a still-short re-read re-DRIVES the trip (the bot
+  walks the toon back in) instead of waiting for the user to, and a `failure`
+  aborts the detour only while driving TO the shop — an indoor route that dies
+  hands over to the user rather than sending a still-unstocked toon at the task.
 - **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
   strip, coordinate crop, cog/battle panel, and the rightmost COG LOG column —
   the last 5 cogs and how the classifier named them) as a BGR ndarray and knows
@@ -359,11 +545,22 @@ Next, in order:
    worth doing: the `--f1-settle 0` vs `0.02` vs `auto` A/B (handoff §2 — it is
    about steering *staleness*, not frame rate, and fps cannot show it).
 3. Missing captures: battle target-selection UI (blocks 2+-cog fighting),
-   non-green health bars, sad state, book non-map pages.
+   non-green health bars, sad state, book non-map pages, **NPC dialogue
+   balloons** (the last gap in the indoor UI: a chosen ToonTask goes through a
+   few click-to-continue boxes and `indoor_ui` has no calibration for them), and
+   a gag shop with a **non-empty cart** and with SOUND/DROP unlocked — every
+   cart badge in the one reference capture reads 0, and no capture shows an
+   unlocked cell on a track whose bar is itself blue or cyan.
 4. Door targeting (`navigate_street --target-door <id>`) and homing
    (`--home-cog any`) as standalone street tests.
 
-Known deferred: M4 interiors + NPC dialogue, **a battle the bot didn't start ends the
+`indoor1` was finished 2026-07-29 and all three NPC layouts now drive: its NPC
+node was labelled but still TYPED `door` (it was graphed as one), and a graph of
+only doors has no backbone for GraphPlanner, so the whole layout was refused as
+a candidate. `test_graph_io.ShippedInteriorTests.KNOWN_INCOMPLETE` is empty —
+which is what it is for; half-graph a new interior and it says so there.
+
+Known deferred: NPC dialogue, **a battle the bot didn't start ends the
 run** (FM-15: joining another toon's fight shows no gag panel, so it reads as a
 lost toon, escalates to a book reset that cannot run mid-battle, and the click
 opens Settings — joined battles are inevitable and fine to fight; the fix is to

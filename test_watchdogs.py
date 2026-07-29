@@ -35,11 +35,12 @@ def snap(
     black_screen: bool = False,
     frame=None,
     dead_reckoned: bool = False,
+    leg_index: int = 0,
 ) -> TickSnapshot:
     return TickSnapshot(
         now=now,
         state=state,
-        leg_index=0,
+        leg_index=leg_index,
         leg_description="leg",
         frame=frame,
         position=position,
@@ -98,6 +99,49 @@ class StallDetectorTests(unittest.TestCase):
         ev = self._run(det, positions)
         self.assertIsNotNone(ev)
         self.assertEqual(ev.data["stall"], "hard")
+
+    def test_hard_stall_survives_a_cog_hunt_shuttle_turnaround(self) -> None:
+        """FM-29: half a shuttle cycle ends where it began, 45s and 900 units on.
+
+        The reported symptom, exactly: "hard stall: 2.2 units moved in 45s".
+        A cog hunt walks the length of a street and back forever, so any window
+        straddling a turnaround has ~zero net displacement over a very healthy
+        leg. Driven here on ONE leg index so the spread escape is what has to
+        carry it -- the leg-change re-base is tested separately.
+        """
+        det = StallDetector()
+        # 22s out to +450 units, turn, 23s back: endpoints ~2 units apart.
+        out = [(20.0 * i, 0.0) for i in range(23)]
+        back = [(440.0 - 20.0 * i, 0.0) for i in range(23)]
+        self.assertIsNone(self._run(det, out + back),
+                          "a street traverse and its return is not a stall")
+
+    def test_hard_stall_still_fires_on_a_cog_standoff(self) -> None:
+        """The spread escape must not swallow the case it was carved out of.
+
+        A toon genuinely trapped against a cog shuffles inside a few units;
+        that is far below ``hard_spread_units`` and still a failed run.
+        """
+        det = StallDetector(soft_window_s=1000.0)
+        positions = [(0.0, 0.0) if i % 2 == 0 else (8.0, 0.0) for i in range(50)]
+        ev = self._run(det, positions)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.data["stall"], "hard")
+
+    def test_leg_change_rebases_the_tracker(self) -> None:
+        """Arriving at a leg's target is the mission advancing, by definition."""
+        det = StallDetector(hard_window_s=1000.0)
+        for t in range(14):
+            det.check(snap(float(t), position=(0.0, 0.0), leg_index=0))
+        # The leg advances: pre-arrival samples are a finished journey's.
+        self.assertIsNone(det.check(snap(14.0, position=(0.0, 0.0),
+                                         leg_index=1)))
+        self.assertEqual(len(det._samples), 1)
+        # Two more still samples cannot refill a 15s window on their own.
+        self.assertIsNone(det.check(snap(15.0, position=(0.0, 0.0),
+                                         leg_index=1)))
+        self.assertIsNone(det.check(snap(16.0, position=(0.0, 0.0),
+                                         leg_index=1)))
 
     def test_one_fire_then_rearm_on_progress(self) -> None:
         det = StallDetector(hard_window_s=1000.0)

@@ -67,6 +67,7 @@ class FakeFix:
         used_cached_heading: bool = False,
         dead_reckoned: bool = False,
         blind_seconds: float = 0.0,
+        teleported: bool = False,
     ) -> None:
         self.ready = ready
         self.lost = lost
@@ -76,6 +77,7 @@ class FakeFix:
         self.used_cached_heading = used_cached_heading
         self.dead_reckoned = dead_reckoned
         self.blind_seconds = blind_seconds
+        self.teleported = teleported
         self.smoothed = {"x": position[0], "y": position[1]}
         self.raw = {}
 
@@ -433,8 +435,25 @@ class DriveTickTests(unittest.TestCase):
             ),
         )
         self.assertIn("DEAD RECKONING 1.4s", status)
+        self.assertNotIn("TELEPORT", status)
         self.assertTrue(status.startswith("DRIVING"))
         self.assertIsNotNone(drive.command)
+
+    def test_a_refused_teleport_is_called_out_louder_than_a_blank_panel(
+        self,
+    ) -> None:
+        # Same bridge, different fault: the panel is not unreadable, it read
+        # something the toon could not have walked to and was refused.
+        status = self.tick(
+            DrivingState(),
+            FakePerceived(
+                position=(5.0, 1.0),
+                dead_reckoned=True,
+                blind_seconds=0.4,
+                teleported=True,
+            ),
+        )
+        self.assertIn("DEAD RECKONING 0.4s (TELEPORT)", status)
 
     def test_without_a_fix_it_reports_the_fix_status(self) -> None:
         status = self.tick(

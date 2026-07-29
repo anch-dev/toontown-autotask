@@ -7,13 +7,14 @@ starts driving" sit two checks, both decided here:
     start.  This is a hard stop, not a detour: the same floor the LOW_LAFF
     watchdog uses to abort a run mid-flight, applied before the run begins.
   * **Gag stock** -- when `GagStock.sufficient` is False the task is not
-    refused, it is *deferred*: the bot routes to the gag shop first, waits for
-    the user to restock (indoor navigation and the shopkeeper are theirs for
-    now), detects the exit back onto the street (`building_exit`, on the door
-    blackout alone -- never on a coordinate lock, which cannot come back until
-    the bot stops waiting and starts driving again), **re-reads the gag page**
-    and only then continues to the task -- a still-short read sends it back to
-    waiting.  `RestockTrip` is that whole detour as one pure state machine.
+    refused, it is *deferred*: the bot routes to the gag shop first, walks the
+    toon to the counter when the shop's interior is graphed (`indoor_visit`;
+    the shopkeeper UI stays the user's), waits for the restock, detects the
+    exit back onto the street (`building_exit`, on the door blackout alone --
+    never on a coordinate lock, which cannot come back until the bot stops
+    waiting and starts driving again), **re-reads the gag page** and only then
+    continues to the task -- a still-short read sends it back for another
+    visit.  `RestockTrip` is that whole detour as one pure state machine.
     Unknown stock (no reader wired) never blocks -- it is reported and the run
     proceeds.
 
@@ -134,12 +135,20 @@ def evaluate(
 
 @dataclass
 class GagShopPlan:
-    """Where the gag shop is, so the runner can drive to its door."""
+    """Where the gag shop is, so the runner can drive to its door.
+
+    ``interiors`` is ``{interior graph key: spawn point}`` for that door
+    (``graph_io.interior_candidates``) -- one entry for a shop whose inside is
+    graphed, empty for one that is not.  Non-empty, the detour drives the toon
+    to the counter and back out again; empty, it parks on the doormat and the
+    indoor half stays the user's, as it always was.
+    """
 
     available: bool
     graph_key: Optional[str] = None
     door_node: Any = None
     building: Optional[str] = None
+    interiors: dict = field(default_factory=dict)
     reason: str = ""
 
 
@@ -160,7 +169,7 @@ def plan_gag_shop(
     try:
         from pathlib import Path
 
-        from graph_io import find_building, load_graph
+        from graph_io import find_building, interior_candidates, load_graph
 
         graph = load_graph(Path(graph_path), playground_graph)
         node = find_building(graph, building)
@@ -176,7 +185,11 @@ def plan_gag_shop(
             ),
         )
     return GagShopPlan(
-        True, graph_key=playground_graph, door_node=node, building=building
+        True,
+        graph_key=playground_graph,
+        door_node=node,
+        building=building,
+        interiors=interior_candidates(Path(graph_path), playground_graph, node),
     )
 
 
@@ -184,9 +197,13 @@ def plan_gag_shop(
 # Detecting the return from the shop
 # ---------------------------------------------------------------------------
 
-# The shop door and a task's building door are the same problem, so the watcher
-# lives in its own module and both flows share it (see building_exit.py for why
-# it counts blackouts and never looks at the coordinate lock).
+# The shop door and a task's building door are the same problem -- the same
+# camera change, the same walk to a counter, the same wait, the same walk out --
+# so the whole indoor half lives in its own module and both flows share it. The
+# door watcher underneath it is re-exported here because the restock tests and
+# the dashboard still name it (see building_exit.py for why it counts blackouts
+# and never looks at the coordinate lock).
+import indoor_visit  # noqa: E402
 from building_exit import (  # noqa: E402 - re-exported for the trip below
     ENTERING,
     EXITED,
@@ -206,39 +223,129 @@ ShopExitWatcher = BuildingExitWatcher
 
 # Trip phases.
 DRIVING = "DRIVING"      # on the way to the shop door
-AT_DOOR = "AT_DOOR"      # parked outside, waiting for the toon to come back out
+AT_DOOR = "AT_DOOR"      # at the shop, waiting for the toon to come back out
 CHECKING = "CHECKING"    # a fresh gag read is in flight
 READY = "READY"          # stocked; the task may run
 
 
 class RestockTrip:
-    """The whole gag-shop detour: drive, wait outside, re-read, resume.
+    """The whole gag-shop detour: drive, do the shop, re-read, resume.
 
-    Pure and clock-injected like the :class:`ShopExitWatcher` it owns; the loop
-    supplies the arrival edge, the per-tick coordinate readiness and the gag
-    read.  Two things it exists to get right:
+    Pure and clock-injected like the watchers it owns; the loop supplies the
+    arrival edge, the per-tick screen state and the gag read.  Three things it
+    exists to get right:
 
-    * **The exit watcher is armed only at the door.**  Fed from the moment START
-      was pressed it counts the blackout of the tunnel a street-side toon takes
-      back into the playground as the trip into the shop, and "confirms" an exit
-      from a shop nobody ever entered, abandoning the detour mid-drive.
+    * **The indoor machine is armed only on arrival.**  Fed from the moment
+      START was pressed it counts the blackout of the tunnel a street-side toon
+      takes back into the playground as the trip into the shop, and "confirms"
+      an exit from a shop nobody ever entered, abandoning the detour mid-drive.
     * **Coming back out is not coming back stocked.**  The exit only earns a
       fresh gag read; :meth:`restocked` decides, and a still-short read sends
-      the trip back to waiting rather than into fights it cannot finish.
+      the trip back for another visit rather than into fights it cannot finish.
+    * **The indoor half is the shared one.**  :class:`indoor_visit.IndoorVisit`
+      does the camera change, the walk to the counter, the wait for the shop
+      panel to close and the walk back out -- the same machine a task's
+      building visit drives, because it is the same problem.  A shop whose
+      inside is not graphed falls back inside that machine to "park and wait
+      for the user", which is what this trip did before interiors existed.
     """
 
     def __init__(self, option: Any, plan: Any, *, confirm_s: float = 1.5) -> None:
         self.option = option
         self.plan = plan
         self.phase = DRIVING
-        self.watcher = ShopExitWatcher(confirm_s=confirm_s)
+        self.confirm_s = confirm_s
+        self.indoor: Any = None      # IndoorVisit, from arrival to the exit
         self.rounds = 0          # completed shop visits (i.e. gag re-reads)
         self.gags: Any = None
+        self._pending_action: Optional[str] = None
 
     @property
     def waiting(self) -> bool:
-        """True while the bot is parked outside expecting the user."""
+        """True from arriving at the shop until the confirmed walk back out."""
         return self.phase == AT_DOOR
+
+    @property
+    def interiors(self) -> dict:
+        """``{interior graph key: spawn point}`` for the shop's door."""
+        return dict(getattr(self.plan, "interiors", None) or {})
+
+    @property
+    def interior(self) -> Optional[str]:
+        """The interior the bot decided it walked into, once it has decided."""
+        return None if self.indoor is None else self.indoor.interior
+
+    @property
+    def leaving(self) -> bool:
+        """True while the bot is driving the toon back out to the street."""
+        return self.indoor is not None and self.indoor.leaving
+
+    @property
+    def driving_inside(self) -> bool:
+        """True while an indoor mission the bot asked for is being driven."""
+        return self.indoor is not None and self.indoor.driving
+
+    @property
+    def phase_changed(self) -> bool:
+        """Did the indoor machine cross a phase boundary on the last tick?
+
+        The loop puts :meth:`describe_inside` on the console when it did.  The
+        machine's give-up routes -- an unplaceable spawn above all -- raise no
+        action at all, so without this the detour goes quiet at the exact
+        moment the user needs to know the bot has handed the room back.
+        """
+        return self.indoor is not None and self.indoor.phase_changed
+
+    @property
+    def outside_graph(self) -> Optional[str]:
+        """Where a confirmed exit puts the toon (``MissionRunner.adopt_area``).
+
+        Entering a graphed interior moves ``CurrentArea`` into it and nothing
+        moves it back out, because the exit mission ends in DONE rather than in
+        another leg.
+        """
+        if self.indoor is None:
+            return None
+        return self.indoor.outside_graph
+
+    def abandon_approach(self) -> None:
+        """The walk to the counter would not load -- over to the user."""
+        if self.indoor is not None:
+            self.indoor.abandon_approach()
+
+    def abandon_exit(self) -> None:
+        """The exit mission would not load -- fall back to waiting for the user."""
+        if self.indoor is not None:
+            self.indoor.abandon_exit()
+
+    def describe_inside(self) -> str:
+        """Dashboard line for whichever part of the shop visit is running.
+
+        Shop-specific rather than :meth:`indoor_visit.IndoorVisit.describe`'s
+        generic NPC wording, because what the user has to DO differs and the
+        line is the only instruction they get.
+        """
+        if self.indoor is None:
+            return "at the gag shop - buy gags and walk back out"
+        visit = self.indoor
+        if visit.phase == indoor_visit.ENTERING:
+            return "in the shop - settling"
+        if visit.phase == indoor_visit.CAMERA:
+            return "in the shop - fixing the camera"
+        if visit.phase == indoor_visit.LOCATING:
+            return "in the shop - finding the counter"
+        if visit.approaching:
+            return "walking to the counter"
+        if visit.leaving:
+            return "leaving the gag shop"
+        if visit.exited:
+            return "back outside - checking the bag"
+        if visit.interior is None:
+            # Carry the machine's reason: this is the branch where the bot has
+            # given up on driving, and "why" is the only actionable half of it.
+            why = f" ({visit.reason})" if visit.reason else ""
+            return f"in the shop{why} - buy gags and walk back out"
+        return "at the counter - buy gags, I'll drive us out when you're done"
 
     @property
     def gag_summary(self) -> str:
@@ -246,38 +353,79 @@ class RestockTrip:
         return describe() if callable(describe) else "unknown"
 
     def arrive(self) -> None:
-        """The runner reached the shop door -- start watching for the exit.
+        """The runner reached the shop door -- hand over to the indoor machine.
 
         Called on the tick the mission reaches DONE, which for a drive-through
-        door leg is the first frame of the entry blackout: the watcher is armed
+        door leg is the first frame of the entry blackout: the machine is armed
         mid-crossing so the shop interior is not mistaken for the street.
         """
-        if self.phase == DRIVING:
-            self.phase = AT_DOOR
-            self.watcher.arm()
+        if self.phase != DRIVING:
+            return
+        self.phase = AT_DOOR
+        self.indoor = indoor_visit.IndoorVisit(
+            self.interiors,
+            outside_graph=getattr(self.plan, "graph_key", None),
+            exit_confirm_s=self.confirm_s,
+        )
 
-    def update(self, now: float, black_screen: bool) -> bool:
+    def update(
+        self,
+        now: float,
+        black_screen: bool,
+        *,
+        coords_ready: bool = True,
+        position: Any = None,
+        mission_done: bool = False,
+    ) -> bool:
         """Feed one tick; True once the toon is back out and a re-read is due.
 
         Deliberately inert outside :data:`AT_DOOR`: the drive there ends in a
         tunnel blackout of its own, and that is not a shop visit.
+
+        ``coords_ready`` is the SCREEN's coordinate lock (never the dead
+        reckoning bridge's -- see :mod:`indoor_visit`), which is doing two jobs
+        indoors: identifying the interior from the toon's first pose, and
+        spotting the shop panel that covers the readout going away and coming
+        back.  Its default keeps callers that only care about the door working
+        unchanged.
+
+        Any action the indoor machine raises other than "done" is stashed for
+        :func:`restock_tick` to hand to the loop, because performing it means
+        pressing keys or loading a mission and this class does neither.
         """
-        if self.phase != AT_DOOR:
+        if self.phase != AT_DOOR or self.indoor is None:
             return False
-        if not self.watcher.update(now, black_screen):
-            return False
-        self.phase = CHECKING
-        return True
+        action = self.indoor.update(
+            now,
+            coords_ready=coords_ready,
+            black_screen=black_screen,
+            position=position,
+            mission_done=mission_done,
+        )
+        if action == indoor_visit.DONE:
+            self.phase = CHECKING
+            return True
+        if action != indoor_visit.WAIT:
+            self._pending_action = action
+        return False
+
+    def pending_action(self) -> Optional[str]:
+        """Pop the one-shot indoor action the loop still has to perform."""
+        action, self._pending_action = self._pending_action, None
+        return action
 
     def wait_again(self) -> None:
         """Go back to watching the door, re-armed from OUTSIDE.
 
         Outside is the honest parity here: the previous crossing was confirmed,
         so the toon is on the street and the next blackout is the way back IN.
-        Without the re-arm the watcher would still be holding EXITED and the
-        book closing on this check would read as another visit.
+        Without the re-arm the book closing on this check would read as another
+        visit.  The indoor machine is dropped rather than re-armed for the same
+        reason -- the toon is out here now, so the next visit starts from the
+        drive in and arms a fresh one on arrival.
         """
-        self.watcher.reset()
+        self.indoor = None
+        self._pending_action = None
         self.phase = AT_DOOR
 
     def restocked(self, gags: Any) -> bool:
@@ -286,15 +434,19 @@ class RestockTrip:
         Unknown stock (nothing could be read) does not block, exactly as
         :func:`evaluate` treats it: the trip has already been made and the user
         is standing right there to see the verdict.
+
+        Still short means another visit, so the trip goes back to
+        :data:`DRIVING` and the caller re-loads the shop mission -- the bot
+        walks the toon back in rather than parking on the street waiting for
+        the user to do it.
         """
         self.gags = gags
         self.rounds += 1
         if gags is None or getattr(gags, "sufficient", True):
             self.phase = READY
             return True
-        # Still short: back to the door, re-armed so the book closing on this
-        # very check cannot read as another visit.
         self.wait_again()
+        self.phase = DRIVING
         return False
 
 
@@ -309,10 +461,18 @@ _DONE = "DONE"
 
 # What the loop should do about the trip this tick.
 CONTINUE = "CONTINUE"    # nothing to do
-ARRIVED = "ARRIVED"      # just parked at the shop -- announce it, once
+ARRIVED = "ARRIVED"      # just reached the shop -- announce it, once
 RECHECK = "RECHECK"      # back outside -- start the gag re-read
 CANCEL = "CANCEL"        # the trip is over (a reset or STOP ate it)
 ABORT = "ABORT"          # the drive there failed -- park and say why
+# The indoor machine's own actions, relayed verbatim: the loop presses the
+# camera keys and loads the walk-in / walk-out missions, because this module
+# does neither. Their names come from `indoor_visit` so there is exactly one
+# vocabulary for them (CAMERA_IN / APPROACH / LEAVE / CAMERA_OUT).
+CAMERA_IN = indoor_visit.CAMERA_IN
+APPROACH = indoor_visit.APPROACH
+LEAVE = indoor_visit.LEAVE
+CAMERA_OUT = indoor_visit.CAMERA_OUT
 
 
 def restock_tick(
@@ -322,6 +482,8 @@ def restock_tick(
     failure: Any = None,
     now: float = 0.0,
     black_screen: bool = False,
+    coords_ready: bool = True,
+    position: Any = None,
 ) -> str:
     """One tick of a live restock trip: runner state in, an action out.
 
@@ -335,15 +497,50 @@ def restock_tick(
     * A trip's ``DONE`` is not the end of the run and its ``FAILED`` is not a
       dead bot: the caller must park on :data:`ABORT` rather than let the loop's
       terminal-state break exit the process.
+
+    Two subtleties in the gating below:
+
+    * ``failure`` aborts the TRIP only while the bot is driving to the shop.  An
+      indoor mission that fails is one route that would not build, with the user
+      standing right there -- the machine falls back to waiting for them to walk
+      out, and killing the detour over it would send a still-unstocked toon at
+      the task.
+    * The ``DONE`` gate has one deliberate hole: while an indoor mission is
+      being driven the runner is ACQUIRING/DRIVING again, and the watchers still
+      have to be fed or the exit blackout is never counted.  It stays a hole
+      rather than "feed whenever AT_DOOR" because a book reset firing while the
+      bot waits at the counter blacks the screen twice on its own, and those are
+      not door crossings.
     """
-    if failure is not None:
+    if failure is not None and not trip.driving_inside:
         return ABORT
     if state == _IDLE:
         return CANCEL
-    if state != _DONE:
-        return CONTINUE                     # still driving there
-    arriving = trip.phase == DRIVING
-    trip.arrive()                           # no-op once AT_DOOR
-    if trip.update(now, black_screen):
+    arriving = False
+    if trip.phase == DRIVING:
+        if state != _DONE:
+            return CONTINUE                 # still driving there
+        trip.arrive()
+        arriving = True
+    elif state != _DONE and not trip.driving_inside:
+        return CONTINUE
+    if failure is not None:
+        # An indoor route died. Hand it back to the user rather than the whole
+        # detour; the exit watcher is still running to catch their walk out.
+        if trip.leaving:
+            trip.abandon_exit()
+        else:
+            trip.abandon_approach()
+        return CONTINUE
+    if trip.update(
+        now,
+        black_screen,
+        coords_ready=coords_ready,
+        position=position,
+        mission_done=(state == _DONE),
+    ):
         return RECHECK
+    action = trip.pending_action()
+    if action is not None:
+        return action
     return ARRIVED if arriving else CONTINUE

@@ -20,6 +20,8 @@ import unittest
 
 from dead_reckoning import (
     MAX_BLIND_SECONDS,
+    TELEPORT_SLACK_UNITS,
+    TELEPORT_SPEED_UNITS_S,
     DeadReckoner,
     MotionModel,
     WALK_SPEED_UNITS_S,
@@ -204,6 +206,101 @@ class BlindWindowTests(unittest.TestCase):
         self.assertEqual(DeadReckoner().max_seconds, 3.0)
 
 
+class TeleportRejectionTests(unittest.TestCase):
+    """A reported pose no amount of walking explains is refused, not believed.
+
+    The smoother cannot make this call on its own: its reference is the
+    previous accepted SAMPLE, and it drops that reference after LOST_AFTER, so
+    a misread that persists re-locks the window with nothing to contradict it.
+    The reckoner is the only thing still holding the last real pose.
+    """
+
+    def test_a_huge_jump_is_refused_and_bridged(self):
+        """FM-7's ~440-unit misread, arriving as a perfectly ready fix."""
+        reckoner = DeadReckoner(model=INSTANT)
+        lock(reckoner, at=0.0, position=(-458.0, -119.0), heading=270.0,
+             keys=FORWARD)
+        estimate = lock(reckoner, at=0.1, position=(-18.0, -119.0),
+                        heading=270.0, keys=FORWARD)
+        self.assertIsNotNone(estimate)
+        self.assertTrue(estimate.rejected)
+        self.assertEqual(reckoner.teleports_rejected, 1)
+        # Reckoned on from where the toon really was, not jumped to the misread.
+        self.assertAlmostEqual(
+            estimate.position[0], -458.0 + WALK_SPEED_UNITS_S * 0.1, places=3
+        )
+
+    def test_refusing_does_not_restart_the_runway(self):
+        """A misread that persists must expire the bridge, not renew it."""
+        reckoner = DeadReckoner(max_seconds=3.0, model=INSTANT)
+        lock(reckoner, at=0.0, position=(0.0, 0.0), heading=270.0)
+        now = 0.0
+        while now < 2.9 - 1e-9:
+            now = round(now + 0.1, 4)
+            self.assertIsNotNone(lock(reckoner, at=now, position=(9000.0, 0.0)))
+        # Out of runway: the screen wins, however implausible it looked.
+        self.assertIsNone(lock(reckoner, at=3.1, position=(9000.0, 0.0)))
+        self.assertFalse(reckoner.active)
+        # And the next tick re-anchors there rather than refusing forever.
+        self.assertIsNone(lock(reckoner, at=3.2, position=(9000.0, 0.0)))
+
+    def test_ordinary_walking_is_never_refused(self):
+        reckoner = DeadReckoner(model=INSTANT)
+        position = (0.0, 0.0)
+        now = 0.0
+        while now < 5.0 - 1e-9:
+            now = round(now + 0.05, 4)
+            position = (position[0] + WALK_SPEED_UNITS_S * 0.05, 0.0)
+            self.assertIsNone(
+                lock(reckoner, at=now, position=position, heading=270.0,
+                     keys=FORWARD)
+            )
+        self.assertEqual(reckoner.teleports_rejected, 0)
+
+    def test_the_budget_grows_with_the_blind_window(self):
+        """The test is a speed, so a long gap legitimately covers more ground."""
+        reckoner = DeadReckoner(model=INSTANT)
+        lock(reckoner, at=0.0, position=(0.0, 0.0), heading=270.0)
+        far = TELEPORT_SLACK_UNITS + TELEPORT_SPEED_UNITS_S * 1.0 + 1.0
+        # Too far for one tick...
+        self.assertIsNotNone(lock(reckoner, at=0.05, position=(far, 0.0)))
+        # ...but the same distance after a second of walking is fine.
+        reckoner = DeadReckoner(model=INSTANT)
+        lock(reckoner, at=0.0, position=(0.0, 0.0), heading=270.0)
+        self.assertIsNone(lock(reckoner, at=1.0, position=(far - 2.0, 0.0)))
+
+    def test_a_wedged_toon_is_believed_when_the_panel_returns(self):
+        """Why the check is anchored on the last fix, not on the estimate.
+
+        The bot holds forward against street geometry: the estimate runs 60
+        units up the street while the toon has not moved. Measured against the
+        estimate, the truth coming back would look like a 60-unit teleport --
+        and refusing it would strand the run on a pose it invented.
+        """
+        reckoner = DeadReckoner(max_seconds=3.0, model=INSTANT)
+        lock(reckoner, at=0.0, position=(0.0, 0.0), heading=270.0, keys=FORWARD)
+        estimate = blind(reckoner, at=2.9, keys=FORWARD)
+        self.assertGreater(estimate.position[0], 55.0)
+        self.assertIsNone(
+            lock(reckoner, at=2.95, position=(0.0, 0.0), heading=270.0,
+                 keys=FORWARD)
+        )
+        self.assertEqual(reckoner.teleports_rejected, 0)
+
+    def test_the_first_fix_is_always_believed(self):
+        reckoner = DeadReckoner(model=INSTANT)
+        self.assertIsNone(lock(reckoner, at=0.0, position=(9999.0, -9999.0)))
+
+    def test_reset_drops_the_anchor_so_a_new_frame_locks(self):
+        """A tunnel IS a relocation; judging it against the old frame refuses
+        every coordinate the new one reports."""
+        reckoner = DeadReckoner(model=INSTANT)
+        lock(reckoner, at=0.0, position=(0.0, 0.0))
+        reckoner.reset()
+        self.assertIsNone(lock(reckoner, at=0.1, position=(4000.0, 4000.0)))
+        self.assertEqual(reckoner.teleports_rejected, 0)
+
+
 class KeyControllerMotionTests(unittest.TestCase):
     """``motion`` is what the reckoner believes; ``state`` is only intent."""
 
@@ -309,6 +406,60 @@ class PerceptionBridgeTests(unittest.TestCase):
         self.assertTrue(fix.dead_reckoned)
         self.assertAlmostEqual(fix.position[0], -458.0 + WALK_SPEED_UNITS_S * 0.5,
                                places=3)
+
+    def test_a_smoother_outlier_bridges_instead_of_freezing_the_median(self):
+        """``ready`` survives a rejection -- but the pose behind it does not.
+
+        The window is still full, so the smoother keeps publishing the median
+        from BEFORE the misread. Re-anchoring on that every tick would hold the
+        follower on a stale pose and restart the runway, so the blind window
+        would not even begin until the smoother gave up 0.25 s later.
+        """
+        self.locked(0.0, position=(10.0, 0.0))
+        fix = self.perception._bridge(
+            self.fix(
+                status="COORDINATE OUTLIER",
+                lost=False,
+                ready=True,
+                position=(10.0, 0.0),      # the frozen median
+                heading=270.0,
+                smoothed={"x": 10.0, "y": 0.0, "h": 270.0},
+                teleported=True,
+            ),
+            0.5,
+        )
+        self.assertTrue(fix.dead_reckoned)
+        self.assertTrue(fix.teleported)
+        self.assertIn("(teleport)", fix.status)
+        self.assertAlmostEqual(
+            fix.position[0], 10.0 + WALK_SPEED_UNITS_S * 0.5, places=3
+        )
+
+    def test_a_relocked_teleport_is_refused_at_the_bridge(self):
+        """The hole the smoother cannot see: it cleared its own reference.
+
+        After LOST_AFTER the sample window is dropped and ``_last_accepted``
+        with it, so five teleported reads re-lock and arrive here as a
+        perfectly ordinary ready fix. The reckoner still remembers the truth.
+        """
+        self.locked(0.0, position=(-458.0, -119.0))
+        fix = self.perception._bridge(
+            self.fix(
+                status="ACQUIRING COORDINATES",
+                lost=False,
+                ready=True,
+                position=(-18.0, -119.0),
+                heading=270.0,
+                smoothed={"x": -18.0, "y": -119.0, "h": 270.0},
+            ),
+            0.4,
+        )
+        self.assertTrue(fix.dead_reckoned)
+        self.assertTrue(fix.teleported)
+        self.assertFalse(fix.real_ready)
+        self.assertAlmostEqual(
+            fix.position[0], -458.0 + WALK_SPEED_UNITS_S * 0.4, places=3
+        )
 
     def test_no_reckoner_configured_is_the_old_behaviour(self):
         self.perception.dead_reckoning = None

@@ -241,6 +241,32 @@ class _RunTrackingPolicy:
             reset()
 
 
+class _FleePolicy:
+    """Always RUN: the caller wants OUT of this fight, not to win it.
+
+    Duck-typed exactly like :class:`_RunTrackingPolicy` (``run_battle`` only
+    ever calls ``choose``), and ``CombatAction`` is imported lazily inside it so
+    asking for a flee never drags the cv2-backed combat stack into a
+    module-level import -- the same rule the rest of this module follows.
+
+    RUN is a real exit and not merely a surrender: clicking RUN in a street
+    battle puts the toon back in the playground, which is where the caller
+    asking to flee wants to be.  The wrapper above it still sees ``kind ==
+    "run"`` on the first decision, so the handler's existing ran-away path
+    (escalate -> RESET chain -> park in IDLE) runs unchanged.
+    """
+
+    def choose(self, state: Any):
+        from combat_policy import CombatAction
+        return CombatAction(kind="run")
+
+    def commit(self) -> None:
+        pass
+
+    def reset(self) -> None:
+        pass
+
+
 class _OneShotMachine:
     """Drive a ``run_battle``-style callable to completion in one ``advance``.
 
@@ -353,6 +379,10 @@ class BattleHandler(BaseStateHandler):
         self._deadline: Optional[float] = None
         self._wrapped_policy: Optional[_RunTrackingPolicy] = None
         self._actions: Any = None
+        # Set by :meth:`request_flee` for the CURRENT fight only: the caller has
+        # decided this battle is not worth winning.  Cleared by ``enter``, so it
+        # never leaks into the next one.
+        self._flee_reason: Optional[str] = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -363,6 +393,27 @@ class BattleHandler(BaseStateHandler):
         self._machine = None
         self._attempt = 0
         self._deadline = None
+        # A flee request belongs to one fight. It arrives AFTER this (the
+        # executor sees BATTLE in its post_update, on the same tick the runner
+        # entered it), so clearing here cannot eat the request it is about to
+        # make -- but it does stop the next unrelated bump-fight inheriting it.
+        self._flee_reason = None
+
+    def request_flee(self, reason: str = "") -> None:
+        """Run from THIS fight instead of fighting it.
+
+        For a caller that was in the middle of something the battle interrupted
+        and would rather be back in the playground than win: the executor's
+        book check (see task_executor's VERIFY phase).  Takes effect on the
+        next decision either way -- the flag steers a not-yet-built attempt,
+        and the live policy is swapped underneath the tracking wrapper for an
+        attempt already running, since a fight is normally already in flight by
+        the time anyone notices it started.
+        """
+        self._flee_reason = reason or "flee requested"
+        self.log(f"battle: {self._flee_reason} -- running instead of fighting")
+        if self._wrapped_policy is not None:
+            self._wrapped_policy.base = _FleePolicy()
 
     # -- helpers -----------------------------------------------------------
 
@@ -396,7 +447,10 @@ class BattleHandler(BaseStateHandler):
         from combat_policy import ThrowSquirtPolicy
 
         self._attempt += 1
-        base_policy = self._policy or ThrowSquirtPolicy()
+        if self._flee_reason is not None:
+            base_policy = _FleePolicy()
+        else:
+            base_policy = self._policy or ThrowSquirtPolicy()
         self._wrapped_policy = _RunTrackingPolicy(base_policy)
         if self._actions_factory is not None:
             self._actions = self._actions_factory(self._capture)

@@ -1077,6 +1077,49 @@ def _inside(line: TextLine, box: tuple[int, int, int, int]) -> bool:
     return (x0 - 6 <= line.cx <= x1 + 6) and (y0 - 6 <= line.cy <= y1 + 6)
 
 
+def _on_the_bar(line: TextLine, box: tuple[int, int, int, int]) -> bool:
+    """Is ``line`` the "N of M ..." text printed on the progress bar?
+
+    ``Card.bar_box`` is the bar's coloured FILL, not the bar: the unfilled
+    remainder is the same cream as the card and nothing detects it.  A task at
+    1 of 3 therefore paints only the left third, and the centred "1 of 3
+    defeated" has its centre outside that box -- :func:`_inside` misses it, the
+    card falls back to the bottom-line probe, and a 2-of-3 card (fill past the
+    middle) works while a 1-of-3 card does not.  The fill is exactly as tall as
+    the bar and starts at its left edge, so the ROW is the reliable half of the
+    match; horizontally it is enough that the line overlaps at all.
+    """
+    x0, y0, x1, y1 = box
+    return (y0 - 6 <= line.cy <= y1 + 6
+            and line.x0 <= x1 + 6 and line.x1 >= x0 - 6)
+
+
+# How much of the card's width the middle band spans.  Every line the layout
+# puts on a card -- header, target, location, caption, progress bar -- is
+# centred or spans the text column, so a line that never reaches the middle is
+# not text (see :func:`_reaches_middle`).
+_MIDDLE_BAND = (0.25, 0.75)
+
+
+def _reaches_middle(line: TextLine, width: int) -> bool:
+    """Could ``line`` be a line of body text, or is it scroll furniture?
+
+    The scroll's rolled ends shade into small dark blobs that hug the card's
+    left and right edges; one survives the ink filters as a 26 px "line" in the
+    bottom-left corner of a real ToonTasks capture.  It is not readable text,
+    but BOTH body-layout rules below are positional and a stray line beneath
+    the text block breaks them: the progress bar is the bottom-most line, and
+    the location block is read bottom-up until the first non-location.  Live
+    that one blob cost a WANTED card its whole reading -- the location scan
+    stopped before "Toontown Central", which left it in ``leftover``, which the
+    wrapped-target join then glued onto the target line as "3 Cashbots
+    ToontownCentral" (so the cog snapped to nothing and the hunt went generic),
+    and the progress probe read the blob instead of "1 of 3 defeated".
+    """
+    return (line.x1 > _MIDDLE_BAND[0] * width
+            and line.x0 < _MIDDLE_BAND[1] * width)
+
+
 def _caption_of(line: TextLine,
                 icon: tuple[int, int, int, int]) -> bool:
     ix0, iy0, ix1, iy1 = icon
@@ -1204,7 +1247,7 @@ def parse_card(card_bgr: np.ndarray, reader=None,
     bar_line = None
     if card.bar_box:
         for line in body_lines:
-            if _inside(line, card.bar_box):
+            if _on_the_bar(line, card.bar_box):
                 bar_line = line
                 break
     # a line vertically inside the icon band (not under it) is the card's
@@ -1278,7 +1321,8 @@ def parse_card(card_bgr: np.ndarray, reader=None,
 
     plain = [l for l in body_lines
              if l is not bar_line and l is not mid_label
-             and l not in captions]
+             and l not in captions
+             and _reaches_middle(l, card.bgr.shape[1])]
     # everything below the icon band (or below the header) is body text
     icon_bottom = max((b[3] for b in card.icon_boxes), default=0)
     caption_bottom = max((c.y1 for c in captions), default=icon_bottom)

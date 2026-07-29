@@ -69,6 +69,7 @@ from navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
     GraphPlanner,
+    NodeArea,
     PathFollower,
     Point,
     distance,
@@ -94,7 +95,12 @@ from street_runtime import (
     keep_window_on_top,
     parse_f1_settle,
     resolve_target_node,
+    tap_key,
 )
+
+# The indoor half of a building visit: the camera key, how many presses, and
+# the action vocabulary the executor and the restock trip both speak.
+import indoor_visit
 
 
 BLACK_SCREEN_THRESHOLD = 0.95
@@ -338,6 +344,14 @@ class Leg:
     ``target`` must always be the walkable equivalent (the tunnel back to that
     playground) and every consumer that resolves targets keeps working
     unchanged. See :meth:`MissionRunner._teleport_ready`.
+
+    ``arrival_radius`` (default None = PathFollower's own 7.0) is how close this
+    leg calls arrived. It exists for INTERIORS: the graphed rooms are 19-40
+    units from doormat to NPC, so the street default stops the toon well short
+    of whoever it was sent to stand in front of. When set it OVERRIDES the
+    target node's own ``area_size`` -- ``plan_leg`` zeroes the final node area
+    to hand arrival over to it -- so a leg's idea of "close enough" cannot be
+    silently widened by how the graph happened to be authored.
     """
 
     graph_name: str
@@ -346,6 +360,7 @@ class Leg:
     avoidance: bool = True
     home_target: HomeTarget | None = None
     teleport_to: str | None = None
+    arrival_radius: float | None = None
 
     @property
     def description(self) -> str:
@@ -404,6 +419,10 @@ AREA_DISPLAY_NAMES = {
     "seaweedstreet": "Seaweed Street",
     "punchlineplace": "Punchline Place",
     "sillystreet": "Silly Street",
+    # Interiors. A door transition sets CurrentArea to the interior's graph,
+    # so these are what the dashboard reads out while the toon is indoors.
+    "gagshop": "Gag Shop",
+    "toonhq": "Toon HQ",
 }
 
 
@@ -560,8 +579,20 @@ def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
         log(f"Plan refused: {drive.plan_failure.describe()}")
         return
     drive.route = route
+    node_areas = route.node_areas
+    follower_kwargs = {}
+    if leg.arrival_radius is not None:
+        # The leg's radius is AUTHORITATIVE, so the final node area is zeroed
+        # to hand arrival over to it. PathFollower only consults
+        # ``arrival_radius`` for a zero-sized final area, and a node authored
+        # with any area at all (Graph Studio stamps waypoints 40 by default)
+        # would otherwise swallow the whole of a 19-unit interior and report
+        # the toon arrived at the NPC the moment it walked through the door.
+        follower_kwargs["arrival_radius"] = leg.arrival_radius
+        node_areas = node_areas[:-1] + (NodeArea(node_areas[-1].center, 0.0),)
     drive.follower = PathFollower(
-        route.points, corridors=route.corridors, node_areas=route.node_areas
+        route.points, corridors=route.corridors, node_areas=node_areas,
+        **follower_kwargs,
     )
     log(f"Route {route.node_ids}; start snap {route.start_distance:.1f} units")
 
@@ -629,6 +660,10 @@ def steer_leg(
         # the screen. It is the only cue that the panel is unreadable, because
         # the whole bridge exists to keep the status from saying so.
         status += f" | DEAD RECKONING {perceived.fix.blind_seconds:.1f}s"
+        if perceived.fix.teleported:
+            # Louder than a plain bridge: the panel is not blank, it is lying,
+            # and the pose being steered on is the one the screen was refused.
+            status += " (TELEPORT)"
     return status
 
 
@@ -910,6 +945,11 @@ class MissionRunner:
     # terminal state, or a recovery handler running its own show).
     DRIVING_STATES = (ACQUIRING, DRIVING, ENTERING_TUNNEL, TRANSITION)
 
+    # States a confirmed battle preempts. ENTERING_TUNNEL is absent on purpose:
+    # the black screen it is waiting for suppresses the battle signal anyway,
+    # and its own timeout is the right answer there.
+    BATTLE_ENTRY_STATES = (ACQUIRING, DRIVING, TRANSITION)
+
     STATUS = {
         IDLE: "IDLE - WAITING TO START",
         ACQUIRING: "WAITING FOR COORDINATES",
@@ -1078,7 +1118,39 @@ class MissionRunner:
         if self.state_entered is None:
             self.state_entered = now
             self._last_progress = now
-        if observation.panel_blocked and self.state in self.DRIVING_STATES:
+        # A real battle hides the coordinate panel, so the battle signal
+        # only counts while coordinates are lost and the screen is not a
+        # loading blackout; it must hold for battle_confirm_ticks
+        # consecutive ticks before the runner believes it.
+        #
+        # Counted ABOVE the panel_blocked branch below, and deliberately: a cog
+        # can walk into the toon while the bot is holding its own book open, and
+        # with this accounting on the far side of that early return the FSM was
+        # blind to it for the whole read. Live 2026-07-28 that let a bump-fight
+        # during the executor's VERIFY check run unnoticed to the point where
+        # the coords-lost watchdog escalated into a book reset the game will not
+        # serve mid-battle (the FM-15 ending, reached down the VERIFY path). The
+        # signal is safe to trust here because ``is_battle_frame`` gates on the
+        # RED gag panel's colour and aspect -- the open book is a cream page and
+        # cannot produce one -- and battle_confirm_ticks still applies.
+        if (
+            observation.battle
+            and not observation.coordinates_ready
+            and not observation.black_screen
+        ):
+            self._battle_ticks += 1
+        else:
+            self._battle_ticks = 0
+        battle_confirmed = (
+            self._battle_ticks >= self.battle_confirm_ticks
+            and self.state in self.BATTLE_ENTRY_STATES
+        )
+
+        if (
+            observation.panel_blocked
+            and self.state in self.DRIVING_STATES
+            and not battle_confirmed
+        ):
             # The bot has the Shticker book open over the F1 panel (the
             # executor verifying a believed-complete task, or the refresh after
             # a building visit). Coordinates are unreadable BY
@@ -1089,7 +1161,10 @@ class MissionRunner:
             # itself holding the book. Keys are released for the same reason --
             # steering blind into a shop door is the other way this ends badly.
             # Handler states (BATTLE/RESET) are excluded: the reset opens the
-            # book on purpose and must keep running.
+            # book on purpose and must keep running. A CONFIRMED battle is
+            # excluded too and falls through to the entry below: the book read
+            # is worthless once the screen belongs to a fight, and the fight is
+            # the thing that has to be dealt with.
             elapsed = 0.0 if previous_now is None else now - previous_now
             for attr in ("state_entered", "_last_progress", "_coords_lost_since"):
                 value = getattr(self, attr)
@@ -1100,24 +1175,9 @@ class MissionRunner:
             self._coords_lost_since = None
         elif self._coords_lost_since is None:
             self._coords_lost_since = now
-        # A real battle hides the coordinate panel, so the battle signal
-        # only counts while coordinates are lost and the screen is not a
-        # loading blackout; it must hold for battle_confirm_ticks
-        # consecutive ticks before the runner believes it.
-        if (
-            observation.battle
-            and not observation.coordinates_ready
-            and not observation.black_screen
-        ):
-            self._battle_ticks += 1
-        else:
-            self._battle_ticks = 0
 
         release_keys = False
-        if (
-            self.state in (self.ACQUIRING, self.DRIVING, self.TRANSITION)
-            and self._battle_ticks >= self.battle_confirm_ticks
-        ):
+        if battle_confirmed:
             # Battle entry preempts the wiggle-state handlers so neither
             # the reacquire nor the stuck timeout can fire on this tick.
             release_keys = True
@@ -2643,6 +2703,10 @@ def main() -> None:
     # coord-lock: the two together say "the OCR missed 18% of ticks and the
     # bridge covered 15 of them", which neither number can say alone.
     perf_reckoned = 0
+    # Reported poses refused as teleports over the window. Separate from
+    # ``reckon`` because it is a different fault: reckon says the panel went
+    # unreadable, teleport says it read something and it was wrong.
+    perf_teleports = 0
     # Staleness of the captured frame, averaged over the report window. Not
     # derivable from the loop rate, and it is what "30 fps but laggy" is.
     perf_age_ms = 0.0
@@ -3400,7 +3464,7 @@ def main() -> None:
         nonlocal dash_ms, tick_ms, perf_at, perf_ticks, perf_tick_ms, perf_dash_ms
         nonlocal status_at, perf_paint_ms, perf_pump_ms, perf_render_ms
         nonlocal perf_locked, perf_reckoned, perf_age_ms, perf_age_n
-        nonlocal perf_worst_ms
+        nonlocal perf_worst_ms, perf_teleports
         dash_started = time.perf_counter()
         # The bot half of the tick: perception, planning, keys. Reported
         # separately from the dashboard half because they are starved by
@@ -3516,6 +3580,8 @@ def main() -> None:
             perf_locked += 1
         if perceived.fix.dead_reckoned:
             perf_reckoned += 1
+        if perceived.fix.teleported:
+            perf_teleports += 1
         if perf_at is None:
             perf_at = now
         elif now - perf_at >= PERF_REPORT_S:
@@ -3534,6 +3600,7 @@ def main() -> None:
                 + (f"{perf_age_ms / perf_age_n:.1f} ms" if perf_age_n else "—")
                 + f" | coord-lock {100.0 * perf_locked / perf_ticks:.0f}%"
                 + f" (reckon {100.0 * perf_reckoned / perf_ticks:.0f}%)"
+                + (f" | teleports {perf_teleports}" if perf_teleports else "")
             )
             perf_at = now
             perf_ticks = 0
@@ -3541,6 +3608,7 @@ def main() -> None:
             perf_paint_ms = perf_pump_ms = perf_render_ms = 0.0
             perf_locked = 0
             perf_reckoned = 0
+            perf_teleports = 0
             perf_age_ms = 0.0
             perf_age_n = 0
             perf_worst_ms = 0.0
@@ -3751,6 +3819,13 @@ def main() -> None:
                     failure=directive.failure,
                     now=now,
                     black_screen=black,
+                    # The SCREEN's lock, not the dead-reckoning bridge's: the
+                    # shop UI covering the coordinate panel is exactly how the
+                    # bot knows the user has finished buying, and the bridge
+                    # exists to paper over that same unreadability. The pose
+                    # behind it identifies WHICH interior the toon walked into.
+                    coords_ready=perceived.fix.real_ready,
+                    position=current_position,
                 )
                 if action == preflight_mod.ABORT:
                     # The drive to the shop died (unroutable, wedged). Park
@@ -3783,21 +3858,93 @@ def main() -> None:
                             DASH_WARN,
                         )
                 elif action == preflight_mod.ARRIVED:
-                    print("gag shop: inside the shop - waiting for you to "
-                          "restock")
+                    print(f"gag shop: {restock_trip.describe_inside()}")
                     if window is not None:
                         window.set_message(
-                            "at the gag shop - buy gags, I'll re-check when "
-                            "you come out", DASH_WARN
+                            restock_trip.describe_inside(), DASH_WARN
                         )
+                elif action in (preflight_mod.CAMERA_IN,
+                                preflight_mod.CAMERA_OUT):
+                    # The indoor camera. Pressed here rather than through the
+                    # KeyController because that gates on "may the bot drive",
+                    # which is deliberately OFF while parked in the shop.
+                    presses = (
+                        indoor_visit.CAMERA_IN_PRESSES
+                        if action == preflight_mod.CAMERA_IN
+                        else indoor_visit.CAMERA_OUT_PRESSES
+                    )
+                    sent = tap_key(indoor_visit.CAMERA_KEY, presses,
+                                   dry_run=args.dry_run)
+                    print(f"gag shop: camera {action} "
+                          f"({sent}/{presses} presses sent)")
+                    if window is not None:
+                        window.set_message(restock_trip.describe_inside())
+                elif action in (preflight_mod.APPROACH, preflight_mod.LEAVE):
+                    # Walk to the counter / walk back to the door. A route that
+                    # will not build is not fatal -- the trip falls back to
+                    # watching for a manual walk-out.
+                    import task_missions as task_missions_mod
+
+                    if action == preflight_mod.APPROACH:
+                        build = task_missions_mod.build_approach_mission
+                        give_up, what = restock_trip.abandon_approach, "in"
+                        # Which interior the toon walked into is only knowable
+                        # HERE (the spawn match), and the shop's door leg was
+                        # the LAST leg of the trip's mission -- so it ended in
+                        # DONE rather than in another leg and no transition
+                        # moved CurrentArea off the playground. Without this
+                        # the runner reconciles the interior mission against an
+                        # area it has no leg for and parks in IDLE, which
+                        # cancels the whole detour ("the trip was interrupted").
+                        runner.adopt_area(
+                            restock_trip.interior, None,
+                            source=CurrentArea.SOURCE_TRANSITION,
+                        )
+                    else:
+                        build = task_missions_mod.build_exit_mission
+                        give_up, what = restock_trip.abandon_exit, "out"
+                    print(f"gag shop: walking {what} ({restock_trip.interior})")
+                    try:
+                        apply_mission(build(restock_trip.interior))
+                    except Exception as exc:
+                        give_up()
+                        print(f"gag shop: could not walk {what} - {exc!r}")
+                        if window is not None:
+                            window.set_message(
+                                f"couldn't route {what} of the shop - over to "
+                                "you", DASH_WARN
+                            )
+                    else:
+                        if window is not None:
+                            window.set_message(restock_trip.describe_inside())
+                        continue
                 elif action == preflight_mod.RECHECK:
                     print("gag shop: back outside - re-reading the gag page")
+                    # Walking IN moved CurrentArea into the shop's own graph
+                    # (the door leg's transition, exactly as a tunnel would);
+                    # walking out ends in DONE rather than in another leg, so
+                    # nothing moves it back. Left alone, the bot resumes the
+                    # task believing it is standing in the gag shop.
+                    outside = restock_trip.outside_graph
+                    if outside is not None:
+                        runner.adopt_area(outside, None,
+                                          source=CurrentArea.SOURCE_TRANSITION)
                     if window is not None:
                         window.set_message("back outside - checking gags...")
                     if not _start_gag_reread():
                         # Reader busy: back to watching so the next confirmed
                         # exit tries again rather than stranding the trip.
                         restock_trip.wait_again()
+                elif restock_trip.phase_changed:
+                    # The indoor machine moved on without asking for anything.
+                    # Its give-up routes look exactly like this -- an
+                    # unplaceable spawn raises no action at all -- so say what
+                    # happened, or the detour goes quiet at the moment the user
+                    # most needs to know the room has been handed back. Last in
+                    # the chain: every action above IS a phase boundary.
+                    print(f"gag shop: {restock_trip.describe_inside()}")
+                    if window is not None:
+                        window.set_message(restock_trip.describe_inside())
 
             reread = gag_reread.poll()
             if reread is not None:
@@ -3825,12 +3972,19 @@ def main() -> None:
                     load_option_mission(option)
                     continue
                 print(f"gag shop: still short ({restock_trip.gag_summary}) "
-                      f"after {restock_trip.rounds} trip(s) - waiting")
+                      f"after {restock_trip.rounds} trip(s) - going back in")
                 if window is not None:
                     window.set_message(
                         f"still short on gags ({restock_trip.gag_summary}) - "
-                        "buy more and come back out", DASH_WARN
+                        "buy more", DASH_WARN
                     )
+                if restock_trip.phase == preflight_mod.DRIVING:
+                    # A graphed shop drives itself back in (restocked() put the
+                    # trip back on the road); an ungraphed one stays parked at
+                    # the door waiting for the user, as it always did.
+                    load_option_mission(restock_trip.option,
+                                        gag_shop=restock_trip.plan)
+                    continue
             # Executor observes the runner's outcome and, in the visit-exit
             # phase, owns steering for the tick (ex_tick.handled).
             task_phase = None
@@ -3893,6 +4047,14 @@ def main() -> None:
                 controller.set_enabled(
                     ex_tick.controls_enabled and not args.dry_run
                 )
+                if ex_tick.tap is not None:
+                    # One-shot presses (the indoor camera). Deliberately NOT
+                    # through the controller: its gate is "may the bot drive",
+                    # which is off on exactly the ticks this fires.
+                    tap_name, tap_times = ex_tick.tap
+                    sent = tap_key(tap_name, tap_times, dry_run=args.dry_run)
+                    print(f"camera: {tap_name} x{tap_times} "
+                          f"({sent} sent)")
                 if ex_tick.command is not None:
                     controller.apply(ex_tick.command)
                 elif ex_tick.hold_forward:

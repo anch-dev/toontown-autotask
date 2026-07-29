@@ -16,6 +16,394 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-33: the toon teleports mid-street — the panel re-locks on a row-shift misread — MITIGATED 2026-07-29
+
+**Symptom:** the position jumps hundreds of units with no zone change and the
+run keeps driving from the wrong place: the follower re-plans against the new
+pose, the gap planner paints walls that are not there, and the leg either
+finishes early or the stall watchdog resets a healthy run.
+
+**Cause:** the same OCR row-shift as FM-7 — a failed row in the F1 panel slides
+every remaining row up a slot, so the toon's **y** is read as its **x**. FM-7
+added `CoordinateSmoother._plausible`, which rejects a sample implying more
+than 100 units/s. That check has a hole it cannot see from where it stands:
+
+* its reference is the **previous accepted raw sample**, and
+* it **clears that reference** whenever the sample window clears — which is
+  exactly what a misread lasting longer than `LOST_AFTER` (0.25 s) causes.
+
+So the sequence is: panel degrades → coordinates go lost → window and reference
+are dropped → the next five reads are the misread, with nothing left to be
+implausible against → the smoother re-locks on it and publishes it as an
+ordinary `ready` fix. Every consumer downstream believes the toon teleported.
+
+There is a second, smaller hole at the other end: through a *short* rejection
+the window is still full, so the smoother keeps reporting `ready` while
+publishing the **frozen median from before the misread**. The bridge treated
+that as a real fix, re-anchoring on a stale pose every tick and restarting its
+own runway — so the blind window did not begin until the smoother gave up.
+
+**Mitigation:** the dead-reckoning bridge is the only thing that still knows
+where the toon really was, so it now judges the fixes it is handed
+(`DeadReckoner._is_teleport`) instead of only standing in when there are none:
+
+* a reported pose further from the **last real fix** than
+  `TELEPORT_SLACK_UNITS + TELEPORT_SPEED_UNITS_S * elapsed` (8 units + 3× the
+  measured walk speed) is refused, and the estimate stands in;
+* a refused fix does **not** re-anchor and does **not** restart the runway, so
+  a misread that persists is bridged for `max_seconds` and then wins. That
+  expiry is the safety valve: a relocation the bot did not cause is
+  indistinguishable from a misread, and three seconds on a stale pose is far
+  cheaper than never believing the screen again;
+* the anchor is the last real **position**, never the current estimate. The
+  model's worst case is a toon wedged on geometry — the estimate runs 60 units
+  up the street while the toon has not moved — and measured against the
+  estimate the truth coming back would look like a teleport and be refused
+  forever. Measured against the anchor it is a toon that went nowhere, which is
+  always plausible;
+* `CoordinateFix.teleported` carries the smoother's rejection to the bridge, so
+  a frozen median is no longer mistaken for a reading (`_bridge` offers it as
+  not-ready), and carries both rejections out to telemetry, the `DRIVING |
+  DEAD RECKONING 0.4s (TELEPORT)` status and the perf line's `teleports` count.
+* `DeadReckoner.reset()` drops the anchor with the pose — a tunnel IS a
+  relocation, and judging the new frame against the old one's coordinates would
+  refuse every one of them.
+
+**Verification:** unit tests (`test_dead_reckoning.TeleportRejectionTests`,
+`PerceptionBridgeTests`, `test_navigate_mission.SpeedGateTests`), plus the raw
+OCR of all 17 recordings replayed through the real
+`CoordinateSmoother → Perception._bridge → DeadReckoner` chain:
+
+* 255 reckoner refusals over 46 200 ticks, and **all 255 are in DRIVING** — 0
+  in ACQUIRING, TRANSITION, ENTERING TUNNEL or BATTLE, which is the split that
+  matters, since those are the states where a genuine relocation lives;
+* the refused reads are row-shift misreads by inspection (20260722-022934
+  t=14116.5: true pose (-91, 104), panel re-locks on (103, -0.5) — the toon's
+  y in the x slot; 20260727-020833 t=130180: (-513, 96) vs (95.9, 0.0), same
+  shape);
+* hold-offs are short — most a single tick, the longest ~1.2 s — and when the
+  panel recovered in the 022934 case the estimate was within **3 units** of the
+  truth it had been holding.
+
+## FM-33: one noisy pose costs an NPC building its whole indoor drive, silently — MITIGATED 2026-07-29
+
+**Symptom:** in an `indoor1` NPC building the camera switches correctly and then
+nothing happens — no interior mission is loaded, the toon never walks to the
+NPC, and **the console says nothing at all** about why.
+
+**Root cause, two of them stacked.**
+
+*The decision was made on one frame.* `_step_locating` matched the very first
+pose it got a lock on and, on a refusal, parked in `AT_NPC` immediately and
+permanently. That is the worst frame in the run to trust: it is the first read
+after a zone change AND a camera change. And the margin it has to clear is
+tight — `indoor0` and `indoor1` sit **4.19 units apart**, so
+`DEFAULT_SPAWN_MARGIN` of 2.0 leaves only **1.10 units** of read error before
+the two tie and `match_interior` reports "too close to call". (`indoor2` gets
+3.62 units; it is not the problem and never was.) One noisy read inside that
+band ended the indoor drive for the whole visit.
+
+Worth noting what this looked like *before* `indoor1` was drivable at all
+(FM-32): with only `indoor0`/`indoor2` on offer, an `indoor1` pose is 4.19 from
+`indoor0` and 9.23 from `indoor2` — margin cleared, cap cleared — so the old bot
+confidently drove the **wrong room**. Enabling `indoor1` is what turned a silent
+wrong answer into a visible refusal.
+
+*And a refusal is invisible.* Every give-up route in `indoor_visit` reports its
+reason to `describe()` — the dashboard's task-phase row — and to nothing else.
+No action is raised, so neither caller printed a line. A bot that stops driving
+without saying why is indistinguishable from a bot that has hung, which is
+exactly how this was reported.
+
+**Fix** (`indoor_visit.py`):
+
+* **A refused match is retried, not obeyed.** The toon is standing still, so
+  asking again next tick is free. A genuinely ambiguous pose stays ambiguous
+  and the timeout is what gives up — the same outcome, no longer reachable by
+  one bad frame.
+* **The timeout gives up softly.** The margin is a *confidence* test, and
+  failing it forever is a worse answer than a low-confidence one: a toon whose
+  real spawn sits a little off its recorded one is ambiguous on **every** frame
+  and would park on the doormat every time. Being wrong is cheap and bounded —
+  the toon walks to a spot in the room it is already standing in and stops, with
+  the user right there and nothing acked by walking — while refusing is the
+  feature not working. So after `locate_timeout_s` the match is re-asked with
+  `margin=0.0` and the nearest wins, saying "too close to call ... driving it
+  anyway, check me". The **distance cap does not stand down**: nothing within
+  `max_distance` means this layout is not graphed, and the nearest of a set that
+  does not contain the answer is a different room, not a low-confidence guess.
+* **Everything is on the console now.** `IndoorVisit.phase_changed` is set for
+  the one tick a phase boundary is crossed and both callers print `describe()`
+  on it; the reason carries the read pose and the read count; `_begin_inside`
+  names the whole candidate table with its spawns on the way in (an empty one —
+  a door with nothing graphed behind it — otherwise looks identical to a panel
+  that never read); and `RestockTrip.describe_inside` carries the reason through
+  on its give-up branch.
+
+**Not confirmed live, and the instrumentation is the point.** The recorded
+spawns look trustworthy — exit → `expected-spawn` is the same `(+1.1, +3.5)`
+door-entry vector in all three layouts, so they were all recorded the same way —
+which argues the refusal was a marginal read rather than bad data, and the retry
+should be enough. The next run says which: look for `executor: indoors --` lines
+naming the read pose against the offered spawns. If the pose is consistently
+~2 units off `indoor1`'s recorded spawn, the fix is to re-record that node in
+Graph Studio, not to loosen the margin further.
+
+**Verified:** `test_indoor_visit.InteriorChoiceTests` — one noisy read no longer
+costs the drive, a persistently ambiguous pose drives the nearest after the
+timeout and says so, an ungraphed pose still parks, and a panel that never reads
+still blames the panel rather than the match.
+
+## FM-32: walking through a door never tells the bot it went anywhere — MITIGATED 2026-07-29
+
+**Symptom:** two, and they look unrelated, which is why they were reported as
+two bugs. Both are the first live run of the indoor half.
+
+* **An NPC building / Toon HQ:** the camera switches correctly, then the run
+  ends with `Mission complete.` and the process exits — the toon never takes a
+  step toward the NPC.
+* **The gag shop:** the camera switches correctly, then
+
+  ```
+  gag shop: walking in (gagshop)
+  Executor loaded mission interior-npc-gagshop: 1 legs.
+  Parking in IDLE: toon is in Toontown Central / Playground (ttc) but the
+  mission has no leg on that graph -- inject/START a new task.
+  gag shop: the trip was interrupted - press START again to retry
+  ```
+
+  and the dashboard asks for a START while the toon stands in the shop.
+
+**Root cause, both halves: the door leg is the mission's LAST leg.** A zone
+transition moves `CurrentArea` in `MissionRunner._advance`, which reads the
+graph off the leg it is advancing *to* — and there isn't one. `_advance` takes
+the `next_index >= len(legs)` branch straight into `DONE` and returns before the
+area is ever touched. So the runner walks the toon into a building and goes on
+believing it is standing on the street outside, which is not a cosmetic lie:
+
+1. The interior mission's one leg runs on `gagshop`/`toonhq`/`indoor*`, and
+   `_reconcile_leg_with_area` refuses to plan a mission that has no leg on the
+   area the toon is in. It parks in IDLE, correctly and for exactly the reason
+   it exists — it was told the toon was in `ttc`. `restock_tick` reads IDLE as
+   "a watchdog ate the detour" and cancels it.
+2. The executor never got that far because it hit the second defect first.
+
+**The second defect: a hand-back on a stale directive.** `_step_indoor` returned
+`ExecutorTick(handled=False)` on the tick it *loaded* an indoor mission, so the
+loop would drive it. But the directive for that tick describes the mission just
+replaced, and both loads happen on a **terminal** one — the doormat's `DONE`
+when the walk to the NPC goes in, the approach mission's `DONE` (parked at the
+counter) when the walk out does. An unclaimed `DONE` is how the live loop ends a
+run, so it printed `Mission complete.` on the very tick the bot decided to walk.
+The WAIT branch beneath it already guarded `state not in (_DONE, _FAILED)` for
+this exact reason; the two early returns did not.
+
+The gag shop escaped defect 2 only because the loop `continue`s after its own
+`apply_mission` and a live `restock_trip` disables the terminal-state break —
+which is why the same bug surfaced as two different symptoms.
+
+**Fix:**
+
+* Adopt the area at the moment it becomes knowable. Which interior this is
+  cannot be known when the visit is planned (a street's buildings share a
+  handful of layouts) — it comes from the spawn match, so the adopt belongs
+  right there, next to the load: `TaskExecutor._adopt_area(indoor.interior)` on
+  `APPROACH`, and `runner.adopt_area(restock_trip.interior, ...)` in the loop's
+  gag-shop relay. Both are the mirror of the `adopt_area(outside_graph)` that
+  already ran on the confirmed exit, and for the identical reason.
+* Park the tick that loads an indoor mission (`_parked_inside()`) instead of
+  handing it back. Nothing is lost: the loop drives the new mission from the
+  next tick, when the directive finally describes it.
+
+**Also fixed, and needed before any of it could run:** `indoor1` was refused as
+a candidate layout. Its NPC node had been labelled but left typed `door` (from
+being graphed as one), and a graph of only doors has no backbone for
+`GraphPlanner` — so a toon that walked into that layout parked for the user.
+Retyped as the waypoint it is, plus one stray unlabelled door node at
+(-76.3, -73.9), ~70 units outside a room that spans 20, deleted: isolated so it
+changed no route, but it stretched the interior's dashboard viewport to four
+times the room. `test_graph_io.ShippedInteriorTests.KNOWN_INCOMPLETE` is now
+empty — all three NPC layouts drive.
+
+**Verified:** `test_task_executor.IndoorVisitTests` — the walk-in adopts the
+interior, the walk-out hands it back, and a new
+`test_neither_indoor_load_hands_back_a_terminal_tick` walks the whole doormat →
+NPC → doormat sequence asserting every tick is claimed. Three existing tests
+asserted `handled=False` on the two load ticks; they encoded the bug and were
+inverted. Offline, all four interiors (`gagshop`, `toonhq`, `indoor0/1/2`) plan
+both the NPC and the exit route from their recorded spawn. Live re-run pending.
+
+## FM-31: the return-to-playground reset does nothing when the toon is already in the playground — MITIGATED 2026-07-29
+
+**Symptom:** a reset requested while the toon is standing in a playground never
+happens. The book opens, the map page comes up, the click goes out, and there is
+no blackout — so the handler escalates and the mission FAILS, having moved the
+toon nowhere.
+
+**Root cause:** the playground's map page draws **only "Go Home"**. There is
+nowhere to go *back* to, so the Back-to-Playground button is not rendered at
+all and `BACK_TO_PLAYGROUND_FRAC` lands on empty page. Nothing in the flow
+could notice: `BUTTON_BAND_FRAC` is deliberately wide enough to accept either
+map layout (it has to be — narrowing it once rejected every in-playground map
+page, see BOOK_RESET.md), so "the map page is up" and "the button I am about to
+click exists" were the same question, and the answer was always yes.
+
+This is not a corner case. A stall or coords-lost watchdog escalates to RESET,
+and a toon wedged *in* the playground is precisely where that happens — the one
+place the reset could not fire.
+
+**Fix** (`book_reset.py`): ask the narrower question with a narrower band.
+`BACK_BUTTON_BAND_FRAC` covers that button alone (0.575 yellow on a street map
+page, **exactly 0.000** in the playground) and `BookState.has_back_to_playground`
+gates it at 0.20. When the button is absent, both the tick machine
+(`READ` → `GO_HOME` → `HOME_LOAD` → back to `OPEN`) and the blocking
+`run_book_reset` detour through **Go Home** first: teleport to the estate, wait
+out the loading blackout, re-page the book, then run the ordinary reset from
+there — which is also the only version of a reset that actually relocates a toon
+already standing in the playground.
+
+Three deliberate asymmetries: the detour is **one-shot** and a second pass with
+the button still missing clicks it anyway (a detector wrong somewhere unforeseen
+degrades to the old behaviour, not to a refusal); the **pre-detour location
+reading is kept**, because the re-read happens at the estate and names no
+playground while the first one names where the toon was — which is where the
+book returns it, and what the runner localizes against (FM-10); and the zone
+load gets its own `zone_load_timeout` / `home_settle` clocks, a teleport being
+far slower than a click settling.
+
+**Verified:** `test_book_reset` — real-capture golden on the street and
+in-playground map pages, plus a fake game whose Back-to-Playground click is a
+no-op in the playground and whose Go Home teleports through a loading blackout
+to an estate where the button exists (machine and blocking paths, ordering, the
+one-shot guard, and the surviving location reading). Live confirmation pending.
+
+## FM-30: a cog bumps the toon during the book check and the FSM never sees the fight — MITIGATED 2026-07-28
+
+**Symptom:** a cog hunt reaches its tally, the executor opens the Shticker book
+to confirm the count against the ToonTasks page, and a cog walks into the toon
+while the book is open. The dashboard's panel flips to **BATTLE** — and the bot
+does not fight. It sits through the read, and then tries to go back to the
+playground through the book: a click sequence the game will not serve
+mid-battle, so it lands on Settings (FM-15's ending, reached down a different
+path).
+
+**Root cause:** the runner's battle check sat **below** the `panel_blocked`
+early return in `MissionRunner.update`. `panel_blocked` means "the bot has its
+own book open over the F1 panel" (FM-12 / FM-22): coordinates are unreadable by
+design, so the branch rebases every clock that punishes a missing lock, releases
+the keys, and returns. Returning is the part that hurt — `_battle_ticks` was
+never incremented and `_poll_detectors` never ran, so for the whole multi-second
+read the FSM could not enter BATTLE no matter what was on screen. The dashboard
+disagreed with it because `battle_active` is `directive.state == BATTLE **or**
+battle`, i.e. it shows the raw `is_battle_frame` signal the FSM was ignoring.
+
+Once the read finished and `panel_blocked` dropped, whichever clock was closest
+to its limit won — usually `CoordsLostDetector`, whose escalation is a
+return-to-playground RESET.
+
+**Fix**, three parts:
+
+1. **`navigate_mission.MissionRunner.update`** counts `_battle_ticks` and
+   resolves `battle_confirmed` *above* the `panel_blocked` branch, which now
+   only short-circuits when no battle is confirmed. Safe because
+   `is_battle_frame` gates on the RED gag panel's colour and aspect — an open
+   book is a cream page and cannot produce one — and `battle_confirm_ticks`
+   still applies. `BATTLE_ENTRY_STATES` was named for this (ENTERING_TUNNEL is
+   excluded, as it always was).
+2. **`battle_handler.BattleHandler.request_flee`** + `_FleePolicy`: a caller can
+   say "run from this fight, don't win it". It steers a not-yet-built attempt
+   and swaps the live policy underneath `_RunTrackingPolicy` for one already
+   running, since a fight is normally in flight by the time anyone notices it
+   started. The wrapper then reports `ran_away` and the handler's existing
+   escalate → RESET chain runs unchanged. Cleared by `enter()`, so it belongs to
+   one fight.
+3. **`task_executor`**: a BATTLE seen during VERIFY requests the flee and arms
+   `_verify_after_reset`. The tally already says the task is done, so winning
+   buys a defeat nobody needs and several minutes of clicking — and clicking RUN
+   drops the toon in the playground, a better place to re-open the book than the
+   spot the cog picked. When the recovery chain parks in IDLE, `_after_reset`
+   re-plans as it always did but lands in **VERIFY** instead of RUN: a book that
+   agrees acks and the fresh plan never runs, a book that disagrees drops into
+   RUN and drives it from the playground. The flag is dropped the moment a fight
+   ends anywhere but a reset (the RUN roll can fail and the toon wins where it
+   stands), so no later unrelated reset inherits it.
+
+**Not fixed here:** the RESET chain still opens the book and clicks *Back to
+Playground* from a playground the successful RUN already delivered the toon to.
+That is FM-17, and it stays open — the redundant trip is what establishes the
+ground-truth location that seeds `CurrentArea`, so closing it needs a location
+source the flee itself can provide.
+
+**Verified:** `test_a_battle_preempts_the_bot_held_book` and
+`test_a_held_book_without_a_battle_still_pauses_the_clocks`
+(test_navigate_mission), `test_request_flee_makes_a_winnable_fight_run` /
+`_mid_fight_swaps_the_live_policy` / `_does_not_outlive_its_fight`
+(test_battle_handler), and `test_a_battle_mid_check_asks_to_flee_not_to_fight` /
+`test_a_flee_reset_comes_back_to_the_check_not_the_hunt` /
+`test_a_fight_won_in_place_does_not_leave_the_flee_flag_armed`
+(test_task_executor). Live re-validation pending.
+
+## FM-29: a cog hunt resets itself every turnaround — "2.2 units moved in 45s" while driving perfectly — MITIGATED 2026-07-28
+
+**Symptom:** during a cog hunt the console prints
+
+```
+ANOMALY STALLED -> RESET: hard stall: 2.2 units moved in 45s (floor 3)
+```
+
+with the toon visibly walking the whole time. The run is then dragged back to
+the playground for nothing, and the executor has to resume the hunt from
+scratch — a minute of the run per false fire, and it repeats.
+
+**Root cause:** `StallDetector`'s hard threshold measured **net displacement
+between the window's endpoints**, and a cog hunt is a `task_missions`
+**shuttle** — two legs walking the length of a street in opposite directions,
+cycling forever (`shuttle_labels`, `Mission.cycle_from`). Any 45 s window that
+straddles a turnaround therefore ends where it began: ~440 units out, ~440
+back, `net = 0.0`. The soft threshold was never exposed to this because
+`_engaged` already gave it a spread escape; the hard one deliberately had none,
+on the reasoning that "a cog standoff that genuinely traps the toon is still a
+failure once it lasts this long". True — but a standoff shuffles inside a few
+units, which is nothing like a street traverse, and the endpoint metric cannot
+tell them apart.
+
+This was reported as a dead-reckoning regression. `watchdogs.py` was not
+touched by that commit; what landed alongside it was the task executor driving
+**cog-hunt shuttles** as routine work, which is what first pointed a 45 s
+window at a turnaround. Dead reckoning is genuinely adjacent, though — a
+reckoned pose is barred from the tracker for the *opposite* reason (a wedged
+toon reckons forward at 20 units/s and would re-arm the watchdog meant to catch
+it), so both fixes come down to the same rule: **the stall detector may only
+count evidence that the toon really is or is not getting anywhere.**
+
+**Fix** (`watchdogs.StallDetector`), two independent guards:
+
+1. **A leg change re-bases the tracker.** Arriving at a leg's target is the
+   loudest possible statement that the mission is advancing, and it makes the
+   pre-arrival samples a finished journey's. Same treatment as `_STALE_GAP_S`,
+   from `TickSnapshot.leg_index`, which the snapshot already carried. This is
+   what covers the shuttle turnaround itself.
+2. **The hard threshold takes a spread escape too**, at `hard_spread_units`
+   (30 — about 1.5 s of walking, five times the soft `engaged_spread_units`).
+   Distance from the window's origin, not the endpoints, so a toon that walked
+   away and came back reads its excursion honestly. This covers the case the
+   leg re-base cannot: a homing lock pulling the toon out and back **within**
+   one leg, which has no arrival to re-base on.
+
+A standoff at 8 units of spread still fires, unchanged — the existing
+`test_hard_stall_fires_regardless_of_cause` was deliberately left passing as
+the guard against over-correcting.
+
+**Verified:** `test_hard_stall_survives_a_cog_hunt_shuttle_turnaround`
+reproduces the report exactly (the pre-fix detector fires
+`hard stall: 0.0 units moved in 45s` on it), plus
+`test_hard_stall_still_fires_on_a_cog_standoff` and
+`test_leg_change_rebases_the_tracker`. Full unit suite green.
+
+**Live watch:** the hard stall should now be rare enough that one firing is
+informative. If it fires on a hunt again it is the real thing — a wedged toon
+— which is exactly the unstick work still open at the top of CLAUDE.md.
+
 ## FM-28: "Recover 4 Goldfish by: Fishing" reads as a DELIVER, then as a generic cog hunt — MITIGATED 2026-07-28
 
 **Symptom:** `reference_ui/tasks_book/toontasks_1_recover_by_fishing.png` came
