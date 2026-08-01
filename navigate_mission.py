@@ -59,8 +59,10 @@ from mission_contracts import (
     wiggle_pulse,
     wiggle_sweep,
 )
+import auto_pilot
 import battle_report
 from bot_init import SOURCE_JSON, InitRunner as BotInitRunner
+import laff_recovery
 import dashboard_ui
 from dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
 import preflight as preflight_mod
@@ -931,6 +933,7 @@ class MissionRunner:
     BATTLE = "BATTLE"
     RECOVER_DOOR = "RECOVER DOOR"
     RECOVER_LOCALIZATION = "RECOVER LOCALIZATION"
+    RECOVER_LAFF = "RECOVER LAFF"
     RESET = "RESET"
     RETURNING = "RETURNING"
     DONE = "DONE"
@@ -938,7 +941,8 @@ class MissionRunner:
 
     # States whose per-tick body is delegated to an injected StateHandler.
     HANDLER_STATES = (
-        BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION, RESET, RETURNING
+        BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION, RECOVER_LAFF, RESET,
+        RETURNING,
     )
 
     # States that are actively navigating the mission (as opposed to IDLE, a
@@ -959,6 +963,7 @@ class MissionRunner:
         BATTLE: "IN BATTLE",
         RECOVER_DOOR: "RECOVERING - WRONG DOOR",
         RECOVER_LOCALIZATION: "RECOVERING - POSITION OFF-GRAPH",
+        RECOVER_LAFF: "HEALING - WAITING FOR LAFF",
         RESET: "RESETTING - RETURN TO PLAYGROUND",
         RETURNING: "BOOK - BACK TO PLAYGROUND",
         DONE: "MISSION COMPLETE",
@@ -2037,6 +2042,10 @@ STREET_GRAPH_MISSIONS = {
     "loopylane-danger-loop": loopylane_loop,
     "loopylane-shuttle": loopylane_shuttle,
 }
+# The mission the runner is built on when the user names none. In --auto and
+# --idle it is a placeholder that is never driven: the runner starts parked and
+# the first task's mission is loaded over it before any key is pressed.
+DEFAULT_MISSION = "loopylane-danger-loop"
 
 
 # NOTE: the old ``set_pump_refresh`` / ``_ui_pump_sleep`` OpenCV-event pump and
@@ -2236,10 +2245,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mission",
-        # Stress-testing phase: the danger graph is the default for now.
-        default="loopylane-danger-loop",
+        # No default any more: naming a mission is now what OPTS OUT of --auto
+        # (see auto_enabled below), so "did the user ask for this street loop?"
+        # has to be answerable. Unset falls back to DEFAULT_MISSION, which is
+        # what the runner is constructed on and, in auto/idle mode, never drives.
+        default=None,
         choices=sorted(MISSIONS),
-        help="mission name from the registry (default: %(default)s)",
+        help=f"mission name from the registry (default: {DEFAULT_MISSION}). "
+        "Naming one turns --auto OFF: a hand-picked street loop is a "
+        "stress test, not a task list",
     )
     parser.add_argument("--graph", type=Path, default=Path("graphs.json"))
     parser.add_argument(
@@ -2390,8 +2404,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--laff-floor",
         type=int,
         default=10,
-        help="return to the playground and park (controls off) when the "
-        "overworld laff dial drops below this value (default: %(default)s)",
+        help="stop driving and heal when the overworld laff dial drops below "
+        "this value; also the START gate's floor (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--laff-resume-margin",
+        type=int,
+        default=laff_recovery.DEFAULT_RESUME_MARGIN,
+        help="how far ABOVE --laff-floor the toon must heal before the run "
+        "resumes, capped by its maximum laff. Resuming at exactly the floor "
+        "puts the next hit straight back into healing (default: %(default)s)",
     )
     parser.add_argument(
         "--view-width",
@@ -2450,6 +2472,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="start parked in IDLE with controls disabled (await start() from "
         "the dashboard or a task); default starts the mission immediately",
     )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        default=None,
+        help="press the dashboard's own buttons: survey the toon, run the "
+        "FIRST runnable task on its list, and when that finishes re-read the "
+        "list and run the next one, forever (auto_pilot.py). ON BY DEFAULT "
+        "unless you asked for something else -- --idle (you want the buttons), "
+        "--inject-task (you brought your own task) or --mission (you want that "
+        "street loop) each turn it off, and --no-auto turns it off outright. "
+        "An empty task list is not a stopping point: the survey offers Toon HQ "
+        "and the bot goes and picks one up",
+    )
+    parser.add_argument(
+        "--no-auto",
+        dest="auto",
+        action="store_false",
+        help="never drive the task list unattended (see --auto)",
+    )
     parser.add_argument("--countdown", type=int, default=3)
     parser.add_argument(
         "--inject-task",
@@ -2501,18 +2542,45 @@ def _task_card_is_routable(offer: object, graph_path: object) -> bool:
         return False
 
 
+def auto_requested(args) -> bool:
+    """Should this run drive the task list by itself?
+
+    Yes unless the user asked for something else.  The three opt-outs are the
+    three ways of saying "I have other plans for this run": ``--idle`` wants the
+    dashboard's buttons, ``--inject-task`` brought its own task, and naming a
+    ``--mission`` wants that street loop driven.  ``--auto`` / ``--no-auto``
+    override all of it.
+
+    The old default -- no flags at all -> drive ``loopylane-danger-loop`` --
+    was a stress-test leftover from before there was a task pipeline to run,
+    and it is still exactly one word away (``--mission loopylane-danger-loop``).
+    """
+    if args.auto is not None:
+        return bool(args.auto)
+    return not (args.idle or args.inject_task is not None or args.mission)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     if args.cog_every < 1:
         parser.error("--cog-every must be at least 1")
 
+    auto_enabled = auto_requested(args)
+    if auto_enabled and args.no_visualization:
+        # The whole task pipeline -- INIT survey, the picker, START -- is built
+        # out of dashboard callbacks and has always been dashboard-only
+        # (start_init_survey returns on `window is None`). Auto mode presses
+        # those buttons, so it inherits that; refusing here beats a run that
+        # silently never surveys.
+        parser.error("--auto needs the dashboard (drop --no-visualization)")
+    mission_name = args.mission or DEFAULT_MISSION
     if args.street_graph is not None:
-        if args.mission not in STREET_GRAPH_MISSIONS:
+        if mission_name not in STREET_GRAPH_MISSIONS:
             parser.error("--street-graph is only supported by the Loopy Lane missions")
-        mission = STREET_GRAPH_MISSIONS[args.mission](args.street_graph)
+        mission = STREET_GRAPH_MISSIONS[mission_name](args.street_graph)
     else:
-        mission = MISSIONS[args.mission]()
+        mission = MISSIONS[mission_name]()
     capture = DXCamCapture(args.window)
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
@@ -2597,6 +2665,20 @@ def main() -> None:
         handlers[MissionRunner.RESET] = BookResetHandler(
             reset_actions, graph_path=args.graph
         )
+        # ...and the low-laff answer that is NOT a reset. A book teleport does
+        # not heal a toon -- standing in a playground does -- so LOW_LAFF lands
+        # in RECOVER_LAFF, which waits there and only borrows the reset chain
+        # when the toon is somewhere that will never heal it (FM-34). `runner`
+        # is bound below and this closure only ever runs from its own tick, so
+        # the late reference is safe; `current_area` is the same ground truth
+        # the dashboard reads, and its GRAPH KEY is the only part of it that can
+        # tell a playground from the street of the same name.
+        from laff_recovery import LaffRecovery, heals_at
+        handlers[MissionRunner.RECOVER_LAFF] = LaffRecovery(
+            laff_floor=args.laff_floor,
+            resume_margin=args.laff_resume_margin,
+            heals_here=lambda: heals_at(runner.current_area.graph_key),
+        )
     if args.localization_recovery:
         # localization-recovery: the planner refused the toon's position as
         # too far off the navigation graph. Registering the detector is what
@@ -2628,10 +2710,10 @@ def main() -> None:
         battle_dry_run = args.dry_run or not args.battle_live
         detectors.append(BattleEnteredDetector())
         # Battle-exit is coordinate-based: the fight is over when the F1
-        # coordinate panel reads a position again (hidden during battle, back
-        # while roaming) — a zero-false-positive signal that also means the
-        # mission has valid coordinates the instant BATTLE resumes, so the old
-        # false-exit -> coordinate-hunt -> book-reset cascade cannot recur.
+        # coordinate panel is on screen again (out of frame during a battle,
+        # back while roaming). Three of its four rows, whichever three —
+        # demanding x AND y made a won fight look unfinished for 43 s because
+        # one row held a digit the matcher would not commit to (FM-37).
         # Built once here so the first battle has no mid-fight reader hitch.
         battle_coords_probe = _default_coords_probe()
         # In dry-run the fight can never progress (clicks only log), so the
@@ -2646,7 +2728,10 @@ def main() -> None:
     # ----------------- wave-2 registrations: END ------------------------
     runner = MissionRunner(
         mission,
-        start_idle=args.idle,
+        # Auto mode starts parked for the same reason --idle does: the first
+        # thing it must do is READ THE BOOK, and the placeholder mission would
+        # otherwise have the toon walking a Loopy Lane loop while it does.
+        start_idle=args.idle or auto_enabled,
         task_provider=task_provider,
         detectors=detectors,
         handlers=handlers,
@@ -2686,6 +2771,15 @@ def main() -> None:
         panel_roi=perception.reader.roi,
     )
 
+    if auto_enabled:
+        # The placeholder mission is printed below either way; say up front
+        # that it is a placeholder, or the leg list reads as what the bot is
+        # about to drive.
+        print(
+            "AUTO: the bot will survey the toon, run the first task on its "
+            "list, and keep going. STOP hands control back; START takes it "
+            f"again. (--no-auto drives {mission.name} instead.)"
+        )
     print(f"Mission {mission.name}: {len(mission.legs)} legs.")
     for index, leg in enumerate(mission.legs):
         marker = ""
@@ -2784,10 +2878,23 @@ def main() -> None:
     task_progress = None
     selected_option = None
     restock_trip = None
+    # The last START gate verdict (preflight.PreflightResult), kept because a
+    # bool cannot say WHY a start was refused and --auto answers "the toon is
+    # still healing" differently from every other refusal.
+    last_preflight = None
     # Fights already folded into the gag survey. The BATTLE handler bumps its
     # own ``battles_resolved`` once per resolved fight; comparing against it is
     # the edge that says "a battle just ended", without a second detector.
     battles_seen = 0
+    # --auto: the thing that presses INIT / select / START when nobody is
+    # there to. None when the run was asked for something else (see
+    # auto_requested). It owns no game state -- every action it decides is
+    # performed by the same closures the buttons call.
+    auto = auto_pilot.AutoPilot() if auto_enabled else None
+    # The executor parks a FAILED task without calling on_finished (that is for
+    # a task that finished), so the loop is what notices a failure on auto's
+    # behalf; this is the edge it diffs against.
+    auto_last_failure = None
     if visualizer is not None:
         # Two interchangeable shells behind one interface (see dashboard_cv).
         # "cv" is the default: the Tk shell was adopted on a tight-loop waitKey
@@ -2804,9 +2911,18 @@ def main() -> None:
             start_init_survey()
 
         def _on_start() -> None:
+            # START is also how a user un-parks auto mode: it hands the buttons
+            # back after a STOP, and clears a stand-down the user has just
+            # answered (a re-picked task, a re-read list).
+            if auto is not None:
+                auto.resume("START pressed")
             request_start()
 
         def _on_stop() -> None:
+            # STOP means stop, and that has to include the thing that would
+            # otherwise press START again fifteen seconds later.
+            if auto is not None:
+                auto.pause("STOP pressed")
             runner.stop()
 
         def _on_select(option) -> None:
@@ -2840,6 +2956,17 @@ def main() -> None:
             window.set_message(
                 "dashboard overlaps the game - move it before INIT", DASH_DANGER
             )
+            if auto is not None:
+                # Every reader in the survey would be looking at dashboard
+                # pixels. A human would be told to move the window first; auto
+                # has to be told to WAIT for that, and START says it is done.
+                auto.pause("the dashboard is covering the game")
+                window.set_message(
+                    "dashboard overlaps the game - move it, then press START",
+                    DASH_DANGER,
+                )
+        elif auto is not None:
+            window.set_message("auto: surveying the toon...")
         else:
             window.set_message("press INIT to survey the toon")
         window.pump()
@@ -3115,6 +3242,8 @@ def main() -> None:
             init_report.slots = report.slots
             init_report.options = report.options
         window.set_options(report.options)
+        if auto is not None:
+            auto.note_options(report.options, full=False)
         if not report.options:
             window.set_message(
                 "no tasks left - visit Toon HQ for another", DASH_WARN
@@ -3130,12 +3259,18 @@ def main() -> None:
         window.set_busy(False)
         if error is not None or report is None:
             window.set_message(error or "init failed", DASH_WARN)
+            # Auto is WAITING on this read; without the failure it would sit on
+            # its survey timeout instead of backing off and trying again.
+            if auto is not None:
+                auto.note_survey_failed(error or "init failed")
             return
         if survey_kind == SURVEY_TASKS:
             apply_task_refresh(report)
             return
         init_report = report
         window.set_options(report.options)
+        if auto is not None:
+            auto.note_options(report.options, full=True)
         window.set_status(
             runner.status(), laff=report.laff, gags=report.gags,
             laff_floor=args.laff_floor,
@@ -3172,6 +3307,12 @@ def main() -> None:
         """
         label = summarize_task(task) or "task"
         print(f"executor: {label} finished - re-reading the task list")
+        if auto is not None:
+            # Drops the remembered list BEFORE the re-read is even asked for:
+            # it still names the task that just finished, and offer_plan would
+            # happily run it a second time (FM-22's guard is bypassed by an
+            # offered plan, by design).
+            auto.note_task_finished(task)
         if window is None:
             return
         if init_runner.busy:
@@ -3184,13 +3325,23 @@ def main() -> None:
         window.set_message("task finished - re-reading your tasks...")
         start_task_refresh()
 
-    def request_start() -> None:
-        """The START button: gate on laff/gags, then load the chosen task."""
-        nonlocal restock_trip
+    def request_start() -> bool:
+        """The START button: gate on laff/gags, then load the chosen task.
+
+        Returns whether the toon is now going somewhere (the task, or the
+        gag-shop detour on its way to it). The button ignores that; --auto does
+        not -- a refused START leaves the bot parked and looking exactly like a
+        finished one, and something has to tell the two apart.
+        """
+        nonlocal restock_trip, last_preflight
         preflight = preflight_mod
 
         option = window.selected_option() if window is not None else None
-        laff = getattr(init_report, "laff", None)
+        # The FRESHEST laff, not INIT's. Over an unattended run of a dozen
+        # tasks the survey's reading is minutes and several fights old, and
+        # this is the gate that decides whether a battered toon starts another
+        # one; the watchdog's per-second read is already right here.
+        laff = live_laff()
         gags = getattr(init_report, "gags", None)
         result = preflight.evaluate(
             option=option,
@@ -3199,6 +3350,9 @@ def main() -> None:
             laff_floor=args.laff_floor,
             require_gags=not args.no_gag_check,
         )
+        # The verdict, not just the yes/no: --auto has to tell a task it can
+        # never run from a toon that is merely not healed yet (see auto_tick).
+        last_preflight = result
         for warning in result.warnings:
             print(f"preflight: {warning}")
         # Always log the verdict WITH what it was decided on: "START ignored my
@@ -3210,8 +3364,14 @@ def main() -> None:
             f"gag check {'off' if args.no_gag_check else 'on'})"
         )
         if not result.may_start:
-            window.set_message(f"cannot start: {result.reason}", DASH_DANGER)
-            return
+            if result.needs_laff:
+                # Not a refusal to make a fuss about: the toon heals and the
+                # start comes back on its own (--auto retries; a user can watch
+                # the Laff row climb).
+                window.set_message(f"waiting: {result.reason}", DASH_WARN)
+            else:
+                window.set_message(f"cannot start: {result.reason}", DASH_DANGER)
+            return False
         if result.needs_gags:
             # The gag shop is in the PLAYGROUND; CurrentArea may well be a
             # street the toon is standing on, so map it back to its playground
@@ -3228,16 +3388,22 @@ def main() -> None:
                     DASH_DANGER,
                 )
                 print(f"preflight: gag shop unavailable - {plan.reason}")
-                return
+                return False
             restock_trip = preflight.RestockTrip(option, plan)
             window.set_message(f"restocking first: {result.reason}", DASH_WARN)
             print(f"preflight: gag shop detour - {result.reason}")
             _focus_game()
-            load_option_mission(option, gag_shop=plan)
-            return
+            if load_option_mission(option, gag_shop=plan):
+                return True
+            # The detour is the only thing that would have driven the toon, so
+            # a detour that will not route leaves nothing running -- and the
+            # trip must not outlive it, or the loop watches for a shop the bot
+            # never set off for.
+            restock_trip = None
+            return False
         window.set_message(f"running: {getattr(option, 'label', '')}")
         _focus_game()
-        load_option_mission(option)
+        return load_option_mission(option)
 
     def _focus_game() -> None:
         """Hand focus back to Toontown before any key is pressed."""
@@ -3246,8 +3412,11 @@ def main() -> None:
             window.set_message("click the Toontown window to give it focus",
                                DASH_WARN)
 
-    def load_option_mission(option, gag_shop=None) -> None:
-        """Turn the chosen dropdown option into a mission and start driving."""
+    def load_option_mission(option, gag_shop=None) -> bool:
+        """Turn the chosen dropdown option into a mission and start driving.
+
+        Returns whether the runner is now driving it; see request_start for
+        who reads that and why."""
         import task_missions
 
         destination = getattr(option, "destination", None)
@@ -3267,7 +3436,7 @@ def main() -> None:
                 building=gag_shop.building,
             )
         if destination is None:
-            return
+            return False
         try:
             # CurrentArea is the ground truth for where the toon is standing
             # (seeded by the INIT book read, then by every zone transition), so
@@ -3280,7 +3449,7 @@ def main() -> None:
         except Exception as exc:
             window.set_message(f"could not plan: {exc}", DASH_DANGER)
             print(f"start: could not build a mission - {exc!r}")
-            return
+            return False
         # Everything the plan needs -- graphs, planners, resolved target nodes
         # -- is loaded and validated inside apply_mission BEFORE the runner is
         # swapped, so a bad plan refuses here instead of half-applying. Both
@@ -3296,7 +3465,7 @@ def main() -> None:
             runner.current_task = previous_task
             window.set_message(f"cannot route: {exc}", DASH_DANGER)
             print(f"start: cannot route - {exc}")
-            return
+            return False
         # Hand the built plan to the executor rather than letting it re-resolve
         # the same task on its next pre_update. The gag-shop detour is NOT a
         # task, so it stays outside the executor's bookkeeping -- and the
@@ -3311,6 +3480,7 @@ def main() -> None:
                 executor.hold("gag-shop detour")
         runner.start()
         print(f"start: {plan.describe}")
+        return True
 
     def apply_mission(new_mission) -> None:
         """Swap the runner onto a new (task-built) mission and rebuild the
@@ -3400,12 +3570,39 @@ def main() -> None:
         )
 
     # ---- live dashboard readouts -------------------------------------------
+    # The dial read for a bot that is standing still. THREE things read laff and
+    # they take turns: the LOW_LAFF watchdog (DRIVING ticks only), the
+    # RECOVER_LAFF handler (while healing) and this one (parked in IDLE). The
+    # watchdog stops the moment the bot stops driving, so a toon parked at 4
+    # laff healing back up was judged forever on the reading that parked it --
+    # which in --auto is the difference between resuming by itself and standing
+    # in the playground until a human presses START.
+    idle_laff = laff_recovery.LaffWatch()
+
     def live_laff():
-        """Freshest laff: the watchdog's per-second read, else INIT's."""
-        for detector in runner.detectors:
-            reading = getattr(detector, "last_reading", None)
-            if reading is not None:
-                return reading
+        """Freshest laff: whichever reader last got a number, else INIT's.
+
+        NEWEST wins, not first-in-a-list: see ``idle_laff`` above for why the
+        watchdog's reading cannot simply be preferred.
+        """
+        best = None
+        best_at = None
+        sources = (
+            *runner.detectors,
+            *runner.handlers.values(),
+            idle_laff,
+        )
+        for source in sources:
+            reading = getattr(source, "last_reading", None)
+            if reading is None or getattr(reading, "current", None) is None:
+                continue
+            at = getattr(source, "last_reading_at", None)
+            if best is None or (
+                at is not None and (best_at is None or at > best_at)
+            ):
+                best, best_at = reading, at
+        if best is not None:
+            return best
         return getattr(init_report, "laff", None)
 
     def current_progress():
@@ -3720,6 +3917,74 @@ def main() -> None:
         # session: the balloon scan walks every white blob in the frame.
         read_ui=lambda expect: npc_ui.read(perceived.frame, expect),
     )
+
+    def auto_tick(last_failure):
+        """--auto: press INIT / select / START when nobody is there to.
+
+        Runs at the very top of the tick, on the state the previous tick left
+        behind, and does nothing at all unless the bot is BOTH idle and quiet
+        -- so the one-tick-old view it works from cannot matter: a tick that
+        changes either of those is a tick this returns from immediately.
+
+        The decision is ``auto_pilot``'s; every action is a closure the
+        dashboard's own buttons call, unchanged. Returns the failure reason it
+        has already reported, which is the edge the next tick diffs against.
+        """
+        reason = executor.failure_reason
+        if reason != last_failure:
+            last_failure = reason
+            if reason is not None:
+                auto.note_task_failed(reason)
+        decision = auto.tick(
+            # Any book read: they share the game's one book, and two of the
+            # three readers are not init_runner's.
+            busy=(
+                init_runner.busy or progress_reader.busy or gag_reread.busy
+            ),
+            # Anything at all is happening to the toon: a mission (including a
+            # recovery state), a task the executor still owns, or the gag-shop
+            # detour, which is not a task and so shows in neither of the others.
+            driving=(
+                runner.state != MissionRunner.IDLE
+                or executor.active
+                or executor.held
+                or restock_trip is not None
+            ),
+        )
+        if not decision:
+            return last_failure
+        if decision.action == auto_pilot.SURVEY:
+            print("auto: surveying the toon")
+            start_init_survey()
+        elif decision.action == auto_pilot.REFRESH:
+            print("auto: re-reading the task list")
+            start_task_refresh()
+        elif decision.action == auto_pilot.START:
+            print(f"auto: starting {decision.reason}")
+            # Through the widget, not round it: START and two other callers ask
+            # the dashboard which task is running, so auto's pick has to be the
+            # dashboard's pick (dashboard_cv.select_option).
+            if window is None or not window.select_option(decision.option):
+                auto.note_started(False, reason="the picker lost that option")
+            elif request_start():
+                auto.note_started(True)
+            elif getattr(last_preflight, "needs_laff", False):
+                # Not a failed attempt: the toon is below the laff floor and
+                # laff comes back on its own. Waiting is the whole fix -- see
+                # AutoPilot.note_waiting and laff_recovery (FM-34).
+                auto.note_waiting(last_preflight.reason)
+            else:
+                auto.note_started(
+                    False,
+                    reason=getattr(last_preflight, "reason", "")
+                    or "preflight refused",
+                )
+        elif decision.action == auto_pilot.PARK:
+            if window is not None:
+                window.set_message(f"auto stopped: {decision.reason}",
+                                   DASH_WARN)
+        return last_failure
+
     armed_home: HomeTarget | None = None
 
     try:
@@ -3736,10 +4001,19 @@ def main() -> None:
             if done is not None:
                 apply_init_report(*done)
             progress_probe.pump()
+            if auto is not None:
+                auto_last_failure = auto_tick(auto_last_failure)
             started = time.perf_counter()
             drive.begin_tick()
             perceived = perception.read()
             now = time.monotonic()
+            if runner.state == MissionRunner.IDLE:
+                # Parked: nobody else is reading the dial (the watchdog polls in
+                # DRIVING only), and the next START is gated on laff -- so
+                # without this a toon that parked at 4 laff and has been healing
+                # for five minutes still reads 4. Throttled to 1 Hz inside
+                # LaffWatch, and only on ticks where the loop is doing nothing.
+                idle_laff.read(perceived.frame, now)
             current_position = (
                 perceived.fix.position if perceived.fix.ready else drive.position
             )
@@ -3870,6 +4144,12 @@ def main() -> None:
                     >= battle_report.MIN_PUBLISH_CONFIDENCE
                 ):
                     if init_report is not None:
+                        # The battle grid knows what the toon is CARRYING; only
+                        # the book knows which levels it has UNLOCKED, and a
+                        # level holding zero can read as nothing at all. Losing
+                        # that map would drop the rule back to the level below
+                        # (gag_stock.inherit_unlocked).
+                        battle_stock.inherit_unlocked(init_report.gags)
                         init_report.gags = battle_stock
                     print(f"battle: gags after the fight - "
                           f"{battle_stock.describe_full()}")

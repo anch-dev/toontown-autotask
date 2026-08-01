@@ -31,9 +31,16 @@ from combat_vision import (
 from combat_actions import CombatActions
 from combat_policy import (
     CombatAction, SimpleTTCPolicy, ThrowSquirtPolicy,
-    TOON_UP, THROW, SQUIRT,
+    TOON_UP, THROW, SQUIRT, SOUND, DROP,
+    ABSENT, EMPTY, STOCKED, UNKNOWN,
+    attack_stock, cog_max_hit, plausible_laff, track_stock,
+    MAX_PLAUSIBLE_MAX_LAFF, MIN_PLAUSIBLE_MAX_LAFF, UNKNOWN_COG_MAX_HIT,
 )
-from combat_controller import BattleMachine, PhaseTracker, run_battle
+from combat_controller import (
+    BattleMachine, PhaseTracker, run_battle,
+    EXIT_COORD_ROWS, coordinate_panel_readable,
+)
+import battle_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.path.join(HERE, "reference_ui", "combat")
@@ -129,6 +136,24 @@ class TTRAccurateTests(unittest.TestCase):
     def test_own_laff(self):
         self.assertEqual(self.state.own_laff, (20, 20))
         self.assertGreaterEqual(self.state.own_laff_confidence, 0.5)
+
+    def test_a_zero_badge_is_a_read_cell_not_a_missing_one(self):
+        # The distinction the empty-bag exit rests on, on real pixels: THROW's
+        # first cell holds nothing and says so ("0"), which is a READING --
+        # unlike the columns past the last owned level, which parse as absent.
+        throw = self.state.track("THROW").slots
+        self.assertTrue(throw[0].occupied)
+        self.assertEqual(throw[0].count, 0)
+        self.assertFalse(throw[0].clickable)
+        self.assertFalse(throw[3].occupied)
+
+    def test_a_stocked_reference_frame_never_reads_as_an_empty_bag(self):
+        self.assertEqual(attack_stock(self.state), STOCKED)
+
+    def test_a_healthy_reference_toon_is_not_run_away_from(self):
+        policy = ThrowSquirtPolicy()
+        for _ in range(4):
+            self.assertEqual(policy.choose(self.state).kind, "gag")
 
     def test_buttons_pass_and_run_only(self):
         b = self.state.buttons
@@ -726,6 +751,323 @@ class ThrowSquirtPolicyTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Leaving a fight: reading the bag, reading the laff
+
+
+def _track(name, unlocked, slots):
+    """A TrackState from explicit SlotStates (the helpers above cannot build a
+    cell that is present with an UNREADABLE badge, which is the whole point of
+    telling an empty bag apart from an unread one)."""
+    return TrackState(name=name, unlocked=unlocked,
+                      slots=list(slots) + [SlotState()] * (7 - len(slots)))
+
+
+def _grid_state(tracks, cogs=None, **kw):
+    st = _state({}, cogs if cogs is not None else [_cog(0, level=3)], **kw)
+    for index, track in tracks.items():
+        st.tracks[index] = track
+    return st
+
+
+class TrackStockTests(unittest.TestCase):
+    """``combat_vision`` distinguishes an empty cell from an unread one; the
+    live bug was that the policy did not (symptom 1)."""
+
+    def test_stocked_when_a_slot_is_clickable(self):
+        st = _state({THROW: [3, 0]}, [_cog(0)])
+        self.assertEqual(track_stock(st, THROW), STOCKED)
+
+    def test_empty_when_every_badge_read_zero(self):
+        # The captured live frame: two unlocked THROW cells, both showing 0.
+        st = _state({THROW: [0, 0]}, [_cog(0)])
+        self.assertEqual(track_stock(st, THROW), EMPTY)
+
+    def test_unknown_when_a_present_cell_has_no_readable_badge(self):
+        # occupied (unmistakably blue) but the badge did not parse -> the frame
+        # is not evidence of an empty bag.
+        cell = SlotState(occupied=True, count=None, clickable=False,
+                         active=True, confidence=0.3)
+        st = _grid_state({THROW: _track("THROW", True,
+                                        [SlotState(occupied=True, count=0),
+                                         cell])})
+        self.assertEqual(track_stock(st, THROW), UNKNOWN)
+
+    def test_absent_when_the_track_reads_locked_and_holds_nothing(self):
+        st = _state({}, [_cog(0)])
+        self.assertEqual(track_stock(st, SOUND), ABSENT)
+
+    def test_unknown_when_unlocked_but_no_cell_parsed(self):
+        # ``TrackState.unlocked`` can come from the XP bar alone; a track that
+        # claims to be unlocked with no readable cell is a failed read.
+        st = _grid_state({THROW: _track("THROW", True, [])})
+        self.assertEqual(track_stock(st, THROW), UNKNOWN)
+
+    def test_out_of_range_track_is_absent(self):
+        self.assertEqual(track_stock(_state({}, [_cog(0)]), 99), ABSENT)
+
+
+class AttackStockTests(unittest.TestCase):
+    def test_stocked_if_either_track_has_a_gag(self):
+        st = _state({THROW: [0, 0], SQUIRT: [0, 2]}, [_cog(0)])
+        self.assertEqual(attack_stock(st), STOCKED)
+
+    def test_empty_when_both_attack_tracks_read_zero(self):
+        st = _state({THROW: [0, 0], SQUIRT: [0, 0]}, [_cog(0)])
+        self.assertEqual(attack_stock(st), EMPTY)
+
+    def test_empty_when_the_toon_simply_has_no_squirt(self):
+        # A track the toon never unlocked contributes no gags and no doubt.
+        st = _state({THROW: [0, 0]}, [_cog(0)])
+        self.assertEqual(track_stock(st, SQUIRT), ABSENT)
+        self.assertEqual(attack_stock(st), EMPTY)
+
+    def test_one_unreadable_track_suspends_the_verdict(self):
+        st = _grid_state({
+            THROW: _track("THROW", True, [SlotState(occupied=True, count=0)]),
+            SQUIRT: _track("SQUIRT", True, []),
+        })
+        self.assertEqual(attack_stock(st), UNKNOWN)
+
+    def test_a_frame_that_parsed_nothing_is_unknown_not_empty(self):
+        # The regression guard for the old ``retry`` behaviour: a grid that did
+        # not parse must never be mistaken for an empty bag and run the fight.
+        self.assertEqual(attack_stock(_state({}, [_cog(0)])), UNKNOWN)
+
+    def test_honours_a_custom_track_order(self):
+        st = _state({THROW: [0, 0], DROP: [4]}, [_cog(0)])
+        self.assertEqual(attack_stock(st, (THROW, DROP)), STOCKED)
+        self.assertEqual(attack_stock(st, (THROW,)), EMPTY)
+
+
+class PlausibleLaffTests(unittest.TestCase):
+    """The laff readers in this repo have a history of confident nonsense, so
+    a fix that runs away on a number states what it will believe."""
+
+    def _st(self, own, conf=0.9):
+        st = _state({THROW: [3]}, [_cog(0)], own=own)
+        st.own_laff_confidence = conf
+        return st
+
+    def test_accepts_an_ordinary_reading(self):
+        self.assertEqual(plausible_laff(self._st((5, 18))), (5, 18))
+
+    def test_none_when_unread(self):
+        self.assertIsNone(plausible_laff(self._st(None)))
+
+    def test_none_below_the_confidence_floor(self):
+        self.assertIsNone(plausible_laff(self._st((5, 18), conf=0.2)))
+
+    def test_none_when_the_maximum_is_impossible(self):
+        self.assertIsNone(
+            plausible_laff(self._st((3, MIN_PLAUSIBLE_MAX_LAFF - 1))))
+        self.assertIsNone(
+            plausible_laff(self._st((3, MAX_PLAUSIBLE_MAX_LAFF + 1))))
+
+    def test_none_when_current_exceeds_the_maximum(self):
+        # The live misread that started this: 41 on a toon that is 18/18.
+        self.assertIsNone(plausible_laff(self._st((41, 18))))
+
+    def test_accepts_the_band_edges(self):
+        self.assertIsNotNone(plausible_laff(self._st((1, MIN_PLAUSIBLE_MAX_LAFF))))
+        self.assertIsNotNone(plausible_laff(self._st((1, MAX_PLAUSIBLE_MAX_LAFF))))
+
+
+class CogMaxHitTests(unittest.TestCase):
+    def test_rises_with_level(self):
+        hits = [cog_max_hit(n) for n in range(1, 13)]
+        self.assertEqual(hits, sorted(hits))
+        self.assertLess(hits[0], hits[-1])
+
+    def test_unread_level_is_not_treated_as_harmless(self):
+        self.assertEqual(cog_max_hit(None), UNKNOWN_COG_MAX_HIT)
+        self.assertGreater(cog_max_hit(None), cog_max_hit(1))
+
+    def test_clamps_out_of_range_levels(self):
+        self.assertEqual(cog_max_hit(0), cog_max_hit(1))
+        self.assertEqual(cog_max_hit(99), cog_max_hit(12))
+
+
+class ThrowSquirtEmptyBagTests(unittest.TestCase):
+    """Symptom 1: an empty bag used to be indistinguishable from an unreadable
+    grid, so the policy asked for a re-read forever and the controller
+    best-guessed clicks into cells holding nothing until the 180 s timeout."""
+
+    EMPTY_BAG = {THROW: [0, 0], SQUIRT: [0, 0]}
+
+    def setUp(self):
+        self.policy = ThrowSquirtPolicy()
+
+    def _choose(self, tracks, level=3, **kw):
+        return self.policy.choose(_state(tracks, [_cog(0, level=level)], **kw))
+
+    def test_runs_once_the_empty_read_repeats(self):
+        kinds = [self._choose(self.EMPTY_BAG).kind for _ in range(3)]
+        self.assertEqual(kinds, ["retry", "retry", "run"])
+
+    def test_the_run_says_why(self):
+        for _ in range(2):
+            self._choose(self.EMPTY_BAG)
+        action = self._choose(self.EMPTY_BAG)
+        self.assertEqual(action.kind, "run")
+        self.assertIn("no gags", action.fallback_reason)
+
+    def test_an_unreadable_grid_never_runs(self):
+        # The old behaviour is untouched for the case it was written for.
+        for _ in range(20):
+            self.assertEqual(self._choose({}).kind, "retry")
+
+    def test_a_restocked_frame_clears_the_streak(self):
+        self._choose(self.EMPTY_BAG)
+        self._choose(self.EMPTY_BAG)
+        self.assertEqual(self._choose({THROW: [2, 2]}).kind, "gag")
+        self.assertEqual(self._choose(self.EMPTY_BAG).kind, "retry")
+
+    def test_an_unreadable_frame_between_empty_reads_clears_the_streak(self):
+        self._choose(self.EMPTY_BAG)
+        self._choose(self.EMPTY_BAG)
+        self.assertEqual(self._choose({}).kind, "retry")        # unknown
+        self.assertEqual(self._choose(self.EMPTY_BAG).kind, "retry")
+
+    def test_no_cog_plate_clears_the_streak(self):
+        self._choose(self.EMPTY_BAG)
+        self._choose(self.EMPTY_BAG)
+        self.assertEqual(
+            self.policy.choose(_state(self.EMPTY_BAG, [])).kind, "retry")
+        self.assertEqual(self._choose(self.EMPTY_BAG).kind, "retry")
+
+    def test_reset_clears_the_streak(self):
+        self._choose(self.EMPTY_BAG)
+        self._choose(self.EMPTY_BAG)
+        self.policy.reset()
+        self.assertEqual(self._choose(self.EMPTY_BAG).kind, "retry")
+
+    def test_threshold_is_configurable(self):
+        policy = ThrowSquirtPolicy(empty_bag_reads=1)
+        self.assertEqual(
+            policy.choose(_state(self.EMPTY_BAG, [_cog(0)])).kind, "run")
+
+    def test_fires_before_the_controller_best_guesses_a_click(self):
+        # The controller turns ``retry`` into a blind best-guess click after
+        # ``grid_retry_ticks``; the empty-bag exit is only reachable if it
+        # needs strictly fewer decisions than that.
+        import inspect
+        best_guess_after = inspect.signature(
+            BattleMachine.__init__).parameters["grid_retry_ticks"].default
+        self.assertLess(ThrowSquirtPolicy().empty_bag_reads, best_guess_after)
+
+
+class ThrowSquirtLowLaffTests(unittest.TestCase):
+    """Symptom 2: nothing in the fight ever weighed the toon's own laff, so a
+    losing fight was only ever left after it had already ended."""
+
+    STOCKED_BAG = {THROW: [5, 5, 5], SQUIRT: [5, 5, 5]}
+
+    def setUp(self):
+        self.policy = ThrowSquirtPolicy()
+
+    def _choose(self, laff, level=3, conf=0.9, policy=None,
+                tracks=None):
+        state = _state(tracks if tracks is not None else self.STOCKED_BAG,
+                       [_cog(0, level=level)], own=laff)
+        state.own_laff_confidence = conf
+        return (policy or self.policy).choose(state)
+
+    def test_a_healthy_toon_keeps_fighting(self):
+        for _ in range(5):
+            self.assertEqual(self._choose((18, 18)).kind, "gag")
+
+    def test_runs_when_one_more_round_could_end_it(self):
+        threshold = self.policy.laff_run_threshold(3)
+        self.assertEqual(self._choose((threshold, 18)).kind, "gag")   # 1st read
+        self.assertEqual(self._choose((threshold, 18)).kind, "run")   # 2nd
+
+    def test_one_low_read_is_not_enough(self):
+        low = self.policy.laff_run_threshold(3)
+        self.assertEqual(self._choose((low, 18)).kind, "gag")
+        self.assertEqual(self._choose((18, 18)).kind, "gag")          # recovered
+        self.assertEqual(self._choose((low, 18)).kind, "gag")         # restarted
+
+    def test_the_run_says_why(self):
+        low = self.policy.laff_run_threshold(3)
+        self._choose((low, 18))
+        action = self._choose((low, 18))
+        self.assertEqual(action.kind, "run")
+        self.assertIn("laff", action.fallback_reason)
+
+    def test_it_leaves_even_with_a_full_bag(self):
+        # The point of checking laff BEFORE the gag pick: having something to
+        # throw is not a reason to stay in a fight that ends the run.
+        low = self.policy.laff_run_threshold(3)
+        self._choose((low, 18), tracks=self.STOCKED_BAG)
+        self.assertEqual(
+            self._choose((low, 18), tracks=self.STOCKED_BAG).kind, "run")
+
+    def test_threshold_scales_with_the_cog(self):
+        # Same laff, different cog: a level-1 cog cannot land it, a level-5 can.
+        self.assertLess(self.policy.laff_run_threshold(1),
+                        self.policy.laff_run_threshold(5))
+        laff = (self.policy.laff_run_threshold(1) + 1, 18)
+        for _ in range(3):
+            self.assertEqual(self._choose(laff, level=1).kind, "gag")
+        self.policy.reset()
+        self._choose(laff, level=5)
+        self.assertEqual(self._choose(laff, level=5).kind, "run")
+
+    def test_an_unread_cog_level_is_not_assumed_harmless(self):
+        state = _state(self.STOCKED_BAG, [_cog(0, level=None)],
+                       own=(UNKNOWN_COG_MAX_HIT, 18))
+        state.own_laff_confidence = 0.9
+        self.policy.choose(state)
+        self.assertEqual(self.policy.choose(state).kind, "run")
+
+    def test_absolute_not_a_fraction_of_maximum(self):
+        # A 137-laff toon at 30 is in no danger from a level-3 cog; an 18-laff
+        # toon at 10 is, and a percentage rule cannot say both.
+        for _ in range(4):
+            self.assertEqual(self._choose((30, 137)).kind, "gag")
+        self.policy.reset()
+        self._choose((10, 18))
+        self.assertEqual(self._choose((10, 18)).kind, "run")
+
+    def test_an_unreadable_laff_never_runs(self):
+        for _ in range(10):
+            self.assertEqual(self._choose(None).kind, "gag")
+
+    def test_a_low_confidence_laff_never_runs(self):
+        for _ in range(10):
+            self.assertEqual(self._choose((3, 18), conf=0.2).kind, "gag")
+
+    def test_an_implausible_laff_never_runs(self):
+        for _ in range(10):
+            self.assertEqual(self._choose((3, 4)).kind, "gag")
+
+    def test_disagreeing_maximums_restart_the_streak(self):
+        # The toon's maximum cannot change mid-battle, so two low reads that
+        # disagree about it are not two reads of the same fact.
+        self._choose((5, 18))
+        self.assertEqual(self._choose((5, 25)).kind, "gag")
+        self.assertEqual(self._choose((5, 25)).kind, "run")
+
+    def test_reset_clears_the_streak(self):
+        self._choose((5, 18))
+        self.policy.reset()
+        self.assertEqual(self._choose((5, 18)).kind, "gag")
+
+    def test_margin_is_configurable(self):
+        cautious = ThrowSquirtPolicy(laff_margin=2.0, low_laff_reads=1)
+        self.assertEqual(cautious.laff_run_threshold(3),
+                         2 * self.policy.laff_run_threshold(3))
+        self.assertEqual(
+            self._choose((cog_max_hit(3) + 1, 18), policy=cautious).kind, "run")
+
+    def test_multi_cog_run_still_wins_and_explains_itself(self):
+        state = _state(self.STOCKED_BAG, [_cog(0), _cog(1)])
+        action = self.policy.choose(state)
+        self.assertEqual(action.kind, "run")
+        self.assertIn("cogs", action.fallback_reason)
+
+
+# ---------------------------------------------------------------------------
 # Controller
 
 
@@ -990,6 +1332,43 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(any(d.fallback_reason for d in seen))
 
 
+class _EmptyBagVision:
+    """Every CHOOSING frame shows the captured live grid: one level-3 cog and
+    an attack bag whose four unlocked cells all read 0."""
+
+    def __init__(self):
+        self.last_phase = None
+
+    def analyze(self, _frame):
+        self.last_phase = CHOOSING
+        return _state({THROW: [0, 0], SQUIRT: [0, 0]}, [_cog(0, level=3)])
+
+
+class EmptyBagEndsTheFightTests(unittest.TestCase):
+    """The live symptom, end to end: with an empty bag the machine used to
+    best-guess a click into a cell holding nothing every round until the outer
+    180 s battle timeout.  It must now click RUN instead."""
+
+    def _run(self, policy):
+        actions = _CountingActions()
+        summary = run_battle(
+            _FakeCapture(), policy, actions, vision=_EmptyBagVision(),
+            tick=0, coords_probe=lambda _f: False, max_wait_ticks=40,
+            escape_fn=lambda: False, log=lambda *_: None)
+        return summary, actions
+
+    def test_runs_instead_of_clicking_empty_cells(self):
+        _summary, actions = self._run(ThrowSquirtPolicy())
+        self.assertIn("RUN", actions.clicks)
+        # Never a gag click: an empty cell cannot register one, which is what
+        # left the phase stuck in CHOOSING for the whole battle.
+        self.assertFalse([c for c in actions.clicks if c.startswith("gag ")])
+
+    def test_the_run_is_the_first_thing_it_does(self):
+        _summary, actions = self._run(ThrowSquirtPolicy())
+        self.assertEqual(actions.clicks[0], "RUN")
+
+
 class SpentGagBookkeepingTests(unittest.TestCase):
     """What a fight COST, recorded for battle_report (the gag half of the seam).
 
@@ -1048,6 +1427,106 @@ class SpentGagBookkeepingTests(unittest.TestCase):
         report = report_from_summary(self._run(self.TWO_ROUNDS))
         self.assertTrue(report.won)
         self.assertEqual(report.gags.count("THROW", 1), 4)      # 5 - 1, not 5 - 2
+
+
+class SnapshotChoiceMachineTests(unittest.TestCase):
+    """Which frame the machine keeps as the fight's inventory.
+
+    Not simply the freshest legible one: a grid can read SHORT, and a short read
+    is a plausible-looking wrong bag that the live loop folds straight into the
+    START gate.  ``battle_report.better_snapshot`` keeps the freshest frame the
+    sticky note CORROBORATED and only falls back when there is none.
+    """
+
+    class _Vision:
+        """Feeds a scripted list of ``(phase, state)`` pairs (last repeats)."""
+
+        def __init__(self, script):
+            self.script = list(script)
+            self.i = 0
+            self.last_phase = None
+
+        def analyze(self, _frame):
+            phase, state = self.script[min(self.i, len(self.script) - 1)]
+            self.i += 1
+            self.last_phase = phase
+            if state is None:
+                state = BattleState(phase=phase)
+            state.phase = phase
+            return state
+
+    def _run(self, script, **kw):
+        vision = self._Vision(script)
+        kw.setdefault(
+            "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
+        kw.setdefault("exit_coords_reads", 3)
+        return run_battle(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0, escape_fn=lambda: False,
+            log=lambda *_: None, **kw)
+
+    @staticmethod
+    def _grid(spec, total=None):
+        state = _state(spec, [_cog(0)])
+        state.total_gags = total
+        return state
+
+    def test_a_short_read_does_not_displace_a_corroborated_one(self) -> None:
+        """The 20260727-020833 shape: the note says 13, the grid finds 11."""
+        good = self._grid({THROW: [0, 0, 3], SQUIRT: [0, 5, 5]}, total=(13, 25))
+        short = self._grid({THROW: [0, 0, 1], SQUIRT: [0, 5, 5]})
+        summary = self._run(
+            [(CHOOSING, good)] * 3
+            + [(IN_BATTLE_WAITING, None)] * 3
+            + [(CHOOSING, short)] * 3
+            + [(NOT_IN_BATTLE, None)] * 6)
+        self.assertIs(summary.last_grid_state, good)
+        self.assertEqual(summary.last_grid_spent, 0)
+
+    def test_a_newer_corroborated_read_does_displace_it(self) -> None:
+        first = self._grid({THROW: [0, 0, 3]}, total=(3, 25))
+        later = self._grid({THROW: [0, 0, 2]}, total=(2, 25))
+        summary = self._run(
+            [(CHOOSING, first)] * 3
+            + [(IN_BATTLE_WAITING, None)] * 3
+            + [(CHOOSING, later)] * 3
+            + [(NOT_IN_BATTLE, None)] * 6)
+        self.assertIs(summary.last_grid_state, later)
+        self.assertEqual(summary.last_grid_spent, 1)
+
+    def test_an_emptied_bag_is_remembered(self) -> None:
+        """A grid of legible zeros IS the inventory of a toon out of gags.
+
+        `battle_report._grid_legible` used to test the count for truth, so this
+        frame -- 1 116 of the 1 145 panel frames in recordings/20260729-113514 --
+        was never remembered and the fight published nothing at all.
+        """
+        empty = self._grid({THROW: [0, 0], SQUIRT: [0, 0]}, total=(0, 20))
+        summary = self._run(
+            [(CHOOSING, self._grid({THROW: [0, 1], SQUIRT: [0, 0]}))] * 3
+            + [(IN_BATTLE_WAITING, None)] * 3
+            + [(CHOOSING, empty)] * 3
+            + [(NOT_IN_BATTLE, None)] * 6)
+        self.assertIs(summary.last_grid_state, empty)
+        report = battle_report.report_from_summary(summary)
+        self.assertIsNotNone(report.gags)
+        self.assertFalse(report.gags.sufficient)
+
+    def test_the_killing_blow_is_billed_before_the_exit_can_return(self) -> None:
+        """The exit branch RETURNS, so the commit must be resolved above it.
+
+        A fight whose last gag lands on the tick the coordinate debounce
+        completes would otherwise leave that gag unbilled, and the report
+        publishes a bag one gag fuller than the toon is carrying.
+        """
+        grid = self._grid({THROW: [5]})
+        summary = self._run(
+            [(CHOOSING, grid)] * 3 + [(NOT_IN_BATTLE, None)] * 6,
+            exit_coords_reads=1)
+        self.assertEqual(summary.outcome, "exited")
+        self.assertEqual(summary.spent_gags, [(THROW, 0)])
+        report = battle_report.report_from_summary(summary)
+        self.assertEqual(report.gags.count("THROW", 1), 4)
 
 
 class ClickRetryTests(unittest.TestCase):
@@ -1218,6 +1697,137 @@ class BattleMachineTickTests(unittest.TestCase):
         self.assertIn("exited", outcomes)
         # After a terminal outcome the machine latches (no further work).
         self.assertEqual(m.advance(), "exited")
+
+
+class _Reading:
+    """The shape ``coordinate_panel_readable`` consumes (a DetectionResult)."""
+
+    def __init__(self, **coordinates):
+        self.coordinates = coordinates
+
+
+class CoordinatePanelReadableTests(unittest.TestCase):
+    """FM-37: the battle exit asks "is the panel on screen", not "do I have a
+    position".  Insisting on x AND y left the bot inside a won fight for 43 s
+    because one row held a digit the matcher would not commit to."""
+
+    def test_the_fm37_shape_is_readable(self):
+        # y/z/h parsed, x rejected on a 0.0138-margin "9" -- the exact reading
+        # that repeated on every frame of the 43 s the bot spent stuck.
+        self.assertTrue(coordinate_panel_readable(
+            _Reading(y=53.005, z=-0.475, h=264.218)))
+
+    def test_any_three_rows_will_do(self):
+        for rows in (dict(x=1.0, y=2.0, z=3.0), dict(x=1.0, y=2.0, h=4.0),
+                     dict(x=1.0, z=3.0, h=4.0), dict(y=2.0, z=3.0, h=4.0)):
+            self.assertTrue(coordinate_panel_readable(_Reading(**rows)), rows)
+
+    def test_the_old_rule_still_fires(self):
+        # Kept as an OR so no exit that works today can regress.
+        self.assertTrue(coordinate_panel_readable(_Reading(x=1.0, y=2.0)))
+
+    def test_two_rows_without_a_position_are_not_enough(self):
+        # One stray numeric row is what a cog nametag or a health plate can
+        # fake; the panel is four rows and the exit wants three of them.
+        for rows in (dict(), dict(h=264.218), dict(x=1.0), dict(y=2.0, z=3.0),
+                     dict(z=3.0, h=4.0), dict(x=1.0, h=4.0)):
+            self.assertFalse(coordinate_panel_readable(_Reading(**rows)), rows)
+
+    def test_a_reading_that_never_happened_is_not_readable(self):
+        self.assertFalse(coordinate_panel_readable(None))
+        self.assertFalse(coordinate_panel_readable(object()))
+
+    def test_the_threshold_is_three_of_four(self):
+        self.assertEqual(EXIT_COORD_ROWS, 3)
+
+    def test_a_full_read_is_readable(self):
+        self.assertTrue(coordinate_panel_readable(
+            _Reading(x=1.0, y=2.0, z=3.0, h=4.0)))
+
+
+class BattleExitDebounceTests(unittest.TestCase):
+    """The rule is only half of it: the exit is ``exit_coords_reads``
+    CONSECUTIVE accepts, which is what absorbs the between-round frames where
+    the camera puts the bubble back inside the ROI mid-fight."""
+
+    def _machine(self, readings, **kw):
+        stream = iter(readings)
+
+        def probe(_frame):
+            return coordinate_panel_readable(next(stream, None))
+
+        kw.setdefault("exit_coords_reads", 3)
+        return BattleMachine(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=_ScriptedVision([IN_BATTLE_WAITING] * 40), tick=0,
+            coords_probe=probe, escape_fn=lambda: False, log=lambda *_: None,
+            max_wait_ticks=30, **kw)
+
+    def test_three_consecutive_partial_reads_exit(self):
+        partial = _Reading(y=53.005, z=-0.475, h=264.218)
+        m = self._machine([partial] * 5)
+        outcomes = [m.advance() for _ in range(5)]
+        self.assertIn("exited", outcomes)
+
+    def test_a_broken_streak_does_not_exit(self):
+        good = _Reading(y=53.005, z=-0.475, h=264.218)
+        bad = _Reading(h=264.218)
+        m = self._machine([good, good, bad, good, good, bad] * 4)
+        outcomes = [m.advance() for _ in range(20)]
+        self.assertNotIn("exited", outcomes)
+
+
+class RecordedBattleExitTests(unittest.TestCase):
+    """The measurement itself, against the frames it was measured on.
+
+    ``recordings/`` is local-only, so this skips on a clean checkout; where the
+    recording exists it is the only test that proves the rule against real
+    pixels rather than against a hand-built reading.
+    """
+
+    RECORDING = os.path.join("recordings", "20260729-103054")
+    # Toon certainly still in the fight: a CHOOSING gag panel (7498250,
+    # 7544218), the battle camera with the bubble off in the corner (7530328,
+    # 7538296) and two round-movie frames where the bubble IS inside the ROI
+    # and only the heading row parses (7499875, 7517031).
+    FIGHTING = (7498250, 7499875, 7517031, 7530328, 7538296, 7544218, 7545328)
+    # Toon standing free on the street, fight won, reward screen gone.  The
+    # old rule read False on every one of these for 43 s.
+    FREE = (7567687, 7570000, 7580046, 7590031, 7600046, 7610015)
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isdir(cls.RECORDING):
+            raise unittest.SkipTest(f"no {cls.RECORDING} (local-only)")
+
+    def _readings(self, stamps):
+        import cv2 as cv2_mod
+        from street_runtime import CoordinateReader
+        reader = CoordinateReader()
+        for stamp in stamps:
+            path = os.path.join(self.RECORDING, f"rec_{stamp}.png")
+            frame = cv2_mod.imread(path)
+            if frame is None:
+                self.skipTest(f"missing frame {path}")
+            yield stamp, reader.read(frame)[1]
+
+    def test_never_readable_while_the_fight_is_running(self):
+        for stamp, reading in self._readings(self.FIGHTING):
+            self.assertFalse(coordinate_panel_readable(reading),
+                             f"{stamp}: {reading.coordinates}")
+
+    def test_readable_once_the_fight_is_over(self):
+        for stamp, reading in self._readings(self.FREE):
+            self.assertTrue(coordinate_panel_readable(reading),
+                            f"{stamp}: {reading.coordinates}")
+
+    def test_the_old_rule_is_what_missed_them(self):
+        # Guards the diagnosis, not the fix: if a future coordinate-detector
+        # change makes x parse here, this test says so instead of silently
+        # leaving the new rule untested against the case it exists for.
+        missed = [s for s, r in self._readings(self.FREE)
+                  if "x" in r.coordinates and "y" in r.coordinates]
+        self.assertEqual(missed, [])
 
 
 if __name__ == "__main__":

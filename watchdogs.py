@@ -2,10 +2,13 @@
 
 Three watchdogs, all implementing the :class:`~mission_contracts.AnomalyDetector`
 protocol (``check(snapshot) -> AnomalyEvent | None``), polled once per DRIVING
-tick.  Each maps to ``RESET`` via ``ANOMALY_TARGET_STATE`` -- a completed RESET
-parks the bot in IDLE with controls off (see MissionRunner), which is exactly
-the "stop safely" behaviour the user asked for; resuming the leg after a reset
-is a future feature (task-resolution's call, INTEGRATION.md §7).
+tick.  The two pose-based ones map to ``RESET`` via ``ANOMALY_TARGET_STATE`` -- a
+completed RESET parks the bot in IDLE with controls off (see MissionRunner),
+which is exactly the "stop safely" behaviour the user asked for; resuming the
+leg after a reset is a future feature (task-resolution's call, INTEGRATION.md
+§7).  ``LOW_LAFF`` maps to ``RECOVER_LAFF`` instead: a book teleport does not
+heal a toon, so answering a low dial with a reset just walks it home and starts
+the same run again with the same 5 laff (FM-34, :mod:`laff_recovery`).
 
   * :class:`StallDetector` -- route progress has dried up.  A *hard* stall
     (no net movement over ``hard_window_s``, default 45 s) fires regardless of
@@ -19,7 +22,9 @@ is a future feature (task-resolution's call, INTEGRATION.md §7).
     intended ordering: a gap the bot could drive through is not an anomaly.
   * :class:`LowLaffDetector` -- the overworld laff dial has read below the
     floor (default 10) for ``consecutive_readings`` (default 3) checks in a
-    row, so a single dial misread cannot nuke a run.
+    row, so a single dial misread cannot nuke a run.  It reports the reading
+    and nothing else; where to wait for the toon to heal, and whether to
+    travel first, belongs to the handler.
 
 All three fire at most once per episode (they re-arm only when the condition
 clears -- progress resumes / coordinates return / laff recovers) and never
@@ -357,6 +362,11 @@ class LowLaffDetector:
         # discarded unless it was low enough to fire, so the panel showed "-"
         # right up until the run was already ending.
         self.last_reading: Any = None
+        # ...and WHEN it was read. This detector only polls in DRIVING, so its
+        # reading goes stale the instant the bot stops -- which is exactly when
+        # a healing toon is being judged on it. The live loop reads several laff
+        # sources and takes the newest stamp (navigate_mission.live_laff).
+        self.last_reading_at: Optional[float] = None
         # Wall-clock of the last DRIVING poll, to spot a blocking-handler gap.
         self._last_seen: Optional[float] = None
 
@@ -392,6 +402,7 @@ class LowLaffDetector:
         current = getattr(reading, "current", None) if reading is not None else None
         if current is not None:
             self.last_reading = reading
+            self.last_reading_at = now
         if current is None:
             # Unreadable dial: do not count it either way (avoid false alarms).
             self._below = 0

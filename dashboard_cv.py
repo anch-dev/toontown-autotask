@@ -612,6 +612,25 @@ class CvBotWindow:
             if self.on_select is not None:
                 self.on_select(self.options[0])
 
+    def select_option(self, option: Any) -> bool:
+        """Move the selection onto ``option``; False if it is not on the list.
+
+        What the mouse does, done from code: --auto picks the first RUNNABLE
+        option, which is not always the first one, and then presses START --
+        which reads its choice back off this widget exactly as a user's click
+        would leave it (``selected_option``, and the two other callers that ask
+        the dashboard which task is running).
+        """
+        for index, candidate in enumerate(self.options):
+            if candidate is option:
+                self.state.selected = index
+                self._dirty = True
+                self.set_task_detail(candidate)
+                if self.on_select is not None:
+                    self.on_select(candidate)
+                return True
+        return False
+
     def selected_option(self) -> Optional[Any]:
         if 0 <= self.state.selected < len(self.options):
             return self.options[self.state.selected]

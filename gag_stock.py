@@ -66,6 +66,7 @@ class GagStock:
     """
 
     counts: Dict[str, Dict[int, int]] = field(default_factory=dict)
+    unlocked: Dict[str, tuple] = field(default_factory=dict)
     confidence: float = 0.0
     fight_level: int = FIGHT_LEVEL
     low_threshold: int = LOW_LEVEL_THRESHOLD
@@ -95,21 +96,81 @@ class GagStock:
         """Did the bag read at all?  False means the rule has no evidence."""
         return any(self.track_read(track) for track in ATTACK_TRACKS)
 
+    @property
+    def unread_tracks(self) -> list[str]:
+        """Attack tracks the rule has no evidence about.
+
+        Precisely: tracks whose DECIDING cell (:meth:`stock_level_for`) did not
+        read -- which includes, but is wider than, a track nothing read from at
+        all.  Not the same question as :attr:`readable`, and the difference is
+        what let a toon with 0 gags in both tracks through the START gate on
+        2026-07-29: :meth:`sufficient` needs BOTH tracks low, and a track with
+        no evidence is never low, so ONE silent track is enough to make a spent
+        bag report as fine -- silently, because the bag as a whole "read".  The
+        rule is right to refuse to guess; what was missing is anyone saying so.
+        `preflight` warns on this list.
+        """
+        return [
+            t for t in ATTACK_TRACKS
+            if not self.level_read(t, self.stock_level_for(t))
+        ]
+
     def top_unlocked_level(self, track: str) -> Optional[int]:
         """The highest level of ``track`` the toon has, or None if unknown.
 
-        `gag_reader` only puts a level in ``counts`` when its cell read as
-        UNLOCKED, so the keys present ARE the unlocked levels -- there is no
-        separate flag to consult and none is needed.
+        **Unlocked is not the same question as counted**, and conflating them
+        was a live bug (2026-07-29, second report): this used to take the keys
+        of ``counts``, i.e. the levels whose count BADGE parsed, on the
+        reasoning that `gag_reader` only records a level whose cell read as
+        unlocked anyway.  True, but backwards -- the reader drops a cell whose
+        badge abstains, so an unlocked top level whose number could not be read
+        silently reads as one level LOWER.
 
-        The one soft spot: a cell that is unlocked but whose count could not be
-        read is also skipped, so an unreadable top level reads as one lower.
-        That errs toward stocking a cheaper gag, which is the harmless
-        direction -- the expensive mistake is buying a level the toon cannot
-        use.
+        A toon who has just unlocked level 2 and holds ONE of it is exactly
+        that case: a lone "1" is the hardest glyph on the page, it abstained,
+        level 2 vanished, and the rule judged the track on its level-1 stock --
+        of which a new toon has plenty.  The bot reported "stocked" on a toon
+        with two gags to its name.
+
+        So occupancy now travels separately, in ``unlocked``, which
+        `gag_reader` fills from :func:`gag_reader.is_cell_unlocked` -- a
+        blue-fraction test with a wide margin (0.66-0.85 against ~0) and far
+        more reliable than any 6 px digit.  ``counts`` is the fallback so a
+        hand-built stock (tests, injected fixtures) still behaves.
         """
+        unlocked = self.unlocked.get(track)
+        if unlocked:
+            return max(int(level) for level in unlocked)
         levels = self.counts.get(track) or {}
         return max(levels) if levels else None
+
+    def inherit_unlocked(self, other: "Optional[GagStock]") -> None:
+        """Take ``other``'s occupancy map, union'd with what this one counted.
+
+        For the one caller that swaps a stock read from a source with no
+        occupancy information onto one that has it: the live loop folds
+        `battle_report`'s post-fight bag over the book survey's.  The battle
+        panel shows only what the toon owns, so its counts ARE occupancy as far
+        as they go -- but a level holding zero can read as nothing at all, and
+        the freshly unlocked level 2 that this whole rule turns on is exactly
+        the level most likely to be empty after a fight.  Without this, one
+        battle undoes the book's answer and the toon is judged on level 1 again.
+
+        The union rather than a copy, because the book's map can be stale in the
+        other direction too: a toon can unlock a level at a reward screen, and
+        the battle grid is then the fresher witness.
+        """
+        levels: Dict[str, set] = {
+            track: set(self.unlocked.get(track) or ())
+            | set(self.counts.get(track) or {})
+            for track in ATTACK_TRACKS
+        }
+        for track in ATTACK_TRACKS:
+            levels[track] |= set(getattr(other, "unlocked", {}).get(track) or ())
+        self.unlocked = {
+            track: tuple(sorted(found))
+            for track, found in levels.items() if found
+        }
 
     def stock_level_for(self, track: str) -> int:
         """The level ``track`` is judged and restocked at.
@@ -122,27 +183,36 @@ class GagStock:
         top = self.top_unlocked_level(track)
         return self.fight_level if top is None else min(top, self.fight_level)
 
+    def level_read(self, track: str, level: int) -> bool:
+        """Did THIS cell produce a number?  (Distinct from "it is unlocked".)"""
+        return level in (self.counts.get(track) or {})
+
     def is_track_low(self, track: str) -> bool:
         """True when this track is spent at the level the bot fights with.
 
-        **An unread track is not evidence of an empty one.**  ``count`` returns
-        0 for anything missing, so a track no cell of which could be parsed
-        would otherwise read as flat zero and send a fully stocked toon to the
-        shop -- which is precisely the failure `battle_report`'s gag read is
-        already built to avoid ("an unread track looks empty, which looks low,
-        which routes a stocked toon to the gag shop and parks the bot there").
+        **An unread cell is not evidence of an empty one** -- at the one cell
+        the rule turns on.  ``count`` returns 0 for anything missing, so a
+        deciding cell that could not be parsed would otherwise read as zero and
+        send a fully stocked toon to the shop, which is the failure
+        `battle_report`'s gag read is already built to avoid ("an unread track
+        looks empty, which looks low, which routes a stocked toon to the gag
+        shop and parks the bot there").
 
-        It is not hypothetical.  `gag_reader.read_cell_count` matches the badge
-        against whole numbers **0-9**, so a cell holding TEN of something
-        abstains -- and ten level-1 gags is an ordinary new toon.  Every level
-        of both tracks then drops out, the bag reads empty, and the bot drives
-        to a shop that (with a full pouch) can sell it nothing, over and over.
-        Live 2026-07-29.
+        It is not hypothetical: the reader has abstained on a full pouch's "10"
+        and on a freshly unlocked "1", both live on 2026-07-29.  The
+        counter-risk is FM-35 -- no evidence reads as "fine" and an empty bag
+        starts a mission -- which is why `preflight` warns loudly on exactly
+        this condition (``unread_tracks``) rather than the two failures being
+        traded off silently.
+
+        The evidence is the DECIDING cell, not the track: a track can be half
+        read and still answer the question, and could not before.  A level-1
+        count is no evidence at all about a toon who fights with level 2.
         """
-        if not self.track_read(track):
+        level = self.stock_level_for(track)
+        if not self.level_read(track, level):
             return False
-        return (self.count(track, self.stock_level_for(track))
-                <= self.low_threshold)
+        return self.count(track, level) <= self.low_threshold
 
     @property
     def sufficient(self) -> bool:
@@ -166,15 +236,22 @@ class GagStock:
         """
         bits = []
         for track in ATTACK_TRACKS:
-            if not self.track_read(track):
-                # NOT "T3:0". A track that did not read has no level and no
-                # count, and printing the fallback level with a zero beside it
-                # is a confident lie -- it is what put "expects level 3" on the
-                # dashboard of a toon whose gags stop at level 1.
+            if self.top_unlocked_level(track) is None:
+                # NOT "T3:0". A track nothing is known about has no level and
+                # no count, and printing the fallback level with a zero beside
+                # it is a confident lie -- it is what put "expects level 3" on
+                # the dashboard of a toon whose gags stop at level 1.
                 bits.append(f"{track[0]}?:?")
                 continue
             level = self.stock_level_for(track)
-            bits.append(f"{track[0]}{level}:{self.count(track, level)}")
+            # The level is known even when its count is not, and saying so is
+            # the point: a toon who has just unlocked level 2 must see the rule
+            # move to "T2:" the moment that cell lights up, whether or not its
+            # badge digit parsed. "T1:10" on such a toon is how the second
+            # 2026-07-29 report started.
+            count = (self.count(track, level)
+                     if self.level_read(track, level) else "?")
+            bits.append(f"{track[0]}{level}:{count}")
         return " ".join(bits)
 
     def describe_full(self) -> str:

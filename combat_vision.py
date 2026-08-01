@@ -118,7 +118,20 @@ LAFF_STRIP_Y0 = 0.93
 TIMER_BOX = (0.85, 0.85, 0.15, 0.15)
 # Sticky-note "Total gags N / M" digits, frame fractions (yellow note, right
 # of the gag grid; digits at ~x[620,705] y[258,285] on the 800x600 shot).
-TOTAL_GAGS_BOX = (0.77, 0.42, 0.12, 0.055)
+#
+# Tightened 2026-07-29 off the top: the old band started at 0.42 and caught the
+# bottom row and descenders of the *caption* "Total gags" sitting above the
+# number, and that extra ink is enough to lose the whole "N / M" -- ``0 / 20``
+# on a toon with an empty bag read as nothing at all.  This is the ONLY
+# cross-check the battle-frame gag read has (`battle_report.grid_confidence`
+# and, through it, which frame the fight remembers), so its coverage decides
+# how often a SHORT grid read can be caught at all.  Measured over the 1 916
+# recorded battle frames whose gag panel was up, scoring the note against the
+# summed grid: the old band parsed 144 of them (102 agreeing, 42 disagreeing),
+# this one parses **416** (374 agreeing) and the disagreements stay at exactly
+# the same 42 -- i.e. nearly three times the corroboration and not one new
+# quarrel.  Both reference captures (`TotalGagsTests`) are unaffected.
+TOTAL_GAGS_BOX = (0.775, 0.43, 0.12, 0.04)
 
 # Cog health BAR (TTR replaced the Realms round status light with a
 # rectangular health bar on the cog's metal plate): a saturated coloured

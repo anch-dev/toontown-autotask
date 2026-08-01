@@ -98,6 +98,100 @@ class UnreadTrackTests(unittest.TestCase):
         self.assertEqual(stock.describe(), "T?:? S1:0")
 
 
+class UnlockedNotCountedTests(unittest.TestCase):
+    """Which levels the toon HAS is a separate question from what read.
+
+    Live 2026-07-29, the second report of the day: the toon unlocked level 2 in
+    both attack tracks and bought ONE of each.  The dashboard went on judging it
+    on its level-1 stock -- of which a new toon has plenty -- and START said GO.
+
+    `top_unlocked_level` used to read the keys of ``counts``, i.e. the levels
+    whose badge digit parsed.  A lone "1" is the hardest glyph on the page (it
+    scored 0.35-0.37 as a whole number, under the floor), so level 2 abstained,
+    vanished from ``counts``, and took the toon's real fighting level with it.
+    Occupancy now travels in ``unlocked``, filled from
+    `gag_reader.is_cell_unlocked` -- a blue-fraction test with a 0.66-0.85
+    against ~0 margin, which no 6 px digit will ever match.
+    """
+
+    def test_a_freshly_unlocked_level_is_what_the_toon_is_judged_on(self):
+        stock = stock_from_pairs(
+            throw={1: 10, 2: 1}, squirt={1: 10, 2: 1},
+            unlocked={THROW: (1, 2), SQUIRT: (1, 2)},
+        )
+        self.assertEqual(stock.stock_level_for(THROW), 2)
+        self.assertEqual(stock.describe(), "T2:1 S2:1")
+        self.assertEqual(set(stock.low_tracks), {THROW, SQUIRT})
+        self.assertFalse(stock.sufficient)
+
+    def test_an_unlocked_level_counts_even_when_its_badge_did_not_read(self):
+        """The exact shape of the bug: level 2 open, its count unreadable.
+
+        The old code judged this toon at level 1 and called it stocked.  It is
+        now judged at level 2 and, having no evidence there, says so instead --
+        `preflight` turns that into a warning.
+        """
+        stock = stock_from_pairs(
+            throw={1: 10}, squirt={1: 10},
+            unlocked={THROW: (1, 2), SQUIRT: (1, 2)},
+        )
+        self.assertEqual(stock.stock_level_for(THROW), 2)
+        self.assertEqual(stock.describe(), "T2:? S2:?")
+        self.assertEqual(stock.unread_tracks, [THROW, SQUIRT])
+        self.assertFalse(stock.is_track_low(THROW))
+
+    def test_a_level_one_count_is_no_evidence_about_a_level_two_toon(self):
+        """`track_read` was the wrong question; the deciding CELL is the right one."""
+        stock = stock_from_pairs(
+            throw={1: 10}, squirt={1: 10},
+            unlocked={THROW: (1, 2), SQUIRT: (1, 2)},
+        )
+        self.assertTrue(stock.track_read(THROW))       # level 1 did read
+        self.assertFalse(stock.level_read(THROW, 2))   # the deciding cell did not
+
+    def test_counts_are_still_the_fallback(self):
+        """Hand-built stocks (tests, injected fixtures) carry no occupancy map."""
+        stock = stock_from_pairs(throw={1: 3, 2: 2}, squirt={1: 4})
+        self.assertEqual(stock.top_unlocked_level(THROW), 2)
+        self.assertEqual(stock.top_unlocked_level(SQUIRT), 1)
+
+    def test_a_post_fight_bag_inherits_the_book_s_occupancy_map(self):
+        """The live loop swaps `battle_report`'s bag over the book survey's.
+
+        The battle grid shows what the toon is CARRYING, so a freshly unlocked
+        level holding zero can read as nothing at all -- and one fight would
+        otherwise drop the rule back to level 1.
+        """
+        book = stock_from_pairs(throw={1: 10, 2: 1}, squirt={1: 10, 2: 1},
+                                unlocked={THROW: (1, 2), SQUIRT: (1, 2)})
+        after = stock_from_pairs(throw={1: 9}, squirt={1: 10})
+        after.inherit_unlocked(book)
+        self.assertEqual(after.stock_level_for(THROW), 2)
+        self.assertEqual(after.describe(), "T2:? S2:?")
+
+    def test_inheriting_never_loses_a_level_the_newer_read_found(self):
+        """A toon can unlock a level at a reward screen; the union covers both."""
+        book = stock_from_pairs(throw={1: 10}, squirt={1: 10},
+                                unlocked={THROW: (1,), SQUIRT: (1,)})
+        after = stock_from_pairs(throw={1: 9, 2: 4}, squirt={1: 10})
+        after.inherit_unlocked(book)
+        self.assertEqual(after.unlocked[THROW], (1, 2))
+        self.assertEqual(after.stock_level_for(THROW), 2)
+        self.assertEqual(after.stock_level_for(SQUIRT), 1)
+
+    def test_inheriting_from_nothing_is_harmless(self):
+        after = stock_from_pairs(throw={1: 9}, squirt={1: 10})
+        after.inherit_unlocked(None)
+        self.assertEqual(after.stock_level_for(THROW), 1)
+
+    def test_the_cap_still_applies_to_the_unlocked_map(self):
+        stock = stock_from_pairs(
+            throw={7: 0}, squirt={7: 0},
+            unlocked={THROW: tuple(range(1, 8)), SQUIRT: tuple(range(1, 8))},
+        )
+        self.assertEqual(stock.stock_level_for(THROW), 3)
+
+
 class SufficiencyTests(unittest.TestCase):
 
     def test_a_stocked_new_toon_is_not_sent_shopping(self) -> None:

@@ -26,10 +26,20 @@ hands back to the caller's fallback and, failing that, to the user.
 
 Three rules that are not obvious
 --------------------------------
-**A balloon is only actionable when it carries the blue arrow.**  `indoor_ui`
-enforces that and this module inherits it.  An arrow-less balloon is the NPC
+**A balloon is only actionable when it carries a page button.**  `indoor_ui`
+enforces that and this module inherits it.  A button-less balloon is the NPC
 talking *at* a panel -- both reference task screens show one -- so it is the
-panel that wants clicking, not the balloon.
+panel that wants clicking, not the balloon.  There are two such buttons, the
+blue forward arrow and the CLOSE cross that the LAST line of a conversation
+carries instead -- three glyphs, since the cross has a red resting image and a
+gold one under the mouse (FM-41) -- and this module treats them identically:
+all are "click here", and the conversation ends the way it always did, by the
+balloon not coming back.  Knowing about only the arrow is what left a live visit stuck --
+the closing balloon was never actionable, so it was never dismissed, the quiet
+clock ran out under it, and the bot walked off believing a conversation it had
+not finished was over.  (It could not actually walk anywhere: a balloon shoves
+the F1 coordinate bubble into a clipped corner, so the exit leg then died on
+"no coordinate lock".  That symptom is downstream of this one.)
 
 **One action per appearance of a UI, not one per tick.**  A panel stays on
 screen for several ticks after Choose is clicked, and a shop counter for

@@ -20,10 +20,19 @@ Three UIs are covered, because three are what the reference captures show
                 stack, same Choose/Cancel buttons -- so they are one detection
                 with the choice/return distinction derived from the cards
                 themselves (see :data:`TASK_CHOICE` below).
-  DIALOGUE      ``dialogue_bubble_example.png`` and
-                ``dialogue_bubble_with_coord_bubble.png`` -- the NPC's speech
+  DIALOGUE      ``dialogue_bubble_example.png``,
+                ``dialogue_bubble_with_coord_bubble.png``,
+                ``dialogue_bubble_dim_arrow.png``,
+                ``dialogue_bubble_close_button.png``,
+                ``dialogue_bubble_close_hover.png``,
+                ``dialogue_bubble_three_lines.png``,
+                ``dialogue_bubble_short_line.png`` and
+                ``dialogue_bubble_one_word.png`` -- the NPC's speech
                 balloon, which is what an ordinary VISIT or DELIVER task gets
-                instead of a panel, and what follows every hand-in.
+                instead of a panel, and what follows every hand-in.  The last
+                three are the smallest balloon, the smallest balloon but one,
+                and the CLOSE cross in its rollover colour; between them they
+                are FM-41.
 
 Why the dialogue balloon had to become a real detector
 ------------------------------------------------------
@@ -50,14 +59,75 @@ perfectly is the reader the bot already runs every tick -- point
 0.72-0.90 while all four speech balloons score exactly **0.000**.  So
 :func:`detect_dialogue` rejects on that, and needs no template of its own.
 
-**The blue arrow is the difference between "click me" and "wait".**  A balloon
-carrying the little blue page-forward arrow low on its right is a
-click-to-continue line; a balloon without one is waiting on something else --
-in both task captures the panel is up alongside a balloon reading "Choose a
-ToonTask." with no arrow.  Measured across the four captures the arrow is
-present on exactly the two click-through balloons and absent on the two that
-accompany a panel, which is why :attr:`DialogueState.has_arrow` gates the click
-rather than mere presence.
+**The page BUTTON is the difference between "click me" and "wait".**  A balloon
+carrying a small saturated glyph low on its right is a click-to-continue line;
+a balloon without one is waiting on something else -- in both task captures the
+panel is up alongside a balloon reading "Choose a ToonTask." with no button.
+So :attr:`DialogueState.has_button` gates the click rather than mere presence.
+
+**There are THREE of those glyphs and only one was ever calibrated** (fixed in
+two goes, 2026-07-29, and each go cost a live run its NPC visit).  A page that
+has more text after it carries the blue-cyan forward ARROW; the LAST page of a
+conversation carries a small red CLOSE cross instead, and clicking that is what
+dismisses the balloon; and that same cross turns GOLD while the mouse rests on
+it, which is its Panda3D rollover image and, awkwardly, the state the bot's own
+pointer puts it in (FM-41 -- see
+:data:`BALLOON_BUTTON_CLOSE_HOT_HUE`).  The original band was hue 95..125,
+which is the arrow in its bright phase and nothing else, so two different
+failures fell out of the same line of code:
+
+  * the close cross (hue ~178) was never actionable at all, so the final line
+    of every conversation sat on screen forever.  The bot then read three quiet
+    seconds as "the conversation is over", walked off, and -- because the F1
+    coordinate bubble is shoved into a clipped top-left corner for as long as a
+    balloon is up -- the walk-out leg died on "no coordinate lock".
+  * the forward arrow PULSES, and its dim phase reads hue ~94, one degree under
+    the old floor.  Measured over the whole of ``recordings/20260729-111100``:
+    1069 button glyphs passed the size-and-position gates, at hue 94 (221), 103
+    (557) and 178 (291).  The old band accepted 557 of them -- **52%** -- so
+    even the plain forward arrow was being missed on roughly every other tick.
+
+Hence :data:`BALLOON_BUTTON_FORWARD_HUE` (86..130, covering both phases with
+margin), :data:`BALLOON_BUTTON_CLOSE_HUE`, which wraps through red, and
+:data:`BALLOON_BUTTON_CLOSE_HOT_HUE` for the rollover.  What keeps all three
+widenings safe is that the search is already confined to a small compact blob,
+low and right, INSIDE the filled balloon.  Two measurements say so.  Over 7622
+recorded street and playground frames with no NPC in them, **0** of the 1776
+balloon candidates carried anything the bands accept -- the only blobs that have
+ever survived the geometry gates by mistake are green scenery (hue 60) caught in
+a notch of the F1 thought bubble's outline, which no band admits.  And over 7150
+recorded INDOOR frames, where the buttons are real, the accepted hues are
+0/1/3/177/178 (the cross) and 93/101/102 (the arrow) and nothing else -- in
+particular the gold band fires on no interior woodwork anywhere in them.  A
+"sits on white paper" test was measured as a further gate and DROPPED -- the
+real buttons score 0.62..0.71 and that green scrap scores 0.75, so it separates
+nothing and would only have risked rejecting a real one.
+
+``reference_ui/indoor_ui/dialogue_bubble_close_button.png``,
+``dialogue_bubble_dim_arrow.png`` and ``dialogue_bubble_close_hover.png`` are
+the captures behind the three.
+
+**A short line makes a nametag-sized balloon**, which is the other half of the
+same live failure and lives in :data:`BALLOON_MIN_AREA_FRAC` rather than in the
+hue.  "Good luck!" (``dialogue_bubble_short_line.png``) measures 106x65 px and
+fell under both size floors, so the balloon was never a candidate and its CLOSE
+cross was never reachable.  **And a one-WORD line makes a balloon that is
+TALLER THAN WIDE**: "Bye!" (``dialogue_bubble_one_word.png``) is 60x63, aspect
+0.95, which failed the area floor, the width floor *and* the wider-than-tall
+rule that the last fix had left alone.  See those constants for why lowering
+all three costs nothing measurable.
+
+**The second arrow on the screen belongs to the subtitle box.**
+``dialogue_bubble_three_lines.png`` -- the tall balloon, 213x108, ratio 1.97 --
+carries Toontown's low-centre subtitle repeat of the same line, and that box has
+its own little blue page arrow.  Clicking it is not the same as clicking the
+balloon's, and ``dialogue_bubble_short_line.png`` has the pair too.  What keeps
+it out is that the box is **GREY, not paper**: median sat 49 / val 168 against
+:data:`BALLOON_VAL_MIN` 215, so *none* of it passes the white mask and it never
+becomes a candidate.  Note what does NOT keep it out any more -- at 110 px wide
+it clears every size floor there is, and after FM-41 it clears them
+comfortably.  Size is not the gate here; the value floor is, and it is the only
+one.
 
 Conventions this module follows
 -------------------------------
@@ -262,24 +332,51 @@ GREEN_CARD_FRAC = 0.25
 
 BALLOON_SAT_MAX = 40           # the balloon is paper white
 BALLOON_VAL_MIN = 215
-# Size is what separates a balloon from a NAMETAG, which is otherwise the same
-# object: a white box with a black stroke and dark text, and there are a dozen
-# on any street and several in any room.  The measured balloons run 8853 ..
-# 21473 px and 189 .. 227 px wide; the nametags that survived every other gate
-# in the recorded sweep were ~4500 px and ~115 px wide.
-BALLOON_MIN_AREA_FRAC = 0.012      # 5760 px at 800x600; smallest balloon 8853
+# Size was originally what separated a balloon from a NAMETAG, which is
+# otherwise the same object: a white box with a black stroke and dark text, and
+# there are a dozen on any street and several in any room.  That is no longer
+# what these floors are for, and the reason is FM-36's fourth sample:
+# **a short line makes a nametag-sized balloon**.  "Good luck!" measures
+# 106 x 65 px -- 0.0098 of the frame and 0.133 of its width -- so it fell under
+# BOTH old floors and the bot could not see it at all, let alone click the
+# CLOSE cross sitting in it.
+#
+# **A one-WORD line makes a balloon that is taller than it is wide** (FM-41,
+# and it is the same lesson a size smaller).  "Bye!" -- the line every
+# conversation in ``recordings/20260729-142437`` ends on -- measures 60 x 63 px:
+# 0.0055 of the frame, 0.075 of its width and an aspect of **0.95**, so it
+# failed the post-FM-36 floors on all three counts.  The game wraps balloon
+# text at a fixed width but does not pad it out to one, so there is no lower
+# bound on a balloon's width other than the page button plus its margins, and
+# the aspect rule -- "a balloon is wider than tall" -- is simply false for any
+# balloon under two words.
+#
+# What makes lowering them safe is measurement rather than nerve.  Over 7622
+# recorded street and playground frames (no NPC in any of them, so every
+# button-bearing detection is a false positive) the candidate count runs
+# 462 (post-FM-36 floors) -> 1776 (these), and the number of those candidates
+# carrying a page button is **0 either way**.  The button is the whole
+# discrimination; these floors are only a cheap first reject, which is worth
+# having because every candidate past them costs a contour fill and a
+# coordinate-panel read -- 3.4 -> 7.3 ms per `detect_dialogue` on nametag-heavy
+# playground frames, paid at ~3 Hz and only while parked at an NPC.  Balloons
+# measured so far: 2638 .. 21473 px, 60 .. 227 px wide, aspect 0.95 .. 3.21.
+BALLOON_MIN_AREA_FRAC = 0.0040     # 1920 px at 800x600; smallest balloon 2638
 BALLOON_MAX_AREA_FRAC = 0.30
-BALLOON_MIN_W_FRAC = 0.18          # 144 px at 800x600; measured 0.24 .. 0.28
-BALLOON_MIN_H_FRAC = 0.05          # measured 0.11 .. 0.20
+BALLOON_MIN_W_FRAC = 0.060         # 48 px at 800x600; measured 0.075 .. 0.284
+BALLOON_MIN_H_FRAC = 0.05          # measured 0.105 .. 0.20
 BALLOON_MAX_W_FRAC = 0.80
 BALLOON_MAX_H_FRAC = 0.70
 BALLOON_MIN_FILL = 0.45            # white / bounding box; measured 0.67 .. 0.79
-# Wider than tall.  Measured 1.89 .. 3.21; the floor is set below the narrowest
-# because the game wraps balloon text at a fixed width, so a long line grows
-# DOWN and a four-line balloon is squarer than any capture shows.  It is worth
-# having at all because the white blobs a street throws up -- signs, nametags,
-# lamps -- cluster near square (a repeated 97x98 offender in the sweep below).
-BALLOON_MIN_ASPECT = 1.35
+# Not "wider than tall" any more -- see the note above; "Bye!" is 0.95 and a
+# one-word balloon can only be squarer still.  What is left is a cheap reject of
+# the tall white slabs a room throws up (door frames, window panes, the gag
+# shop's own notepad), and it should be understood as nearly INERT rather than
+# as a gate: measured over 585 street and playground frames it drops 1128
+# candidates to 1097, where the old 1.35 dropped them to 599.  Kept because it
+# is free and it is the only bound on the tall direction; not kept because it
+# discriminates.  Measured on real balloons: 0.95 .. 3.21.
+BALLOON_MIN_ASPECT = 0.80
 # A balloon floats over the NPC's head; it does not run off the screen.  The
 # rule exists for one specific impostor: the F1 thought bubble CLIPPED by a
 # frame edge, which loses the numeric rows that
@@ -292,7 +389,21 @@ BALLOON_EDGE_MARGIN = 3
 # is what rejects the gag shop's own notepad (0.14) and any flat white surface
 # in the room, both of which are white blobs with no stroke around them.
 BALLOON_RING_PX = 7
-BALLOON_MIN_RING_DARK = 0.30       # measured 0.53 .. 0.63 on the balloons
+# Measured 0.44 .. 0.55 on the big balloons but **0.314 on "Bye!"**, the
+# smallest one seen: the stroke stays one pixel whatever the balloon's size, so
+# a small balloon spends proportionally more of its ring band on the tail,
+# whose flanks are the room rather than the outline.  0.014 of margin is
+# uncomfortably thin and lowering the floor was tried; it is **measured and
+# rejected**, and the numbers are here so nobody tries it again.  At 0.25 the
+# 7622-frame street/playground sweep went from 0 button-bearing false positives
+# to 5, and every one of them scored ring 0.29 -- the floor is the only thing
+# holding them out.  Nor is the ring WIDTH a way round it: at
+# ``BALLOON_RING_PX`` 5 the gap between "Bye!" (0.473) and the worst impostor
+# (0.411) is 0.06, and at 3 it opens to 0.155 but collapses
+# ``dialogue_bubble_with_coord_bubble`` to 0.284, below the same impostor.  So
+# the thin margin stands, and it is a known coverage gap rather than an
+# oversight.
+BALLOON_MIN_RING_DARK = 0.30
 BALLOON_RING_MAX_VAL = 80
 
 # Dark text inside.  An empty white slab is not a balloon; a balloon that is
@@ -300,22 +411,70 @@ BALLOON_RING_MAX_VAL = 80
 BALLOON_MIN_INK = 0.015            # measured 0.062 .. 0.110
 BALLOON_MAX_INK = 0.45
 
-# The page-forward arrow: a small saturated-blue glyph low on the balloon's
-# right.  Searched INSIDE the filled balloon only -- the bounding box of a
-# balloon with a tail catches a good deal of scenery, and in
+# The page button: a small saturated glyph low on the balloon's right, in one
+# of THREE flavours -- two buttons, and one of them in two colours (see the
+# module docstring; knowing about only one flavour was FM-36 and knowing about
+# only two was FM-41).  Searched INSIDE the filled balloon only: the bounding
+# box of a balloon with a tail catches a good deal of scenery, and in
 # ``dialogue_bubble_with_coord_bubble.png`` that scenery is a bright blue wall
 # that puts three much larger blue blobs in the box.
-ARROW_HUE = (95, 125)
-ARROW_MIN_SAT = 120
-ARROW_MIN_VAL = 120
-ARROW_AREA = (10, 160)             # measured 30 and 37
-ARROW_SIDE = (3, 18)               # measured 7x6 and 8x7
-ARROW_MIN_X_FRAC = 0.55            # of the balloon; measured 0.93 and 0.94
-# ...and LOW on it; measured 0.61 and 0.75.  Toontown paints nametags in
+BUTTON_FORWARD = "FORWARD"         # blue-cyan arrow: another page follows
+BUTTON_CLOSE = "CLOSE"             # the cross: last page, click to dismiss
+
+# The arrow PULSES between a bright and a dim phase.  Measured hues 94 and 103
+# across 778 glyphs; the band is set wide enough to hold both with margin,
+# because a floor inside the pulse makes the reading a coin flip per tick.
+BALLOON_BUTTON_FORWARD_HUE = (86, 130)
+# The close cross, measured at hue 177..179 with an anti-aliased skirt that
+# wraps past 180 to 1..5.  Stored (low, high) and read as "hue >= low OR
+# hue <= high" -- it is the one band in this module that crosses the origin.
+BALLOON_BUTTON_CLOSE_HUE = (170, 6)
+# ...and the SAME cross with the mouse pointer resting on it, which turns the
+# disc from red to gold (FM-41).  It is the button's ordinary Panda3D rollover
+# image, and the reason it matters is that **the bot's own cursor is what puts
+# it there**: the click layer leaves the pointer wherever it last pressed, the
+# forward arrow of one page and the close cross of the next sit on the same
+# row within a few pixels of each other, so dismissing a conversation the bot
+# itself paged through is exactly the case that turns the cross gold.
+#
+# Two episodes in ``recordings/20260729-143306``, and between them they show
+# both halves.  In the first, the bot clicked a forward arrow at (623, 151),
+# the last page's cross came up 6 px away at (617, 151) -- under the resting
+# pointer -- and stayed gold for **1533 consecutive frames**, the whole time
+# the run sat stuck.  In the second the same balloon reads gold on one frame
+# and red on the very next with an identical box and an identical button
+# point, which is what rules out "a different NPC's artwork" and leaves a state
+# the pointer switches.  Measured hue **23 exactly** across all 1534 samples of
+# both episodes (sat 169..176, val 230..232, 10x9 px, area 69..71) -- it is a
+# flat UI texture on white paper, so unlike the forward arrow it does not pulse
+# and the band does not have to hold two phases.  The low edge is what is
+# constrained: the interior woodwork these balloons hang against runs hue
+# 10..18, so the band stops at 19 rather than matching the +-9 the CLOSE band
+# gives red.
+#
+# Note what is NOT the fix: parking the cursor somewhere else after a click.
+# The game would still hover it the moment the bot moved to press the cross,
+# and a reader that can only see one of a button's two states is a reader that
+# fails whenever the user's own mouse happens to be in the way.
+BALLOON_BUTTON_CLOSE_HOT_HUE = (19, 30)
+BALLOON_BUTTON_MIN_SAT = 120
+BALLOON_BUTTON_MIN_VAL = 120
+BALLOON_BUTTON_AREA = (10, 160)    # measured 24 (dim arrow) .. 71 (gold cross)
+BALLOON_BUTTON_SIDE = (3, 18)      # measured 7x6 .. 10x9
+# Of the balloon -- and note that this fraction is NOT scale-free, which is the
+# trap.  The button is drawn at a fixed size a fixed distance in from the
+# paper's corner, so on a 212 px balloon it lands at 0.93 and on the 60 px
+# "Bye!" it lands at **0.583**; the game holds balloons to a minimum width, so
+# that is close to the smallest fraction the game can produce.  0.55 left 0.03
+# of margin on the case that had just cost a live run, hence 0.50.  Measured
+# cost over the 7622-frame street/playground sweep: 0 button-bearing false
+# positives either way.
+BALLOON_BUTTON_MIN_X_FRAC = 0.50
+# ...and LOW on it; measured 0.59 .. 0.75.  Toontown paints nametags in
 # saturated blue too, and a balloon's filled outline swallows any that overlap
-# it -- a "Mouse: hmm" tag high in the box was the only arrow-bearing false
+# it -- a "Mouse: hmm" tag high in the box was the only button-bearing false
 # positive in the whole recorded sweep.
-ARROW_MIN_Y_FRAC = 0.45
+BALLOON_BUTTON_MIN_Y_FRAC = 0.45
 
 # How hard `coordinate_detector` has to bite before a candidate is judged to be
 # the F1 thought bubble rather than a speech balloon.  The gap it is placed in
@@ -465,17 +624,24 @@ class TaskPanelState:
 class DialogueState:
     """An NPC's speech balloon, and whether it is waiting to be clicked.
 
-    ``has_arrow`` is the actionable half.  A balloon carrying the blue
-    page-forward arrow is a click-to-continue line and :attr:`click_point` says
-    where; a balloon without one is the NPC talking *at* a panel that is either
-    already up or about to be, and clicking it achieves nothing.  Both reference
-    task screens show exactly that -- a panel plus an arrow-less balloon.
+    ``has_button`` is the actionable half.  A balloon carrying a page button is
+    a click-to-continue line and :attr:`click_point` says where; a balloon
+    without one is the NPC talking *at* a panel that is either already up or
+    about to be, and clicking it achieves nothing.  Both reference task screens
+    show exactly that -- a panel plus a button-less balloon.
+
+    ``button_kind`` is :data:`BUTTON_FORWARD` or :data:`BUTTON_CLOSE`.  Nothing
+    decides on it -- both are "click here", and the conversation ends the same
+    way either way, when the balloon stops coming back -- but a run watching its
+    own console wants to know which of the two it just pressed, and the CLOSE
+    cross is the one whose absence stranded a whole live visit.
     """
 
     present: bool
     box: Optional[Tuple[int, int, int, int]] = None   # x0, y0, x1, y1
-    has_arrow: bool = False
-    arrow_point: Optional[Tuple[int, int]] = None
+    has_button: bool = False
+    button_point: Optional[Tuple[int, int]] = None
+    button_kind: Optional[str] = None
     confidence: float = 0.0
     ink: float = 0.0
     ring_dark: float = 0.0
@@ -483,16 +649,23 @@ class DialogueState:
 
     @property
     def click_point(self) -> Optional[Tuple[int, int]]:
-        """Where to click to advance -- the arrow, or nothing."""
-        return self.arrow_point if self.has_arrow else None
+        """Where to click to advance -- the page button, or nothing."""
+        return self.button_point if self.has_button else None
+
+    @property
+    def closes_conversation(self) -> bool:
+        """True when the button on this balloon is the CLOSE cross."""
+        return self.has_button and self.button_kind == BUTTON_CLOSE
 
     def describe(self) -> str:
         if not self.present:
             return "dialogue: none"
         where = f" at {self.box}" if self.box else ""
-        if self.has_arrow:
-            return f"dialogue: click-to-continue{where}"
-        return f"dialogue: balloon up, no arrow{where}"
+        if self.has_button:
+            what = ("last line, click to close"
+                    if self.button_kind == BUTTON_CLOSE else "click-to-continue")
+            return f"dialogue: {what}{where}"
+        return f"dialogue: balloon up, no page button{where}"
 
 
 @dataclass
@@ -1112,37 +1285,76 @@ def _filled(component: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     return solid, outer
 
 
-def _find_arrow(hsv: np.ndarray, solid: np.ndarray,
-                box: Tuple[int, int, int, int]) -> Optional[Tuple[int, int]]:
-    """The blue page-forward arrow inside a filled balloon, or None."""
+def button_kind_for_hue(hue: float) -> Optional[str]:
+    """Which page button a glyph of this hue is, or None for "not one".
+
+    Split out so the bands can be exercised directly, without a frame: the hue
+    is the entire difference between "another page follows" and "this is the
+    last one", and getting one of them wrong is invisible until a live
+    conversation will not end.
+
+    THREE bands, not two, and the third is the awkward one: the close cross has
+    a red resting state and a gold rollover state, and the gold is what the bot
+    sees whenever its own pointer is still sitting where it clicked the page
+    before (see :data:`BALLOON_BUTTON_CLOSE_HOT_HUE`).  Both are reported as
+    :data:`BUTTON_CLOSE`, because they are one button.
+    """
+    if BALLOON_BUTTON_FORWARD_HUE[0] <= hue <= BALLOON_BUTTON_FORWARD_HUE[1]:
+        return BUTTON_FORWARD
+    if (hue >= BALLOON_BUTTON_CLOSE_HUE[0]
+            or hue <= BALLOON_BUTTON_CLOSE_HUE[1]):
+        return BUTTON_CLOSE
+    if (BALLOON_BUTTON_CLOSE_HOT_HUE[0] <= hue
+            <= BALLOON_BUTTON_CLOSE_HOT_HUE[1]):
+        return BUTTON_CLOSE
+    return None
+
+
+def _find_button(
+    hsv: np.ndarray, solid: np.ndarray, box: Tuple[int, int, int, int],
+) -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
+    """The page button inside a filled balloon: (point, kind), or (None, None).
+
+    The mask is saturation-and-value only; the hue is asked afterwards, per
+    BLOB, by :func:`button_kind_for_hue`.  That ordering is the point -- a
+    per-pixel hue band cannot express "either of two colours" without either
+    unioning them into one wide band that also holds every other colour in
+    between, or running the whole component pass twice.
+    """
     x0, y0, x1, y1 = box
     sub = hsv[y0:y1, x0:x1]
     inside = solid[y0:y1, x0:x1] > 0
     if sub.size == 0 or not inside.any():
-        return None
-    blue = ((sub[:, :, 0] >= ARROW_HUE[0]) & (sub[:, :, 0] <= ARROW_HUE[1])
-            & (sub[:, :, 1] > ARROW_MIN_SAT)
-            & (sub[:, :, 2] > ARROW_MIN_VAL) & inside)
-    if not blue.any():
-        return None
-    n, _, stats, centroids = cv.connectedComponentsWithStats(
-        blue.astype(np.uint8))
+        return None, None
+    paint = ((sub[:, :, 1] > BALLOON_BUTTON_MIN_SAT)
+             & (sub[:, :, 2] > BALLOON_BUTTON_MIN_VAL) & inside)
+    if not paint.any():
+        return None, None
+    n, labels, stats, centroids = cv.connectedComponentsWithStats(
+        paint.astype(np.uint8))
     width, height = max(1, x1 - x0), max(1, y1 - y0)
-    best: Optional[Tuple[float, Tuple[int, int]]] = None
+    best: Optional[Tuple[float, Tuple[int, int], str]] = None
     for i in range(1, n):
         ax, ay, aw, ah, area = (int(v) for v in stats[i])
-        if not ARROW_AREA[0] <= area <= ARROW_AREA[1]:
+        if not BALLOON_BUTTON_AREA[0] <= area <= BALLOON_BUTTON_AREA[1]:
             continue
-        if not (ARROW_SIDE[0] <= aw <= ARROW_SIDE[1]
-                and ARROW_SIDE[0] <= ah <= ARROW_SIDE[1]):
+        if not (BALLOON_BUTTON_SIDE[0] <= aw <= BALLOON_BUTTON_SIDE[1]
+                and BALLOON_BUTTON_SIDE[0] <= ah <= BALLOON_BUTTON_SIDE[1]):
             continue
         cx, cy = centroids[i]
-        if cx < ARROW_MIN_X_FRAC * width or cy < ARROW_MIN_Y_FRAC * height:
+        if (cx < BALLOON_BUTTON_MIN_X_FRAC * width
+                or cy < BALLOON_BUTTON_MIN_Y_FRAC * height):
             continue
-        # Furthest right wins: the arrow is the rightmost thing on the balloon.
+        # The MEDIAN hue of the blob, not any one pixel: both glyphs are ~7 px
+        # across with an anti-aliased skirt, and the skirt is whatever the
+        # paper underneath it is.
+        kind = button_kind_for_hue(float(np.median(sub[:, :, 0][labels == i])))
+        if kind is None:
+            continue
+        # Furthest right wins: the button is the rightmost thing on the balloon.
         if best is None or cx > best[0]:
-            best = (float(cx), (x0 + int(round(cx)), y0 + int(round(cy))))
-    return None if best is None else best[1]
+            best = (float(cx), (x0 + int(round(cx)), y0 + int(round(cy))), kind)
+    return (None, None) if best is None else (best[1], best[2])
 
 
 def detect_dialogue(frame: Optional[np.ndarray], *,
@@ -1205,25 +1417,26 @@ def detect_dialogue(frame: Optional[np.ndarray], *,
                        if reject_coordinate_panel else 0.0)
         if coord_score >= COORD_PANEL_MIN_CONFIDENCE:
             continue                           # the F1 thought bubble
-        arrow = _find_arrow(hsv, solid, box)
+        point, kind = _find_button(hsv, solid, box)
         candidate = DialogueState(
             present=True,
             box=box,
-            has_arrow=arrow is not None,
-            arrow_point=arrow,
+            has_button=point is not None,
+            button_point=point,
+            button_kind=kind,
             confidence=float(min(1.0, ring_dark)),
             ink=ink,
             ring_dark=ring_dark,
             coord_confidence=coord_score,
         )
-        # An arrow is decisive; between two arrow-less candidates take the
+        # A button is decisive; between two button-less candidates take the
         # bigger, which is the balloon rather than any white furniture that
         # happened to clear the gates.
         if best is None:
             best = candidate
-        elif candidate.has_arrow and not best.has_arrow:
+        elif candidate.has_button and not best.has_button:
             best = candidate
-        elif candidate.has_arrow == best.has_arrow:
+        elif candidate.has_button == best.has_button:
             assert best.box is not None
             if area > (best.box[2] - best.box[0]) * (best.box[3] - best.box[1]):
                 best = candidate
@@ -1282,16 +1495,16 @@ def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
                                  task_panel=panel)
 
     # DIALOGUE is reported only for a balloon that WANTS A CLICK.  That is not
-    # timidity, it is what the measurement supports: over 1200 recorded frames
-    # the arrow-bearing detection was wrong 0 times, while bare balloon
-    # presence also picks up cog taunts on the street, the coordinate thought
-    # bubble occluded down to one line, and the odd nametag.  Nothing is lost
-    # by it -- an arrow-LESS balloon is the NPC talking at a panel, and both
-    # reference task screens show exactly that, so the panel above is already
-    # the answer on those frames.  ``reading.dialogue`` still carries the bare
-    # detection for the dashboard and the logs.
+    # timidity, it is what the measurement supports: over 2806 recorded street
+    # and playground frames the button-bearing detection was wrong 0 times,
+    # while bare balloon presence also picks up cog taunts on the street, the
+    # coordinate thought bubble occluded down to one line, and the odd nametag.
+    # Nothing is lost by it -- a button-LESS balloon is the NPC talking at a
+    # panel, and both reference task screens show exactly that, so the panel
+    # above is already the answer on those frames.  ``reading.dialogue`` still
+    # carries the bare detection for the dashboard and the logs.
     dialogue = detect_dialogue(frame) if want_dialogue else None
-    if dialogue is not None and dialogue.present and dialogue.has_arrow:
+    if dialogue is not None and dialogue.present and dialogue.has_button:
         return UiReading(kind=UI_DIALOGUE, confidence=dialogue.confidence,
                          dialogue=dialogue)
     return UiReading(kind=UI_NONE, dialogue=dialogue)
@@ -1329,8 +1542,9 @@ def main() -> None:
                       f"blue={offer.blue_pixels} green={offer.green_frac:.2f}")
         if reading.dialogue is not None and reading.dialogue.present:
             d = reading.dialogue
-            print(f"    arrow={d.arrow_point} ink={d.ink:.3f} "
-                  f"ring={d.ring_dark:.2f} coord={d.coord_confidence:.3f}")
+            print(f"    button={d.button_point} ({d.button_kind}) "
+                  f"ink={d.ink:.3f} ring={d.ring_dark:.2f} "
+                  f"coord={d.coord_confidence:.3f}")
 
 
 if __name__ == "__main__":

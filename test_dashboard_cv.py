@@ -269,6 +269,20 @@ class OptionTests(unittest.TestCase):
         self.window.set_options([Option("a", progress=(2, 3))])
         self.assertEqual(self.window.state.rows["progress"][0], "2 / 3")
 
+    def test_select_option_moves_the_selection_like_a_click(self):
+        """--auto picks the first RUNNABLE task, which is not always the first."""
+        options = [Option("a"), Option("b"), Option("c")]
+        self.window.set_options(options)
+        self.assertTrue(self.window.select_option(options[2]))
+        self.assertIs(self.window.selected_option(), options[2])
+        self.assertEqual(self.chosen, [options[0], options[2]])
+
+    def test_selecting_something_not_on_the_list_changes_nothing(self):
+        options = [Option("a"), Option("b")]
+        self.window.set_options(options)
+        self.assertFalse(self.window.select_option(Option("a")))
+        self.assertIs(self.window.selected_option(), options[0])
+
 
 class MouseTests(unittest.TestCase):
     def setUp(self):

@@ -195,11 +195,26 @@ committed, so this can never skip to the other track. Retries are bounded by
   it acts on the current read without waiting for agreement.
 * One action per CHOOSING phase; waits for the phase to leave CHOOSING
   before re-arming.
-* Battle exit = **the F1 coordinate panel is readable again**
+* Battle exit = **the F1 coordinate panel is on screen again**
   (`coords_probe: frame -> bool`, injectable; default built from
-  `street_runtime.CoordinateReader`). The game hides that panel for the
-  whole battle and only shows it while roaming the street, so a successful
-  position read is a near-zero-false-positive "battle over" signal.
+  `street_runtime.CoordinateReader`). The bubble hangs over the toon's head,
+  so a battle parks it outside the reader's ROI and the panel reads empty for
+  the fight; it is not *hidden*, which is why the debounce below exists.
+  **What counts as a read is `combat_controller.coordinate_panel_readable`:
+  three of the panel's four numeric rows, whichever three (or the older
+  x-and-y test, kept as an OR so no exit that fires today can regress).**
+  Demanding a complete horizontal position is FM-37: a toon that won a fight
+  standing at `x = -248.569` had that row rejected on a 0.0138-margin `9`
+  (correctly — FM-4), and since a standing toon reads the same digits every
+  frame the panel answered "still fighting" for 43 s, timed out, book-reset,
+  and banked no defeat. Measured 2026-07-29 over 7 460 recorded BATTLE-state
+  frames with `combat_vision.find_panel` as ground truth, scored as
+  consecutive accepts at the 0.4 s cadence (worst sampling phase): on 3 913
+  frames where the toon is certainly still fighting the shipped rule accepts
+  17 and its longest run is **1 of the 8 needed**; on 3 547 frames where the
+  toon is free it accepts 990 and fires in 3 of 16 blocks, including the 65 s
+  FM-37 one the old rule never fired on. The margin *is* the debounce — do not
+  read "longest run 1" as licence to lower `exit_coords_reads`.
   `run_battle` requires `exit_coords_reads` (**8**, raised from 3 on
   2026-07-28) **consecutive** reads (~3 s at the default 0.4 s tick) before
   declaring `exited`. Measured 2026-07-24 across the 9
@@ -228,10 +243,12 @@ committed, so this can never skip to the other track. Retries are bounded by
 * Defense in depth: `battle_handler._exit_confirmed` re-verifies an `exited`
   outcome on a fresh frame with the **same** `coords_probe` before letting
   the mission runner resume; an unconfirmed exit re-enters the fight loop
-  once, then escalates. Because a confirmed exit *implies* readable
-  coordinates, the resume tick immediately has a valid position — the false
-  exit can no longer send the runner into a doomed mid-battle coordinate
-  hunt / book-reset cascade.
+  once, then escalates. A confirmed exit no longer *implies* a complete pose
+  (three rows can be y/z/h), so the resume tick may still have to acquire —
+  but it is an ordinary ACQUIRING wait, and the defeat is banked either way,
+  which is the thing the strict rule threw away. What the confirmation still
+  buys is the other direction: a false exit cannot send the runner into a
+  doomed mid-battle coordinate hunt / book-reset cascade.
 * Escape emergency stop via `street_runtime.escape_pressed` (lazily
   imported; injectable for tests).
 
@@ -424,10 +441,12 @@ Remaining gaps:
 4. **Two-digit levels (10+)** and the **sad/exploded cog** state never appear
    in the set; `_parse_level` accepts 1–20 but only 2/3 are exercised.
 5. **Reward screen** — the end-of-battle gag-XP screen is not detected as
-   such; it is simply a state where the F1 coordinate panel is still hidden,
-   so the coordinate-based exit correctly waits through it and only declares
-   `exited` once the street (and its panel) return (see the controller
-   section). Captured live 2026-07-26 as
+   such; it is simply a state where the panel is covered (it lands over the
+   bubble's x/y/z rows — `recordings/20260729-103054/rec_7562500.png`), so the
+   coordinate-based exit correctly waits through it and only declares `exited`
+   once the street (and its panel) return (see the controller
+   section). It cost ~15 s of the 112 s FM-37 battle; the other 43 s were the
+   exit rule, not this. Captured live 2026-07-26 as
    `reference_ui/combat/ttr_battle_reward_screen.png`; `analyze` reads it as
    NOT_IN_BATTLE (no red panel, no plate), which is the harmless outcome.
    (Note: during the run-away dialog the background cog plate is obscured, so

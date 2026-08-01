@@ -355,8 +355,9 @@ class BattleHandler(BaseStateHandler):
         # Authoritative battle-exit probe (frame -> bool: F1 coordinate panel
         # readable).  Injectable for tests; the real one is built lazily and
         # shared between run_battle and _exit_confirmed so both agree on the
-        # exit signal.  Coordinates readable => the mission immediately has a
-        # valid position on resume (no coordinate hunt).
+        # exit signal.  "Readable" is the panel being on screen, not a complete
+        # pose -- see _exit_confirmed and combat_controller.
+        # coordinate_panel_readable (FM-37).
         self._coords_probe = coords_probe
         self._done = False
         self.last_battle_summary: Optional[str] = None
@@ -568,11 +569,15 @@ class BattleHandler(BaseStateHandler):
 
         Defense in depth behind run_battle's own exit rule: a false "exited"
         used to send the runner into a coordinate hunt that cannot succeed
-        mid-battle.  Now keyed on the SAME authoritative signal run_battle
-        uses -- the F1 coordinate panel is readable again (hidden during
-        battle, back while roaming) -- so a confirmed exit also guarantees the
-        mission has a valid position on resume.  Injectable via
-        ``exit_check_fn``.
+        mid-battle.  Keyed on the SAME authoritative signal run_battle uses --
+        the F1 coordinate panel is readable again (out of frame during a
+        battle, back while roaming; ``combat_controller.
+        coordinate_panel_readable``).  It does NOT guarantee a usable position
+        on resume: the rule is three of the panel's four rows, whichever three,
+        because insisting on x AND y is what left the bot inside a won fight
+        for 43 s (FM-37).  A resume without x is an ordinary ACQUIRING wait,
+        and the defeat is banked either way -- which is the thing the old rule
+        threw away.  Injectable via ``exit_check_fn``.
         """
         if self._exit_check_fn is not None:
             return bool(self._exit_check_fn())

@@ -9,6 +9,7 @@ from gag_stock import SQUIRT, THROW, GagStock, stock_from_pairs
 from preflight import (
     GAG_SHOP,
     GO,
+    HEAL,
     REFUSE,
     RestockTrip,
     ShopExitWatcher,
@@ -86,6 +87,19 @@ class GagStockTests(unittest.TestCase):
         self.assertTrue(GagStock().sufficient)
         self.assertFalse(GagStock().readable)
 
+    def test_half_an_answer_is_reported_as_half_an_answer(self):
+        """One unread track is enough to suspend the whole LOW check.
+
+        `sufficient` needs BOTH tracks low, so an unread SQUIRT makes a spent
+        THROW irrelevant -- which is how a toon with 0 gags in both tracks got
+        a GO on 2026-07-29.  The rule stays (guessing is worse), but
+        `unread_tracks` is what lets `preflight` say the check did not run.
+        """
+        stock = stock_from_pairs(throw={1: 0}, squirt={})
+        self.assertTrue(stock.readable)
+        self.assertEqual(stock.unread_tracks, [SQUIRT])
+        self.assertTrue(stock.sufficient)
+
     def test_a_bag_of_readable_zeroes_is_still_insufficient(self):
         """The case the rule above must not swallow."""
         self.assertFalse(stock_from_pairs(throw={3: 0}, squirt={3: 0}).sufficient)
@@ -117,12 +131,21 @@ class EvaluateTests(unittest.TestCase):
         self.assertTrue(result.may_start)
         self.assertFalse(result.needs_gags)
 
-    def test_laff_below_floor_refuses(self):
+    def test_laff_below_floor_waits_for_healing(self):
         result = evaluate(option=FakeOption(), laff=FakeLaff(9),
                           gags=stock_from_pairs(throw={3: 5}, squirt={3: 5}))
-        self.assertEqual(result.verdict, REFUSE)
+        self.assertEqual(result.verdict, HEAL)
         self.assertFalse(result.may_start)
+        # HEAL, not REFUSE: laff comes back on its own, so --auto retries
+        # instead of counting a failed attempt (FM-34).
+        self.assertTrue(result.needs_laff)
         self.assertIn("below the floor", result.reason)
+
+    def test_a_real_refusal_does_not_look_like_a_heal(self):
+        result = evaluate(option=FakeOption(False, "no route"),
+                          laff=FakeLaff(42))
+        self.assertEqual(result.verdict, REFUSE)
+        self.assertFalse(result.needs_laff)
 
     def test_laff_exactly_at_floor_is_allowed(self):
         result = evaluate(option=FakeOption(), laff=FakeLaff(10),
@@ -141,7 +164,7 @@ class EvaluateTests(unittest.TestCase):
         """A toon too hurt to fight must not be sent shopping first."""
         result = evaluate(option=FakeOption(), laff=FakeLaff(3),
                           gags=stock_from_pairs(throw={3: 0}, squirt={3: 0}))
-        self.assertEqual(result.verdict, REFUSE)
+        self.assertEqual(result.verdict, HEAL)
 
     def test_unrunnable_task_refuses_with_the_resolver_reason(self):
         result = evaluate(option=FakeOption(False, "Silly Street ungraphed"),
@@ -171,7 +194,7 @@ class EvaluateTests(unittest.TestCase):
 
     def test_custom_floor_is_honoured(self):
         result = evaluate(option=FakeOption(), laff=FakeLaff(25), laff_floor=30)
-        self.assertEqual(result.verdict, REFUSE)
+        self.assertEqual(result.verdict, HEAL)
 
 
 # ---------------------------------------------------------------------------

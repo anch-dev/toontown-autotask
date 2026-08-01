@@ -44,6 +44,19 @@ Two wrinkles make this more than a transcription:
   :func:`stock_from_state` subtracts the ones committed after the snapshot was
   taken.  Confirmed, not chosen: a click that never registered is re-issued on
   the same track (FM-13) and must not be billed twice.
+* **Freshest is not the same as best**, which is the 2026-07-29 "the bag is
+  wrong after a fight" report and the reason :func:`better_snapshot` exists.
+  Two things were wrong with taking the newest legible frame.  A cell holding
+  nothing prints a legible ``0``, so an EMPTY bag is a fully legible grid --
+  and :func:`_grid_legible` was testing the count for truth, which discarded
+  1 116 of the 1 145 recorded panel frames in ``20260729-113514``, published no
+  stock for the fight at all, and left the live loop showing the pre-fight book
+  survey of a toon that had just thrown its last gag.  And a grid that reads
+  SHORT is indistinguishable from a poor toon on the frame it reads short on:
+  in ``20260727-020833`` one fight read eleven gags for 390 straight frames
+  while the sticky note, on the 41 where it parsed, said thirteen.  So the
+  machine keeps the freshest frame the note CORROBORATED and only falls back to
+  an unchecked one when no corroborated frame exists.
 * **A partial read under-reports, and under-reporting is not free.**  A track
   whose badges did not parse looks *empty*, which reads as "low" and would send
   a perfectly stocked toon on a gag-shop detour -- and a detour parks the bot
@@ -106,14 +119,63 @@ def _grid_legible(state: Any) -> bool:
 
     Used by the machine to decide which frame is worth remembering, and here to
     reject a frame that has a panel bbox but nothing in it.
+
+    **A badge reading ``0`` is a reading**, and the truthiness test this used to
+    be (``and slot.count``) is the whole of the 2026-07-29 "the bag is wrong
+    after a fight" report.  Every gag cell the toon has emptied prints a legible
+    ``0`` -- level 1 does on literally every recorded battle frame -- so a bag
+    that is genuinely EMPTY reads as a perfectly legible grid of zeros, and
+    calling that "no legible gag panel" throws away the one frame the run most
+    needs.  Measured over ``recordings/20260729-113514``: of 1 145 frames whose
+    gag panel was on screen, **1 116 read ``THROW {1:0, 2:0} SQUIRT {1:0, 2:0}``
+    and every one of them was discarded here**, so the fight published no stock
+    at all and the live loop kept the minutes-old book survey -- a spent toon
+    showing three of each on the dashboard and passing the START gate.  It is
+    FM-35 arriving through the battle seam instead of the reader.
+
+    The question is exactly the one :func:`_raw_counts` answers: did any badge
+    on this panel parse?  ``occupied`` is not asked, because `combat_vision`
+    sets it True for a blue cell whose badge did NOT parse -- occupancy is a
+    different signal, and it travels separately (:func:`_raw_unlocked`).
     """
     if state is None or getattr(state, "panel_bbox", None) is None:
         return False
     for track in getattr(state, "tracks", None) or ():
         for slot in getattr(track, "slots", None) or ():
-            if getattr(slot, "occupied", False) and getattr(slot, "count", None):
+            if getattr(slot, "count", None) is not None:
                 return True
     return False
+
+
+def _raw_unlocked(state: Any) -> dict[str, tuple]:
+    """``unlocked[track] -> (levels the panel shows the toon OWNING)``.
+
+    Distinct from :func:`_raw_counts`, and `gag_stock.top_unlocked_level`
+    explains at length why conflating the two is a bug: a cell can be plainly
+    unlocked (`combat_vision` sets ``occupied`` from the blue backing, or from a
+    parsed badge) while its 6 px digit abstains, and deriving occupancy from the
+    counts then reports the track one level LOWER than the toon really has --
+    which judges a toon who fights with level 2 on its level-1 stock.
+
+    The battle panel is a *better* witness of occupancy than the book survey for
+    one case the book cannot see at all: a level unlocked at a reward screen
+    mid-run.  That is why `gag_stock.inherit_unlocked` unions rather than
+    copies, and why this is worth reading rather than leaving to the fallback.
+    """
+    unlocked: dict[str, tuple] = {}
+    for track in getattr(state, "tracks", None) or ():
+        name = getattr(track, "name", None)
+        if not name:
+            continue
+        levels = tuple(
+            index + 1
+            for index, slot in enumerate(getattr(track, "slots", None) or ())
+            if getattr(slot, "occupied", False)
+            or getattr(slot, "count", None) is not None
+        )
+        if levels:
+            unlocked[name] = levels
+    return unlocked
 
 
 def _raw_counts(state: Any) -> dict[str, dict[int, int]]:
@@ -166,6 +228,55 @@ def _apply_spent(
     return counts
 
 
+def grid_confidence(state: Any) -> float:
+    """How far this ONE frame's grid agrees with its own sticky-note total.
+
+    The same three verdicts :func:`stock_from_state` reports, asked of a frame
+    before any spend is applied, so the machine can choose WHICH frame to
+    remember instead of blindly taking the newest legible one.  See
+    :func:`better_snapshot`.
+    """
+    if not _grid_legible(state):
+        return CONF_CONTRADICTED
+    counts = _raw_counts(state)
+    if not counts:
+        return CONF_CONTRADICTED
+    note = getattr(state, "total_gags", None)
+    if note is None:
+        return CONF_UNCHECKED
+    summed = sum(v for levels in counts.values() for v in levels.values())
+    try:
+        carried = int(note[0])
+    except (TypeError, ValueError, IndexError):
+        return CONF_UNCHECKED
+    return CONF_CORROBORATED if summed == carried else CONF_CONTRADICTED
+
+
+def better_snapshot(current: Any, candidate: Any) -> bool:
+    """Should ``candidate`` replace ``current`` as the fight's remembered grid?
+
+    "The freshest legible frame" is the obvious rule and it is wrong in one
+    measurable way.  A grid read is a per-badge OCR of 6 px digits and it can
+    come back *coherent* or *short*; over ``recordings/20260727-020833`` one
+    fight read ``THROW {1:0,2:0,3:1} SQUIRT {1:0,2:5,3:5}`` -- eleven gags --
+    on 390 consecutive panel frames while the sticky note, on the 41 of them
+    where it parsed, said **13**.  Two gags the grid never found.  Under the
+    freshest-frame rule the fight publishes whichever of those 390 happened to
+    be last, i.e. a bag two gags short, at ``CONF_UNCHECKED`` -- because the
+    note that would have caught it is not on that particular frame.
+
+    So a snapshot the note CORROBORATED is only ever replaced by another
+    corroborated one.  The staleness that costs is exactly the staleness
+    ``spent`` already repairs (a round's difference is the gag that round threw,
+    and that gag is recorded), which is why this is the same trade the live
+    loop's fold already states out loud: stale-but-true beats fresh-but-wrong.
+    """
+    quality = grid_confidence(candidate)
+    if quality <= CONF_CONTRADICTED:
+        return False
+    return quality >= grid_confidence(current)
+
+
 def stock_from_state(
     state: Any,
     *,
@@ -181,31 +292,42 @@ def stock_from_state(
 
     ``track_names`` maps the policy's track INDEX onto the panel's track NAME.
     """
+    # Coherence is judged on the RAW frame -- grid against the note that was
+    # read off the same pixels -- and only then are the spends applied.  The
+    # two used to be entangled (both sides decremented by ``len(spent)``),
+    # which is only equivalent while every spend lands: a spend against a level
+    # the grid never read is DROPPED and one against a cell already showing
+    # zero is CLAMPED, and either moved the note without moving the grid and
+    # turned a perfectly coherent frame into a "partial read" that published
+    # nothing.  Asking the question before the arithmetic makes it unarguable.
     if not _grid_legible(state):
         return None, CONF_CONTRADICTED, "no legible gag panel in the battle"
-    spent = list(spent)
-    counts = _apply_spent(_raw_counts(state), spent, track_names)
-    if not counts:
+    raw = _raw_counts(state)
+    if not raw:
         return None, CONF_CONTRADICTED, "no gag counts parsed"
+    confidence = grid_confidence(state)
+    if confidence <= CONF_CONTRADICTED:
+        note = getattr(state, "total_gags", None)
+        summed = sum(v for levels in raw.values() for v in levels.values())
+        return (
+            None,
+            CONF_CONTRADICTED,
+            f"partial grid read: {summed} counted, the bag says {note[0]}",
+        )
 
-    note = getattr(state, "total_gags", None)
+    counts = _apply_spent(raw, list(spent), track_names)
     summed = sum(v for levels in counts.values() for v in levels.values())
-    confidence = CONF_UNCHECKED
-    detail = f"{summed} gag(s) read, no bag total to check against"
-    if note is not None:
-        # The note was read off the SAME frame as the grid, so it too predates
-        # the spends since -- decrement both sides before comparing.
-        carried = max(0, int(note[0]) - len(spent))
-        if summed == carried:
-            confidence = CONF_CORROBORATED
-            detail = f"{summed} gag(s), matches the bag total"
-        else:
-            return (
-                None,
-                CONF_CONTRADICTED,
-                f"partial grid read: {summed} counted, the bag says {carried}",
-            )
-    stock = GagStock(counts=counts, confidence=confidence)
+    if confidence >= CONF_CORROBORATED:
+        detail = f"{summed} gag(s), matches the bag total"
+    else:
+        detail = f"{summed} gag(s) read, no bag total to check against"
+    # Occupancy travels with the counts, never derived from them
+    # (``_raw_unlocked``): the level a freshly-unlocked track is judged at is
+    # exactly the level most likely to be holding zero after a fight, and
+    # `gag_stock` reads ``unlocked`` to find it.
+    stock = GagStock(
+        counts=counts, unlocked=_raw_unlocked(state), confidence=confidence
+    )
     return stock, confidence, f"{stock.describe()} ({detail})"
 
 

@@ -20,25 +20,51 @@ MAP_PAGE = (
     _REF_DIR / "return_to_pg"
     / "ttr-screenshot-Fri-Jul-24-06-16-40-2026-26467.png"
 )
+TEN_GAGS = _REF_DIR / "gag_page_10_gags.png"
+NO_GAGS = _REF_DIR / "gag_page_no_gags.png"
+LEVEL_2 = _REF_DIR / "gag_page_level2_unlocked.png"
 
 # Ground truth per capture: (THROW levels, SQUIRT levels, sticky-note total).
 GOLDENS = {
     REFERENCE: ({1: 0, 2: 8, 3: 5}, {1: 0, 2: 7, 3: 5}, 25),
     REFERENCE_2: ({1: 0, 2: 6, 3: 5}, {1: 0, 2: 7, 3: 4}, 22),
+    TEN_GAGS: ({1: 10}, {1: 10}, 20),
+    NO_GAGS: ({1: 0}, {1: 0}, 0),
+    LEVEL_2: ({1: 7, 2: 1}, {1: 7, 2: 1}, 16),
 }
 TRUTH = {THROW: GOLDENS[REFERENCE][0], SQUIRT: GOLDENS[REFERENCE][1]}
 
-# Counts this reader abstains on at 800x600: the badge glyph is ~6 px, so the
-# level-2 digit (8 / 6) and one of the level-1 zeros fall below the confidence
-# floor and are dropped rather than guessed. Tracked so a resolution or atlas
-# improvement flips them visibly.
-KNOWN_ABSTENTIONS = {(THROW, 2), (SQUIRT, 1)}
+# Counts this reader abstains on at 800x600. Empty since 2026-07-29: the badge
+# digit is pale blue on blue, so saturation is the entire signal, and widening
+# the mask (`gag_reader.DIGIT_MAX_SAT` 90 -> 110) took all sixteen known counts
+# across the four captures from 11 right to 16. Kept as a named set so a
+# regression names the cell rather than failing a bare count.
+KNOWN_ABSTENTIONS: set[tuple[str, int]] = set()
 
 
 def _load(path=None):
     import cv2 as cv
 
     return cv.imread(str(path or REFERENCE))
+
+
+def _badge_mask(frame, row, level):
+    """The thresholded count badge of one cell, as the reader sees it."""
+    import cv2 as cv
+
+    h, w = frame.shape[:2]
+    cx, cy = gag_reader._cell_centre(w, h, row, level)
+    crop = frame[cy + int(gag_reader.BADGE_Y0_FRAC * h):
+                 cy + int(gag_reader.BADGE_Y1_FRAC * h),
+                 cx + int(gag_reader.BADGE_X0_FRAC * w):
+                 cx + int(gag_reader.BADGE_X1_FRAC * w)]
+    hsv = cv.cvtColor(crop, cv.COLOR_BGR2HSV)
+    return ((hsv[:, :, 1] < gag_reader.DIGIT_MAX_SAT)
+            & (hsv[:, :, 2] > gag_reader.DIGIT_MIN_VAL))
+
+
+def _badge_glyphs(frame, row, level):
+    return gag_reader._glyph_columns(_badge_mask(frame, row, level))
 
 
 @unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
@@ -86,7 +112,7 @@ class GagCountTests(unittest.TestCase):
     def test_returns_a_stock(self):
         self.assertIsNotNone(self.stock)
 
-    def test_every_read_count_is_correct_on_both_captures(self):
+    def test_every_read_count_is_correct_on_every_capture(self):
         """No wrong numbers anywhere: a cell either reads right or abstains."""
         wrong = []
         for path, (throw, squirt, _total) in GOLDENS.items():
@@ -102,27 +128,47 @@ class GagCountTests(unittest.TestCase):
                         )
         self.assertEqual(wrong, [], "reader invented a wrong count")
 
-    def test_the_level_3_counts_the_rule_depends_on_are_exact(self):
-        """The sufficiency rule only consults level 3 -- it must be right.
+    def test_the_counts_the_rule_depends_on_are_exact(self):
+        """The rule consults ONE cell per track, and it must be right.
 
-        Checked on BOTH captures, which between them cover level-3 values 4
-        and 5 in each attack track.
+        Which cell is `stock_level_for` -- level 3 on the two developed toons,
+        level 1 on the two new ones, which is the whole point of that method.
+        Between them the captures cover level-3 values 4 and 5 and level-1
+        values 0 and 10 in each attack track.
         """
         for path, (throw, squirt, _total) in GOLDENS.items():
             if not path.exists():
                 continue
             stock = gag_reader.read_gag_stock_from_frame(_load(path))
             for track, levels in ((THROW, throw), (SQUIRT, squirt)):
+                level = stock.stock_level_for(track)
                 self.assertEqual(
-                    stock.count(track, 3), levels[3], f"{path.name} {track}"
+                    stock.count(track, level),
+                    levels.get(level, 0),
+                    f"{path.name} {track} L{level}",
                 )
 
-    def test_known_abstentions_are_still_abstentions(self):
-        for track, level in KNOWN_ABSTENTIONS:
-            self.assertIsNone(
-                self.stock.counts.get(track, {}).get(level),
-                f"{track} L{level} now reads -- update KNOWN_ABSTENTIONS",
-            )
+    def test_no_unlocked_cell_abstains_on_any_capture(self):
+        """Every known count reads; :data:`KNOWN_ABSTENTIONS` is empty.
+
+        The zero-gag toon of 2026-07-29 was let through the START gate by a
+        SINGLE abstention -- SQUIRT's level-1 zero at 0.37 -- because a track
+        with nothing readable in it is UNKNOWN, and an unknown track can never
+        be low. So an abstention is not the cheap safe outcome it looks like
+        here, and this test is what says a new one has appeared.
+        """
+        missed = []
+        for path, (throw, squirt, _total) in GOLDENS.items():
+            if not path.exists():
+                continue
+            stock = gag_reader.read_gag_stock_from_frame(_load(path))
+            for track, levels in ((THROW, throw), (SQUIRT, squirt)):
+                for level in levels:
+                    if (track, level) in KNOWN_ABSTENTIONS:
+                        continue
+                    if stock.counts.get(track, {}).get(level) is None:
+                        missed.append(f"{path.name} {track} L{level}")
+        self.assertEqual(missed, [], "reader abstained on a known count")
 
     def test_this_toon_is_judged_sufficiently_gagged(self):
         """T3=5 and S3=5, so the preflight must not route to the gag shop."""
@@ -198,8 +244,105 @@ class SufficiencyIntegrationTests(unittest.TestCase):
         self.assertFalse(stock.readable)
 
 
-if __name__ == "__main__":
-    unittest.main()
+@unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
+class PerDigitMatchingTests(unittest.TestCase):
+    """The badge is read one DIGIT at a time (2026-07-29, second live report).
+
+    Whole-number correlation cannot see a lone "1": the count is 1-2 glyphs of
+    ~6 px, so the strip's aspect ratio carries most of the signal and a 3x8 bar
+    correlates at 0.35-0.37 against everything.  That cost a toon who had just
+    unlocked level 2 and held one of it the entire level -- the cell abstained,
+    dropped out of `counts`, and `top_unlocked_level` (then derived from
+    `counts`) fell back to level 1.
+    """
+
+    def test_a_glyph_that_breaks_in_two_is_still_one_digit(self):
+        """The "5" on both developed-toon captures loses its top bar.
+
+        Components of one glyph stack VERTICALLY; two digits never share a
+        column.  So x-overlap is the join rule -- without it this read as 54.
+        """
+        import cv2 as cv
+        import numpy as np
+
+        frame = _load(REFERENCE)
+        row = gag_reader.TRACK_ROWS.index(THROW)
+        mask = _badge_mask(frame, row, 3)
+        blobs = cv.connectedComponents(mask.astype(np.uint8), 8)[0] - 1
+        self.assertGreater(blobs, 1, "capture no longer splits this glyph")
+        self.assertEqual(len(gag_reader._glyph_columns(mask)), 1)
+        self.assertEqual(gag_reader.read_cell_count(frame, row, 3)[0], 5)
+
+    def test_only_a_one_is_a_bare_bar(self):
+        """The measurement `NARROW_GLYPH_ASPECT` rests on, over every capture.
+
+        Every "1" is 0.25-0.38 wide-over-tall; every other digit 0.62-0.88.  A
+        1.6x gap with no overlap, across 0, 1, 4, 5, 6, 7 and 8 -- which is why
+        the aspect DECIDES and the template only corroborates.
+        """
+        ones, others = [], []
+        for path, (throw, squirt, _total) in GOLDENS.items():
+            if not path.exists():
+                continue
+            frame = _load(path)
+            for track, levels in ((THROW, throw), (SQUIRT, squirt)):
+                row = gag_reader.TRACK_ROWS.index(track)
+                for level, want in levels.items():
+                    glyphs = _badge_glyphs(frame, row, level)
+                    self.assertEqual(len(glyphs), len(str(want)), f"{path.name}")
+                    for char, glyph in zip(str(want), glyphs):
+                        height, width = glyph.shape
+                        (ones if char == "1" else others).append(width / height)
+        self.assertTrue(ones and others, "captures no longer cover both")
+        self.assertLess(max(ones), gag_reader.NARROW_GLYPH_ASPECT)
+        self.assertGreater(min(others), gag_reader.NARROW_GLYPH_ASPECT)
+
+    def test_a_lone_one_is_readable_as_a_digit(self):
+        """Taken from the "1" of a "10" -- the glyph no capture has alone yet.
+
+        It scores 0.52 per digit against 0.37 as a whole number, which is the
+        difference between reading a freshly unlocked level and losing it.
+        """
+        from laff_reader import _Atlas
+
+        frame = _load(TEN_GAGS)
+        if frame is None:
+            self.skipTest("missing reference capture")
+        glyphs = _badge_glyphs(frame, gag_reader.TRACK_ROWS.index(THROW), 1)
+        self.assertEqual(len(glyphs), 2)
+        char, score = _Atlas.get().match_digit(glyphs[0])
+        self.assertEqual(char, "1")
+        self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
+
+    def test_a_multi_digit_read_is_only_as_good_as_its_worst_digit(self):
+        value, score = gag_reader.read_cell_count(
+            _load(TEN_GAGS), gag_reader.TRACK_ROWS.index(THROW), 1)
+        self.assertEqual(value, 10)
+        self.assertLess(score, 0.6, "confidence should be the weak '1', not the '0'")
+
+    def test_the_unlocked_map_survives_a_cell_that_will_not_read(self):
+        """Occupancy must not depend on the badge -- the whole second fix.
+
+        `is_cell_unlocked` is a blue-fraction test with a 0.66-0.85 vs ~0
+        margin; the badge is a 6 px glyph.  Blinding the digit reader here
+        stands in for the level-2 "1" no capture holds yet.
+        """
+        frame = _load(REFERENCE)
+        original = gag_reader.read_cell_count
+        gag_reader.read_cell_count = lambda f, row, level: (
+            original(f, row, level) if level < 3 else (None, 0.0))
+        try:
+            stock = gag_reader.read_gag_stock_from_frame(frame)
+        finally:
+            gag_reader.read_cell_count = original
+        for track in (THROW, SQUIRT):
+            with self.subTest(track=track):
+                self.assertEqual(stock.unlocked[track], (1, 2, 3))
+                self.assertNotIn(3, stock.counts[track])
+                self.assertEqual(stock.stock_level_for(track), 3)
+                self.assertFalse(stock.is_track_low(track))
+        self.assertEqual(stock.describe(), "T3:? S3:?")
+        self.assertEqual(stock.unread_tracks, [THROW, SQUIRT])
 
 
 class TwoDigitCountTests(unittest.TestCase):
@@ -217,7 +360,7 @@ class TwoDigitCountTests(unittest.TestCase):
     works the counter itself -- it did that on a loop.
     """
 
-    CAPTURE = _REF_DIR / "gag_page_10_gags.png"
+    CAPTURE = TEN_GAGS
 
     def setUp(self):
         if not self.CAPTURE.is_file():
@@ -239,19 +382,20 @@ class TwoDigitCountTests(unittest.TestCase):
         self.assertEqual(value, 10)
         self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
 
-    def test_no_cell_reads_a_confident_wrong_number(self):
-        """The failure that mattered: not abstention, but a confident 0.
+    def test_both_tens_read(self):
+        """SQUIRT's 10 used to abstain at 0.30; since the mask fix both read.
 
-        SQUIRT level 1 still abstains here (0.30) -- which is safe, because a
-        track with nothing readable in it is treated as UNKNOWN.  What must
-        never come back is a high-confidence value that is not 10.
+        Worth asserting on the value and not merely on "nothing wrong came
+        back": a track that abstains is UNKNOWN, and an unknown track cannot be
+        low, so an abstention here is the same silent GO that let a zero-gag
+        toon out of the playground.
         """
         for track in (THROW, SQUIRT):
             row = gag_reader.TRACK_ROWS.index(track)
             value, score = gag_reader.read_cell_count(self.frame, row, 1)
             with self.subTest(track=track):
-                if score >= gag_reader.MIN_DIGIT_CONFIDENCE:
-                    self.assertEqual(value, 10)
+                self.assertEqual(value, 10)
+                self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
 
     def test_this_toon_is_not_sent_to_the_gag_shop(self):
         import preflight
@@ -266,3 +410,138 @@ class TwoDigitCountTests(unittest.TestCase):
         stock = gag_reader.read_gag_stock_from_frame(self.frame)
         self.assertEqual(stock.stock_level_for(THROW), 1)
         self.assertFalse(stock.is_track_low(THROW))
+
+
+class EmptyBagTests(unittest.TestCase):
+    """``gag_page_no_gags.png`` -- the same new toon, now spent: 0 and 0.
+
+    The live failure of 2026-07-29, and the mirror image of the capture above:
+    the sticky note says "0 / 20" and both attack tracks show a level-1 badge
+    reading zero, so this toon must be sent to the gag shop.  It was not.
+
+    One cell is the whole story.  THROW's zero matched at 0.49 and SQUIRT's --
+    the same glyph, one row down -- at 0.37, under the 0.46 floor.  SQUIRT then
+    had nothing readable in it, and `GagStock` treats an unread track as
+    UNKNOWN rather than empty (deliberately: see the module docstrings).  An
+    unknown track is never LOW, ``sufficient`` needs BOTH tracks low, so a bag
+    with nothing in it reported fine and the START gate said GO.
+
+    The cause was the mask, not the glyph: the badge digit is pale blue on the
+    cell's blue tile, so `DIGIT_MAX_SAT` -- not value -- is what isolates it,
+    and at 90 it kept only the stroke cores.
+    """
+
+    CAPTURE = NO_GAGS
+
+    def setUp(self):
+        if not self.CAPTURE.is_file():
+            self.skipTest(f"missing reference capture: {self.CAPTURE}")
+        self.frame = _load(self.CAPTURE)
+        self.stock = gag_reader.read_gag_stock_from_frame(self.frame)
+
+    def test_only_level_one_is_unlocked(self):
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            self.assertTrue(gag_reader.is_cell_unlocked(self.frame, row, 1))
+            for level in range(2, 8):
+                with self.subTest(track=track, level=level):
+                    self.assertFalse(
+                        gag_reader.is_cell_unlocked(self.frame, row, level))
+
+    def test_both_zeros_read(self):
+        """Neither track may be silent -- silence is what caused the bug."""
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            value, score = gag_reader.read_cell_count(self.frame, row, 1)
+            with self.subTest(track=track):
+                self.assertEqual(value, 0)
+                self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
+
+    def test_both_attack_tracks_read_and_are_low(self):
+        self.assertEqual(self.stock.unread_tracks, [])
+        self.assertEqual(set(self.stock.low_tracks), {THROW, SQUIRT})
+        self.assertFalse(self.stock.sufficient)
+
+    def test_the_rule_judges_it_on_level_one(self):
+        for track in (THROW, SQUIRT):
+            self.assertEqual(self.stock.stock_level_for(track), 1)
+
+    def test_the_preflight_sends_this_toon_to_the_gag_shop(self):
+        """The end of the chain, and the thing the user actually saw fail."""
+        import preflight
+
+        option = type("O", (), {"runnable": True, "destination": None})()
+        laff = type("L", (), {"current": 42, "maximum": 45})()
+        result = preflight.evaluate(option=option, laff=laff, gags=self.stock)
+        self.assertEqual(result.verdict, preflight.GAG_SHOP, result.reason)
+
+
+class FreshlyUnlockedLevelTests(unittest.TestCase):
+    """``gag_page_level2_unlocked.png`` -- level 2 open, holding ONE of each.
+
+    The third live report of 2026-07-29, and the one that showed the aspect
+    rule was needed.  THROW 1/2 = 7/1, SQUIRT 1/2 = 7/1, sticky note 16/20.
+
+    Two identical level-2 "1"s, and the template matcher scored them 0.51 and
+    0.44 against a 0.46 floor: THROW's read, SQUIRT's did not, the dashboard
+    said ``T2:1 S2:?``, and with SQUIRT undecided the LOW check could not fire
+    (it needs BOTH tracks).  The toon went to the task on two gags.
+
+    That spread is the matcher having no opinion about a featureless bar, not
+    the digit being unclear -- so the aspect ratio decides now and the template
+    only corroborates (`NARROW_GLYPH_ASPECT`, `MIN_BAR_CONFIDENCE`).
+    """
+
+    CAPTURE = LEVEL_2
+
+    def setUp(self):
+        if not self.CAPTURE.is_file():
+            self.skipTest(f"missing reference capture: {self.CAPTURE}")
+        self.frame = _load(self.CAPTURE)
+        self.stock = gag_reader.read_gag_stock_from_frame(self.frame)
+
+    def test_levels_one_and_two_are_unlocked_and_nothing_above(self):
+        for track in (THROW, SQUIRT):
+            with self.subTest(track=track):
+                self.assertEqual(self.stock.unlocked[track], (1, 2))
+
+    def test_both_level_two_ones_read(self):
+        """The regression, at the cell.  Neither track may be silent."""
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            value, score = gag_reader.read_cell_count(self.frame, row, 2)
+            with self.subTest(track=track):
+                self.assertEqual(value, 1)
+                self.assertGreaterEqual(score, gag_reader.MIN_BAR_CONFIDENCE)
+
+    def test_the_squirt_one_still_scores_under_the_general_floor(self):
+        """Guard the reason the bar floor exists, not just its effect.
+
+        If a matcher change lifts this above `MIN_DIGIT_CONFIDENCE` the special
+        case has stopped doing anything and can go -- but it should be a
+        deliberate removal, not a silent one.
+        """
+        glyphs = _badge_glyphs(self.frame, gag_reader.TRACK_ROWS.index(SQUIRT), 2)
+        self.assertEqual(len(glyphs), 1)
+        from laff_reader import _Atlas
+        _char, score = _Atlas.get().match_digit(glyphs[0])
+        self.assertLess(score, gag_reader.MIN_DIGIT_CONFIDENCE)
+
+    def test_the_rule_judges_this_toon_on_level_two(self):
+        for track in (THROW, SQUIRT):
+            self.assertEqual(self.stock.stock_level_for(track), 2)
+        self.assertEqual(self.stock.describe(), "T2:1 S2:1")
+        self.assertEqual(self.stock.unread_tracks, [])
+
+    def test_the_preflight_sends_this_toon_to_the_gag_shop(self):
+        import preflight
+
+        option = type("O", (), {"runnable": True, "destination": None})()
+        laff = type("L", (), {"current": 42, "maximum": 45})()
+        result = preflight.evaluate(option=option, laff=laff, gags=self.stock)
+        self.assertEqual(result.verdict, preflight.GAG_SHOP, result.reason)
+        self.assertEqual(result.warnings, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

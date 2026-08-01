@@ -15,20 +15,27 @@ import npc_interaction as npc
 
 
 class _Dialogue:
-    def __init__(self, point=(600, 150)):
+    def __init__(self, point=(600, 150), kind="FORWARD"):
         self.click_point = point
+        self.button_kind = kind if point is not None else None
+        self.closes_conversation = point is not None and kind == "CLOSE"
 
 
 class _Reading:
     """The duck-typed shape of an `indoor_ui.UiReading`."""
 
-    def __init__(self, kind, *, point=(600, 150)):
+    def __init__(self, kind, *, point=(600, 150), button="FORWARD"):
         self.kind = kind
-        self.dialogue = _Dialogue(point) if kind == npc.UI_DIALOGUE else None
+        self.dialogue = (_Dialogue(point, button)
+                         if kind == npc.UI_DIALOGUE else None)
 
 
 NONE = _Reading(npc.UI_NONE)
 DIALOGUE = _Reading(npc.UI_DIALOGUE)
+# The LAST line of a conversation: a red cross where the arrow would be.  It is
+# still just a click as far as this module is concerned, and that is the point
+# -- the machine must not need to know which glyph it is looking at.
+CLOSING = _Reading(npc.UI_DIALOGUE, point=(625, 152), button="CLOSE")
 PANEL = _Reading(npc.UI_TASK_PANEL)
 SHOP = _Reading(npc.UI_GAG_SHOP)
 
@@ -45,8 +52,43 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(machine.update(0.0, DIALOGUE), npc.ADVANCE_DIALOGUE)
         self.assertEqual(machine.click_point, (600, 150))
 
+    def test_a_closing_balloon_is_clicked_exactly_like_a_continuing_one(self) -> None:
+        """The last line's red cross is a click, not a different decision.
+
+        The live failure was upstream of here -- `indoor_ui` did not report the
+        cross as actionable at all -- but the rule this module has to hold is
+        that once it IS reported, nothing here treats it specially: the
+        conversation still ends by the balloon not coming back, never by the
+        machine deciding a particular glyph means "finished".
+        """
+        machine = npc.NpcInteraction()
+        self.assertEqual(machine.update(0.0, CLOSING), npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.click_point, (625, 152))
+        self.assertFalse(machine.finished)
+
+    def test_a_conversation_ends_only_after_the_closing_balloon_goes(self) -> None:
+        """Clicking the cross does not end it; the balloon LEAVING does."""
+        machine = npc.NpcInteraction(quiet_hold_s=3.0)
+        self.assertEqual(machine.update(0.0, CLOSING), npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.update(1.0, NONE), npc.WAIT)
+        self.assertEqual(machine.update(3.5, NONE), npc.WAIT)
+        self.assertEqual(machine.update(4.1, NONE), npc.DONE)
+        self.assertTrue(machine.finished)
+
+    def test_a_balloon_still_up_never_ends_the_conversation(self) -> None:
+        """The failure this whole fix is about, expressed at this layer.
+
+        A balloon that is still on screen and still carrying a button is a
+        conversation still going, however long it goes on for -- the quiet
+        clock must not run under it.
+        """
+        machine = npc.NpcInteraction(quiet_hold_s=3.0, advance_cooldown_s=0.7)
+        actions = _run(machine, [(i * 0.3, CLOSING) for i in range(40)])
+        self.assertNotIn(npc.DONE, actions)
+        self.assertFalse(machine.finished)
+
     def test_a_balloon_without_an_arrow_is_left_alone(self) -> None:
-        """`indoor_ui` only calls an arrow-bearing balloon DIALOGUE, but a
+        """`indoor_ui` only calls a button-bearing balloon DIALOGUE, but a
         reading with no click point must not produce a click either way."""
         machine = npc.NpcInteraction()
         self.assertEqual(

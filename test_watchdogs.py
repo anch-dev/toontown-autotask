@@ -3,7 +3,10 @@
 Synthetic TickSnapshots only -- fake frames, positions, times, and a fake laff
 reader -- so nothing here needs the game, a GPU, or cv2.  Mirrors
 test_door_recovery's snapshot-driven style.  The end-to-end case drives a real
-MissionRunner through LOW_LAFF -> RESET -> IDLE with a fake reset handler.
+MissionRunner through LOW_LAFF -> RECOVER_LAFF -> RESET -> IDLE with a fake
+reset handler and no laff handler registered (the default stub escalates, which
+is the pre-FM-34 behaviour; laff_recovery's own waiting is tested in
+test_laff_recovery).
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from mission_contracts import (
     ACQUIRING,
     ANOMALY_TARGET_STATE,
     DRIVING,
+    RECOVER_LAFF,
     RESET,
     TRANSITION,
     AnomalyKind,
@@ -407,10 +411,16 @@ class LowLaffDetectorTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class MappingTests(unittest.TestCase):
-    def test_all_three_target_reset(self) -> None:
-        for kind in (AnomalyKind.STALLED, AnomalyKind.COORDS_LOST,
-                     AnomalyKind.LOW_LAFF):
+    def test_the_two_pose_watchdogs_target_reset(self) -> None:
+        for kind in (AnomalyKind.STALLED, AnomalyKind.COORDS_LOST):
             self.assertEqual(ANOMALY_TARGET_STATE[kind], RESET)
+
+    def test_low_laff_targets_the_healing_state(self) -> None:
+        # A reset does not heal a toon: it walks it home and starts the same
+        # run again with the same 5 laff (FM-34).
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.LOW_LAFF], RECOVER_LAFF
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -466,10 +476,14 @@ class LowLaffResetEndToEndTests(unittest.TestCase):
         # ACQUIRING -> DRIVING on the first locked tick (no detector poll yet).
         tick(0.0)
         self.assertEqual(runner.state, MissionRunner.DRIVING)
-        # Three low reads at 1s spacing -> LOW_LAFF fires -> RESET.
+        # Three low reads at 1s spacing -> LOW_LAFF fires -> RECOVER_LAFF.
         tick(1.0)
         tick(2.0)
         tick(3.0)
+        self.assertEqual(runner.state, MissionRunner.RECOVER_LAFF)
+        # With no laff handler registered the stub escalates on its first step,
+        # which is the old straight-to-RESET behaviour.
+        tick(3.5)
         self.assertEqual(runner.state, MissionRunner.RESET)
         self.assertEqual(handler.entered, 1)
         # Next tick runs the reset handler -> done -> IDLE, controls off.

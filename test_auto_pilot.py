@@ -1,0 +1,426 @@
+"""Tests for ``--auto``: the thing that presses the dashboard's buttons.
+
+Pure state over an injected clock, so every case is a hand-written stream of
+ticks and notifications: no game, no dashboard, no book.
+"""
+
+import unittest
+
+import auto_pilot
+from auto_pilot import PARK, REFRESH, START, SURVEY, AutoPilot
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class Destination:
+    def __init__(self, resolvable=True, reason=""):
+        self.resolvable = resolvable
+        self.reason = reason
+
+
+class Option:
+    """A ``bot_init.TaskOption`` in the shape the pilot actually uses."""
+
+    def __init__(self, label, *, runnable=True, reason="", key=None):
+        self.label = label
+        self.key = key or label
+        self.destination = Destination(runnable, reason)
+        self.task = object()
+
+    @property
+    def runnable(self):
+        return self.destination.resolvable
+
+
+def pilot(**kwargs):
+    clock = FakeClock()
+    return AutoPilot(clock=clock, log=lambda *a, **k: None, **kwargs), clock
+
+
+def idle(auto):
+    """The one tick shape that lets the pilot act: idle bot, quiet book."""
+    return auto.tick(busy=False, driving=False)
+
+
+class TheHappyLapTests(unittest.TestCase):
+    """INIT -> first task -> finish -> refresh -> next task, forever."""
+
+    def test_the_first_thing_it_does_is_read_the_whole_book(self) -> None:
+        auto, _ = pilot()
+        self.assertEqual(idle(auto).action, SURVEY)
+
+    def test_it_starts_the_first_option_on_the_list(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        first, second = Option("recover 3 gears"), Option("visit the HQ")
+        auto.note_options([first, second], full=True)
+        decision = idle(auto)
+        self.assertEqual(decision.action, START)
+        self.assertIs(decision.option, first)
+
+    def test_a_finished_task_leads_to_a_tasks_only_re_read(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        auto.note_started(True)
+        auto.note_task_finished(object())
+        # The whole book was read once; only the task list has gone stale.
+        self.assertEqual(idle(auto).action, REFRESH)
+        self.assertEqual(auto.laps, 1)
+
+    def test_the_next_lap_starts_the_new_first_task(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        auto.note_started(True)
+        auto.note_task_finished(object())
+        idle(auto)
+        nxt = Option("b")
+        auto.note_options([nxt, Option("c")], full=False)
+        self.assertIs(idle(auto).option, nxt)
+
+    def test_it_keeps_going_for_lap_after_lap(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        full = True
+        for lap in range(8):
+            auto.note_options([Option(f"task {lap}")], full=full)
+            full = False
+            decision = idle(auto)
+            self.assertEqual(decision.action, START, f"lap {lap}")
+            auto.note_started(True)
+            auto.note_task_finished(object())
+            self.assertEqual(idle(auto).action, REFRESH, f"lap {lap}")
+        self.assertEqual(auto.laps, 8)
+        self.assertEqual(auto.starts, 8)
+
+
+class WhenNotToActTests(unittest.TestCase):
+    """The pilot only ever acts on an idle, quiet bot."""
+
+    def test_a_running_mission_is_left_alone(self) -> None:
+        auto, _ = pilot()
+        self.assertFalse(auto.tick(busy=False, driving=True))
+
+    def test_an_open_book_is_left_alone(self) -> None:
+        auto, _ = pilot()
+        self.assertFalse(auto.tick(busy=True, driving=False))
+
+    def test_a_started_task_is_not_started_again(self) -> None:
+        """The list is dropped on the START, not when the mission lands.
+
+        ``load_option_mission`` hands its plan to ``offer_plan``, which is
+        honoured ahead of the executor's already-finished guard -- so a
+        remembered list is the one way the same task could be run twice.
+        """
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        idle(auto)
+        auto.note_started(True)
+        # Even if the loop somehow ticks idle before the mission engages.
+        self.assertEqual(idle(auto).action, REFRESH)
+
+    def test_stop_stands_it_down_and_start_hands_the_buttons_back(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        auto.pause("STOP pressed")
+        self.assertFalse(idle(auto))
+        auto.resume("START pressed")
+        # Resuming drops what it believed: the user has just done something.
+        self.assertEqual(idle(auto).action, REFRESH)
+
+    def test_a_park_survives_until_the_user_resumes(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("fish", runnable=False)], full=True)
+        self.assertEqual(idle(auto).action, PARK)
+        for _ in range(5):
+            self.assertFalse(idle(auto))
+        auto.resume()
+        self.assertEqual(idle(auto).action, REFRESH)
+
+
+class NothingToRunTests(unittest.TestCase):
+    def test_an_unrunnable_first_task_is_skipped_not_stalled_on(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        fishing = Option("catch 10 fish", runnable=False, reason="unsupported")
+        hq = Option("Pick up a task from Toon HQ")
+        auto.note_options([fishing, hq], full=True)
+        self.assertIs(idle(auto).option, hq)
+
+    def test_nothing_runnable_parks_with_the_resolvers_reason(self) -> None:
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options(
+            [Option("catch 10 fish", runnable=False, reason="fishing")],
+            full=True,
+        )
+        decision = idle(auto)
+        self.assertEqual(decision.action, PARK)
+        self.assertIn("fishing", decision.reason)
+
+    def test_an_empty_list_parks_rather_than_looping(self) -> None:
+        """Empty means the read came back with nothing -- not "no tasks".
+
+        A toon with no tasks still gets the Toon HQ pickup option, so a list
+        with literally nothing on it is a failed read wearing a success.
+        """
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([], full=True)
+        self.assertEqual(idle(auto).action, PARK)
+
+
+class TheRepeatGuardTests(unittest.TestCase):
+    def test_the_same_option_may_not_be_started_forever(self) -> None:
+        auto, clock = pilot(repeat_limit=3)
+        idle(auto)
+        for attempt in range(3):
+            auto.note_options([Option("Pick up a task from Toon HQ")],
+                              full=attempt == 0)
+            self.assertEqual(idle(auto).action, START, f"attempt {attempt}")
+            auto.note_started(True)
+            idle(auto)          # the REFRESH
+        auto.note_options([Option("Pick up a task from Toon HQ")], full=False)
+        self.assertEqual(idle(auto).action, PARK)
+
+    def test_a_chain_of_different_tasks_is_not_a_repeat(self) -> None:
+        """A finished task is REPLACED in its slot, so slot keys repeat.
+
+        Keying the guard on the slot would park a perfectly healthy task chain
+        on its fourth stage; keying it on the label does not.
+        """
+        auto, _ = pilot(repeat_limit=3)
+        idle(auto)
+        for stage in range(6):
+            option = Option(f"stage {stage}", key="live-0")
+            auto.note_options([option], full=stage == 0)
+            self.assertEqual(idle(auto).action, START, f"stage {stage}")
+            auto.note_started(True)
+            auto.note_task_finished(object())
+            idle(auto)          # the REFRESH
+
+    def test_a_refused_start_backs_off_and_then_retries_the_same_option(self) -> None:
+        """A refusal moved nothing, so the list is still good -- no book read.
+
+        The gate refuses on things the ToonTasks page does not carry (a gag
+        shop it cannot route to, a laff floor), so re-reading it between
+        attempts would buy nothing.
+        """
+        auto, clock = pilot(retry_delay_s=15.0)
+        idle(auto)
+        option = Option("a")
+        auto.note_options([option], full=True)
+        idle(auto)
+        auto.note_started(False, reason="gags low and no shop to route to")
+        self.assertFalse(idle(auto))
+        clock.advance(16.0)
+        decision = idle(auto)
+        self.assertEqual(decision.action, START)
+        self.assertIs(decision.option, option)
+
+    def test_a_start_refused_the_same_way_forever_parks(self) -> None:
+        auto, clock = pilot(repeat_limit=3, retry_delay_s=15.0)
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        for _ in range(3):
+            self.assertEqual(idle(auto).action, START)
+            auto.note_started(False, reason="gags low and no shop to route to")
+            clock.advance(16.0)
+        self.assertEqual(idle(auto).action, PARK)
+
+
+class WaitingForLaffTests(unittest.TestCase):
+    """FM-34: a toon that is merely hurt is waited for, not given up on."""
+
+    def _waiting(self, **kwargs):
+        auto, clock = pilot(**kwargs)
+        idle(auto)
+        option = Option("Defeat 3 Cogs")
+        auto.note_options([option], full=True)
+        return auto, clock, option
+
+    def test_the_same_option_is_retried_after_the_heal_backoff(self) -> None:
+        auto, clock, option = self._waiting(heal_retry_delay_s=20.0)
+        self.assertEqual(idle(auto).action, START)
+        auto.note_waiting("laff 4 is below the floor of 10")
+        self.assertFalse(idle(auto))
+        clock.advance(10.0)
+        self.assertFalse(idle(auto))       # its own, longer backoff
+        clock.advance(11.0)
+        decision = idle(auto)
+        self.assertEqual(decision.action, START)
+        self.assertIs(decision.option, option)
+
+    def test_healing_never_exhausts_the_repeat_guard(self) -> None:
+        """The whole bug: four polite retries used to stand the run down."""
+        auto, clock = pilot(repeat_limit=3, heal_retry_delay_s=20.0,
+                            heal_budget_s=3600.0)
+        idle(auto)
+        auto.note_options([Option("Defeat 3 Cogs")], full=True)
+        for _ in range(20):
+            self.assertEqual(idle(auto).action, START)
+            auto.note_waiting("laff 4 is below the floor of 10")
+            clock.advance(21.0)
+        self.assertIsNone(auto.parked)
+
+    def test_a_toon_that_never_heals_stands_the_run_down(self) -> None:
+        """Nothing drives a PARKED toon to a playground, so it cannot wait
+        forever: on a street the number will never come back."""
+        auto, clock = pilot(heal_retry_delay_s=20.0, heal_budget_s=600.0)
+        idle(auto)
+        auto.note_options([Option("Defeat 3 Cogs")], full=True)
+        for _ in range(40):
+            if auto.parked is not None:
+                break
+            idle(auto)
+            auto.note_waiting("laff 4 is below the floor of 10")
+            clock.advance(21.0)
+        self.assertIsNotNone(auto.parked, "the heal budget never expired")
+        self.assertIn("laff 4", auto.parked)
+        # ...and it stays stood down until a user answers it (the START button
+        # calls resume), exactly like an unreadable book does.
+        self.assertFalse(idle(auto))
+
+    def test_a_start_that_lands_ends_the_wait(self) -> None:
+        auto, clock, _ = self._waiting()
+        idle(auto)
+        auto.note_waiting("laff 4 is below the floor of 10")
+        self.assertIn("waiting", auto.describe())
+        auto.note_started(True)
+        self.assertIsNone(auto.waiting)
+        self.assertNotIn("waiting", auto.describe())
+
+    def test_the_list_is_kept_so_no_book_is_re_read(self) -> None:
+        auto, clock, option = self._waiting(heal_retry_delay_s=20.0)
+        idle(auto)
+        auto.note_waiting("laff 4 is below the floor of 10")
+        clock.advance(21.0)
+        # START, not SURVEY/REFRESH: opening the book buys nothing here, and
+        # every second it is open is a second the coordinate panel is covered.
+        self.assertEqual(idle(auto).action, START)
+
+
+class FailureTests(unittest.TestCase):
+    def test_a_failed_task_backs_off_then_re_reads(self) -> None:
+        auto, clock = pilot(retry_delay_s=15.0)
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        idle(auto)
+        auto.note_started(True)
+        auto.note_task_failed("gave up after 3 resets")
+        self.assertFalse(idle(auto))
+        clock.advance(16.0)
+        self.assertEqual(idle(auto).action, REFRESH)
+
+    def test_an_unreadable_book_is_retried_a_bounded_number_of_times(self) -> None:
+        auto, clock = pilot(retry_delay_s=15.0, max_survey_failures=3)
+        for attempt in range(2):
+            self.assertEqual(idle(auto).action, SURVEY, f"attempt {attempt}")
+            auto.note_survey_failed("book did not open")
+            clock.advance(16.0)
+        self.assertEqual(idle(auto).action, SURVEY)
+        auto.note_survey_failed("book did not open")
+        clock.advance(16.0)
+        self.assertFalse(idle(auto))
+        self.assertIn("book did not open", auto.parked or "")
+
+    def test_a_read_that_lands_clears_the_failure_count(self) -> None:
+        auto, clock = pilot(max_survey_failures=3)
+        for _ in range(2):
+            idle(auto)
+            auto.note_survey_failed("book did not open")
+            clock.advance(16.0)
+        auto.note_options([Option("a")], full=True)
+        idle(auto)
+        auto.note_started(True)
+        auto.note_task_finished(object())
+        for _ in range(2):
+            idle(auto)
+            auto.note_survey_failed("book did not open")
+            clock.advance(16.0)
+        self.assertIsNone(auto.parked)
+
+    def test_a_survey_that_never_lands_is_asked_for_again(self) -> None:
+        auto, clock = pilot(survey_timeout_s=120.0)
+        self.assertEqual(idle(auto).action, SURVEY)
+        # It neither landed nor errored, and the worker is not busy either.
+        self.assertFalse(idle(auto))
+        clock.advance(121.0)
+        self.assertEqual(idle(auto).action, SURVEY)
+
+
+class OptionShapeTests(unittest.TestCase):
+    """The pilot reads options duck-typed; these are the fallbacks."""
+
+    def test_runnable_falls_back_to_the_destination(self) -> None:
+        class Bare:
+            label = "bare"
+            destination = Destination(True)
+
+        self.assertTrue(auto_pilot.is_runnable(Bare()))
+
+    def test_an_option_with_no_destination_is_not_runnable(self) -> None:
+        class Bare:
+            label = "bare"
+
+        self.assertFalse(auto_pilot.is_runnable(Bare()))
+
+    def test_the_label_is_the_identity_and_the_key_is_the_fallback(self) -> None:
+        class Keyed:
+            key = "live-0"
+
+        self.assertEqual(auto_pilot.option_label(Option("a task")), "a task")
+        self.assertEqual(auto_pilot.option_label(Keyed()), "live-0")
+
+
+class AutoRequestedTests(unittest.TestCase):
+    """Which runs drive the task list by themselves (navigate_mission)."""
+
+    class Args:
+        def __init__(self, **kwargs):
+            self.auto = None
+            self.idle = False
+            self.inject_task = None
+            self.mission = None
+            self.__dict__.update(kwargs)
+
+    def requested(self, **kwargs) -> bool:
+        # Imported here: navigate_mission pulls in torch/cv2 at module scope
+        # and nothing else in this file needs it.
+        from navigate_mission import auto_requested
+
+        return auto_requested(self.Args(**kwargs))
+
+    def test_a_bare_run_drives_the_task_list(self) -> None:
+        self.assertTrue(self.requested())
+
+    def test_idle_means_the_user_wants_the_buttons(self) -> None:
+        self.assertFalse(self.requested(idle=True))
+
+    def test_an_injected_task_is_the_users_own_plan(self) -> None:
+        self.assertFalse(self.requested(inject_task="tasks.json"))
+
+    def test_naming_a_mission_asks_for_that_mission(self) -> None:
+        self.assertFalse(self.requested(mission="loopylane-loop"))
+
+    def test_the_flag_overrides_every_opt_out(self) -> None:
+        self.assertTrue(self.requested(auto=True, idle=True,
+                                       mission="loopylane-loop"))
+        self.assertFalse(self.requested(auto=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,29 +22,43 @@ What is reliable, and what is not
 **Occupancy is reliable.**  Unlocked cells read 0.66-0.85 blue fraction against
 essentially zero for locked cells -- a wide margin.
 
-**Exact counts are NOT fully reliable at 800x600.**  The count digit is roughly
-6x6 px, which is the same recognition noise floor the nametag level digits sit
-at (see NAMETAG_YOLO.md).  On the one reference capture this reader gets 5 of 6
-counts right; the "8" in THROW level 2 misreads as 0 at confidence 0.43, while
-every correct read scores >= 0.48.  So :func:`read_cell_count` **abstains**
-(returns None) below :data:`MIN_DIGIT_CONFIDENCE` rather than inventing a
-number, and `GagStock.count` treats a missing cell as 0.
+**Counts read exactly on every capture we have, since 2026-07-29** -- 16 of 16
+across the four gag pages in ``reference_ui``, none wrong and none abstained.
+Before that it was 11 of 16, and the reason was the mask, not the glyph size:
+**the badge digit is pale BLUE on a blue tile, not white on blue.**  Value is
+identical on both (220-250), so saturation carries the entire signal, and the
+old ``sat < 90`` kept only the stroke cores -- the matcher was being handed a
+thin, broken ring.  See :data:`DIGIT_MAX_SAT`.
 
-That abstention is safe for ONE cell: a low/zero count is exactly the case that
-reads *well* (a single narrow glyph), so a misread high count degrades to
-"unknown -> 0 -> looks low -> route to the gag shop", which wastes a trip but
-never sends an under-gagged toon into a fight.
+That was the live failure of 2026-07-29: a brand-new toon with **0 gags in both
+attack tracks** was let through the START gate.  THROW's zero scraped in at
+0.49, SQUIRT's identical zero scored 0.37 and was dropped, SQUIRT therefore had
+*nothing* readable in it, and the "an unread track is UNKNOWN, not empty" rule
+below -- correctly, on its own terms -- declined to call it low.  One track
+cannot be low on its own, so the bag read as sufficient and the toon went to
+fight with an empty bag.
 
-**It is NOT safe for a whole track, and that is not a hypothetical**
-(2026-07-29).  :func:`read_cell_count` matches the badge against whole numbers
-**0-9**, so a cell holding TEN of something abstains -- and ten level-1 gags is
-an ordinary new toon.  Every level of both tracks then drops out, the bag reads
-empty, and "empty looks low" drove that toon to a shop where a full pouch greys
-out every cell, to buy nothing and come straight back.  So `GagStock` now
+:func:`read_cell_count` still **abstains** (returns None) below
+:data:`MIN_DIGIT_CONFIDENCE` rather than inventing a number, and `GagStock.count`
+treats a missing cell as 0.  That is safe for ONE cell: a low/zero count is
+exactly the case that reads *well* (a single narrow glyph), so a dropped high
+count degrades to "unknown -> 0 -> looks low -> route to the gag shop", which
+wastes a trip but never sends an under-gagged toon into a fight.
+
+**It is NOT safe for a whole track**, and the rule that guards that stands
+whatever the mask does.  :func:`read_cell_count` matched the badge against whole
+numbers 0-9 until 2026-07-29, so a cell holding TEN abstained -- and ten level-1
+gags is an ordinary new toon.  Every level of both tracks dropped out, the bag
+read empty, and "empty looks low" drove that toon to a shop where a full pouch
+greys out every cell, to buy nothing and come straight back.  So `GagStock`
 treats a track with *nothing* readable in it as UNKNOWN rather than as zero
 (``GagStock.track_read`` / ``readable``); a genuinely empty cell prints a
 legible ``0``, so silence across a whole track is evidence of a full pouch far
-more often than an empty one.
+more often than an empty one.  What the zero-gag toon added is that the same
+rule can hide a genuinely spent bag when the silence is only *half* the bag --
+so `preflight` now warns on ANY unread attack track (``GagStock.unread_tracks``)
+rather than only on a bag that read nothing at all.  A warning, not a verdict:
+the rule stays as it is, and the reader is where the fixing belongs.
 
 **The badge box has exactly three pixels of slack, and they were all needed.**
 ``gag_page_10_gags.png`` put a number on it: the "1" of a "10" spans +9..+11
@@ -57,11 +71,12 @@ cannot go further -- the gag icon's cream pixels pass the same
 low-saturation/high-value mask, and at +4 the reference page's correct 5 and 0
 become 46 and 48.
 
-What is still missing is HEADROOM, not correctness.  SQUIRT's "10" on that
-capture reads 16 at 0.30 and is dropped, so a two-digit count is roughly a
-coin flip.  Fixing that properly wants per-digit segmentation (the way
-`indoor_ui._match_digits` reads the jellybean jar) rather than whole-number
-matching, or a capture at a higher game resolution.  The sticky note's
+With the mask fixed both "10"s on that capture now read at 0.52-0.56, so the
+two-digit case is no longer a coin flip.  Headroom is still the thing to watch:
+the worst correct read of the sixteen is 0.50 against a floor of 0.46, and only
+0, 4, 5, 6, 7, 8 and 10 have ever appeared in a badge.  Per-digit segmentation
+(the way `indoor_ui._match_digits` reads the jellybean jar) rather than
+whole-number matching is the real fix if it starts slipping.  The sticky note's
 "Total gags N / M" is NOT the way out: its glyphs are the same 6-7 px and dark
 on yellow, and every threshold tried read it wrong at 0.12-0.22.
 
@@ -121,9 +136,36 @@ BLUE_MIN_SAT = 90
 UNLOCKED_MIN_BLUE = 0.35
 
 # Count-digit mask thresholds and the abstention floor (see docstring).
-DIGIT_MAX_SAT = 90
+#
+# The badge digit is PALE BLUE on the cell's blue tile, not white on blue: value
+# separates nothing at all (glyph 220-250, tile 220-250) and saturation is the
+# whole signal -- tile 190-250, glyph core 40-60, with a wide anti-aliased skirt
+# between.  At the old 90 the mask kept only the core and handed the matcher a
+# thin, broken ring, which is why five of the sixteen known counts across the
+# four gag-page captures came back wrong or abstained.  Measured 2026-07-29:
+# every threshold in 100..135 reads all sixteen correctly; 110 sits mid-band
+# with the worst correct read at 0.50, comfortably clear of the floor below.
+DIGIT_MAX_SAT = 110
 DIGIT_MIN_VAL = 150
 MIN_DIGIT_CONFIDENCE = 0.46
+
+# A glyph is at least this many pixels (the smallest real one, a "1", is 10-11)
+# and a badge carries at most this many of them.
+MIN_GLYPH_PIXELS = 4
+MAX_BADGE_DIGITS = 2
+
+# A glyph narrower than this fraction of its own height can only be a "1".
+# Measured over 22 glyphs on the five gag-page captures, covering 0, 1, 4, 5, 6,
+# 7 and 8: every "1" is 0.25-0.38 wide-over-tall, every other digit 0.62-0.88.
+# No overlap and a 1.6x gap, which is a far better separation than the template
+# IoU manages on a bare vertical bar -- see :data:`MIN_BAR_CONFIDENCE`.
+NARROW_GLYPH_ASPECT = 0.5
+
+# The IoU floor for a glyph the aspect rule has already identified.  It is a
+# sanity check, not a discrimination, so it is lower than the general floor: a
+# featureless bar scores 0.44-0.52 against the rendered "1" and there is
+# nothing else it could be.  0.30 still rejects a blob that is not a glyph.
+MIN_BAR_CONFIDENCE = 0.30
 
 # Distinct track-bar hues required before a frame counts as the gag page.
 MIN_TRACK_BARS = 5
@@ -188,10 +230,68 @@ def is_cell_unlocked(frame: np.ndarray, row: int, level: int) -> bool:
     return float(blue.mean()) >= UNLOCKED_MIN_BLUE
 
 
+def _glyph_columns(mask: np.ndarray) -> list[np.ndarray]:
+    """Split a badge mask into one bounding-box crop per DIGIT, left to right.
+
+    Connected components, then a merge of any two whose x-ranges overlap: at
+    this size a glyph can break into pieces (the "5" on both developed-toon
+    captures loses its top bar), and those pieces stack VERTICALLY, whereas two
+    digits never share a column.  So x-overlap is the join rule and it needs no
+    threshold tuning.
+    """
+    import cv2 as cv
+
+    count, labels, stats, _ = cv.connectedComponentsWithStats(
+        mask.astype(np.uint8), 8
+    )
+    boxes = []
+    for i in range(1, count):
+        if stats[i, cv.CC_STAT_AREA] < MIN_GLYPH_PIXELS:
+            continue  # speckle, or the icon's anti-aliased fringe
+        left = int(stats[i, cv.CC_STAT_LEFT])
+        boxes.append((left, left + int(stats[i, cv.CC_STAT_WIDTH]),
+                      labels == i))
+    boxes.sort(key=lambda b: b[0])
+
+    merged: list[list] = []
+    for left, right, blob in boxes:
+        if merged:
+            prev = merged[-1]
+            overlap = min(right, prev[1]) - max(left, prev[0])
+            if overlap > 0.5 * min(right - left, prev[1] - prev[0]):
+                prev[0] = min(prev[0], left)
+                prev[1] = max(prev[1], right)
+                prev[2] = prev[2] | blob
+                continue
+        merged.append([left, right, blob])
+
+    crops = []
+    for _left, _right, blob in merged:
+        ys, xs = np.nonzero(blob)
+        crops.append(blob[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    return crops
+
+
 def read_cell_count(
     frame: np.ndarray, row: int, level: int
 ) -> tuple[Optional[int], float]:
-    """(count, confidence) for one cell; (None, 0.0) when it abstains."""
+    """(count, confidence) for one cell; (None, 0.0) when it abstains.
+
+    Read one DIGIT at a time (`_Atlas.match_digit`, shape-normalised IoU)
+    rather than correlating the whole badge against rendered whole numbers.
+    Whole-number correlation is what `laff_reader` does, and it is wrong for
+    this badge: the count is 1-2 glyphs of ~6 px, so the strip's aspect ratio
+    carries most of the signal, and a lone **"1"** -- a 3x8 bar -- correlates at
+    0.35-0.37 against every candidate.  That is under the floor, so a toon who
+    had just unlocked level 2 and held one of it lost the cell entirely, and
+    with it (before `GagStock.unlocked` existed) the whole level.  Per digit the
+    same "1" scores 0.52.
+
+    Measured over all sixteen known counts on the four gag-page captures:
+    16/16 correct, worst digit 0.51 against a floor of 0.46.  Whole-number
+    matching managed 16/16 too, but only after the mask fix and with the "1"
+    case unrepresented in any capture -- it was luck, not headroom.
+    """
     import cv2 as cv
 
     from laff_reader import _Atlas
@@ -206,22 +306,33 @@ def read_cell_count(
         return None, 0.0
     hsv = cv.cvtColor(frame[y0:y1, x0:x1], cv.COLOR_BGR2HSV)
     mask = (hsv[:, :, 1] < DIGIT_MAX_SAT) & (hsv[:, :, 2] > DIGIT_MIN_VAL)
-    ys, xs = np.nonzero(mask)
-    if len(xs) == 0:
+
+    glyphs = _glyph_columns(mask)
+    if not glyphs or len(glyphs) > MAX_BADGE_DIGITS:
+        # More than two columns is not a bigger number -- a pouch never holds
+        # a hundred of one gag -- it is the icon bleeding into the window.
         return None, 0.0
-    crop = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-    # Upscale before matching: the glyph is ~6 px and the atlas normalises to 24.
-    big = cv.resize(
-        crop.astype(np.uint8),
-        (crop.shape[1] * 8, crop.shape[0] * 8),
-        interpolation=cv.INTER_NEAREST,
-    ).astype(bool)
-    # 0..99, not 0..9: a gag cell holds well over nine of the cheap levels, and
-    # the old ceiling meant a "10" could only ever be abstained on or misread.
-    value, score = _Atlas.get().match_number(big, 0, 99)
-    if value is None or score < MIN_DIGIT_CONFIDENCE:
-        return None, float(score or 0.0)
-    return int(value), float(score)
+
+    atlas = _Atlas.get()
+    digits, worst = [], 1.0
+    for glyph in glyphs:
+        gh, gw = glyph.shape
+        bar = gw <= NARROW_GLYPH_ASPECT * gh
+        # A bare vertical bar is a "1" and cannot be anything else on this page,
+        # so the aspect rule decides and the template only corroborates. Asking
+        # IoU to DISCRIMINATE it is what stranded a toon at "S2:?": two
+        # identical level-2 "1"s scored 0.51 and 0.44 against a 0.46 floor,
+        # which is the matcher having no opinion, not the digit being unclear.
+        char, score = atlas.match_digit(glyph, "1" if bar else None)
+        floor = MIN_BAR_CONFIDENCE if bar else MIN_DIGIT_CONFIDENCE
+        if char is None or score < floor:
+            # The confidence of a multi-digit read is its WEAKEST digit -- "10"
+            # read as a confident 1 and a coin-flip 0 is not a confident 10 --
+            # but each glyph is judged against the floor for ITS matcher.
+            return None, min(worst, float(score or 0.0))
+        digits.append(char)
+        worst = min(worst, float(score))
+    return int("".join(digits)), worst
 
 
 def read_gag_stock_from_frame(frame: Any) -> Optional[GagStock]:
@@ -235,23 +346,37 @@ def read_gag_stock_from_frame(frame: Any) -> Optional[GagStock]:
     if frame is None:
         return None
     counts: dict[str, dict[int, int]] = {}
+    unlocked: dict[str, tuple] = {}
     scores: list[float] = []
     for track in (THROW, SQUIRT):
         row = TRACK_ROWS.index(track)
         levels: dict[int, int] = {}
+        open_levels: list[int] = []
         for level in range(1, GRID_LEVELS + 1):
             if not is_cell_unlocked(frame, row, level):
                 continue
+            # Occupancy is recorded whatever the badge does. It is a
+            # blue-fraction test with a 0.66-0.85 vs ~0 margin, where the badge
+            # is a 6 px glyph -- so which levels the toon HAS is settled here
+            # and never inferred from which counts happened to parse.
+            # `GagStock.top_unlocked_level` is the consumer, and inferring it
+            # from `counts` is what hid a freshly unlocked level 2 holding one
+            # gag (2026-07-29).
+            open_levels.append(level)
             value, score = read_cell_count(frame, row, level)
             if value is None:
-                # Abstain rather than guess; absent reads count as 0, which
-                # errs toward "restock" (see the module docstring).
+                # Abstain rather than guess. An absent count reads as 0 through
+                # `GagStock.count`, but the cell the RULE turns on is checked
+                # with `level_read` and abstains properly.
                 continue
             levels[level] = value
             scores.append(score)
         counts[track] = levels
+        unlocked[track] = tuple(open_levels)
     return GagStock(
-        counts=counts, confidence=float(np.mean(scores)) if scores else 0.0
+        counts=counts,
+        unlocked=unlocked,
+        confidence=float(np.mean(scores)) if scores else 0.0,
     )
 
 

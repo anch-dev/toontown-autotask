@@ -29,7 +29,26 @@ Perception → planning → keys, one tick at a time:
 
 - **Capture / perception**: `dxcam_capture.py`, `window_capture.py`;
   `coordinate_detector.py` (OCR of the F1 panel → position + heading —
-  works indoors too, in the interior's own coordinate frame);
+  works indoors too, in the interior's own coordinate frame. **The sign is
+  CLASSIFIED, never pattern-matched, and an unclassifiable sign rejects the
+  row** — FM-42, fixed 2026-07-29: X's minus is the only one drawn beside the
+  opening `(` and rasterises 5x3 px as often as 5x2, so the old
+  `aspect >= 1.8` test read 933 of 1 061 negative-X rows as POSITIVE across
+  one afternoon's recordings — a mirrored pose that inverts steering, fails
+  every plan and loops `--auto` through the reset chain, while dead reckoning
+  *bridges* the flip rather than catching it. The sign window now separates
+  minus-bar / open-paren / anything-else, and anything-else abstains through
+  the same placeholder path as a weak glyph — which keeps the row in its
+  x/y/z/h slot, because a row that is SKIPPED shifts every row below it up a
+  key. A drifted panel that clips the ROI is the second way to lose the sign
+  (the minus lands on the border, where `_components` drops it), so an EMPTY
+  sign window is cross-examined before it may mean "positive": a row mark
+  wholly left of the window — X's `(`, H's colon — proves the number's left
+  edge interior and clears the row (a left-clipped panel and marks visible
+  further left cannot both be true; parked panels show 1-2 px outline slivers
+  down the ROI edge and the indoor layout parks the panel ~7 px left, neither
+  of which may cost the read), and without that proof, glyph-sized border ink
+  in the row's band abstains the row. FM-42 has the measured evidence);
   `cog_tracker.py` + `cog_detector.py` (ONNX YOLO on cog nametags);
   `dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -73,7 +92,39 @@ Perception → planning → keys, one tick at a time:
   spend a ~2.3 ms classification and remembers the verdict per track, so the
   dashboard can name cogs for ~0.03-0.09 ms/tick amortised; feeds
   `AvoidanceState.threats[i].name/.level` and the COG LOG panel);
-  `laff_reader.py` (overworld laff dial, cheap, ~1 Hz).
+  `laff_reader.py` (overworld laff dial, ~2.2 ms, ~1 Hz — read by the LOW_LAFF
+  watchdog on DRIVING ticks, by `laff_recovery` while healing and by the loop
+  itself while parked in IDLE, since a toon that stopped driving is exactly the
+  one whose number is changing; `live_laff` takes the NEWEST of them.
+  **Rewritten 2026-07-29 (FM-39)**, having spent a live session reporting
+  `laff=41 / 18` for a toon at 18/18 — 100 of 100 frames, confidence 0.26,
+  used anyway. It now has its own hand-read ground truth,
+  `laff_ground_truth.json` (100 frames, `evaluate_laff_reader.py`), on which it
+  went **59/81 legible with 22 wrong → 79/81 with 0 wrong**. Four things,
+  each of which the module's docstring states as a rule. The eye is a
+  **REGION, not a rectangle**: the white ovals are hole-filled (flood from a
+  *padded* border, or the notch between the eyes reads as ink) and eroded off
+  their rim, and the digits are then whatever is dark inside — no fixed
+  sub-rectangle, no rim heuristic. The match is **GREY, not binary**: a 5x8 px
+  glyph binarised is nearly solid ink and IoU scored `"4"` at 0.56 against a
+  real `"8"`, so the eye is normalised to its own white level and correlated
+  in intensity — `gag_reader`'s saturation lesson again. Templates are
+  rendered as **STRINGS** through the font's advance (`_Atlas.str_mask`);
+  `_num_masks` hstacks glyphs with a 1 px separator, a 1% gap where the game
+  draws 20%, so its `"11"` is nearly a solid block and a real `##.##` scored
+  0.26 against it and 0.47 against `"17"` — and those masks are **left alone**,
+  because `gag_reader` and `indoor_ui` are calibrated on them. And the match is
+  **ALIGNED**: a `"1"` is two pixels wide, so candidates are shortlisted cheaply
+  and the top few re-scored with `matchTemplate` over a 1 px-padded crop, which
+  searches the sub-pixel phase. **It also REFUSES**, three ways, because this is
+  the bot's only "am I about to die" channel and reading HIGH walks a dying toon
+  into a fight: a confidence floor (every correct read clears 0.69; the bad one
+  scored 0.26), a **margin** floor — a near-tie with the runner-up is no opinion
+  at all, the same rule `indoor_visit.match_interior` applies to two interiors
+  2 units apart — and `current <= maximum`, which the old reader violated on 17
+  of 81 frames with nobody checking. Every caller already treats `None` as
+  "keep the last reading", so abstaining costs a second and a wrong number
+  costs the run).
 - **Navigation**: `graphs.json` + `graph_io.py` (streets graphed so far:
   loopylane, sillystreet, punchlineplace, ttc, altoavenue, seaweedstreet;
   schema in GRAPH_SCHEMA.md);
@@ -110,7 +161,7 @@ Perception → planning → keys, one tick at a time:
   BotStatus, AnomalyKind→state map) — the contract layer, documented in
   **INTEGRATION.md** (read it before touching the FSM). `navigate_mission.py`
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
-  + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RESET/RETURNING; recovery
+  + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RECOVER_LAFF/RESET/RETURNING; recovery
   modules register detectors + handlers ONLY in the marked
   `wave-2 registrations` seam in `main()`. **Adding a recovery is four edits**:
   an `AnomalyKind`, a row in `ANOMALY_TARGET_STATE`, a state constant added to
@@ -148,7 +199,7 @@ Perception → planning → keys, one tick at a time:
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
   (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
-  (stall / coords-lost / laff-floor-10 detectors → RESET. `StallDetector` may
+  (stall / coords-lost → RESET, laff-floor-10 → RECOVER_LAFF. `StallDetector` may
   only count evidence the toon really is or is not getting anywhere, and net
   displacement is not that evidence: a cog hunt is a **shuttle** whose every
   turnaround puts the toon back where it was 45 s and 900 units ago, which the
@@ -163,6 +214,26 @@ Perception → planning → keys, one tick at a time:
   an **OCR misread**, so it is tested before the expensive one; verification is
   the runner's own retry, not a second planner, which is why the module needs
   no graph, planner or capture and is pure state over a clock);
+  `laff_recovery.py` (below the laff floor → **stand still and heal**, then
+  resume the leg on its own — no START button, which is what `--auto` needs.
+  LOW_LAFF used to map straight to RESET and that LOOPS (FM-34): a book teleport
+  heals nobody, so it parked the toon in the playground, the executor resumed
+  the task, and the dial still read 5 three seconds later — and fired *in* the
+  playground the reset detours through Go Home and the estate (FM-31) to arrive
+  back where the toon was standing. Two things it does besides wait. **Where it
+  waits matters**: a toon only heals in a playground, so a low reading taken
+  elsewhere buys ONE escalation into the reset chain and waits on the far side
+  of it; `max_trips` is what makes that a step rather than the loop, since the
+  budget is refilled by a real recovery, never by being re-entered. And **the
+  place is the GRAPH KEY, never the name** — `CurrentArea` calls a TTC street
+  "Toontown Central" too, so a name test would wait out a street forever; an
+  unknown key counts as "not here", which costs the one trip that then reads it.
+  The same floor at START is `preflight`'s new **HEAL** verdict, which `--auto`
+  answers with `note_waiting` — the list and the pick are kept and the repeat
+  guard is rolled back, because four polite retries inside a minute used to
+  stand the whole run down for a condition that was always going to clear. Its
+  `heal_budget_s` is the honest end for the case nothing here fixes: a toon
+  parked on a STREET between tasks, where nothing drives it home);
   `book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
@@ -202,8 +273,23 @@ Perception → planning → keys, one tick at a time:
   that passes them handles a damaged one; `combat_policy.py` (`ThrowSquirtPolicy` —
   level-matched throw→squirt for one cog, RUN for 2+); `combat_actions.py`
   (fraction-calibrated clicks incl. `run_away`, dry-run-able);
-  `combat_controller.py` (`run_battle`). COMBAT.md has remaining coverage
-  gaps (target-selection UI, non-green bars, sad state, reward screen).
+  `combat_controller.py` (`run_battle`; **the battle EXIT asks whether the F1
+  panel is on screen, not whether the bot has a position** —
+  `coordinate_panel_readable`, three of the four numeric rows whichever three,
+  with the old x-and-y test kept as an OR so nothing that fires today can
+  regress. Demanding a complete pose is FM-37: a toon that won a fight standing
+  at `x = -248.569` had that row rejected on a 0.0138-margin `9` — correctly,
+  per FM-4 — and a STANDING toon reads the same digits every frame, so the
+  panel said "still fighting" for 43 s, the fight timed out into a book reset
+  and no defeat was banked. Measured over 7 460 recorded battle frames: on the
+  3 913 where the toon is certainly still fighting the rule's longest run is
+  **1 of the 8 consecutive reads the exit needs**, i.e. the margin IS the
+  debounce; on the free frames it fires where the old rule never did. The
+  bubble is not *hidden* by a battle — it hangs over the toon's head and the
+  battle camera parks it outside the ROI, which is exactly why the debounce
+  exists: between rounds the camera can put it back). COMBAT.md has remaining
+  coverage gaps (target-selection UI, non-green bars, sad state, reward
+  screen).
 - **The combat→task seam**: `battle_report.py` (pure — stdlib + `gag_stock`,
   everything else duck-typed, so it tests with no cv2 and no game). Every
   resolved fight publishes a `BattleReport` on
@@ -225,6 +311,29 @@ Perception → planning → keys, one tick at a time:
   total contradicts publishes *nothing*, because an unread track looks empty,
   which looks low, which routes a stocked toon to the gag shop and parks the bot
   there waiting for a user).
+  **An EMPTY bag is not an unreadable one and the remembered frame is not the
+  newest one** — FM-40, fixed 2026-07-29 after "the pouch is wrong after a
+  fight", which drifted both ways. Every emptied cell prints a legible `0` (level
+  1 does on every recorded battle frame), so `_grid_legible` testing the count
+  for TRUTH meant the emptier the bag the less legible it looked: 1 116 of the
+  1 145 panel frames in `recordings/20260729-113514` read
+  `THROW {1:0,2:0} SQUIRT {1:0,2:0}` and every one was thrown away, so the fight
+  published nothing and the loop kept the pre-fight book survey — FM-35 arriving
+  through the battle seam. The question is the one `_raw_counts` answers (*did
+  any badge parse*), and occupancy travels separately as `_raw_unlocked` →
+  `GagStock.unlocked`, `top_unlocked_level`'s rule applied here too. The other
+  direction is a grid that reads SHORT, which looks like a poor toon rather than
+  a failure: over `recordings/20260727-020833` one fight read eleven gags on 390
+  straight frames while the note, on the 41 where it parsed, said thirteen. So
+  `better_snapshot` keeps the freshest frame the note CORROBORATED and only falls
+  back to an unchecked one — *stale-but-true beats fresh-but-wrong*, since the
+  staleness is what `spent_gags` repairs. Coherence is judged on the RAW frame,
+  before the spend arithmetic (decrementing the note by `len(spent)` while a
+  spend was DROPPED on an unread level or CLAMPED at a zero cell invented
+  disagreements and published nothing); `combat_controller` commits the pending
+  gag ABOVE the exit branch, which returns, or the killing blow goes unbilled;
+  and `TOTAL_GAGS_BOX` was tightened off the caption above it, taking the note
+  from 144 of 1 916 recorded panel frames to 416 with the same 42 disagreements.
 - **Tasks**: `task_reader.py` + `task_vocab.py` (book ToonTasks page → `Task`;
   TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict. Two
   page-level primitives, both fixed 2026-07-27: `detect_task_cards` takes the
@@ -296,6 +405,14 @@ Perception → planning → keys, one tick at a time:
   book just drives it from the playground. The flag is dropped whenever a fight
   ends anywhere but a reset, so a failed RUN roll cannot leave it armed for some
   later, unrelated reset to inherit.
+  **A battle on a RETURN leg is fled the same way** (2026-07-29): the active
+  leg carrying ``teleport_to`` means the toon's only business on this street is
+  leaving it for the playground, and RUN goes there directly — so the executor
+  asks ``request_flee`` on the tick the runner enters BATTLE with such a leg
+  active, edge-triggered per fight, and the ran-away escalation carries the
+  toon home; the resume then replans from the playground, where the return leg
+  is no longer needed. Best-effort like the VERIFY flee: with no handler the
+  fight proceeds as before.
   A **RECOVER** hunt has no N/M to read — the card prints no count because the
   item drops at random — so its plan is `count_known=False`: the tally may never
   ack on its own, `defeat_count=1` exists only to bring every won fight back to
@@ -459,15 +576,85 @@ Perception → planning → keys, one tick at a time:
   **a nametag is the same object at a smaller size**, white box, black stroke,
   dark text, a dozen per street, so the size floors (0.012 of frame area, 0.18
   of frame width; balloons measure 8853-21473 px and 189-227 px wide against
-  ~4500 px and ~115 px) are doing real work; and **the blue page-forward arrow
-  is what makes a balloon actionable**, low on its right — present on exactly
-  the two click-through captures and absent on the two that accompany a panel,
-  where the panel is the thing to click. `identify` reports `UI_DIALOGUE` only
-  for an arrow-bearing balloon: measured over 1200 recorded street frames that
-  was wrong **0 times**, where bare balloon presence also catches cog taunts and
-  occluded coordinate bubbles at 2%. Nothing is lost, because an arrow-less
-  balloon always has a panel beside it. Four more things are load-bearing about
-  the panels:
+  ~4500 px and ~115 px) are doing real work; and **the page button low on its
+  right is what makes a balloon actionable** — present on exactly the
+  click-through captures and absent on the two that accompany a panel, where the
+  panel is the thing to click. `identify` reports `UI_DIALOGUE` only for a
+  button-bearing balloon: measured over 2806 recorded street and playground
+  frames that was wrong **0 times**, where bare balloon presence also catches
+  cog taunts and occluded coordinate bubbles at 2%. Nothing is lost, because a
+  button-less balloon always has a panel beside it.
+  **A SHORT LINE MAKES A NAMETAG-SIZED BALLOON**, which is the first half of
+  FM-36 and lives in the size floors, not in the hue. "Good luck!" measures
+  106x65 px — 0.0098 of the frame and 0.133 of its width — against floors of
+  0.012 and 0.18 that were set to keep nametags out, so it failed both and the
+  balloon was never a candidate at all. **And a one-WORD line makes a balloon
+  that is TALLER THAN WIDE** — FM-41, the same lesson one size down: "Bye!" is
+  60x63, aspect 0.95, and failed the area floor, the width floor *and* the
+  wider-than-tall rule that the first fix had left alone, so a Toon HQ officer's
+  sign-off sat unclicked for 1500 consecutive frames. The game wraps balloon
+  text at a fixed width but does not pad it out to one, so "wider than tall" is
+  simply false below two words. Now 0.0040 / 0.060 / 0.80, and what makes the
+  loosening safe is measured rather than argued: over 7622 street and playground
+  frames with no NPC in them the candidate count goes 462 → 1776 as the floors
+  drop, and the number of candidates carrying a page button is **0 at both
+  settings**. The button is the whole discrimination and the floors are only a
+  cheap first reject (3.4 → 7.3 ms per `detect_dialogue` on nametag-heavy
+  frames, and it only runs parked at an NPC at ~3 Hz). One thing falls out of
+  the small end that is easy to miss: **the button's position fraction is not
+  scale-free**, since the glyph is a fixed size a fixed inset from the paper's
+  corner — 0.93 of a 212 px balloon and 0.583 of the 60 px one, which is why
+  `BALLOON_BUTTON_MIN_X_FRAC` had to come down to 0.50 too. What was NOT
+  loosened is `BALLOON_MIN_RING_DARK`: "Bye!" clears it by only 0.014 and that
+  is uncomfortable, but 0.30 → 0.25 took the same sweep from 0 button-bearing
+  false positives to **5**, all at ring 0.29, and no ring width separates them
+  either (measured at 3 and 5 px). Thin margin, documented, kept.
+  **There are TWO page buttons and knowing about only one of them is the other
+  half of FM-36** (2026-07-29, four live reproductions in an afternoon). A page with more text
+  after it carries the blue-cyan forward ARROW; the LAST page carries a small
+  red CLOSE cross instead, and clicking that is what dismisses the balloon. The
+  band was hue 95..125, which is one phase of one of them, so the closing
+  balloon was never actionable — `npc_interaction` counted its three quiet
+  seconds under a conversation that was still going, said DONE, and the balloon
+  it never dismissed went on shoving the F1 coordinate bubble into a clipped
+  corner, which is what the walk-out leg then failed for ("no coordinate lock" is
+  DOWNSTREAM; do not go looking at the coordinate reader). The arrow also
+  **pulses**: hue 103 bright, 94 dim, so even the plain forward case was a coin
+  flip — of 1069 glyphs measured across `recordings/20260729-111100` the old band
+  took 557, and over one NPC window it took 14 of 215. So the mask is
+  saturation-and-value only and the HUE IS ASKED PER BLOB, against
+  `BALLOON_BUTTON_FORWARD_HUE` (86..130) and `BALLOON_BUTTON_CLOSE_HUE`, the one
+  band in the module that wraps through 0. `button_kind` records which; nothing
+  decides on it, because both are "click here" and the conversation still ends
+  the only way it can, by the balloon not coming back. What keeps the widening
+  safe is that the search was already confined to a small compact blob, low and
+  right, INSIDE the filled balloon: over those 2806 frames exactly one blob ever
+  cleared those gates, green scenery in a notch of the thought bubble's outline,
+  and neither band admits it. A "sits on white paper" gate was measured as extra
+  insurance and **dropped** — real buttons 0.62-0.71, that scrap 0.75.
+  **Make that THREE buttons: the close cross has a ROLLOVER image and the bot's
+  own cursor is what triggers it** (FM-41, and it is the second half of the same
+  fix). The cross is a red disc at rest (hue 178) and a gold one with the mouse
+  over it (hue **23 exactly**, all 1534 measured samples) —
+  `BALLOON_BUTTON_CLOSE_HOT_HUE` 19..30, reported as `BUTTON_CLOSE`, since it is
+  one button and nothing downstream should care which image was drawn. The trap
+  is self-inflicted: `IndoorUiActions` leaves the pointer where it last clicked,
+  and consecutive pages put the forward arrow and the close cross on the same row
+  a few pixels apart, so **paging through a conversation is exactly how the bot
+  arrives at a cross it has just made invisible to itself** — one live run
+  clicked a forward arrow at (623,151), the cross came up at (617,151) and stayed
+  gold for the whole 1533-frame stall. That it is a state and not a different
+  NPC's artwork is settled by two consecutive frames of `20260729-143306` with
+  the same box and the same button point reading gold then red. The band's low
+  edge is held off 18 because the interior woodwork the balloons hang against
+  runs hue 10..18. Note what is NOT the fix — parking the cursor elsewhere after
+  a click: the game re-hovers the moment the bot moves to press, and a reader
+  that can see only one of a button's states also fails on the user's mouse.
+  **The second arrow on the screen belongs to the subtitle box**, Toontown's
+  low-centre repeat of the same line; it is grey rather than paper (none of it
+  passes the balloon mask) and 110 px wide against the 0.18 width floor, so two
+  gates that exist for other reasons already keep it out.
+  Four more things are load-bearing about the panels:
   **the confirm tick is a hard gate on the gag shop**, because the Shticker
   book's gag page is the same seven track bars and scored 0.71 on them alone
   (as did the MAP page) — bars are evidence of *gags*, the tick is evidence of
@@ -534,6 +721,23 @@ Perception → planning → keys, one tick at a time:
   fixes it, so the two naming different levels is precisely how a trip comes
   back still short. Ad hoc and knowingly so; the real version knows what it is
   about to fight.
+  **Which levels the toon HAS is `GagStock.unlocked`, never the keys of
+  `counts`** (FM-35, second half). `counts` holds the levels whose badge DIGIT
+  parsed, so deriving occupancy from it means an unlocked level with an
+  unreadable number reads as one level LOWER — which is how a toon that had just
+  unlocked level 2 and held one of each went on being judged on its level-1
+  stock, of which a new toon has plenty. The reader fills `unlocked` from
+  `is_cell_unlocked` (blue fraction, 0.66-0.85 vs ~0) — a real signal, unlike a
+  6 px digit — and `top_unlocked_level` falls back to `counts` only for
+  hand-built stocks. Two consequences: the rule's evidence is the **deciding
+  cell** (`level_read(track, stock_level_for(track))`), not the track, because a
+  level-1 count says nothing about a toon who fights with level 2; and
+  `describe()` prints `T2:?` when the level is known and the count is not,
+  rather than silently falling back a level. `inherit_unlocked` carries the map
+  across the one seam that swaps stocks — the live loop folding
+  `battle_report`'s post-fight bag over the book survey's — since a battle grid
+  knows what the toon is CARRYING and a freshly unlocked level holding zero can
+  read there as nothing at all.
   **A track that read NOTHING is UNKNOWN, not zero** — reversed 2026-07-29, and
   it contradicts what `gag_reader`'s docstring used to say, so read this before
   flipping it back. One unreadable CELL still counts as 0, which is the safe
@@ -554,16 +758,56 @@ Perception → planning → keys, one tick at a time:
   leftover "0" at 0.54 — a confident WRONG answer, worse than the abstention
   intended. It cannot go further left; the gag icon's cream pixels pass the same
   mask and at +4 the reference page's correct 5 and 0 become 46 and 48. The
-  matcher's range went 0-9 → 0-99 with it. Every previously-correct count still
-  reads and nothing new reads wrong, but **headroom is still thin** — SQUIRT's
-  "10" on that capture reads 16 at 0.30 and abstains, so a two-digit count is
-  about a coin flip, which is exactly why the unread-track rule above is what
-  the safety rests on rather than the reader. Per-digit segmentation (as
-  `indoor_ui._match_digits` does for the jellybean jar) is the real fix. The
-  sticky note's "Total gags N / M" is NOT a way round it: same 6-7 px glyphs,
-  dark on yellow, read wrong at 0.12-0.22 on every threshold tried)
+  matcher's range went 0-9 → 0-99 with it.
+  **The badge digit is pale BLUE on a blue tile, and saturation is the whole
+  signal** — the fix for FM-35, where a toon reading `Total gags 0 / 20` passed
+  the START gate. Measured over the four gag-page captures, value is 220-250 on
+  both glyph and tile and separates nothing; the tile sits at sat 190-250 and
+  the glyph's core at 40-60 with a wide anti-aliased skirt between, so
+  `DIGIT_MAX_SAT` 90 kept only the cores and handed the matcher a thin, broken
+  ring. Every read was scraping the 0.46 floor: THROW's zero at 0.49, SQUIRT's
+  identical zero one row down at **0.37**, dropped — which left SQUIRT unread,
+  and by the rule above an unread track is never LOW, and `sufficient` needs
+  BOTH tracks low, so an empty bag reported fine and said nothing. At **110**
+  (any threshold in 100..135 works; the ceiling is the icon's cream pixels)
+  all sixteen known counts across the four captures read correctly, worst
+  confidence 0.50, `KNOWN_ABSTENTIONS` empty. So the unread-track rule is no
+  longer what stands between a two-digit count and a shopping loop — but it is
+  still the safety, and what FM-35 added is that ONE silent track is enough to
+  suspend the whole check, so `preflight` warns on `GagStock.unread_tracks`
+  rather than only on a bag that read nothing at all.
+  **The badge is matched ONE DIGIT at a time**, not as a whole number (the
+  second half of FM-35, and the fix this file had wanted since the "10" case).
+  Whole-number correlation is `laff_reader`'s matcher and it leans on the
+  strip's aspect ratio, which a 1-2 glyph badge barely has: a lone **"1"** is a
+  3x8 bar and correlates at 0.35-0.37 against every candidate, so a freshly
+  unlocked level holding one gag abstained. Per digit it scores 0.52.
+  `_glyph_columns` merges connected components on **x-overlap** before matching,
+  because a glyph can break in two — the "5" on both developed-toon captures
+  loses its top bar, and its pieces stack VERTICALLY where two digits never
+  share a column. A multi-digit read carries its WEAKEST digit's confidence, and
+  more than `MAX_BADGE_DIGITS` columns is the icon bleeding in rather than a
+  bigger number.
+  **A "1" is identified by its ASPECT, not by the template** — the third
+  FM-35 report, `T2:1 S2:?`, where two identical level-2 "1"s one row apart
+  scored 0.51 and 0.44 against a 0.46 floor and only one track read. That spread
+  is the matcher having no opinion: a "1" is a bare vertical bar, so normalised
+  to a square its IoU lands in the same band whatever the pixels do, and a floor
+  inside that band is a coin flip per row. Measured over all 22 glyphs on the
+  five captures (0, 1, 4, 5, 6, 7, 8): **every "1" is 0.25-0.38 wide over tall,
+  every other digit 0.62-0.88**, no overlap and a 1.6x gap — better separation
+  than the IoU manages. So `NARROW_GLYPH_ASPECT` (0.5) decides, `match_digit` is
+  restricted to that one candidate (it grew a `candidates` argument; the same
+  narrowing `match_number`'s aspect gate already did) and graded against the
+  looser `MIN_BAR_CONFIDENCE` 0.30, which is a sanity check rather than a
+  discrimination. All five captures now read **20 of 20** counts, none wrong and
+  none abstained. The sticky note's "Total gags N / M" is still NOT a way round
+  any of this: same 6-7 px glyphs, dark on yellow, read wrong at 0.12-0.22 on
+  every threshold tried)
   + `gag_reader.py` (book → GAG tab) +
-  `preflight.py` (`evaluate` → GO / GAG_SHOP / REFUSE, `plan_gag_shop`,
+  `preflight.py` (`evaluate` → GO / GAG_SHOP / HEAL / REFUSE — HEAL is a
+  refusal that TIME fixes and callers must not treat as a failed attempt,
+  FM-34 — `plan_gag_shop`,
   and the whole gag-shop detour as pure state: `RestockTrip` + `restock_tick`,
   the per-tick decision the live loop applies).
   The detour drives a mission that is NOT the task's, so it **holds** the
@@ -577,6 +821,37 @@ Perception → planning → keys, one tick at a time:
   walks the toon back in) instead of waiting for the user to, and a `failure`
   aborts the detour only while driving TO the shop — an indoor route that dies
   hands over to the user rather than sending a still-unstocked toon at the task.
+- **Unattended: `--auto`** (2026-07-29) — `auto_pilot.py`, pure state over an
+  injected clock, decides one of SURVEY / REFRESH / START / PARK per tick and
+  the live loop performs each with **the closure the matching dashboard button
+  already called** (`start_init_survey` / `start_task_refresh` /
+  `window.select_option` + `request_start`). No new FSM state, nothing new that
+  touches the game: a lap is INIT → pick → START, and a finished task re-reads
+  the ToonTasks page and starts the next one. It is **the default** unless the
+  run asked for something else — `--idle`, `--inject-task` or a named
+  `--mission` each opt out, `--no-auto` forces it off (`auto_requested`);
+  it needs the dashboard, since the task pipeline has always been built out of
+  dashboard callbacks. It acts only when the bot is idle AND quiet, which is
+  what makes a decision taken on last tick's state safe.
+  Three rules carry it. **The remembered list is dropped the moment the bot
+  moves**: `load_option_mission` feeds `TaskExecutor.offer_plan`, which is
+  honoured AHEAD of the executor's already-finished guard (FM-22, deliberately
+  — that is how a re-run works), so a stale list is the one way the bot could
+  redo the task it just completed. **One repeat guard** — the same option
+  started 3 times with the list unchanged parks the run — covers every
+  unproductive lap at once (an HQ trip that brings back no card, a task that
+  fails identically, a START the gate keeps refusing), and it is keyed on the
+  option's LABEL, never its slot key, because a finished task is REPLACED in
+  its slot by the next stage of its chain and `live-0` legitimately repeats.
+  **The first RUNNABLE option, not the first**: one unresolvable card (fishing)
+  would otherwise stall the loop forever on the one thing the bot cannot do.
+  An empty task list needed no special case — `bot_init` offers Toon HQ on any
+  list with a free slot and `npc_interaction` works the panel, so "no tasks"
+  resolves by itself to go and get one. Every give-up route parks and says why
+  on the panel; none ends the run. Two fixes fell out of it that the manual
+  flow wanted too: START gates on `live_laff()` rather than INIT's minutes-old
+  reading, and a gag-shop detour that will not route no longer leaves a
+  `RestockTrip` behind for a trip nobody set off on. DASHBOARD.md `--auto`.
 - **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
   strip, coordinate crop, cog/battle panel, and the rightmost COG LOG column —
   the last 5 cogs and how the classifier named them) as a BGR ndarray and knows
@@ -629,6 +904,12 @@ drive → fight → re-read progress. A VISIT task has been completed unattended
 live sessions and nine fixed bugs are logged in **MILESTONE.md** — read that
 before starting a new live run; it also carries the measured loop budget.
 
+`--auto` (2026-07-29) chains that workflow into itself and is now what a bare
+`navigate_mission.py` does. **Never run live**: the lap it drives is four
+button presses that have each run live, but the chaining has not, so the first
+session wants watching — every `auto:` console line is one decision, and a
+stand-down prints its reason and leaves the buttons live.
+
 Next, in order:
 
 1. **Unstick recovery** — the top blocker for an unattended cog hunt. The toon
@@ -662,11 +943,25 @@ Next, in order:
    unlocked cell on a track whose bar is itself blue or cyan — and, new with
    the dialogue reader (2026-07-29): a **gag shop immediately after Done is
    clicked** (the assumption is that the counter closes and the coordinates come
-   back; if it does not, `BUY_GAGS` needs an explicit dismiss), a **shopkeeper
-   balloon** if one exists at all, the **post-Choose dialogue chain**, and a
-   **tall multi-line balloon** to widen the aspect floor, which is currently set
-   below the narrowest of four measured captures rather than on real evidence
-   of the extreme.
+   back; if it does not, `BUY_GAGS` needs an explicit dismiss) and a
+   **shopkeeper balloon** if one exists at all. Three of that list were had on
+   2026-07-29 from the FM-36 reproductions and are now in
+   `reference_ui/indoor_ui/`: the **post-Choose dialogue chain**
+   (`dialogue_bubble_close_button.png`, and it is where the CLOSE cross came
+   from), the **tall multi-line balloon** (`dialogue_bubble_three_lines.png`,
+   213x108, aspect 1.97), and the arrow's **dim pulse phase**
+   (`dialogue_bubble_dim_arrow.png`), plus the smallest balloon then seen
+   (`dialogue_bubble_short_line.png`, "Good luck!", 106x65). Two more came out of
+   FM-41 the same day: `dialogue_bubble_one_word.png` ("Bye!", 60x63, aspect
+   0.95 — which is what retired the wider-than-tall rule the three-line capture
+   had just corroborated) and `dialogue_bubble_close_hover.png` (the CLOSE cross
+   in its gold rollover state). What is still thin there is the CLOSE cross —
+   still one NPC per state, two captures red and two gold — and the small end of
+   the size floors, which now rest on that one 60 px balloon; **a shorter word
+   would fail on the BUTTON's position fraction, not the balloon's size**, since
+   "Bye!" puts it at 0.583 against a floor of 0.50. Nothing shows a rollover on
+   the forward ARROW; 10 047 indoor frames have it only ever at hue 94/102/103,
+   including frames straight after a click, but that is absence of evidence.
 4. Door targeting (`navigate_street --target-door <id>`) and homing
    (`--home-cog any`) as standalone street tests.
 

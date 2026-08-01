@@ -147,22 +147,34 @@ class CoordinateDetector:
 
     def _components(
         self, image: np.ndarray
-    ) -> tuple[np.ndarray, list[tuple[int, int, int, int, int]]]:
+    ) -> tuple[
+        np.ndarray,
+        list[tuple[int, int, int, int, int]],
+        list[tuple[int, int, int, int]],
+    ]:
         gray = self._as_gray(image)
         mask = np.where(gray < self.dark_threshold, 255, 0).astype(np.uint8)
         count, labels, stats, _ = cv.connectedComponentsWithStats(mask, 8)
         height, width = mask.shape
         components: list[tuple[int, int, int, int, int]] = []
+        border_glyphs: list[tuple[int, int, int, int]] = []
         for label in range(1, count):
             x, y, w, h, area = (int(v) for v in stats[label])
             # Curves from the panel border touch the ROI edges or are much larger
             # than an individual character.
             if x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1:
+                # Glyph-sized ink cut by the LEFT border is remembered even
+                # though it cannot be read: a drifted panel's clipped minus
+                # or leading digit lives there, and the row it belongs to
+                # must abstain rather than read an unsigned, shortened
+                # number (rec_46015859: -62.943 read as +62.943).
+                if x <= 1 and w <= 30 and h <= 35 and area <= 550:
+                    border_glyphs.append((x, y, w, h))
                 continue
             if not (1 <= w <= 30 and 1 <= h <= 35 and 1 <= area <= 550):
                 continue
             components.append((x, y, w, h, label))
-        return labels, components
+        return labels, components, border_glyphs
 
     @staticmethod
     def _row_baselines(
@@ -309,12 +321,21 @@ class CoordinateDetector:
         components: list[tuple[int, int, int, int, int]],
         baseline: int,
         typical_height: float,
+        border_glyphs: tuple[tuple[int, int, int, int], ...] = (),
     ) -> tuple[
         list[tuple[int, int, int, int, int]],
-        bool,
+        bool | None,
         tuple[int, int, int, int, int] | None,
     ]:
-        """Find digit slots around the row's rightmost decimal-point anchor."""
+        """Find digit slots around the row's rightmost decimal-point anchor.
+
+        The middle element of the return value is the row's sign: ``True``
+        (minus), ``False`` (positive), or ``None`` — the sign window held
+        something that is neither a minus bar nor X's opening ``(``, so the
+        sign cannot be told and the row must be rejected. A wrong sign
+        mirrors the toon across an axis and nothing downstream can tell
+        (HANDOVER_COORD_SIGN.md); a missing fix is just a degraded tick.
+        """
         row = [
             component
             for component in components
@@ -379,12 +400,89 @@ class CoordinateDetector:
         if not left_reversed:
             return [], False, decimal
 
-        minus = any(
-            h <= 8
-            and w / max(h, 1) >= 1.8
-            and 0 <= cursor - (x + w) <= 4
-            for x, y, w, h, _ in row
-        )
+        # The sign is whatever ends 0-4 px left of the first integer digit.
+        # Measured over 2 371 recorded frames (2026-07-29): a real minus is a
+        # 5-6 x 2-3 px bar at gap 1-3 — its height varies with anti-aliasing,
+        # and the old `aspect >= 1.8` test read the 5x3 raster as "no sign"
+        # on 933 of 1 061 negative-X frames. X's opening `(` (5 x 18-19)
+        # lands at gap 1 only when x is positive; the H colon's dots
+        # (3-4 px square) stay at gap 8, outside the window. Both shape
+        # tests scale with the row height so a resized HUD degrades to
+        # abstention rather than to a silently dropped sign.
+        # `row` membership is strict about the baseline, which a real minus
+        # always satisfies — but the `(` descends below it and can miss the
+        # cut by a pixel, so paren evidence (and the interior proof below)
+        # is gathered from everything overlapping the row's band instead.
+        # Half the component must overlap: the row's own paren overlaps its
+        # band by ~80% of its height, the row ABOVE's descending paren by
+        # 1-2 px, and counting the latter reads y as minus-and-paren.
+        band_top = round(baseline - typical_height) - 2
+        flank = [
+            component
+            for component in components
+            if component[0] + component[2] <= cursor + 1
+            and min(component[1] + component[3], baseline + 2)
+            - max(component[1], band_top)
+            >= max(2, component[3] // 2)
+        ]
+        sign_window = [
+            component
+            for component in row
+            if 0 <= cursor - (component[0] + component[2]) <= 4
+        ]
+        minus_like = [
+            component
+            for component in sign_window
+            if component[3] <= 0.32 * typical_height
+            and component[2] >= 4
+            and component[2] / max(component[3], 1) >= 1.4
+        ]
+        paren_like = [
+            component
+            for component in flank
+            if 0 <= cursor - (component[0] + component[2]) <= 4
+            and component[3] >= 0.68 * typical_height
+            and component[2] / max(component[3], 1) <= 0.45
+        ]
+        unexplained = [
+            component
+            for component in sign_window
+            if component not in minus_like and component not in paren_like
+        ]
+        minus: bool | None
+        if unexplained or (minus_like and paren_like):
+            minus = None
+        elif minus_like or paren_like:
+            minus = bool(minus_like)
+        else:
+            # An EMPTY window reads "positive by absence" — which is exactly
+            # what a border-clipped minus looks like: a drifting panel puts
+            # the sign on the ROI border, where _components drops it, and
+            # -62.943 reads as a confident +62.943 (rec_46015859). Two
+            # proofs of innocence, because parked panels can show a 1-2 px
+            # sliver of bubble outline down the ROI edge (rec_21158109) and
+            # indoor layouts park the digits themselves further left: a row
+            # mark wholly left of the window (X's `(`, H's colon) proves the
+            # number's left edge is interior — a left-shifted panel and
+            # visible scenery cannot both be true — and failing that, border
+            # ink in the row's band condemns the row when it is glyph-wide
+            # (>= 3 px) or the digits start left of a parked panel's 13-22.
+            minus = False
+            interior_proof = any(
+                cursor - (component[0] + component[2]) > 4
+                for component in flank
+            )
+            if not interior_proof:
+                clipped = [
+                    glyph
+                    for glyph in border_glyphs
+                    if glyph[1] <= baseline + 2
+                    and glyph[1] + glyph[3] >= band_top
+                ]
+                if any(w >= 3 for _, _, w, _ in clipped) or (
+                    clipped and cursor < 16
+                ):
+                    minus = None
         return list(reversed(left_reversed)) + right, minus, decimal
 
     @staticmethod
@@ -476,7 +574,7 @@ class CoordinateDetector:
             working = image[y1:y2, x1:x2]
             offset_x, offset_y = x1, y1
 
-        labels, components = self._components(working)
+        labels, components, border_glyphs = self._components(working)
         baselines = self._row_baselines(components)
         components = self._split_touching_glyphs(labels, components)
         major_heights = [h for _, _, _, h, _ in components if h >= 7]
@@ -485,13 +583,13 @@ class CoordinateDetector:
         )
         pending_glyphs: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
         row_indices: list[list[int]] = []
-        row_signs: list[bool] = []
+        row_signs: list[bool | None] = []
         row_left_counts: list[int] = []
         decimal_anchors: list[tuple[int, int, int, int]] = []
         selected_baselines: list[int] = []
         for baseline in baselines:
             slots, minus, decimal = self._numeric_row_slots(
-                components, baseline, typical_height
+                components, baseline, typical_height, tuple(border_glyphs)
             )
             # Coordinate rows always contain an integer part, one decimal
             # anchor, and exactly three fractional digits. This rejects bubble
@@ -556,7 +654,10 @@ class CoordinateDetector:
                 and match.margin >= self.minimum_margin
                 for match in row_matches
             )
-            if not usable or len(row_matches) - left_count != 3:
+            # minus is None means the sign window was ambiguous: the row is
+            # rejected here, AFTER registration, so it still occupies its
+            # x/y/z/h slot and cannot shift the rows below it up a key.
+            if minus is None or not usable or len(row_matches) - left_count != 3:
                 lines.append("")
                 values.append(None)
                 continue

@@ -12,6 +12,7 @@ from navigation import ControlCommand, PathFollower
 from navigate_mission import (
     AdjacentTarget,
     BookProgressProbe,
+    DEFAULT_MISSION,
     LabelTarget,
     Leg,
     MISSIONS,
@@ -20,6 +21,8 @@ from navigate_mission import (
     Observation,
     STREET_GRAPH_MISSIONS,
     adjacent_waypoint,
+    auto_requested,
+    build_parser,
     black_screen_fraction,
     drive_toward_command,
     is_battle_frame,
@@ -1525,6 +1528,35 @@ class PerfCounterClosureTests(unittest.TestCase):
         written = {name for name in bound.names if name.startswith("perf_")}
         self.assertTrue(written, "render_tick stopped writing perf counters?")
         self.assertEqual(sorted(written - declared), [])
+
+
+class AutoModeArgumentTests(unittest.TestCase):
+    """--auto and the three ways of opting out of it (auto_requested)."""
+
+    def parse(self, *argv):
+        return build_parser().parse_args(list(argv))
+
+    def test_a_bare_run_drives_the_task_list(self) -> None:
+        args = self.parse()
+        self.assertIsNone(args.mission)
+        self.assertIsNone(args.auto)
+        self.assertTrue(auto_requested(args))
+
+    def test_no_auto_turns_it_off(self) -> None:
+        self.assertFalse(auto_requested(self.parse("--no-auto")))
+
+    def test_naming_a_mission_turns_it_off(self) -> None:
+        args = self.parse("--mission", "loopylane-shuttle")
+        self.assertFalse(auto_requested(args))
+        self.assertEqual(args.mission, "loopylane-shuttle")
+
+    def test_auto_wins_over_the_opt_outs(self) -> None:
+        self.assertTrue(auto_requested(self.parse("--auto", "--idle")))
+
+    def test_the_unnamed_mission_default_is_still_in_the_registry(self) -> None:
+        """--mission lost its argparse default; DEFAULT_MISSION carries it."""
+        self.assertIn(DEFAULT_MISSION, MISSIONS)
+        self.assertIn(DEFAULT_MISSION, STREET_GRAPH_MISSIONS)
 
 
 if __name__ == "__main__":

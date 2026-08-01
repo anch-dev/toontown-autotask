@@ -56,13 +56,14 @@ New/changed files created by agent 1:
 | `BATTLE` | `"BATTLE"` | Cog battle. Handler-delegated (inline fallback). **NEW handler seam** |
 | `RECOVER_DOOR` | `"RECOVER DOOR"` | Wrong interior recovery. Handler-delegated. **NEW** |
 | `RECOVER_LOCALIZATION` | `"RECOVER LOCALIZATION"` | Position refused by the planner as off-graph. Handler-delegated. **NEW 2026-07-27** |
+| `RECOVER_LAFF` | `"RECOVER LAFF"` | Laff below the floor: stand still and heal. Handler-delegated. **NEW 2026-07-29** |
 | `RESET` | `"RESET"` | Return-to-playground reset. Handler-delegated. **NEW** |
 | `RETURNING` | `"RETURNING"` | **Planned** book teleport for a `teleport_to` leg. Borrows the RESET handler. **NEW** |
 | `DONE` | `"DONE"` | Mission complete (terminal). |
 | `FAILED` | `"FAILED"` | Terminal failure; `directive.failure` explains. |
 
 `MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION,
-RESET, RETURNING)`. **`update()` dispatches handler states off this tuple**, not
+RECOVER_LAFF, RESET, RETURNING)`. **`update()` dispatches handler states off this tuple**, not
 off a hand-written list — adding a state to it is what makes the state tick at
 all. (Listing them by hand is how RECOVER_LOCALIZATION was first added and
 silently never ticked; caught by a test, but only because one existed.)
@@ -164,7 +165,10 @@ data: dict[str, Any] = {}     # free-form bag (e.g. {"laff": 8, "cogs": 2})
 .target_state -> str          # via ANOMALY_TARGET_STATE
 ```
 `ANOMALY_TARGET_STATE`: BATTLE_ENTERED→BATTLE, WRONG_INTERIOR→RECOVER_DOOR,
-PLAN_FAILED→RECOVER_LOCALIZATION, STALLED/COORDS_LOST/LOW_LAFF→RESET.
+PLAN_FAILED→RECOVER_LOCALIZATION, LOW_LAFF→RECOVER_LAFF,
+STALLED/COORDS_LOST→RESET. (LOW_LAFF pointed at RESET until FM-34: a book
+teleport heals nobody, so it just walked the toon home and started the same run
+again with the same 5 laff.)
 
 ### `AnomalyDetector` (runtime_checkable Protocol)
 ```python
@@ -321,11 +325,14 @@ without acting, reusing `snapshot.frame` is fine; anything that clicks-then-read
 must re-capture.
 
 ### Default stub handlers
-`EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR and
-RECOVER_LOCALIZATION), `StopHandler` (immediately DONE → IDLE — default for
-RESET), `NoOpHandler` (BUSY forever). `DEFAULT_HANDLERS = {RECOVER_DOOR:
-EscalateHandler(), RECOVER_LOCALIZATION: EscalateHandler(), RESET:
-StopHandler()}`. **BATTLE is intentionally absent** so it falls back to inline,
+`EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR,
+RECOVER_LOCALIZATION and RECOVER_LAFF), `StopHandler` (immediately DONE → IDLE —
+default for RESET), `NoOpHandler` (BUSY forever). `DEFAULT_HANDLERS =
+{RECOVER_DOOR: EscalateHandler(), RECOVER_LOCALIZATION: EscalateHandler(),
+RECOVER_LAFF: EscalateHandler(), RESET: StopHandler()}`. RECOVER_LAFF's stub
+reproduces the pre-FM-34 straight-to-RESET behaviour, which is the right
+fallback: a caller that wired no laff handler has no dial reader either, so it
+cannot know when to resume. **BATTLE is intentionally absent** so it falls back to inline,
 and so is **RETURNING** — a stub that reports DONE without driving the book
 would advance a teleport leg with the toon still on the street, so no handler
 means no shortcut and the leg is walked.
@@ -457,6 +464,12 @@ handlers[MissionRunner.RECOVER_DOOR] = DoorRecoveryHandler(...)
 from watchdogs import StallWatchdog, CoordsLostWatchdog, LowLaffWatchdog
 detectors += [StallWatchdog(...), CoordsLostWatchdog(...), LowLaffWatchdog(...)]
 handlers[MissionRunner.RESET] = BookResetHandler(...)   # from book_reset
+# ...and the low-laff answer that is not a reset (FM-34)
+from laff_recovery import LaffRecovery, heals_at
+handlers[MissionRunner.RECOVER_LAFF] = LaffRecovery(
+    laff_floor=args.laff_floor,
+    heals_here=lambda: heals_at(runner.current_area.graph_key),
+)
 
 # localization-recovery
 from localization_recovery import PlanFailedDetector, LocalizationRecovery

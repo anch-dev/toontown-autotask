@@ -16,6 +16,8 @@ from battle_report import (
     MIN_PUBLISH_CONFIDENCE,
     TRACK_NAMES,
     BattleReport,
+    better_snapshot,
+    grid_confidence,
     hunt_verdict,
     report_from_summary,
     stock_from_state,
@@ -23,14 +25,19 @@ from battle_report import (
 
 THROW, SQUIRT = 4, 5        # combat_policy's track indexes, as the panel rows
 
+# A cell that is plainly unlocked (blue backing) whose 6 px badge did NOT
+# parse -- `combat_vision` reports that as ``occupied=True, count=None``, and it
+# is a different thing from an empty cell (which prints a legible ``0``).
+OPEN = "unlocked, badge unread"
+
 
 # --- stand-ins for the combat_vision shapes --------------------------------
 
 class _Slot:
     def __init__(self, count=None):
-        self.count = count
+        self.count = None if count is OPEN else count
         self.occupied = count is not None
-        self.clickable = self.occupied and count != 0
+        self.clickable = self.occupied and count not in (0, OPEN)
         self.confidence = 0.9 if self.occupied else 0.0
 
 
@@ -154,6 +161,76 @@ class StockFromStateTests(unittest.TestCase):
         self.assertLess(conf, MIN_PUBLISH_CONFIDENCE)
         self.assertIn("partial grid read", note)
 
+    def test_an_empty_bag_is_a_legible_grid(self) -> None:
+        """A cell holding nothing prints a legible ``0``.
+
+        The 2026-07-29 "the gag pouch is wrong after a fight" report, at its
+        source: ``_grid_legible`` tested the count for TRUTH, so a grid of
+        zeros -- which is what an emptied bag looks like -- answered "no legible
+        gag panel", the fight published no stock at all, and the live loop went
+        on showing (and gating START on) the book survey taken before the toon
+        threw its last gag.  Measured in ``recordings/20260729-113514``: 1 116
+        of 1 145 panel frames read exactly this and every one was discarded.
+        """
+        stock, conf, _ = stock_from_state(
+            _State({THROW: [0, 0], SQUIRT: [0, 0]}, total_gags=(0, 20))
+        )
+        self.assertIsNotNone(stock)
+        self.assertEqual(stock.counts,
+                         {"THROW": {1: 0, 2: 0}, "SQUIRT": {1: 0, 2: 0}})
+        self.assertGreaterEqual(conf, MIN_PUBLISH_CONFIDENCE)
+        self.assertFalse(stock.sufficient)
+
+    def test_an_empty_bag_publishes_even_with_no_bag_total(self) -> None:
+        """The sticky note parses on a minority of frames; zeros still count."""
+        stock, conf, _ = stock_from_state(_State({THROW: [0], SQUIRT: [0]}))
+        self.assertIsNotNone(stock)
+        self.assertEqual(conf, CONF_UNCHECKED)
+        self.assertFalse(stock.sufficient)
+
+    def test_a_panel_with_no_badges_at_all_still_reads_nothing(self) -> None:
+        """The zero fix must not turn "unreadable" into "empty"."""
+        stock, conf, note = stock_from_state(_State({THROW: [OPEN, OPEN]}))
+        self.assertIsNone(stock)
+        self.assertEqual(conf, CONF_CONTRADICTED)
+        self.assertIn("no legible gag panel", note)
+
+    def test_occupancy_comes_off_the_panel_not_off_the_counts(self) -> None:
+        """`gag_stock.top_unlocked_level`'s rule, applied at this seam too.
+
+        Level 2 is open and its badge abstained; level 1 read 0.  Deriving
+        occupancy from the counts calls this a level-1 toon and judges it on a
+        cell it does not fight with -- the exact shape of the second FM-35
+        report, arriving through the battle panel instead of the book.
+        """
+        stock, _, _ = stock_from_state(_State({THROW: [0, OPEN]}))
+        self.assertEqual(stock.unlocked["THROW"], (1, 2))
+        self.assertEqual(stock.top_unlocked_level("THROW"), 2)
+        # Level 2 is what it is judged at, and level 2 did not read -> unknown,
+        # never "empty" (CLAUDE.md: do not flip this).
+        self.assertFalse(stock.is_track_low("THROW"))
+        self.assertIn("THROW", stock.unread_tracks)
+
+    def test_a_clamped_spend_does_not_fake_a_partial_read(self) -> None:
+        """Coherence is judged on the RAW frame, before the arithmetic.
+
+        The grid and the note agree (4 gags).  A spend is then billed against a
+        cell already showing zero, so nothing comes off the grid -- but the old
+        rule decremented the NOTE by ``len(spent)`` regardless, invented a
+        one-gag disagreement and published nothing for the fight.
+        """
+        state = _State({THROW: [0, 0, 0], SQUIRT: [0, 0, 4]}, total_gags=(4, 20))
+        stock, conf, _ = stock_from_state(state, spent=[(THROW, 2)])
+        self.assertEqual(conf, CONF_CORROBORATED)
+        self.assertEqual(stock.count("SQUIRT", 3), 4)
+
+    def test_a_dropped_spend_does_not_fake_a_partial_read(self) -> None:
+        """Same asymmetry through the other hole: a spend on an unread level."""
+        state = _State({THROW: [2, 1]}, total_gags=(3, 20))
+        stock, conf, _ = stock_from_state(state, spent=[(SQUIRT, 2)])
+        self.assertEqual(conf, CONF_CORROBORATED)
+        self.assertEqual(stock.counts, {"THROW": {1: 2, 2: 1}})
+
     def test_the_sufficiency_rule_reads_off_the_result(self) -> None:
         """End to end: what the bot actually asks the stock afterwards."""
         spent_out = _State({THROW: [0, 0, 1], SQUIRT: [0, 0, 1]})
@@ -225,6 +302,59 @@ class ReportFromSummaryTests(unittest.TestCase):
 
     def test_none_summary_is_survivable(self) -> None:
         self.assertFalse(report_from_summary(None).won)
+
+
+# --- which frame the fight remembers ---------------------------------------
+
+class SnapshotChoiceTests(unittest.TestCase):
+    """``better_snapshot``: the machine's rule for what to keep, not the newest.
+
+    A grid read can come back coherent or SHORT, and a short one is a
+    plausible-looking wrong bag.  Over ``recordings/20260727-020833`` one fight
+    read eleven gags on 390 straight panel frames while the sticky note, on the
+    41 where it parsed, said thirteen.
+    """
+
+    def test_the_first_legible_frame_is_taken(self) -> None:
+        self.assertTrue(better_snapshot(None, _State({THROW: [3]})))
+
+    def test_an_illegible_frame_never_replaces_anything(self) -> None:
+        kept = _State({THROW: [3]})
+        self.assertFalse(better_snapshot(kept, _State(panel=False)))
+        self.assertFalse(better_snapshot(kept, _State({THROW: [OPEN]})))
+        self.assertFalse(better_snapshot(None, _State(panel=False)))
+
+    def test_a_fresher_unchecked_frame_wins_when_nothing_is_corroborated(self) -> None:
+        older, newer = _State({THROW: [3]}), _State({THROW: [2]})
+        self.assertEqual(grid_confidence(newer), CONF_UNCHECKED)
+        self.assertTrue(better_snapshot(older, newer))
+
+    def test_a_corroborated_frame_survives_a_short_read(self) -> None:
+        """Stale-but-true beats fresh-but-wrong -- the fold's own words."""
+        corroborated = _State({THROW: [0, 0, 3], SQUIRT: [0, 5, 5]},
+                              total_gags=(13, 25))
+        short = _State({THROW: [0, 0, 1], SQUIRT: [0, 5, 5]})
+        self.assertEqual(grid_confidence(corroborated), CONF_CORROBORATED)
+        self.assertFalse(better_snapshot(corroborated, short))
+
+    def test_a_corroborated_frame_is_replaced_by_a_newer_corroborated_one(self) -> None:
+        first = _State({THROW: [0, 0, 3]}, total_gags=(3, 25))
+        later = _State({THROW: [0, 0, 2]}, total_gags=(2, 25))
+        self.assertTrue(better_snapshot(first, later))
+
+    def test_a_frame_its_own_note_contradicts_is_never_remembered(self) -> None:
+        """It would only be thrown away later; keep the good one instead."""
+        good = _State({THROW: [3]}, total_gags=(3, 20))
+        self.assertEqual(grid_confidence(_State({THROW: [1]}, total_gags=(9, 20))),
+                         CONF_CONTRADICTED)
+        self.assertFalse(
+            better_snapshot(good, _State({THROW: [1]}, total_gags=(9, 20)))
+        )
+
+    def test_an_all_zero_grid_is_a_candidate(self) -> None:
+        """The empty bag has to be able to become the remembered frame."""
+        self.assertTrue(better_snapshot(_State({THROW: [1]}),
+                                        _State({THROW: [0], SQUIRT: [0]})))
 
 
 # --- the judgment ----------------------------------------------------------

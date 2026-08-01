@@ -110,7 +110,9 @@ def state_line(status: Any) -> tuple[str, str]:
         return state, DANGER
     if state in ("IDLE", "DONE"):
         return state, MUTED
-    if state in ("BATTLE", "RESET", "RECOVER DOOR", "RETURNING"):
+    if state in (
+        "BATTLE", "RESET", "RECOVER DOOR", "RECOVER LAFF", "RETURNING",
+    ):
         return state, WARN
     return state, ACCENT
 
@@ -460,6 +462,21 @@ class BotWindow:
             self.set_task_detail(self.options[0])
             if self.on_select is not None:
                 self.on_select(self.options[0])
+
+    def select_option(self, option: Any) -> bool:
+        """Move the dropdown onto ``option``; False if it is not on the list.
+
+        The Tk twin of :meth:`dashboard_cv.CvBotWindow.select_option` -- see
+        there for why --auto goes through the widget instead of round it.
+        """
+        for candidate in self.options:
+            if candidate is option:
+                self.task_var.set(getattr(candidate, "label", str(candidate)))
+                self.set_task_detail(candidate)
+                if self.on_select is not None:
+                    self.on_select(candidate)
+                return True
+        return False
 
     def selected_option(self) -> Optional[Any]:
         label = self.task_var.get()

@@ -1,0 +1,712 @@
+{
+ "about": "Hand-read ground truth for the overworld laff dial (laff_reader.py). 100 frames sampled from local recordings -- 40 evenly spaced across the 20260729-103054 battle (17/17 falling to 5/17, so the current value moves) and 60 drawn at random from seven other runs, which bring a second toon (23 max, blue dial) and a spread of two-digit currents. Every label was read BY EYE off 10x-20x nearest-neighbour crops of the dial, never from laff_reader's own output -- the nametag classifier's worthless '0 misclassifications' came from a label set the matcher itself produced (CLAUDE.md), and this file exists so the laff reader is not scored that way.",
+ "date": "2026-07-29",
+ "label_values": {
+  "current": "the digits in the LEFT eye, or null when the dial shows no number",
+  "maximum": "the digits in the RIGHT eye, or null when the dial shows no number"
+ },
+ "note": "A null pair means the dial is not legible on that frame -- a loading screen, a zone blackout, a camera looking away, or (id 73) the SAD state, where the toon's eyes are X'd out and there are no digits at all. The reader is expected to ABSTAIN on those, not to guess. recordings/ is local-only and never committed, so these entries only resolve on a machine that still has those runs.",
+ "frames": [
+  {
+   "id": 0,
+   "recording": "20260729-103054",
+   "frame": "rec_7571046.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 1,
+   "recording": "20260729-111100",
+   "frame": "rec_9959734.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 2,
+   "recording": "20260729-103054",
+   "frame": "rec_7487906.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 3,
+   "recording": "20260729-103054",
+   "frame": "rec_7407562.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 4,
+   "recording": "20260729-103054",
+   "frame": "rec_7455125.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 5,
+   "recording": "20260729-102944",
+   "frame": "rec_7350781.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 6,
+   "recording": "20260724-013544",
+   "frame": "rec_18737296.png",
+   "current": 20,
+   "maximum": 20
+  },
+  {
+   "id": 7,
+   "recording": "20260729-113514",
+   "frame": "rec_11451531.png",
+   "current": 14,
+   "maximum": 18
+  },
+  {
+   "id": 8,
+   "recording": "20260727-020833",
+   "frame": "rec_130399484.png",
+   "current": 2,
+   "maximum": 23
+  },
+  {
+   "id": 9,
+   "recording": "20260729-103054",
+   "frame": "rec_7432796.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 10,
+   "recording": "20260729-111100",
+   "frame": "rec_10314125.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 11,
+   "recording": "20260729-103054",
+   "frame": "rec_7631203.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 12,
+   "recording": "20260727-020833",
+   "frame": "rec_129723390.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 13,
+   "recording": "20260729-113514",
+   "frame": "rec_11423375.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 14,
+   "recording": "20260729-110430",
+   "frame": "rec_9492312.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 15,
+   "recording": "20260729-103054",
+   "frame": "rec_7618406.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 16,
+   "recording": "20260727-020833",
+   "frame": "rec_129721234.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 17,
+   "recording": "20260729-103054",
+   "frame": "rec_7644359.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 18,
+   "recording": "20260729-103054",
+   "frame": "rec_7583437.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 19,
+   "recording": "20260729-110430",
+   "frame": "rec_9460625.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 20,
+   "recording": "20260729-111100",
+   "frame": "rec_10372890.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 21,
+   "recording": "20260729-103054",
+   "frame": "rec_7494328.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 22,
+   "recording": "20260729-103054",
+   "frame": "rec_7595812.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 23,
+   "recording": "20260729-111100",
+   "frame": "rec_11098578.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 24,
+   "recording": "20260724-013544",
+   "frame": "rec_18766968.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 25,
+   "recording": "20260729-113514",
+   "frame": "rec_11364015.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 26,
+   "recording": "20260729-111100",
+   "frame": "rec_11061765.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 27,
+   "recording": "20260729-103054",
+   "frame": "rec_7439203.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 28,
+   "recording": "20260727-020833",
+   "frame": "rec_129736078.png",
+   "current": 23,
+   "maximum": 23
+  },
+  {
+   "id": 29,
+   "recording": "20260729-102944",
+   "frame": "rec_7314703.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 30,
+   "recording": "20260729-113514",
+   "frame": "rec_11559000.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 31,
+   "recording": "20260727-020833",
+   "frame": "rec_130334671.png",
+   "current": 2,
+   "maximum": 23
+  },
+  {
+   "id": 32,
+   "recording": "20260729-113514",
+   "frame": "rec_11328750.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 33,
+   "recording": "20260729-103054",
+   "frame": "rec_7546453.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 34,
+   "recording": "20260729-113514",
+   "frame": "rec_11603000.png",
+   "current": 9,
+   "maximum": 18
+  },
+  {
+   "id": 35,
+   "recording": "20260729-103054",
+   "frame": "rec_7481406.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 36,
+   "recording": "20260729-103054",
+   "frame": "rec_7474796.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 37,
+   "recording": "20260729-113514",
+   "frame": "rec_11349453.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 38,
+   "recording": "20260729-103054",
+   "frame": "rec_7421218.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 39,
+   "recording": "20260729-110430",
+   "frame": "rec_9484968.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 40,
+   "recording": "20260729-103054",
+   "frame": "rec_7607984.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 41,
+   "recording": "20260729-103054",
+   "frame": "rec_7533593.png",
+   "current": 11,
+   "maximum": 17
+  },
+  {
+   "id": 42,
+   "recording": "20260729-113514",
+   "frame": "rec_11292390.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 43,
+   "recording": "20260729-110430",
+   "frame": "rec_9499468.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 44,
+   "recording": "20260729-102944",
+   "frame": "rec_7349515.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 45,
+   "recording": "20260729-111100",
+   "frame": "rec_10592515.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 46,
+   "recording": "20260729-103054",
+   "frame": "rec_7400687.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 47,
+   "recording": "20260729-103054",
+   "frame": "rec_7414718.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 48,
+   "recording": "20260729-103054",
+   "frame": "rec_7637812.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 49,
+   "recording": "20260729-103054",
+   "frame": "rec_7390015.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 50,
+   "recording": "20260729-110430",
+   "frame": "rec_9471812.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 51,
+   "recording": "20260729-111100",
+   "frame": "rec_10669359.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 52,
+   "recording": "20260729-102944",
+   "frame": "rec_7327781.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 53,
+   "recording": "20260729-103054",
+   "frame": "rec_7526718.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 54,
+   "recording": "20260729-111100",
+   "frame": "rec_10268156.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 55,
+   "recording": "20260729-103054",
+   "frame": "rec_7601890.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 56,
+   "recording": "20260729-105536",
+   "frame": "rec_8910343.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 57,
+   "recording": "20260724-013544",
+   "frame": "rec_18759734.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 58,
+   "recording": "20260727-020833",
+   "frame": "rec_130204109.png",
+   "current": 14,
+   "maximum": 23
+  },
+  {
+   "id": 59,
+   "recording": "20260729-103054",
+   "frame": "rec_7539718.png",
+   "current": 11,
+   "maximum": 17
+  },
+  {
+   "id": 60,
+   "recording": "20260724-013544",
+   "frame": "rec_18749796.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 61,
+   "recording": "20260729-103054",
+   "frame": "rec_7373625.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 62,
+   "recording": "20260727-020833",
+   "frame": "rec_130481343.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 63,
+   "recording": "20260729-103054",
+   "frame": "rec_7520609.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 64,
+   "recording": "20260729-111100",
+   "frame": "rec_10447171.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 65,
+   "recording": "20260729-105536",
+   "frame": "rec_8858187.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 66,
+   "recording": "20260729-103054",
+   "frame": "rec_7468390.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 67,
+   "recording": "20260729-103054",
+   "frame": "rec_7650937.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 68,
+   "recording": "20260729-103054",
+   "frame": "rec_7445796.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 69,
+   "recording": "20260729-105536",
+   "frame": "rec_8896593.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 70,
+   "recording": "20260727-020833",
+   "frame": "rec_130060953.png",
+   "current": 17,
+   "maximum": 23
+  },
+  {
+   "id": 71,
+   "recording": "20260729-103054",
+   "frame": "rec_7624750.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 72,
+   "recording": "20260729-105536",
+   "frame": "rec_8874531.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 73,
+   "recording": "20260727-020833",
+   "frame": "rec_130405656.png",
+   "current": null,
+   "maximum": null,
+   "note": "sad state: the eyes are X'd out and carry no digits"
+  },
+  {
+   "id": 74,
+   "recording": "20260729-105536",
+   "frame": "rec_8862578.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 75,
+   "recording": "20260729-102944",
+   "frame": "rec_7356468.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 76,
+   "recording": "20260729-111100",
+   "frame": "rec_10745656.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 77,
+   "recording": "20260729-102944",
+   "frame": "rec_7351921.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 78,
+   "recording": "20260729-105536",
+   "frame": "rec_8922937.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 79,
+   "recording": "20260729-103054",
+   "frame": "rec_7589593.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 80,
+   "recording": "20260727-020833",
+   "frame": "rec_129824484.png",
+   "current": 21,
+   "maximum": 23
+  },
+  {
+   "id": 81,
+   "recording": "20260729-103054",
+   "frame": "rec_7507859.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 82,
+   "recording": "20260729-103054",
+   "frame": "rec_7558734.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 83,
+   "recording": "20260729-113514",
+   "frame": "rec_11581937.png",
+   "current": 15,
+   "maximum": 18
+  },
+  {
+   "id": 84,
+   "recording": "20260724-013544",
+   "frame": "rec_18742625.png",
+   "current": 20,
+   "maximum": 20
+  },
+  {
+   "id": 85,
+   "recording": "20260729-105536",
+   "frame": "rec_8918859.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 86,
+   "recording": "20260729-103054",
+   "frame": "rec_7513968.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 87,
+   "recording": "20260729-110430",
+   "frame": "rec_9494078.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 88,
+   "recording": "20260729-103054",
+   "frame": "rec_7461843.png",
+   "current": null,
+   "maximum": null
+  },
+  {
+   "id": 89,
+   "recording": "20260729-111100",
+   "frame": "rec_9914609.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 90,
+   "recording": "20260729-111100",
+   "frame": "rec_9887843.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 91,
+   "recording": "20260729-103054",
+   "frame": "rec_7564953.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 92,
+   "recording": "20260729-110430",
+   "frame": "rec_9502750.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 93,
+   "recording": "20260729-103054",
+   "frame": "rec_7501687.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 94,
+   "recording": "20260729-103054",
+   "frame": "rec_7577140.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 95,
+   "recording": "20260729-113514",
+   "frame": "rec_11312968.png",
+   "current": 18,
+   "maximum": 18
+  },
+  {
+   "id": 96,
+   "recording": "20260724-013544",
+   "frame": "rec_18741984.png",
+   "current": 20,
+   "maximum": 20
+  },
+  {
+   "id": 97,
+   "recording": "20260729-103054",
+   "frame": "rec_7552671.png",
+   "current": 5,
+   "maximum": 17
+  },
+  {
+   "id": 98,
+   "recording": "20260729-110430",
+   "frame": "rec_9450890.png",
+   "current": 17,
+   "maximum": 17
+  },
+  {
+   "id": 99,
+   "recording": "20260729-105536",
+   "frame": "rec_8936046.png",
+   "current": null,
+   "maximum": null
+  }
+ ]
+}

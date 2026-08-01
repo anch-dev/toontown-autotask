@@ -3,9 +3,12 @@
 Between "the user picked a task and pressed START" and "the mission runner
 starts driving" sit two checks, both decided here:
 
-  * **Laff floor** -- below ``laff_floor`` (default 10) the bot REFUSES to
-    start.  This is a hard stop, not a detour: the same floor the LOW_LAFF
-    watchdog uses to abort a run mid-flight, applied before the run begins.
+  * **Laff floor** -- below ``laff_floor`` (default 10) the bot does not start.
+    The same floor the LOW_LAFF watchdog uses mid-flight, applied before the run
+    begins -- and, like the watchdog's, it is a WAIT rather than a hard stop:
+    the verdict is ``HEAL``, and the only thing that clears it is the toon
+    healing (:mod:`laff_recovery`, FM-34).  ``--auto`` retries it instead of
+    counting it as a failed start; a human sees it on the dashboard.
   * **Gag stock** -- when `GagStock.sufficient` is False the task is not
     refused, it is *deferred*: the bot routes to the gag shop first, walks the
     toon to the counter when the shop's interior is graphed (`indoor_visit`;
@@ -31,6 +34,7 @@ from typing import Any, Optional
 # Verdicts.
 GO = "GO"                    # start the task now
 GAG_SHOP = "GAG_SHOP"        # restock first, then the task
+HEAL = "HEAL"                # not yet: the toon is below the laff floor
 REFUSE = "REFUSE"            # do not start at all
 
 DEFAULT_LAFF_FLOOR = 10
@@ -44,7 +48,7 @@ GAG_SHOP_BUILDING = "Gag Shop"
 
 @dataclass
 class PreflightResult:
-    """What START should do.  ``verdict`` is GO / GAG_SHOP / REFUSE."""
+    """What START should do.  ``verdict`` is GO / GAG_SHOP / HEAL / REFUSE."""
 
     verdict: str
     reason: str = ""
@@ -60,6 +64,18 @@ class PreflightResult:
     def needs_gags(self) -> bool:
         return self.verdict == GAG_SHOP
 
+    @property
+    def needs_laff(self) -> bool:
+        """A refusal that TIME fixes, and the caller must not treat as one.
+
+        A low-laff START is not a broken task, a bad card or an unroutable
+        destination: the toon is simply not fit yet, and a toon standing in a
+        playground gets fitter every second.  ``--auto`` reads this to wait for
+        the number instead of counting a failed attempt and standing the whole
+        run down (FM-34); a human at the dashboard just sees the message.
+        """
+        return self.verdict == HEAL
+
     def describe(self) -> str:
         return self.reason or self.verdict
 
@@ -74,9 +90,9 @@ def evaluate(
 ) -> PreflightResult:
     """Decide whether the selected task may start, and what must happen first.
 
-    Checks run in refusal order -- an unrunnable task and a laff floor are both
-    hard stops, and neither should be masked by a gag detour that would never
-    have helped.
+    Checks run in refusal order -- an unrunnable task (REFUSE, permanent) and a
+    laff floor (HEAL, temporary) both stop the start, and neither should be
+    masked by a gag detour that would never have helped.
     """
     warnings: list[str] = []
 
@@ -93,8 +109,9 @@ def evaluate(
         warnings.append("laff unreadable; starting without a laff check")
     elif current < laff_floor:
         return PreflightResult(
-            REFUSE,
-            f"laff {current} is below the floor of {laff_floor} - heal first",
+            HEAL,
+            f"laff {current} is below the floor of {laff_floor} - "
+            "healing before the next task",
             laff=current,
             warnings=warnings,
         )
@@ -105,16 +122,26 @@ def evaluate(
     else:
         describe = getattr(gags, "describe", None)
         gag_summary = describe() if callable(describe) else str(gags)
-        if not getattr(gags, "readable", True):
-            # The book page opened and nothing on it parsed. Distinct from
-            # ``gags is None`` (the page was never reached) and worth saying,
-            # because the rule below now declines to call an unread bag LOW --
-            # so without this line a stocked-looking GO and a blind GO are
-            # indistinguishable. The known cause is a two-digit count, which
-            # `gag_reader` cannot read.
+        unread = list(getattr(gags, "unread_tracks", None) or [])
+        if unread:
+            # The book page opened and a track on it did not parse. Distinct
+            # from ``gags is None`` (the page was never reached) and worth
+            # saying, because the rule below declines to call an unread track
+            # LOW -- so without this line a stocked-looking GO and a partly
+            # blind GO are indistinguishable.
+            #
+            # ANY unread track, not only a bag that read nothing at all: the
+            # verdict needs BOTH tracks low, so one silent track is already
+            # enough to turn a spent bag into a GO. That is exactly how a toon
+            # with 0 gags in both tracks started a mission on 2026-07-29 --
+            # SQUIRT's zero scored 0.37 and dropped out (`gag_reader`
+            # DIGIT_MAX_SAT), and nothing anywhere said the answer was half
+            # missing.
+            which = " and ".join(unread)
             warnings.append(
-                f"gag counts did not read ({gag_summary}); starting without a "
-                "gag check - counts of ten or more are not calibrated"
+                f"gag counts did not read for {which} ({gag_summary}); "
+                "the LOW check needs both attack tracks, so it is not being "
+                "applied"
             )
         if not require_gags and not getattr(gags, "sufficient", True):
             # The dashboard's Gags row still says LOW while --no-gag-check is

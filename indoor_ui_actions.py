@@ -35,14 +35,16 @@ that rule the retry loop spends its whole budget hammering a full cell.
 NPC dialogue
 ------------
 Every one of these flows is bracketed by speech balloons, and a balloon is
-advanced by clicking the little blue arrow low on its right -- as many times as
-the NPC has lines.  :meth:`IndoorUiActions.advance_dialogue` is one such click.
-It is deliberately ONE click and not a loop: how many lines there are is not
-knowable in advance, the caller is a tick-driven state machine
-(`npc_interaction`), and a loop here would block the run for as long as an NPC
-felt like talking.
+advanced by clicking the little page button low on its right -- as many times
+as the NPC has lines, the last of which carries a red CLOSE cross rather than
+the blue forward arrow (`indoor_ui`'s module docstring; missing that second
+glyph left a live visit unable to finish a conversation).
+:meth:`IndoorUiActions.advance_dialogue` is one such click.  It is deliberately
+ONE click and not a loop: how many lines there are is not knowable in advance,
+the caller is a tick-driven state machine (`npc_interaction`), and a loop here
+would block the run for as long as an NPC felt like talking.
 
-It clicks the arrow and never the balloon body.  A balloon without an arrow is
+It clicks the button and never the balloon body.  A balloon without a button is
 not waiting for a click at all -- it is the NPC talking at a panel that is
 already up (both reference task screens show one) -- so `indoor_ui` refuses to
 call that actionable, and this method inherits the refusal rather than
@@ -270,7 +272,7 @@ class IndoorUiActions:
 
     def advance_dialogue(self, state: Optional[ui.DialogueState] = None,
                          *, point: Optional[Tuple[int, int]] = None) -> bool:
-        """Click a speech balloon's arrow once.  True if a click went out.
+        """Click a speech balloon's page button once.  True if a click went out.
 
         ``point`` short-circuits the read, which is what a tick-driven caller
         wants: it already has the reading that told it to call this, and
@@ -282,7 +284,7 @@ class IndoorUiActions:
             point = state.click_point
         if point is None:
             return False
-        self.click_point(point, "dialogue arrow")
+        self.click_point(point, "dialogue page button")
         return True
 
     # -- gag shop ----------------------------------------------------------
@@ -592,7 +594,15 @@ class NpcUiSession:
 
         if action == npc_interaction.ADVANCE_DIALOGUE:
             if self.actions.advance_dialogue(point=point):
-                return f"NPC: next line (clicked {point})"
+                # Say WHICH button, because the two mean opposite things about
+                # what happens next -- an arrow means another line is coming
+                # and a cross means the balloon should now go away -- and the
+                # console line is what a watched live run has to read it off.
+                reading = self.last_reading
+                dialogue = getattr(reading, "dialogue", None)
+                closing = bool(getattr(dialogue, "closes_conversation", False))
+                what = "closed the balloon" if closing else "next line"
+                return f"NPC: {what} (clicked frame {tuple(point)})"
             return "NPC: nothing to click on that balloon"
 
         if action == npc_interaction.CHOOSE_TASK:

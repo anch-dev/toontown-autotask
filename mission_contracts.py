@@ -62,6 +62,10 @@ RECOVER_DOOR = "RECOVER DOOR"
 # RESET because the cheap explanation -- a misread coordinate -- is testable
 # in place, and only a position that survives the test deserves a teleport.
 RECOVER_LOCALIZATION = "RECOVER LOCALIZATION"
+# The laff dial has been below the floor for several reads. Distinct from RESET
+# because a reset does not heal a toon: only TIME in a playground does, so the
+# recovery is to stand still there (see laff_recovery, FM-34).
+RECOVER_LAFF = "RECOVER LAFF"
 RESET = "RESET"
 # A PLANNED book teleport: the active leg carries a ``teleport_to`` shortcut and
 # the runner drives the RESET handler to take it. No anomaly maps here and it is
@@ -88,15 +92,17 @@ class AnomalyKind(Enum):
     PLAN_FAILED = "PLAN_FAILED"
 
 
-# Which FSM state each anomaly drives the runner into.  LOW_LAFF resets and
-# then parks in IDLE with controls off (handled by the RESET completion rule
-# in MissionRunner, not by a second mapping here).
+# Which FSM state each anomaly drives the runner into.  LOW_LAFF used to map
+# straight to RESET; it now goes to RECOVER_LAFF, whose handler waits out the
+# healing and escalates to that same RESET only when the toon is somewhere a
+# playground teleport would actually help (FM-34).  With no handler registered
+# the default below escalates immediately, which reproduces the old mapping.
 ANOMALY_TARGET_STATE: dict[AnomalyKind, str] = {
     AnomalyKind.BATTLE_ENTERED: BATTLE,
     AnomalyKind.WRONG_INTERIOR: RECOVER_DOOR,
     AnomalyKind.STALLED: RESET,
     AnomalyKind.COORDS_LOST: RESET,
-    AnomalyKind.LOW_LAFF: RESET,
+    AnomalyKind.LOW_LAFF: RECOVER_LAFF,
     AnomalyKind.PLAN_FAILED: RECOVER_LOCALIZATION,
 }
 
@@ -427,6 +433,10 @@ class StopHandler(BaseStateHandler):
 DEFAULT_HANDLERS: dict[str, StateHandler] = {
     RECOVER_DOOR: EscalateHandler(),
     RECOVER_LOCALIZATION: EscalateHandler(),
+    # Unregistered, a low-laff run escalates straight to RESET -- byte-for-byte
+    # the pre-FM-34 behaviour, and the right fallback: a caller that wired no
+    # laff handler has no dial reader either, so it cannot know when to resume.
+    RECOVER_LAFF: EscalateHandler(),
     RESET: StopHandler(),
 }
 

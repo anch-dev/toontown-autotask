@@ -149,9 +149,18 @@ class ContractShapeTests(unittest.TestCase):
         for kind in (
             AnomalyKind.STALLED,
             AnomalyKind.COORDS_LOST,
-            AnomalyKind.LOW_LAFF,
         ):
             self.assertEqual(ANOMALY_TARGET_STATE[kind], MissionRunner.RESET)
+        # Not RESET: a book teleport heals nobody (FM-34).
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.LOW_LAFF],
+            MissionRunner.RECOVER_LAFF,
+        )
+        # Every target must be a state the runner actually dispatches on --
+        # a hand-written tuple is how RECOVER_LOCALIZATION was first added and
+        # silently never ticked.
+        for state in ANOMALY_TARGET_STATE.values():
+            self.assertIn(state, MissionRunner.HANDLER_STATES)
 
     def test_anomaly_event_target_state_property(self) -> None:
         event = AnomalyEvent(AnomalyKind.STALLED)
@@ -468,15 +477,25 @@ class TeleportLegTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# LOW_LAFF -> RESET -> IDLE-with-controls-off
+# LOW_LAFF -> RECOVER_LAFF -> (no handler) RESET -> IDLE-with-controls-off
 # ---------------------------------------------------------------------------
 
 class LowLaffFlowTests(unittest.TestCase):
-    def test_low_laff_resets_then_parks_idle_controls_off(self) -> None:
+    def test_low_laff_enters_the_healing_state(self) -> None:
         detector = OneShotDetector(AnomalyKind.LOW_LAFF)
         runner = MissionRunner(loopylane_loop(), detectors=[detector])
         runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
-        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))  # -> RESET
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RECOVER_LAFF)
+
+    def test_low_laff_resets_then_parks_idle_controls_off(self) -> None:
+        # Nothing registered for RECOVER_LAFF: the default stub escalates, so
+        # the run still ends up parked exactly as it did before FM-34.
+        detector = OneShotDetector(AnomalyKind.LOW_LAFF)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        runner.update(obs(1.5), snap(1.5, state=MissionRunner.RECOVER_LAFF))
         self.assertEqual(runner.state, MissionRunner.RESET)
         directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
         self.assertEqual(runner.state, MissionRunner.IDLE)

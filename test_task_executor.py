@@ -1117,6 +1117,69 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(provider), 0)
 
 
+class _FakeLeg:
+    def __init__(self, teleport_to=None):
+        self.teleport_to = teleport_to
+
+
+class ReturnLegFleeTests(unittest.TestCase):
+    """A cog that interrupts the trip back to the playground is fled, not fought.
+
+    The active leg is finished by the book's Back to Playground, so the toon
+    wants nothing on this street -- and RUN drops it in the very playground the
+    leg is headed for. An ordinary street leg keeps the old behaviour: the
+    fight is fought where it stands.
+    """
+
+    def _started(self, leg):
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _visit_dest()})
+        ex.pre_update((0.0, 0.0))
+        if leg is not None:
+            runner.leg = leg
+        handler = runner.arm_battle_handler()
+        return runner, ex, handler
+
+    def test_a_battle_on_a_return_leg_asks_to_flee(self) -> None:
+        runner, ex, handler = self._started(_FakeLeg(teleport_to="ttc"))
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(handler.flee_requests), 1)
+
+    def test_the_flee_is_asked_once_per_fight_not_per_tick(self) -> None:
+        runner, ex, handler = self._started(_FakeLeg(teleport_to="ttc"))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(handler.flee_requests), 1)
+
+    def test_a_second_fight_on_the_leg_asks_again(self) -> None:
+        # request_flee belongs to ONE fight (BattleHandler.enter clears it),
+        # so a new battle on the same return leg needs a new request.
+        runner, ex, handler = self._started(_FakeLeg(teleport_to="ttc"))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(handler.flee_requests), 2)
+
+    def test_an_ordinary_leg_battle_still_fights(self) -> None:
+        runner, ex, handler = self._started(_FakeLeg(teleport_to=None))
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(handler.flee_requests, [])
+
+    def test_a_runner_without_a_leg_is_fine(self) -> None:
+        # FakeRunner has no ``leg`` at all (and the real one raises through the
+        # property when no mission is loaded): both read as "no return leg".
+        runner, ex, handler = self._started(None)
+        ex.post_update(FakeDirective("BATTLE"), _SNAP, (0.0, 0.0))
+        self.assertEqual(handler.flee_requests, [])
+
+
 class CountlessHuntTests(unittest.TestCase):
     """A RECOVER hunt: the card prints no count, so the tally is not evidence.
 

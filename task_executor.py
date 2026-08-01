@@ -127,11 +127,17 @@ _DONE = "DONE"
 _FAILED = "FAILED"
 _RECOVER_DOOR = "RECOVER DOOR"
 _RETURNING = "RETURNING"
+_RECOVER_LAFF = "RECOVER LAFF"
 # States with a handler driving the toon. None of them can be verified through:
 # the book must not be opened while a fight, a book reset, a door walk-out or a
 # planned book teleport is in flight (both book states drive the book
-# themselves), and a read taken during one is worthless anyway.
-_HANDLER_STATES = (_BATTLE, _RESET, _RECOVER_DOOR, _RETURNING)
+# themselves), and a read taken during one is worthless anyway. RECOVER_LAFF is
+# here for a gentler reason -- the toon is standing still healing, so the check
+# loses nothing by waiting, and the open book would cover the laff dial the
+# handler is watching.
+_HANDLER_STATES = (
+    _BATTLE, _RESET, _RECOVER_DOOR, _RETURNING, _RECOVER_LAFF
+)
 
 
 @dataclass
@@ -562,6 +568,18 @@ class TaskExecutor:
         request(reason)
         return True
 
+    def _active_leg(self) -> Any:
+        """The runner's active leg, or None (parked runner, exotic fake).
+
+        ``MissionRunner.leg`` indexes into the loaded mission, so a runner with
+        no mission raises through the property -- swallowed here because "no
+        leg" is an answer, not an error, for every question this feeds.
+        """
+        try:
+            return getattr(self.runner, "leg", None)
+        except Exception:
+            return None
+
     def _defeat_counts(self) -> tuple[bool, str]:
         """Does the fight that just ended count toward this hunt? (FM-20)
 
@@ -600,6 +618,20 @@ class TaskExecutor:
         # otherwise a later, unrelated reset would inherit it.
         if self._prev_state == _BATTLE and state not in (_BATTLE, _RESET):
             self._verify_after_reset = False
+
+        # A cog interrupted the trip BACK to the playground: the active leg is
+        # finished by the Shticker book's Back to Playground, so nothing on
+        # this street is still wanted. Winning would spend rounds (and laff) on
+        # a fight the task gets nothing from, while RUN drops the toon in the
+        # very playground the leg is headed for -- so ask for the flee and let
+        # the handler's existing ran-away escalation carry the toon home
+        # through the RESET chain, from which the resume replans in the
+        # playground. Edge-triggered like every flee (the request belongs to
+        # ONE fight), and best-effort: with no handler, or an older one without
+        # the hook, the fight simply proceeds as it always did.
+        if state == _BATTLE and self._prev_state != _BATTLE:
+            if getattr(self._active_leg(), "teleport_to", None) is not None:
+                self._request_flee("the toon was returning to the playground")
 
         # A won battle (BATTLE -> ACQUIRING) while hunting counts one defeat --
         # but only if it was a cog this task actually wants (see _defeat_counts).

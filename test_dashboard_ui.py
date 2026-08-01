@@ -163,6 +163,24 @@ class BotWindowTests(unittest.TestCase):
         self.assertEqual(self.window.selected_option().key, options[0].key)
         self.assertIn(("select", options[0].key), self.events)
 
+    def test_select_option_moves_the_dropdown_like_a_user(self):
+        """--auto's pick has to BE the dropdown's pick; START reads it back."""
+        import bot_init
+
+        options = self._options()
+        extra = bot_init.hq_pickup_option(None, "graphs.json")
+        options = options + [extra]
+        self.window.set_options(options)
+        self.assertTrue(self.window.select_option(options[-1]))
+        self.assertIs(self.window.selected_option(), options[-1])
+
+    def test_selecting_something_not_on_the_list_changes_nothing(self):
+        options = self._options()
+        self.window.set_options(options)
+        outsider = type("O", (), {"label": "nope", "key": "nope"})()
+        self.assertFalse(self.window.select_option(outsider))
+        self.assertIs(self.window.selected_option(), options[0])
+
     def test_init_button_fires_its_callback(self):
         self.window.init_button.invoke()
         self.assertIn("init", self.events)

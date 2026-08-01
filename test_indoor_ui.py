@@ -100,9 +100,15 @@ class IdentificationTests(unittest.TestCase):
             with self.subTest(path.name):
                 self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
 
-    def test_both_dialogue_captures_are_dialogue(self) -> None:
+    def test_every_dialogue_capture_is_dialogue(self) -> None:
         for name in ("dialogue_bubble_example.png",
-                     "dialogue_bubble_with_coord_bubble.png"):
+                     "dialogue_bubble_with_coord_bubble.png",
+                     "dialogue_bubble_dim_arrow.png",
+                     "dialogue_bubble_close_button.png",
+                     "dialogue_bubble_close_hover.png",
+                     "dialogue_bubble_three_lines.png",
+                     "dialogue_bubble_short_line.png",
+                     "dialogue_bubble_one_word.png"):
             with self.subTest(name):
                 reading = ui.identify(_load(INDOOR / name))
                 self.assertEqual(reading.kind, ui.UI_DIALOGUE)
@@ -118,32 +124,197 @@ class IdentificationTests(unittest.TestCase):
 class DialogueReadingTests(unittest.TestCase):
     """The balloon, the arrow, and the thing that looks exactly like both."""
 
-    def test_the_arrow_lands_inside_the_balloon(self) -> None:
+    def test_the_button_lands_inside_the_balloon(self) -> None:
         for name in ("dialogue_bubble_example.png",
-                     "dialogue_bubble_with_coord_bubble.png"):
+                     "dialogue_bubble_with_coord_bubble.png",
+                     "dialogue_bubble_dim_arrow.png",
+                     "dialogue_bubble_close_button.png",
+                     "dialogue_bubble_close_hover.png",
+                     "dialogue_bubble_three_lines.png",
+                     "dialogue_bubble_short_line.png",
+                     "dialogue_bubble_one_word.png"):
             with self.subTest(name):
                 state = ui.detect_dialogue(_load(INDOOR / name))
                 self.assertTrue(state.present)
-                self.assertTrue(state.has_arrow)
+                self.assertTrue(state.has_button)
                 x0, y0, x1, y1 = state.box
-                ax, ay = state.arrow_point
+                ax, ay = state.button_point
                 self.assertTrue(x0 <= ax <= x1 and y0 <= ay <= y1)
-                # Low on the right: that is what the arrow IS, and the two
+                # Low on the right: that is what the button IS, and the two
                 # nametag false positives both failed on this and nothing else.
-                self.assertGreater((ax - x0) / (x1 - x0), 0.6)
+                # The x floor is the module's own, not a rounder number, because
+                # the fraction shrinks with the balloon -- 0.93 on a 212 px one
+                # and 0.583 on "Bye!" at 60 px (see BALLOON_BUTTON_MIN_X_FRAC).
+                self.assertGreater((ax - x0) / (x1 - x0),
+                                   ui.BALLOON_BUTTON_MIN_X_FRAC)
                 self.assertGreater((ay - y0) / (y1 - y0), 0.4)
 
-    def test_a_balloon_beside_a_task_panel_has_no_arrow(self) -> None:
+    def test_the_last_line_of_a_conversation_carries_a_CLOSE_cross(self) -> None:
+        """The glyph the module did not know about, and what it cost.
+
+        ``dialogue_bubble_close_button.png`` is the live frame the bot gave up
+        on: "Have fun in Toontown!" with a red cross where an arrow would be.
+        With only the blue band calibrated it read as a balloon with nothing to
+        click, so the quiet clock ran out under it, the bot declared the
+        conversation over, and the balloon it never dismissed went on hiding
+        the coordinate panel that the walk-out leg then failed for.
+        """
+        state = ui.detect_dialogue(_load(INDOOR / "dialogue_bubble_close_button.png"))
+        self.assertTrue(state.has_button, state.describe())
+        self.assertEqual(state.button_kind, ui.BUTTON_CLOSE)
+        self.assertTrue(state.closes_conversation)
+        # Measured on that capture; the bot has to hit a ~10x9 px glyph.
+        self.assertEqual(state.click_point, (625, 152))
+
+    def test_the_dim_phase_of_the_forward_arrow_is_still_an_arrow(self) -> None:
+        """The arrow PULSES, and the old band's floor sat inside the pulse.
+
+        Same balloon, same pixel, two hues: 103 on the bright phase and 94 on
+        the dim one.  A floor at 95 therefore made the reading a coin flip per
+        tick -- 52% of 1069 measured glyphs across the recording -- which is how
+        one missed click could end a conversation that was still going.
+        """
+        state = ui.detect_dialogue(_load(INDOOR / "dialogue_bubble_dim_arrow.png"))
+        self.assertTrue(state.has_button, state.describe())
+        self.assertEqual(state.button_kind, ui.BUTTON_FORWARD)
+        self.assertFalse(state.closes_conversation)
+        self.assertEqual(state.click_point, (591, 152))
+
+    def test_a_three_line_balloon_is_still_a_balloon(self) -> None:
+        """The tall case the aspect floor was guessed for, now measured.
+
+        ``dialogue_bubble_three_lines.png`` is a live capture of the stuck
+        state: three lines of text, so 213x108 and aspect 1.97 against the
+        four one- and two-line captures' 1.89..3.21.  The floor is 1.35, so
+        this does not move it -- but it is the first real evidence that a
+        multi-line balloon lands where the floor assumed it would.
+        """
+        state = ui.detect_dialogue(_load(INDOOR / "dialogue_bubble_three_lines.png"))
+        self.assertTrue(state.present)
+        self.assertEqual(state.box, (427, 70, 640, 178))
+        self.assertEqual(state.button_kind, ui.BUTTON_FORWARD)
+        self.assertEqual(state.click_point, (625, 152))
+
+    def test_a_short_line_makes_a_nametag_sized_balloon(self) -> None:
+        """The smallest balloon seen, and it used to be invisible.
+
+        "Good luck!" is 106x65 px -- 0.0098 of the frame and 0.133 of its width
+        -- against old floors of 0.012 and 0.18 set to keep nametags out.  It
+        failed BOTH, so the balloon was never a candidate and the CLOSE cross
+        in it was never reachable: the bot stood in front of a conversation it
+        could not see, on a frame where a human dismissed it in one click.
+        """
+        frame = _load(INDOOR / "dialogue_bubble_short_line.png")
+        state = ui.detect_dialogue(frame)
+        self.assertTrue(state.present, state.describe())
+        self.assertEqual(state.box, (420, 112, 526, 177))
+        x0, y0, x1, y1 = state.box
+        self.assertLess((x1 - x0) / 800.0, 0.18)     # under the OLD width floor
+        self.assertEqual(state.button_kind, ui.BUTTON_CLOSE)
+        self.assertEqual(state.click_point, (513, 152))
+        self.assertEqual(ui.identify(frame).kind, ui.UI_DIALOGUE)
+
+    def test_a_one_word_balloon_is_taller_than_it_is_wide(self) -> None:
+        """FM-41's first half: the aspect rule is false for a short balloon.
+
+        "Bye!" -- the line every conversation in ``recordings/20260729-142437``
+        signs off with -- is 60x63 px, aspect **0.95**.  The post-FM-36 floors
+        (0.0075 area, 0.11 width, 1.35 aspect) rejected it three times over, so
+        the balloon carrying the CLOSE cross was never even a candidate and the
+        run stood in front of it until the quiet clock ran out.  The game wraps
+        balloon text at a fixed width but does not pad it out to one, so there
+        is no lower bound on width beyond the button and its margins.
+        """
+        frame = _load(INDOOR / "dialogue_bubble_one_word.png")
+        state = ui.detect_dialogue(frame)
+        self.assertTrue(state.present, state.describe())
+        self.assertEqual(state.box, (418, 112, 478, 175))
+        x0, y0, x1, y1 = state.box
+        self.assertLess((x1 - x0) / float(y1 - y0), 1.0)   # taller than wide
+        self.assertEqual(state.button_kind, ui.BUTTON_CLOSE)
+        self.assertEqual(state.click_point, (453, 151))
+        self.assertEqual(ui.identify(frame).kind, ui.UI_DIALOGUE)
+
+    def test_the_close_cross_turns_gold_under_the_mouse_pointer(self) -> None:
+        """FM-41's second half, and the bot does it to itself.
+
+        The cross has a rollover image -- gold disc, hue 23, against the resting
+        red's 178 -- and the pointer that triggers it is the bot's own, left
+        wherever the click layer last pressed.  A forward arrow on one page and
+        the close cross on the next sit on the same row a few pixels apart, so
+        paging through a conversation is precisely the way to arrive at a cross
+        the reader cannot see.  Measured in ``recordings/20260729-143306``: the
+        bot clicked a forward arrow at (623, 151), the cross came up 6 px away
+        and stayed gold for 1533 consecutive frames -- the whole time the run
+        was stuck.
+        """
+        frame = _load(INDOOR / "dialogue_bubble_close_hover.png")
+        state = ui.detect_dialogue(frame)
+        self.assertTrue(state.has_button, state.describe())
+        self.assertEqual(state.button_kind, ui.BUTTON_CLOSE)
+        self.assertTrue(state.closes_conversation)
+        self.assertEqual(state.click_point, (618, 152))
+        # ...and it really is the gold state, not a red one read loosely.
+        hsv = cv.cvtColor(frame[147:157, 613:623], cv.COLOR_BGR2HSV)
+        self.assertLess(int(np.median(hsv[:, :, 0])), 40)
+        self.assertEqual(ui.identify(frame).kind, ui.UI_DIALOGUE)
+
+    def test_the_size_floors_still_sit_below_every_measured_balloon(self) -> None:
+        """A floor above the smallest real balloon is invisible until it bites.
+
+        This is the guard on the constants themselves: raise any of them back
+        toward its old value and "Bye!" silently stops being a balloon again,
+        which is exactly how the failure presented -- as a bot that had nothing
+        to say for itself.  Both smallest-known balloons are pinned, because
+        each cost its own live run.
+        """
+        for (x0, y0, x1, y1) in ((420, 112, 526, 177),    # "Good luck!"
+                                 (418, 112, 478, 175)):   # "Bye!"
+            w, h = x1 - x0, y1 - y0
+            with self.subTest(size=(w, h)):
+                self.assertLess(ui.BALLOON_MIN_AREA_FRAC,
+                                w * h / (800.0 * 600.0))
+                self.assertLess(ui.BALLOON_MIN_W_FRAC, w / 800.0)
+                self.assertLess(ui.BALLOON_MIN_H_FRAC, h / 600.0)
+                self.assertLess(ui.BALLOON_MIN_ASPECT, w / float(h))
+
+    def test_the_subtitle_box_is_not_a_balloon(self) -> None:
+        """The same capture carries a second arrow, and it must be ignored.
+
+        Toontown repeats the NPC's line in a subtitle box low-centre, and that
+        box has its own little page arrow -- a second, wrong thing to click on
+        a frame where the balloon is the right one.  What keeps it out is that
+        it is GREY, not paper white: medians sat 49 / val 168 against a
+        BALLOON_VAL_MIN of 215, so none of it passes the white mask and it is
+        never a candidate.  Size does NOT keep it out -- at 110 px wide it is
+        a width fraction of 0.138, over both the old 0.18 floor's replacement
+        and the new one -- which is exactly why this is worth pinning.
+        """
+        for name in ("dialogue_bubble_three_lines.png",
+                     "dialogue_bubble_short_line.png"):
+            with self.subTest(name):
+                frame = _load(INDOOR / name)
+                state = ui.detect_dialogue(frame)
+                # Only ONE balloon is reported, and it is the one over the
+                # NPC's head -- the subtitle box lives below y 480.
+                self.assertLess(state.box[3], 200, state.describe())
+                self.assertLess(state.click_point[1], 200)
+                hsv = cv.cvtColor(frame[490:560, 470:600], cv.COLOR_BGR2HSV)
+                paper = ((hsv[:, :, 1] < ui.BALLOON_SAT_MAX)
+                         & (hsv[:, :, 2] > ui.BALLOON_VAL_MIN))
+                self.assertEqual(int(paper.sum()), 0)
+
+    def test_a_balloon_beside_a_task_panel_has_no_button(self) -> None:
         """The NPC talks while its panel is up, and that balloon is inert.
 
         Both task captures show one ("Choose a ToonTask.", "Got a ToonTask to
         turn in?").  Clicking it does nothing -- the panel is the thing to act
-        on -- so the arrow is what must separate them, not mere presence.
+        on -- so the button is what must separate them, not mere presence.
         """
         for name in ("task_selection_screen.png", "return_task_screen.png"):
             with self.subTest(name):
                 state = ui.detect_dialogue(_load(INDOOR / name))
-                self.assertFalse(state.has_arrow, state.describe())
+                self.assertFalse(state.has_button, state.describe())
 
     def test_the_task_panel_outranks_the_balloon_beside_it(self) -> None:
         reading = ui.identify(_load(INDOOR / "return_task_screen.png"))
@@ -201,6 +372,60 @@ class DialogueReadingTests(unittest.TestCase):
         self.assertFalse(ui.detect_dialogue(blank).present)
         white = np.full((600, 800, 3), 255, dtype=np.uint8)
         self.assertFalse(ui.detect_dialogue(white).present)
+
+
+# ---------------------------------------------------------------------------
+# The two page-button hue bands, on their own
+# ---------------------------------------------------------------------------
+
+class ButtonHueBandTests(unittest.TestCase):
+    """No frame needed: the hue is the whole difference between the two.
+
+    Every number below is a measured median from a real glyph, quoted with
+    where it came from, because the band edges are the entire fix and a silent
+    re-narrowing of either one reproduces the live failure exactly.
+    """
+
+    def test_both_phases_of_the_forward_arrow_read_as_FORWARD(self) -> None:
+        # 103 = bright phase (all four reference balloons); 94 = dim phase,
+        # 221 of 1069 glyphs measured across recordings/20260729-111100 and
+        # the one the old 95..125 band dropped.
+        for hue in (94, 102, 103):
+            with self.subTest(hue=hue):
+                self.assertEqual(ui.button_kind_for_hue(hue), ui.BUTTON_FORWARD)
+
+    def test_the_close_cross_reads_as_CLOSE_on_both_sides_of_the_origin(self) -> None:
+        """Red wraps: the cross measures 177..179 with a skirt down into 1..5."""
+        for hue in (170, 177, 178, 179, 0, 3, 6):
+            with self.subTest(hue=hue):
+                self.assertEqual(ui.button_kind_for_hue(hue), ui.BUTTON_CLOSE)
+
+    def test_the_rollover_cross_is_the_same_button(self) -> None:
+        """Gold is the cross with the pointer on it -- one button, two states.
+
+        Measured hue 23 on every one of the 1534 gold samples in
+        ``recordings/20260729-143306``.  It reports CLOSE rather than a third
+        kind because nothing downstream should care which image the game
+        happened to be drawing when the bot looked (FM-41).
+        """
+        for hue in (19, 23, 30):
+            with self.subTest(hue=hue):
+                self.assertEqual(ui.button_kind_for_hue(hue), ui.BUTTON_CLOSE)
+
+    def test_scenery_hues_are_neither(self) -> None:
+        """The one blob that ever survived the geometry gates by mistake.
+
+        Over 2806 recorded street and playground frames exactly one small,
+        low-right blob inside a "balloon" cleared every size and position gate:
+        green scenery (hue 60) caught in a notch of the F1 thought bubble's
+        filled outline.  The interior wood the balloons here sit against is
+        hue 10..18, which is what keeps the gold rollover band off 18 -- the
+        two are only one degree apart, and the band's low edge is the only
+        thing between them.
+        """
+        for hue in (10, 18, 35, 45, 60, 75, 140, 160):
+            with self.subTest(hue=hue):
+                self.assertIsNone(ui.button_kind_for_hue(hue))
 
 
 # ---------------------------------------------------------------------------

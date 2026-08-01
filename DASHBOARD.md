@@ -222,11 +222,12 @@ task.
 
 ## START — the preflight gate
 
-`preflight.evaluate` returns one of three verdicts:
+`preflight.evaluate` returns one of four verdicts:
 
 | Verdict | When | What happens |
 |---|---|---|
-| `REFUSE` | laff below `--laff-floor` (default 10), or the task is unrunnable | START does nothing; the reason is shown in red |
+| `REFUSE` | the task is unrunnable (no destination, no route) | START does nothing; the reason is shown in red |
+| `HEAL` | laff below `--laff-floor` (default 10) | START does nothing *yet*; the reason is shown in amber. Laff comes back on its own, so `--auto` keeps retrying (with its own longer backoff) instead of counting a failed attempt — FM-34 |
 | `GAG_SHOP` | both level-3 attack gags at or below 1 (`gag_stock.GagStock.sufficient`) | drive to the gag shop door first, wait for you to restock, re-read the gag page, then continue to the task |
 | `GO` | otherwise | load the task's mission and start driving |
 
@@ -341,6 +342,17 @@ the ones below the floor. The detector already polled once a second; the value
 used to be discarded unless it fired, so the panel read `-` right up until the
 run was ending.
 
+Three things read the dial and they take turns, because the watchdog only polls
+on DRIVING ticks: it, the `RECOVER_LAFF` handler while the toon is healing, and
+the loop itself while parked in IDLE (`laff_recovery.LaffWatch`, 1 Hz).
+`live_laff()` takes the **newest** of them rather than the first — a toon that
+parked at 4 laff and has been healing for five minutes used to be judged
+forever on the reading that parked it, which in `--auto` is the difference
+between resuming by itself and waiting for a human to press START (FM-34).
+A run that drops below the floor mid-drive shows `HEALING - WAITING FOR LAFF`
+in the state row and stands still until the number comes back; it resumes the
+leg on its own, no button.
+
 ## Graph follows CurrentArea (not the active leg)
 
 The left graph column tracks **where the toon IS** — the runner's ground-truth
@@ -390,6 +402,66 @@ python navigate_mission.py --idle
 Add `--inject-task <file.json>` to have JSON tasks join the list, and
 `--no-gag-check` to skip the gag preflight. Add `--dashboard-backend tk` to run
 the same workflow on the Tk shell (slower live — see "Two shells").
+
+## `--auto` — the same workflow with nobody at the buttons
+
+```
+python navigate_mission.py
+```
+
+That is the whole command. **Auto mode is the default** when you have not
+asked for something else: it surveys the toon, runs the FIRST runnable task on
+its list, and when that task finishes it re-reads the list and runs the next
+one, forever. It is `auto_pilot.py` deciding and the four closures behind INIT
+/ select / START performing — there is no second code path, and every message
+you would have read still appears on the panel.
+
+Three flags turn it off, because each is a way of saying you have other plans
+for the run: `--idle` (you want the buttons), `--inject-task` (you brought your
+own task), `--mission <name>` (you want that street loop driven). `--auto`
+forces it on anyway, `--no-auto` forces it off. It needs the dashboard, so
+`--auto --no-visualization` is refused rather than silently never surveying.
+
+What each step of a lap actually is:
+
+| lap step | what runs | note |
+| --- | --- | --- |
+| survey | `start_init_survey` (INIT) | **first lap only** — the whole book |
+| re-read | `start_task_refresh` | every later lap: the ToonTasks page alone |
+| pick | `window.select_option` | the first option the resolver can route |
+| start | `request_start` (START) | the preflight gate, restock detour and all |
+
+**An empty task list is not a stopping point.** A toon with a free slot gets
+the *Pick up a task from Toon HQ* option (`bot_init.build_task_options`), that
+option routes like any other visit, and the bot works the NPC's task panel
+itself (`npc_interaction`) — so "no tasks" resolves by itself to *walk to Toon
+HQ, take one, come back and do it*.
+
+**STOP means stop.** The button stands the pilot down as well as the runner, so
+nothing presses START again fifteen seconds later. **START hands the buttons
+back** — it also clears a stand-down, which is how you answer one.
+
+It stands down (and says so on the panel, in `DASH_WARN`) when:
+
+- nothing on the list can be routed — the message carries the resolver's own
+  reason for the first option;
+- the same option has been started `repeat_limit` (3) times and the list never
+  changed — one guard for every unproductive lap there is: a Toon HQ trip that
+  never comes back with a card, a task that fails identically every time, a
+  START the preflight gate keeps refusing;
+- the book could not be read `max_survey_failures` (3) times running;
+- the dashboard is overlapping the game at startup. Every reader in the survey
+  would be looking at dashboard pixels, so move the window and press START.
+
+None of those end the run: the toon is left where it is, the window stays live,
+and the buttons work. That is the same "degrade to park and wait for the user"
+rule the indoor half follows.
+
+Two things auto mode changed for the manual workflow too, both improvements:
+START now gates on the **freshest** laff (`live_laff()`, the watchdog's
+per-second read) rather than INIT's minutes-old one, and a gag-shop detour that
+will not route no longer leaves a `RestockTrip` behind for a trip the bot never
+set off on.
 
 ## The cog log — what the bot thinks each cog *is*
 
@@ -526,8 +598,9 @@ afterward (via `MissionRunner.status().battle_info`).
   it later needs one additive field on `BattleDebugState` (a downscaled `frame`
   thumbnail); see the combat-stack note in the integration report.
 - **Laff.** `BotStatus.laff` is only populated when a `LOW_LAFF` anomaly has
-  fired (that is the only path a laff value reaches the runner); otherwise it
-  renders `-`. The overworld laff dial is not polled for the dashboard.
+  fired (that is the only path a laff value reaches the *runner*); the panel's
+  Laff row does not depend on it, because the loop passes `live_laff()` to
+  `set_status` on every refresh (see "Live laff" above).
 - **`leg_progress`** is `None` today (rendered without a percentage) — the
   runner has no per-tick route-distance in `status()`.
 

@@ -866,6 +866,47 @@ Regression:
 (rides out two 3-read bursts, exits only on the sustained run, and asserts the
 shipped default rather than passing its own). FM-11 amended.
 
+## ...and the other half of that signal was too strict (2026-07-29, from a live
+report + `recordings/20260729-103054`)
+
+The debounce fix above hardened *how many* reads the exit needs. What nobody
+asked was **what a read is for**. It was `"x" in coords and "y" in coords` — a
+complete horizontal position — when the question the exit is actually asking is
+"is the F1 panel on screen". Those came apart the first time a toon won a fight
+standing somewhere the OCR could not fully read: at `x = -248.569` the final
+`9` scores margin 0.0138 against `minimum_margin` 0.015, so
+`coordinate_detector` drops that row (correctly — FM-4), and the other three
+rows read perfectly on every frame. A standing toon reads the same digits every
+frame, so the panel said "still fighting" for **43 s**, `max_wait_ticks` fired
+the stall, the handler escalated into a book reset, and **no defeat was
+banked** — the fight that would have finished a 5-cog hunt at 5/5 counted for
+nothing. Two fights in the same session exited cleanly, which is what made it
+look intermittent: it is intermittent by *location*, not by luck.
+
+`combat_controller.coordinate_panel_readable`: three of the panel's four
+numeric rows, whichever three, OR the old x-and-y test kept as an OR so nothing
+that fires today regresses. Structural, and deliberately so — it does not need
+the glyph classifier to be confident about every digit, and the classifier's
+confidence is exactly what failed.
+
+Measured over 7 460 recorded BATTLE frames from eight recordings, ground truth
+`combat_vision.find_panel`, scored as consecutive accepts at the 0.4 s cadence
+(worst sampling phase): 3 913 certainly-still-fighting frames → longest run
+**1 of the 8 needed** (old rule: also 1); 3 547 toon-is-free frames → fires in
+**3 of 16** blocks vs **0**. Replayed frame by frame, the FM-37 battle now
+exits 25.5 s after the last CHOOSING panel — ~3 s after the reward screen lifts
+— ending BATTLE at 73 s instead of 113 s and on `done()` instead of `escalate`.
+It also ends a *phantom* battle in `20260729-113514` 145 s early. Tests:
+`test_combat.CoordinatePanelReadableTests` / `BattleExitDebounceTests` /
+`RecordedBattleExitTests` (13 named real frames, skipped without the
+recording). FM-37.
+
+**Still open, and it is the deeper fault:** `coordinate_detector` cannot commit
+to a `9` at ~15 px ink height (margin 0.0037–0.0138 on the two recordings that
+hit it), so any row holding one is dropped for as long as the toon stands
+still. The battle exit now survives that; the follower does not — the same
+recording shows repeated `RECOVERING - POSITION OFF-GRAPH` at that spot.
+
 ## Dead reckoning across a blind coordinate panel (2026-07-28, offline)
 
 A coordinate gap used to be an emergency. The panel goes unreadable for all
@@ -1202,6 +1243,52 @@ on 2.0% (mostly genuine cog taunts and coordinate bubbles), the arrow-bearing
 detection fires **0 times**. Nothing is lost by the stricter rule, since an
 arrow-less balloon always has a panel beside it and the panel outranks it.
 
+### ...and the arrow rule was half of a half (2026-07-29, four live reports)
+
+Everything above stands about *what makes a balloon actionable*. What it got
+wrong was **what the actionable thing looks like**, and the score above — 0
+false positives over 1200 street frames — is exactly the number that made the
+rule look finished. It was measuring the wrong side of the ledger: nothing was
+counting how often a real balloon was MISSED, and the answer turned out to be
+about half the time.
+
+The first live NPC visit that the bot ran end to end got stuck in three
+different ways that all read the same on the console: *"the NPC panel closed —
+walking back out"*, followed by the exit leg dying on *"no coordinate lock
+within 15 s"*, with the balloon plainly still on screen. See **FM-36** for the
+full table; the shape of it is:
+
+* **The last line of a conversation carries a red CLOSE cross, not an arrow.**
+  So the closing balloon was never actionable, was never dismissed, and the
+  quiet clock ran out under a conversation that was still going.
+* **The arrow pulses** between hue 103 and 94, and the band floor was 95 — so
+  even the plain forward case was a coin flip. Of 1069 button glyphs measured
+  across `recordings/20260729-111100`, the old band took 557.
+* **A short line makes a nametag-sized balloon.** "Good luck!" is 106x65 px,
+  under both size floors, so the balloon was not a candidate at all.
+
+And the walk-out failure is **downstream, not a second bug**: a balloon shoves
+the F1 coordinate bubble into the top-left corner, clipped, for exactly as long
+as it is up. Every stuck frame shows it; it snaps back the instant the balloon
+closes. Nothing about the coordinate reader wanted touching.
+
+Two things that presented as bugs and were not, worth knowing before reading a
+console again. **`NpcUiSession` logs FRAME coordinates**, and the capture offset
+is added afterwards — taking the offset off the logged number a second time
+manufactures a phantom "every click lands 45 px too high". The button's frame y
+runs 135..152 across the 213 detections in `20260729-113514`, which is what the
+log said all along; the line now reads `clicked frame (x, y)` so it cannot be
+misread. And a click that "did not take" was mostly **a click that was never
+repeated** — the retry is what covers a stale point, and it stopped because the
+button had gone invisible.
+
+Rescored the same way, module-at-HEAD vs now, on `identify` returning
+`UI_DIALOGUE`: reference dialogue captures 2/6 → 6/6, and the three live NPC
+windows 5/34 → 28/34, 1/43 → 39/43, 14/220 → 213/220. **False positives stay at
+0** over 2806 street and playground frames and over every non-NPC reference
+frame. The lesson to carry: a detector scored only on false positives will
+always look perfect, and this one did for a day.
+
 ### Two asymmetries in what gets clicked
 
 A RETURN panel and a CHOICE panel are the same chrome and opposite decisions,
@@ -1307,6 +1394,278 @@ a 1200-frame false-positive sweep; what none of it covers is the gag shop
 immediately after Done is clicked (the assumption is that it closes and the
 coordinates return), a shopkeeper balloon if one exists, the post-Choose
 dialogue chain, and a tall multi-line balloon to widen the aspect floor.
+
+## `--auto` — the loop closes itself (2026-07-29, offline)
+
+`navigate_mission.py` with no flags at all used to drive `loopylane-danger-loop`,
+a stress-test leftover from before there was a task pipeline to drive. It now
+**does the toon's tasks**: survey the book, run the first runnable task on the
+list, and when it finishes re-read the list and run the next one, forever.
+
+The whole thing is `auto_pilot.py` (pure, stdlib, injected clock) deciding one
+of four things per tick — SURVEY / REFRESH / START / PARK — and the live loop
+performing each with **the closure the matching dashboard button already
+called**. There is no second code path, no new FSM state and nothing new that
+touches the game; `MissionRunner`, `TaskExecutor` and `preflight` are untouched.
+It acts only on a bot that is both idle (`runner.state == IDLE`, no active or
+held executor, no restock trip) and quiet (no book reader busy), which is what
+makes a decision taken on the previous tick's state safe.
+
+Three things turned out to be the load-bearing ones:
+
+- **The remembered task list is dropped the moment the bot moves.**
+  `load_option_mission` hands its plan to `TaskExecutor.offer_plan`, which is
+  honoured AHEAD of the executor's own already-finished guard (FM-22, by
+  design — that is how a deliberate re-run works). So a stale list is the one
+  way the bot could re-run the task it just completed. Every start, finish and
+  failure clears it and the next lap cannot act until a fresh read lands.
+- **One repeat guard, not a counter per failure mode.** The same option started
+  3 times without the list changing parks the run, and that single rule covers
+  a Toon HQ trip that never comes back with a card, a task that fails
+  identically every time, and a START the preflight gate keeps refusing. It is
+  keyed on the option's LABEL, not its slot key: a finished task is REPLACED in
+  its slot by the next stage of its chain, so slot `live-0` legitimately
+  repeats for stage after stage while three fruitless HQ trips carry one
+  constant label.
+- **An empty task list is not a stopping point and needed no special case.**
+  `bot_init` already puts *Pick up a task from Toon HQ* on any list with a free
+  slot, that option routes like any other visit, and `npc_interaction` already
+  works the NPC's task panel — so "no tasks" resolves by itself to walk to HQ,
+  take one, come back and do it.
+
+Auto picks the first **runnable** option rather than the literally first one:
+one unresolvable card (a fishing task) would otherwise stall the loop forever
+on the single thing the bot cannot do, and skipping it leaves it on the list
+for the user. Everything else degrades to park-and-say-why on the panel —
+nothing runnable, the repeat guard, three unreadable book reads, and a
+dashboard found overlapping the game at startup (every reader in the survey
+would be looking at dashboard pixels). None of them end the run.
+
+Two fixes fell out that the manual workflow wanted anyway: START gates on the
+**freshest** laff (`live_laff()`, the watchdog's per-second read) instead of
+INIT's, which over a dozen unattended tasks is minutes and several fights
+stale; and a gag-shop detour that will not route no longer leaves a
+`RestockTrip` behind for a trip the bot never set off on.
+
+`--idle`, `--inject-task` and `--mission <name>` each turn it off (they are the
+three ways of saying you have other plans for the run); `--auto` / `--no-auto`
+override. It needs the dashboard — the task pipeline has always been built out
+of dashboard callbacks — so `--auto --no-visualization` is refused up front.
+
+**Live status: never run.** 29 tests in `test_auto_pilot.py` cover the lap, the
+guards and the give-up routes; what none of them cover is a real multi-task
+session, which is exactly M7's second box.
+
+## A toon with 0 gags was cleared to START (2026-07-29, from a live report)
+
+FM-35, and the second half of the `stock_level_for` story from earlier the same
+day. The new toon came back from a fight with `Total gags 0 / 20` on the sticky
+note, a legible `0` in the one unlocked cell of each attack track — and the
+START gate said GO, with no gag-shop detour and no warning.
+
+One cell caused it. THROW's zero matched at 0.49; SQUIRT's, the identical glyph
+one row down, at 0.37 — under the 0.46 floor, so it was dropped. SQUIRT then had
+*nothing* readable in it, and an unread track is UNKNOWN rather than empty (the
+rule added that morning, and still the right one). An unknown track is never
+LOW, `sufficient` needs both tracks LOW, so an empty bag reported fine. Nothing
+said so either: the "counts did not read" warning fired only when the bag read
+nothing **at all**, and THROW had read.
+
+The reader was the problem, and had been all along: **the badge digit is pale
+blue on the cell's blue tile.** Value is 220-250 on both and separates nothing;
+saturation is the entire signal — tile 190-250, glyph core 40-60, a wide
+anti-aliased skirt between — and `DIGIT_MAX_SAT = 90` kept only the cores, so
+the matcher got a thin, broken ring. Across the four gag-page captures 5 of the
+16 known counts were wrong or dropped, and *every* correct one was scraping the
+floor.
+
+At 110 (measured: anything in 100..135 works, the ceiling being the gag icon's
+own cream pixels) all sixteen read correctly, worst confidence 0.50. Both "10"s
+that used to abstain now read at 0.52-0.56, so the two-digit case is no longer a
+coin flip either. `KNOWN_ABSTENTIONS` is empty and
+`test_no_unlocked_cell_abstains_on_any_capture` keeps it that way — abstention
+is not the cheap safe outcome it looks like, since one silent track disables the
+whole check.
+
+Which is the second fix: `GagStock.unread_tracks`, and `preflight` now warns on
+ANY unread attack track. The UNKNOWN-track rule stays exactly as it is — the
+fixing belongs in the reader — but the next time a track goes quiet it will say
+so on the dashboard instead of looking like a stocked GO.
+
+`reference_ui/gag_page_no_gags.png` is now a golden, and `EmptyBagTests` drives
+the chain end to end: both zeros read → both tracks LOW → `evaluate` →
+GAG_SHOP.
+
+**Second report, hours later, same root.** The toon unlocked level 2 in both
+tracks and bought one of each; the bot went on judging it on level 1 and said
+GO. `top_unlocked_level` was reading the keys of `counts` — the levels whose
+badge *parsed* — so an unlocked level with an unreadable number silently read as
+one level lower. And a lone **"1"** is the worst glyph on the page: whole-number
+correlation (what `laff_reader` does) leans on the strip's aspect ratio, and a
+3×8 bar correlates at 0.35-0.37 against everything, under the floor.
+
+Three fixes, and they generalise past this toon:
+
+* occupancy travels separately (`GagStock.unlocked`, from `is_cell_unlocked`,
+  whose margin is 0.66-0.85 vs ~0 — a real signal, unlike a 6 px digit);
+* the badge is read **one digit at a time**, the change CLAUDE.md has wanted
+  since the "10" case. Components merge on x-overlap first, because a glyph can
+  break in two (the "5" loses its top bar on both developed-toon captures) and
+  the pieces stack vertically where two digits never share a column. 16/16
+  across the captures, worst digit 0.51 — and `gag_page_schticker_book`'s
+  THROW-2 "8", an abstention since the reader was written, now reads;
+* the rule's evidence is the **deciding cell**, not the track: a level-1 count
+  says nothing about a toon who fights with level 2. `describe()` shows `T2:?`
+  rather than falling back a level, so this failure is now visible on the
+  dashboard instead of looking like a stocked toon.
+
+Plus `inherit_unlocked` at the battle-report fold, or the first fight would have
+undone it — the battle grid knows what the toon carries, not what it has
+unlocked.
+
+**Third report: `T2:1 S2:?`.** The level was right and the shop trip still did
+not fire, because SQUIRT's level-2 count abstained and the LOW check needs both
+tracks. The first capture of a "1" in the wild
+(`gag_page_level2_unlocked.png`, 7/1 and 7/1, note 16/20) showed why: the two
+"1"s are the same glyph one row apart and scored **0.51 and 0.44** against a
+0.46 floor. That is not the digits differing, it is template IoU having no
+opinion about a bare vertical bar — normalised to a square it overlaps the
+template about as well as it overlaps anything.
+
+So the aspect decides. Over all 22 glyphs on the five captures, every "1" is
+0.25-0.38 wide-over-tall and every other digit 0.62-0.88 — no overlap, a 1.6×
+gap, better separation than the matcher was ever going to give. `match_digit`
+is then asked only how well it matches that one candidate, against a looser
+sanity floor. `test_only_a_one_is_a_bare_bar` re-derives the separation from the
+goldens so the constant cannot drift from its evidence.
+
+Five captures, **20 of 20 counts**, none wrong and none abstained — up from 11
+of 16 this morning. The gag page is now read exactly.
+
+## A hurt toon teleported home forever (2026-07-29, from a live report)
+
+FM-34, and it is the first bug `--auto` could not have survived. A toon below
+the laff floor, standing in the TTC playground, ran the "back to playground"
+book sequence again and again and got nowhere.
+
+The laff floor had two enforcers and both answered a low dial with an *action*.
+`LOW_LAFF` mapped straight to `RESET`, so: book teleport → park in IDLE → the
+executor resumes the task from the playground → DRIVING → the dial still reads
+5 → fires again three seconds later. In a playground it is worse, because there
+is no *Back to Playground* button there and the reset detours through **Go
+Home** and the estate (FM-31) to arrive back where the toon was standing. And at
+START, `preflight` returned `REFUSE`, which `--auto` counts as a failed
+attempt — four polite retries inside a minute exhausted the repeat guard and
+stood the whole unattended run down.
+
+Neither enforcer was wrong about the number. What was missing was somewhere for
+**waiting** to live, because waiting is the only thing that raises it.
+
+`RECOVER_LAFF` is that place (`laff_recovery.py`, the usual four edits at the
+`mission_contracts` seam). It stands still — keys released, one dial read a
+second — until the toon is past `laff_floor + resume_margin`, then reports DONE
+and the runner resumes the leg **with no START button**, which is the whole
+point for an unattended run. Three things in it are load-bearing:
+
+* **The resume target is capped by the toon's maximum.** Floor 10 + margin 5 is
+  20 laff a 15-laff starter toon can never reach, and it would have waited for
+  it forever.
+* **Where it waits is the GRAPH KEY, never the name.** `CurrentArea` calls a TTC
+  street "Toontown Central" too, so a name test would wait out a street that
+  never heals. A toon demonstrably not in a playground gets ONE escalation into
+  the reset chain — the return-to-playground doing the thing it is actually
+  good at — and waits on the far side of it.
+* **The trip budget is refilled by a recovery, never by a re-entry.** That
+  distinction is the difference between one trip home and the FM-34 loop, since
+  the escalation ends in exactly the state that re-fires the detector.
+
+At the START gate the same floor is now `preflight`'s `HEAL` verdict and
+`AutoPilot.note_waiting`: the list and the pick are kept, the repeat counter is
+rolled back, and the retry has its own longer backoff. `heal_budget_s` (15 min)
+is the honest end for the one case none of this fixes — a toon parked on a
+STREET between tasks, where nothing drives it home. A "walk home and heal"
+detour, built like the gag-shop one, is the follow-up if that turns up live.
+
+One supporting fix: `live_laff()` now takes the NEWEST of every laff source
+instead of the first, and the loop reads the dial itself while parked in IDLE.
+The watchdog only reads on DRIVING ticks, so a healing toon was being judged
+forever on the reading that parked it — and in `--auto` that is the difference
+between resuming by itself and standing in the playground until a human
+presses START.
+
+**Live status: never run.** 20 tests in `test_laff_recovery.py` plus the auto
+and preflight cases; what none of them cover is a real hurt toon in a real
+playground.
+
+## The laff dial read 41 out of 18 all session (2026-07-29, from a live report)
+
+**Reported.** The toon standing at 18/18; `preflight GO: ready (laff=41, ...)`,
+`init: ... laff=41 / 18`, and `Laff  41 / 18` on the dashboard. 100 frames
+sampled out of `recordings/20260729-111100/` returned `41 / 18` at confidence
+**0.26** on 100 of 100 — a stable wrong answer, not a flake. A second report
+from the same session had it the other way round: `HEALING 5/15` while the dial
+read 5/17, current right and maximum wrong. Single-digit currents read fine
+throughout, which is why it looked intermittent.
+
+**Ground truth first.** The reader had never had any: it was calibrated on
+five reference screenshots and its own docstring's word for it. So
+`laff_ground_truth.json` — 100 frames from eight local recordings, 40 of them
+evenly spaced across the 20260729-103054 battle so the current value actually
+moves — every value read BY EYE off 10-20x nearest-neighbour crops, none of it
+from `read_laff`. That is the nametag lesson applied on purpose: the
+classifier's old "0 misclassifications" came from a label set the matcher under
+test had produced, and it was worthless. 81 of the 100 frames are legible and
+cover both single- and double-digit values in both eyes (5/17, 18/18, 17/17,
+11/17, 14/18, 15/18, 9/18, 2/23, 14/23, 17/23, 21/23, 23/23, 20/20); the other
+19 are loading screens, blackouts and one **sad state**, where the eyes are X'd
+out and there is no number to read at all. `evaluate_laff_reader.py` scores
+against it and reports wrong answers, reads-HIGH, abstentions and impossible
+pairs separately, because they are not the same kind of mistake.
+
+**What the harness said about the old reader.** 59 of 81 correct (72.8%),
+**22 wrong**, 19 of those reading HIGH — the dangerous direction, since a toon
+at 4 laff reading 41 passes the LOW_LAFF watchdog and the START gate and gets
+driven into a fight — **0 abstentions**, and an impossible `current > maximum`
+returned on **17 of 81 frames**.
+
+**Four causes, no one of which was the whole bug.** (1) The eye was a fixed
+sub-rectangle thresholded at a fixed grey with the rim removed by area; at 6 px
+the rim, the notch between the ovals and the digits are the same pixels. (2)
+Both matchers ran on a BINARISED mask, and a 5x8 px glyph binarised is nearly
+solid ink — the per-digit IoU scored `"4"` at 0.56 against a real `"8"`. (3)
+The whole-string fallback matched `_Atlas._num_masks`, which hstacks glyphs
+with a 1 px separator at font size 64 — a 1% gap where the game draws 20% — so
+its `"11"` is nearly a solid block and a real `##.##` scored 0.26 against it
+and 0.47 against `"17"`. (4) `_read_eye` took that fallback *unconditionally*
+whenever the per-digit vote fell under 0.5, which is exactly the 18/18 frame:
+per-digit `18` at 0.488, fallback `41` at 0.256, and 41 won.
+
+**Fix.** Region not rectangle (hole-filled ovals, flood-filled from a padded
+border so the notch is told from a digit's counter, eroded off the rim); grey
+not binary (normalised to the eye's own white level — `gag_reader`'s saturation
+argument again); templates rendered as STRINGS through the font's own advance
+widths, with `_num_masks` left alone because `gag_reader` and `indoor_ui` match
+badges against it; and the match ALIGNED, since a `"1"` is two pixels wide and
+half a pixel of phase halves the correlation — candidates are shortlisted
+cheaply and the top 12 re-scored with `matchTemplate` over a 1 px-padded crop.
+Plus three refusals: a confidence floor, a **margin** floor against the
+runner-up, and `current <= maximum`.
+
+**After.** 79 of 81 correct (97.5%), **0 wrong**, 0 reading high, 2
+abstentions, 0 impossible pairs, and 19 of 19 no-dial frames still abstain.
+The two abstentions are one blurred `"18"` that reads as `"16"` by eye at the
+pixel level, caught by the margin floor at 0.013 where every correct read
+clears 0.036. 2.2 ms/frame at ~1 Hz. Over 1600 unlabelled frames from four
+runs the abstention rate is 2-23% depending on how much of the run is spent in
+loading screens and battles, and no run produced a value outside its own toon's
+range. FM-39; unit tests in `test_laff_reader.py`, including a
+`GroundTruthTests` that scores the whole set when the recordings are present
+and skips when they are not.
+
+**Still open.** `MIN_MARGIN` is calibrated against two wrong samples — the
+idea (an ambiguous read is not an answer) is measured, its exact value is not.
+`laff_reader.py <frame.png>` now prints each eye's value, confidence and margin
+so a live run that starts abstaining says which eye refused and by how much.
 
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
@@ -1602,6 +1961,23 @@ non-green health lights, target-selection UI, reward screen).
       therefore for not running away from the common street case), sad state,
       lure/trap markers.
 
+## The X coordinate lost its minus sign (2026-07-29, offline, from HANDOVER_COORD_SIGN.md)
+
+Four live reproductions across three runs: the panel prints `(-58.336`, the
+bot records `+58.336`, and the mirrored pose inverts steering, fails every
+plan, and loops `--auto` through the reset chain — with dead reckoning
+*bridging* the flip rather than catching it. Root cause was one rasterisation
+away from invisible: the X row's minus (the only one drawn beside the opening
+`(`) renders 5x3 px as often as 5x2, and the old minus heuristic demanded
+aspect >= 1.8 — 5/3 = 1.67, so 933 of 1 061 negative-X rows in that
+afternoon's recordings read positive. The sign window is now classified
+(minus-bar / `(` / anything-else-abstains), an empty window is cross-examined
+for a border-clipped minus before it may mean "positive", and an
+unclassifiable sign rejects the row through the same placeholder path as a
+weak glyph so the x/y/z/h keying cannot shift. Adjacent-frame sign flips over
+~22 000 recorded frames: 28+ → 0. FAILURE_MODES.md **FM-42** has the full
+story; fixtures in `test_coordinate_detector.py::SignFlipFixtureTests`.
+
 ## M6 — Cog nametag classification improvement (may need user help)
 
 The YOLO detector is reliable; classification of which cog is not. Needed for
@@ -1629,5 +2005,12 @@ find-and-defeat tasks.
 
 ## M7 — Full loop
 
-- [ ] Wire everything into the autonomous loop.
-- [ ] Long-run stability: multi-task sessions with recovery.
+- [x] Wire everything into the autonomous loop — `--auto` / `auto_pilot.py`,
+      2026-07-29 (offline; see the section above). Task -> next task -> Toon HQ
+      for another when the list runs dry, with no human at the buttons.
+- [ ] Long-run stability: multi-task sessions with recovery. **This is now the
+      live test `--auto` is waiting for**: run it and watch the console for
+      `auto:` lines. Each lap should read survey/re-read -> start -> the task's
+      own log -> finished. A stand-down prints its reason and leaves the
+      buttons live, so a session that ends parked is diagnosable from the panel
+      message alone.

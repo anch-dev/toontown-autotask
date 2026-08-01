@@ -48,17 +48,77 @@ def _default_escape_pressed() -> bool:
     return escape_pressed()
 
 
+# How many of the coordinate panel's four numeric rows must PARSE for the
+# panel to count as on screen.  See :func:`coordinate_panel_readable`.
+EXIT_COORD_ROWS = 3
+
+
+def coordinate_panel_readable(result) -> bool:
+    """Is the F1 coordinate bubble on screen?  (the battle-exit signal)
+
+    The question the battle exit asks is "is the panel back", NOT "do I have a
+    position".  Those came apart in FM-37: the toon won a fight standing at
+    ``x = -248.569``, whose final ``9`` is a hair-thin call for the digit
+    matcher (score 0.861, margin 0.0138 against ``minimum_margin`` 0.015), so
+    ``coordinate_detector`` rejected that ROW — correctly, per FM-4, a weak
+    glyph must never emit a plausible-looking wrong number.  The other three
+    rows read perfectly.  But the probe was ``"x" in coords and "y" in
+    coords``, so a panel that was plainly on screen for 43 s answered "still
+    in the battle" on every frame, the fight timed out into a book reset and
+    the defeat was never banked.  A standing toon reads the same digits every
+    frame, so this is not a flake that clears: **any** coordinate containing a
+    ``9`` at the larger bubble size takes the whole x row with it, for as long
+    as the toon stands there.
+
+    So the test is STRUCTURAL: three of the four rows, whichever three.  A
+    coordinate row is an integer part, a decimal point and exactly three
+    fractional digits on a shared baseline inside the ROI, and three of them
+    stacked there is the bubble and essentially nothing else.  The ``x``/``y``
+    clause is kept as an OR purely so this can never be a regression — every
+    exit that fires today still fires.
+
+    Measured over 7 460 recorded BATTLE-state frames, ground truth from
+    ``combat_vision.find_panel`` (a CHOOSING panel is unambiguous; panel
+    segments <= 25 s apart are one fight, since a round movie is 12-17 s, and
+    the two longer gaps were confirmed by eye to be a toon standing on the
+    street).  Scored as the debounce actually runs it — consecutive accepts at
+    the machine's 0.4 s cadence, phase-swept over the 15 fps recordings and the
+    WORST phase reported:
+
+        3 913 frames, 18 blocks, toon certainly still fighting
+            x&y      16 accepts, longest run 1 of the 8 needed
+            3 rows    1 accept,  longest run 0
+            union    17 accepts, longest run 1        <- what ships
+        3 547 frames, 16 blocks, toon free (post-fight tails + two verified
+        stretches of a phantom battle the bot never left)
+            x&y     155 accepts, fires in 0 blocks
+            union   990 accepts, fires in 3 blocks, incl. the 65 s FM-37 one
+
+    Leaving a battle early is the dangerous direction (a false exit sends the
+    runner into a coordinate hunt and then a book reset the game will not serve
+    mid-fight), which is why the number that matters is the longest in-fight
+    run: 1 of 8.  Not a licence to lower ``exit_coords_reads`` — the margin IS
+    the debounce.
+    """
+    coordinates = getattr(result, "coordinates", None) or {}
+    if len(coordinates) >= EXIT_COORD_ROWS:
+        return True
+    return "x" in coordinates and "y" in coordinates
+
+
 def _default_coords_probe() -> Callable[[object], bool]:
     """Build the authoritative battle-exit probe: F1 coordinate panel readable.
 
-    The F1 coordinate panel is hidden by the game during a battle and only
-    becomes readable again while roaming the street, so a successful position
-    read is a near-zero-false-positive "battle is over" signal (measured
-    2026-07-24: 0 reads across 656 recorded battle frames; 60-100% on street
-    frames).  NOT zero, though: the battle camera swings between rounds and
-    some angles briefly uncover the panel mid-fight, which is why the exit
-    needs ``exit_coords_reads`` CONSECUTIVE reads and not one.  Lazy so
-    ``import combat_controller`` never drags in the OCR filter stack; one
+    The F1 coordinate bubble hangs over the toon's head, so a battle usually
+    parks it outside the ROI the reader watches and the panel reads empty for
+    the whole fight -- measured 2026-07-29 over 3 913 verified in-fight frames,
+    the exit rule accepts 0.43% of them and never twice in a row, against 28%
+    while the toon is roaming.  It is NOT hidden, though (the older claim in
+    this docstring), which is why the exit needs ``exit_coords_reads``
+    CONSECUTIVE reads and not one: between rounds the camera can put the toon
+    -- and the bubble with it -- straight back into the ROI.  What counts as a
+    read is :func:`coordinate_panel_readable`.  Lazy so ``import
+    combat_controller`` never drags in the OCR filter stack; one
     CoordinateReader is built and reused per battle.
     """
     from street_runtime import CoordinateReader
@@ -69,8 +129,7 @@ def _default_coords_probe() -> Callable[[object], bool]:
             _, result = reader.read(frame)
         except Exception:
             return False
-        coords = result.coordinates
-        return "x" in coords and "y" in coords
+        return coordinate_panel_readable(result)
 
     return probe
 
@@ -352,10 +411,26 @@ class BattleMachine:
         # Same idea for the gag panel, kept separately because the two do not
         # always parse on the same frame: this is the inventory the battle
         # report reads back, and it is only readable while the panel is up.
-        if battle_report._grid_legible(state):
+        # NOT simply the freshest legible frame -- a grid that read SHORT is a
+        # plausible-looking wrong bag, so a frame the sticky-note total
+        # corroborated is only replaced by another corroborated one
+        # (``battle_report.better_snapshot``).  Whatever staleness that costs is
+        # the staleness ``spent_gags`` was built to repair.
+        if battle_report.better_snapshot(self.summary.last_grid_state, state):
             self.summary.last_grid_state = state
             self.summary.last_grid_spent = len(self.summary.spent_gags)
         stable = self._tracker.update(state.phase)
+
+        # --- the pending gag's click registered?  Resolve it BEFORE the exit
+        # test below, which RETURNS: a fight that ends on the tick the movie
+        # starts would otherwise leave the killing blow unbilled, and the report
+        # would publish a bag one gag fuller than the toon is carrying.  Billing
+        # is still "the phase left CHOOSING and nowhere else" -- this only moves
+        # the question above a branch that can skip it.
+        if state.phase != CHOOSING and self._pending_commit:
+            self._maybe_commit()
+            self._pending_commit = False
+            self._pending_action = None
 
         # --- battle exit: F1 coordinate panel readable again (authoritative).
         coords_ok = bool(self._coords_probe(frame))
@@ -392,11 +467,8 @@ class BattleMachine:
                 self._maybe_retry_click(dbg)
         elif state.phase != CHOOSING:
             # The gag movie played (phase left CHOOSING) -> the click DID
-            # register.  Only NOW confirm the alternation parity (commit).
-            if self._pending_commit:
-                self._maybe_commit()
-                self._pending_commit = False
-                self._pending_action = None
+            # register.  The commit itself happened above, before the exit
+            # branch could return past it; what is left is the round bookkeeping.
             self._waiting_for_phase_change = False
             self._grid_retries = 0
 
