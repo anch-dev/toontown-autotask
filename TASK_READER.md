@@ -169,6 +169,16 @@ tasks are read off the book's ToonTasks page (5th tab), by
   page" with "the tab click never landed", and before `DONE_HUE` it also made a
   **completed** task look like an empty page: the tab was then clicked until the
   retries ran out and the reader returned nothing. See MILESTONE.md item 11.
+- **`classify_posters(frame)`** (2026-08-02) labels each detected poster green
+  or cream — a per-box `DONE`-band fraction against
+  `COMPLETE_POSTER_GREEN_FRAC` 0.30 (measured 0.79–0.80 green vs ≤ 0.013 cream
+  on every fixture). Pure CV, no OCR: it is the completion *census* behind
+  `live_task_reader.read_tasks_via_book_ex`'s `quick_probe`, which lets the
+  believed-complete verification say "done" the moment the page is captured
+  instead of after (or dependent on) the parse. The rule its consumers must
+  keep: **all-green means done, but any cream poster makes colour
+  inconclusive** — `1_of_3_defeated.png` is a user-completed task's green card
+  sitting above the bot's still-running cream hunt.
 
 ## Bake-off (per-line exact matches, all reference images)
 

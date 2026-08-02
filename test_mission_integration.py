@@ -765,5 +765,67 @@ class KeyControllerGatingTests(unittest.TestCase):
         self.assertTrue(controller.enabled)
 
 
+class RequestResetTests(unittest.TestCase):
+    """The executor's escape hatch: divert into the RESET chain on request.
+
+    Callable from the terminal states -- that is where the executor stands
+    when it decides (a FAILED mission, the DONE an indoor approach parked on).
+    """
+
+    def _failed_runner(self, handler) -> MissionRunner:
+        runner = MissionRunner(
+            two_leg_mission(), handlers={MissionRunner.RESET: handler}
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))  # DRIVING
+        runner.update(obs(1.0, black=True), snap(1.0, black=True))  # FAILED
+        self.assertEqual(runner.state, MissionRunner.FAILED)
+        return runner
+
+    def test_a_request_from_failed_runs_the_reset_handler(self) -> None:
+        handler = ScriptedHandler([
+            HandlerResult.busy(),
+            HandlerResult.done("teleported"),
+        ])
+        runner = self._failed_runner(handler)
+        runner.request_reset("indoor visit stuck", snap(2.0))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertIsNone(runner.failure)          # an unhandled failure tick
+        self.assertEqual(handler.entered, 1)       # exits the live loop
+        directive = runner.update(obs(3.0), snap(3.0))
+        self.assertEqual(directive.state, MissionRunner.RESET)
+        directive = runner.update(obs(4.0), snap(4.0))
+        # The completed reset parks in IDLE with controls off, exactly as a
+        # watchdog-fired reset does -- the executor's resume takes it there.
+        self.assertEqual(directive.state, MissionRunner.IDLE)
+        self.assertFalse(directive.controls_enabled)
+
+    def test_a_request_from_done_runs_the_reset_handler(self) -> None:
+        handler = ScriptedHandler([HandlerResult.done("teleported")])
+        runner = MissionRunner(
+            Mission(name="one", legs=(
+                Leg("loopylane", AdjacentTarget("mml-tunnel")),
+            )),
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(
+            obs(1.0, ready=True, arrived=True), snap(1.0, ready=True)
+        )
+        self.assertEqual(runner.state, MissionRunner.DONE)
+        runner.request_reset("expected UI never appeared", snap(2.0))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        directive = runner.update(obs(3.0), snap(3.0))
+        self.assertEqual(directive.state, MissionRunner.IDLE)
+
+    def test_a_request_never_stomps_a_running_recovery(self) -> None:
+        handler = ScriptedHandler([HandlerResult.busy(), HandlerResult.busy()])
+        runner = self._failed_runner(handler)
+        runner.request_reset("first", snap(2.0))
+        runner.update(obs(3.0), snap(3.0))
+        runner.request_reset("second", snap(3.5))  # ignored: RESET is running
+        self.assertEqual(handler.entered, 1)
+        self.assertEqual(runner.state, MissionRunner.RESET)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1797,6 +1797,125 @@ hop either way), whether an arc at walking speed frees the geometry the bot
 actually gets caught on, and whether `escape_units` 8 is the right line between
 "slid free" and "shuffled in place". Every round prints one `unstick:` line.
 
+## The post-completion book marathon was cut down (2026-08-02, offline)
+
+**Asked for.** A completed task used to spend a long stretch parked in the
+book: the VERIFY read OCR'd the whole ToonTasks page just to answer "is it
+done?", the ack then re-read the *same page* a second time to ask "so what's
+next?", and the next task's return leg opened the book a third time for Back
+to Playground. Separately, every book location read ("You are in:") paid
+PaddleOCR — seconds per read, plus a many-second engine build on the first
+one — for a two-line closed vocabulary.
+
+**Three changes, two of the three trips left.**
+
+*The completion verdict is now colour, not OCR.* A finished task's card is
+REPLACED by its pale-green turn-in poster, so
+`task_reader.classify_posters` (pure CV: `detect_task_cards` + a per-box
+DONE-hue fraction — measured 0.79–0.80 green vs ≤ 0.013 cream over every
+fixture) censuses the page the moment it is captured, and
+`read_tasks_via_book_ex` hands the census to the verify read *before* the OCR
+parse starts. A page whose EVERY poster is green is the single supported task
+finished; `BookProgressProbe.pump` delivers `pending=False` to the executor
+right then, independent of whether the parse even succeeds. The conservative
+clause matters: `1_of_3_defeated.png` shows a green card sitting right above
+a still-running cream hunt (the user can carry a finished task the bot never
+touched), so **any cream poster makes the colours inconclusive** and the OCR
+verdict decides exactly as before — which is also the fallback whenever no
+green is seen at all (a part-done hunt still gets its N/M read).
+
+*The verify read's parse IS the refresh.* When a read concludes "complete"
+(by census or by the card being gone), its report is kept and
+`take_refresh` hands it to `task_finished`, which used to start a second
+book trip for the identical page. If the ack beats the parse out of the
+book, the probe's `on_refresh` lands it moments later; only a parse that
+genuinely *failed* still costs the old second trip (`on_refresh_failed` →
+`start_task_refresh`). A book-*count* completion (N/M met with the card
+still listed) deliberately does not fold: that report still lists the
+finished card, and re-offering it as an option is FM-22's re-run shape.
+
+*The map page's location is template-matched, OCR only as fallback.*
+`book_reset.read_location_by_template`: the "You are in:" box is split into
+ink-line strips and read with `task_reader.RenderedLineReader`. The street
+line separates strongly (`Punchline Place` 0.754 vs 0.516 runner-up;
+`Playground` 0.929 vs 0.454) and every street names its playground uniquely,
+so line 1 — weaker, because all candidates share the "You are in:" prefix —
+only decides when line 2 says "Playground" (prefix located at 0.752, cropped
+off, names matched 0.451 vs 0.335). Any miss, margin failure or
+line-1/line-2 disagreement returns None and PaddleOCR runs as before, so an
+estate, a cog HQ or a clipped frame degrade to today's behaviour, not to a
+guess. 8–26 ms measured on the reference captures, and the reset path no
+longer needs paddle at all when the templates hit.
+
+**What was NOT folded:** the third book open — the RETURNING leg's actual
+Back-to-Playground teleport. It is a game action decided *after* the next
+START (preflight can refuse, auto can park, the turn-in can be on the current
+street), so firing it speculatively from the verify trip risks teleporting a
+toon whose next task never starts. It stays a separate, deliberate open.
+
+Tests: `FoldedVerifyReadTests` (probe verdict/fold semantics),
+`PosterColourTests` (census on every fixture, including the two-card page
+that forbids "any green = done"), `TestLocationTemplates` (both real map
+captures read; gag page, street scene and empty frames refused; OCR proven
+unconsulted on a template hit). **Untested live:** the census and template
+scores rest on the existing captures — the first live completed-task lap
+wants watching for a page the fixtures never showed.
+
+## The indoor recovery pipeline — hopeless parks now go home (2026-08-02, offline)
+
+**Asked for**, off two live observations in `algans_notes.md`: "indoor bot
+failure did not lead to recovery pipeline" and "incorrect door entry leads to
+'mission complete' rather than unexpected door entry". Both ended the same
+way — the visit mission reports DONE (or FAILED), the indoor machine degrades
+to park-and-wait-for-the-user, and an unattended run stands there forever.
+
+**The escape hatch is the reset chain the run already trusts.**
+`MissionRunner.request_reset(reason, snapshot)` enters RESET from anywhere
+outside a running recovery — including the terminals, which is where the
+executor stands when it decides — and the registered book handler drives the
+same Shticker-book → Back-to-Playground sequence every watchdog escalates
+into. The reset parks in IDLE and the executor's existing `_after_reset`
+resumes the task from the playground, bounded by `max_resets` exactly as a
+watchdog reset is. No new FSM state, no new handler.
+
+**Three triggers, all executor-side:**
+
+* *"Mission complete" but the expected UI never appeared.* `IndoorVisit` grew
+  an opt-in give-up clock (`give_up_s`, None by default — preflight's restock
+  trips are untouched): parked AT_NPC with the interior unknown, or with the
+  exit route dead, or with NOTHING ever observed — no UI recognised **and**
+  the coordinate panel never once occluded (the fallback watcher still
+  BEFORE) — for `give_up_s` raises a one-shot `ESCALATE`. The executor
+  enables it only when a UI reader is wired (without one "no UI seen" is not
+  evidence; the bot never looked) at `indoor_give_up_s`, default 30 s.
+  Evidence of a conversation — a recognised UI, an occluded panel — clears
+  the clock, and the user's own walk-out still beats it at any moment.
+* *A FAILED mission,* RUN or VERIFY phase: instead of `_park_failed` where
+  the toon stands, request the reset and retry from the playground. Two
+  refusals keep it a recovery rather than a loop: a FAILED on the heels of a
+  RESET (the chain itself just failed) parks, and an exhausted `resets`
+  budget parks. A VERIFY-phase failure re-enters VERIFY after the reset (via
+  `_verify_after_reset`), because a resume into RUN with a full tally would
+  never re-open the book.
+* *The exit-route special case:* `abandon_exit` after a FINISHED conversation
+  means the visit is complete bar the walk-out — so the escalation flags
+  `_complete_after_reset` and the landed reset ACKS the task from the
+  playground instead of driving back to a building with nothing left in it.
+
+Fakes without `request_reset` (and every caller that passes no `give_up_s` /
+no reader) keep the old park behaviour byte-for-byte — the executor falls
+back to parking whenever the chain is unavailable.
+
+Tests: `RequestResetTests` (runner: entry from FAILED/DONE, no stomping a
+running recovery), `GiveUpEscalationTests` (indoor: each hopeless shape, the
+evidence-clears-the-clock case, the walk-out still winning),
+`MissionFailureRecoveryTests` + `IndoorRecoveryTests` (executor: request →
+RESET → IDLE → resume/ack, the failed-reset and budget parks, the old-runner
+fallback). **Untested live:** whether the book serves "Back to Playground"
+from *inside* a toon building — if the button is absent there, the handler's
+existing Go Home detour (FM-31) is the degradation, which still ends in a
+playground.
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.

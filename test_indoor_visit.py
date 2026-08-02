@@ -13,6 +13,7 @@ from indoor_visit import (
     CAMERA_IN,
     CAMERA_OUT,
     DONE,
+    ESCALATE,
     LEAVE,
     WAIT,
     IndoorVisit,
@@ -336,6 +337,89 @@ class InteriorChoiceTests(unittest.TestCase):
         for now, ready in ((12.0, False), (13.0, False), (14.0, False),
                            (16.0, True), (18.0, True), (20.0, True)):
             self.assertEqual(drive.tick(now, ready=ready), WAIT)
+
+
+class GiveUpEscalationTests(unittest.TestCase):
+    """The opt-in ESCALATE: a hopeless park asks for the reset, once.
+
+    ``give_up_s`` is None by default and everything above this class proves the
+    default parks forever; here the caller (the task executor) has opted in.
+    """
+
+    def test_an_unidentifiable_spawn_escalates_after_the_window(self) -> None:
+        drive = _visit(LAYOUTS, locate_timeout_s=8.0, give_up_s=10.0)
+        drive.enter()
+        drive.locate((200.0, 200.0))
+        self.assertEqual(drive.tick(12.0, position=(200.0, 200.0)), WAIT)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+        self.assertIsNone(drive.visit.interior)
+        # The clock starts on the first hopeless AT_NPC tick...
+        self.assertEqual(drive.tick(13.0), WAIT)
+        self.assertEqual(drive.tick(22.9), WAIT)
+        # ...and fires once, keeping the reason LOCATING wrote.
+        self.assertEqual(drive.tick(23.1), ESCALATE)
+        self.assertIn("not graphed", drive.visit.reason)
+        for now in (24.0, 40.0, 90.0):
+            self.assertEqual(drive.tick(now), WAIT)
+        self.assertEqual(drive.actions.count(ESCALATE), 1)
+
+    def test_no_ui_ever_seen_at_the_npc_escalates(self) -> None:
+        """'Mission complete' but the expected UI never appeared -- the wrong
+        door's signature: the bot stands at a spot with no NPC screen, the
+        coordinate panel readable the whole time."""
+        drive = _visit(give_up_s=10.0)
+        drive.enter()
+        drive.locate((0.3, -1.6))
+        drive.tick(9.0, mission_done=True)
+        self.assertEqual(drive.tick(10.0), WAIT)       # clock starts
+        self.assertEqual(drive.tick(19.9), WAIT)
+        self.assertEqual(drive.tick(20.1), ESCALATE)
+        self.assertIn("no NPC UI", drive.visit.reason)
+        self.assertFalse(drive.visit.exit_route_failed)
+
+    def test_an_occluded_panel_is_evidence_and_clears_the_clock(self) -> None:
+        """A UI covering the readout means a conversation IS happening; the
+        visit must run its normal course however long that takes."""
+        drive = _visit(give_up_s=10.0)
+        drive.enter()
+        drive.locate((0.3, -1.6))
+        drive.tick(9.0, mission_done=True)
+        drive.tick(10.0)
+        # Panel occluded from 11s: the fallback watcher goes TALKING at 12.5
+        # and hopelessness clears -- no escalation however long the UI is up.
+        for now in (11.0, 12.0, 13.0, 20.0, 30.0, 40.0):
+            self.assertEqual(drive.tick(now, ready=False), WAIT)
+        # The panel returning still ends the conversation the normal way.
+        drive.tick(41.0)
+        self.assertEqual(drive.tick(42.5), LEAVE)
+        self.assertNotIn(ESCALATE, drive.actions)
+
+    def test_a_failed_exit_route_escalates_as_complete(self) -> None:
+        """The conversation finished but the walk-out would not build: the
+        caller's reset IS the walk-out, and the flags say so."""
+        drive = _visit(give_up_s=10.0)
+        drive.enter()
+        drive.locate((0.3, -1.6))
+        drive.tick(9.0, mission_done=True)
+        self.assertEqual(drive.talk(), LEAVE)
+        drive.visit.abandon_exit()
+        self.assertEqual(drive.tick(16.0), WAIT)       # clock starts
+        self.assertEqual(drive.tick(25.9), WAIT)
+        self.assertEqual(drive.tick(26.1), ESCALATE)
+        self.assertTrue(drive.visit.exit_route_failed)
+        self.assertTrue(drive.visit.conversation_over)
+        self.assertIn("no route leads back", drive.visit.reason)
+
+    def test_the_users_walk_out_still_beats_the_clock(self) -> None:
+        """The exit watcher outranks the give-up: a blackout round-trip ends
+        the visit even while the park is hopeless."""
+        drive = _visit(LAYOUTS, locate_timeout_s=8.0, give_up_s=30.0)
+        drive.enter()
+        drive.locate((200.0, 200.0))
+        drive.tick(12.0, position=(200.0, 200.0))      # parks, interior None
+        drive.tick(13.0)
+        self.assertEqual(drive.walk_out(t0=20.0), DONE)
+        self.assertNotIn(ESCALATE, drive.actions)
 
 
 class WalkOutTests(unittest.TestCase):

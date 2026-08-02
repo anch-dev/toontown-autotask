@@ -809,5 +809,48 @@ class TasksPagePredicateTests(unittest.TestCase):
             self.skipTest("no other book-page captures")
 
 
+@unittest.skipUnless(REFERENCE.exists(), "ToonTasks page capture missing")
+class PosterColourTests(unittest.TestCase):
+    """classify_posters: the pure-CV completion probe (colour only, no OCR).
+
+    The census exists so a believed-complete task's verification does not
+    have to wait for -- or survive -- the OCR parse: a page whose EVERY
+    poster is the pale-green turn-in card is the single supported task
+    finished.  The 1_of_3 fixture is the page that forbids anything looser: a
+    green card sits right above a still-running cream hunt.
+    """
+
+    def _classify(self, path):
+        import task_reader as tr
+
+        return [is_complete for _box, is_complete in
+                tr.classify_posters(_load(path))]
+
+    def test_a_finished_tasks_poster_reads_complete(self):
+        self.assertEqual(self._classify(COMPLETE_REFERENCE), [True])
+        self.assertEqual(self._classify(COMPLETE_BUILDING_REFERENCE), [True])
+
+    def test_active_posters_read_cream(self):
+        self.assertEqual(self._classify(REFERENCE), [False])
+        self.assertEqual(self._classify(DELIVER_REFERENCE), [False])
+        self.assertEqual(self._classify(RECOVER_REFERENCE), [False])
+        self.assertEqual(self._classify(TWO_CARD_REFERENCE), [False, False])
+
+    def test_a_green_card_beside_a_running_hunt_is_not_all_green(self):
+        """The page that makes 'any green card = done' WRONG: the green card
+        is some other task's turn-in and the cream card is still hunting."""
+        for path in PART_FILLED_REFERENCES:
+            self.assertEqual(self._classify(path), [True, False], str(path))
+
+    def test_empty_and_none_frames_are_safe(self):
+        import numpy as np
+
+        import task_reader as tr
+
+        self.assertEqual(tr.classify_posters(None), [])
+        self.assertEqual(
+            tr.classify_posters(np.zeros((600, 800, 3), np.uint8)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

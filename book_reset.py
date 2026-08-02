@@ -10,9 +10,12 @@ playground") and a ground-truth location sensor for lost-position recovery.
 
 Design mirrors :mod:`combat_actions`: pure geometry + a thin, dependency
 injected click layer with a ``dry_run`` mode, so everything is exercisable
-offline.  Nothing heavy is imported at module load -- PaddleOCR (for the
-location text) and pyautogui (for real clicks) are both lazy, so importing
-this module never pulls paddle/torch/cv2 into the process.
+offline.  Nothing heavy is imported at module load -- the location text's
+template matcher (cv2 + task_reader), its PaddleOCR fallback and pyautogui
+(for real clicks) are all lazy, so importing this module never pulls
+paddle/torch/cv2 into the process.  The location is template-matched first
+(closed vocabulary, milliseconds); PaddleOCR only runs for whatever the
+templates refuse.
 
 Calibration provenance (both 800x600 Toontown Realms captures, which the
 user confirms are pixel-identical to TTR -- see BOOK_RESET.md):
@@ -430,7 +433,179 @@ def detect_options_icon(frame: Optional[np.ndarray]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Location text OCR (lazy PaddleOCR; closed-vocabulary snapping)
+# Location text by TEMPLATE MATCHING (primary; the closed vocabulary makes it
+# possible) -- OCR below is the fallback
+# ---------------------------------------------------------------------------
+#
+# The "You are in:" box is two centred lines of the game GUI font over a fixed
+# ROI, drawn from a vocabulary of 7 playgrounds x ~20 street words -- exactly
+# the shape task_reader's RenderedLineReader was built for, and PaddleOCR
+# (seconds of CPU per read, plus a many-second first-call engine build) was
+# always overkill for it.  Measured on the two real map captures (2026-08-02):
+#
+#   line 2, whole-line: 'Punchline Place' 0.754 (runner-up 0.516),
+#                       'Playground'      0.929 (runner-up 0.454)
+#   line 1 is weaker because every candidate shares the "You are in:" prefix
+#   (~40% of the line) and the tail sits on the page-spine shading, so it is
+#   read in two steps: locate the prefix (scores 0.752 on both captures),
+#   crop it off, then whole-line match the remainder against the playground
+#   names alone -- 'Toontown Central' 0.451 vs 0.335 for the runner-up.
+#
+# The acceptance rules lean on the STREET line: every street name belongs to
+# exactly one playground, so a confidently-read street IS the playground and
+# line 1 is only decisive when line 2 says "Playground".  Any miss, margin
+# failure, or line-1/line-2 disagreement returns None and the OCR fallback
+# runs exactly as before -- an estate ("...'s Estate" is in no vocabulary), a
+# cog HQ, a clipped frame all degrade to today's behaviour, not to a guess.
+LOCATION_PREFIX = "You are in:"
+# Line-2 accepts sit far under the measured trues (0.754/0.929) and far over
+# the measured runner-ups (0.516/0.454).
+LOC_TMPL_LINE2_ACCEPT = 0.60
+LOC_TMPL_LINE2_MARGIN = 0.10
+# Line-1 accepts hug the measured 0.451-vs-0.335 separation more tightly --
+# the price of the shared prefix -- which is why the street line outranks it.
+LOC_TMPL_PG_ACCEPT = 0.40
+LOC_TMPL_PG_MARGIN = 0.06
+LOC_TMPL_PREFIX_ACCEPT = 0.55
+# A text row must be at least this tall (fraction of frame height) and this
+# many ink columns wide before it counts as a line; the map page's text is
+# ~0.02 of the frame tall.
+LOC_TMPL_MIN_LINE_H_FRAC = 0.008
+LOC_TMPL_MIN_INK_COLS = 8
+
+_LINE_READER = None
+
+
+def _get_line_reader():
+    """task_reader's rendered-line matcher, built once (lazy: cv2 + PIL)."""
+    global _LINE_READER
+    if _LINE_READER is None:
+        from task_reader import RenderedLineReader
+
+        _LINE_READER = RenderedLineReader()
+    return _LINE_READER
+
+
+def _location_line_strips(frame: np.ndarray) -> List[np.ndarray]:
+    """The "You are in:" box -> one padded gray strip per text line.
+
+    Ink is "every channel dark" (the same channel-order-independent gate as
+    :func:`_location_text_score`); rows of ink are grouped into bands and each
+    band cropped to its ink columns with the 3 px pad
+    ``RenderedLineReader.whole_line_score`` expects around a strip.
+    """
+    import cv2 as cv
+
+    h, w = frame.shape[:2]
+    x0f, y0f, fwf, fhf = LOCATION_ROI_FRAC
+    pad = round(0.01 * h)
+    y0, y1 = max(0, round(y0f * h) - pad), min(h, round((y0f + fhf) * h) + pad)
+    x0, x1 = max(0, round(x0f * w) - pad), min(w, round((x0f + fwf) * w) + pad)
+    roi = frame[y0:y1, x0:x1]
+    if roi.size == 0 or roi.ndim != 3:
+        return []
+    gray = cv.cvtColor(roi, cv.COLOR_BGR2GRAY)
+    ink = np.all(roi.astype(np.int16) <= LOCATION_INK_LEVEL, axis=-1)
+    rows = ink.mean(axis=1)
+    min_h = max(4, round(LOC_TMPL_MIN_LINE_H_FRAC * h))
+    bands: list[tuple[int, int]] = []
+    start = None
+    for i, row_frac in enumerate(rows):
+        if row_frac > 0.02:
+            if start is None:
+                start = i
+        elif start is not None:
+            if i - start >= min_h:
+                bands.append((start, i))
+            start = None
+    if start is not None and len(rows) - start >= min_h:
+        bands.append((start, len(rows)))
+    strips: List[np.ndarray] = []
+    for b0, b1 in bands:
+        cols = np.where(ink[b0:b1].any(axis=0))[0]
+        if len(cols) < LOC_TMPL_MIN_INK_COLS:
+            continue
+        yy0, yy1 = max(0, b0 - 3), min(gray.shape[0], b1 + 3)
+        xx0 = max(0, int(cols.min()) - 3)
+        xx1 = min(gray.shape[1], int(cols.max()) + 4)
+        strips.append(gray[yy0:yy1, xx0:xx1])
+    return strips
+
+
+def _best_two(reader, strip: np.ndarray,
+              candidates: Sequence[str]) -> tuple[tuple[float, str], float]:
+    """((best_score, best_text), runner_up_score) over whole-line matches."""
+    best, best_text, second = 0.0, "", 0.0
+    for cand in candidates:
+        s = reader.whole_line_score(strip, cand)
+        if s > best:
+            best, second, best_text = s, best, cand
+        elif s > second:
+            second = s
+    return (best, best_text), second
+
+
+def read_location_by_template(
+        frame: Optional[np.ndarray]) -> Optional[LocationReading]:
+    """Template-match the "You are in:" box; None means "let OCR decide".
+
+    Returns a reading only when BOTH lines resolved (the street line as a
+    street or the literal "Playground") and nothing disagreed -- a partial
+    answer here would cost the caller the street half of CurrentArea, which
+    seeds the graph every plan runs in.
+    """
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return None
+    try:
+        reader = _get_line_reader()
+        strips = _location_line_strips(frame)
+    except Exception:
+        return None                      # no cv2/PIL -> OCR's problem
+    if len(strips) < 2:
+        return None
+    # Line 2 first: the strong signal, and it usually settles the playground.
+    (l2_score, l2_text), l2_second = _best_two(
+        reader, strips[1], list(vocab.ALL_STREETS) + [PLAYGROUND_WORD])
+    if (l2_score < LOC_TMPL_LINE2_ACCEPT
+            or l2_score - l2_second < LOC_TMPL_LINE2_MARGIN):
+        return None
+    in_pg = l2_text == PLAYGROUND_WORD
+    street = None if in_pg else l2_text
+    owner = None
+    if street is not None:
+        owner = next((pg for pg, streets in vocab.STREETS.items()
+                      if street in streets), None)
+    # Line 1: crop the shared prefix off, then match the playground names.
+    pg_read, pg_score = None, 0.0
+    prefix_score, _px0, px1 = reader._locate(strips[0], LOCATION_PREFIX)
+    if (prefix_score >= LOC_TMPL_PREFIX_ACCEPT
+            and px1 < strips[0].shape[1] - LOC_TMPL_MIN_INK_COLS):
+        rest = strips[0][:, px1:]
+        cols = np.where((rest <= LOCATION_INK_LEVEL).any(axis=0))[0]
+        if len(cols) >= LOC_TMPL_MIN_INK_COLS:
+            rest = rest[:, max(0, int(cols.min()) - 3):int(cols.max()) + 4]
+            (best, text), second = _best_two(reader, rest, vocab.PLAYGROUNDS)
+            if (best >= LOC_TMPL_PG_ACCEPT
+                    and best - second >= LOC_TMPL_PG_MARGIN):
+                pg_read, pg_score = text, best
+    if street is not None:
+        if pg_read is not None and pg_read != owner:
+            return None                  # the two lines disagree -> OCR
+        playground = owner               # the street names its playground
+    else:
+        playground = pg_read
+    if playground is None:
+        return None
+    scores = [s for s in (l2_score, pg_score) if s > 0]
+    confidence = float(sum(scores) / len(scores))
+    raw = f"{LOCATION_PREFIX} {playground} / {street or PLAYGROUND_WORD}"
+    return LocationReading(playground, street, raw, confidence,
+                           in_playground=in_pg)
+
+
+# ---------------------------------------------------------------------------
+# Location text OCR (lazy PaddleOCR; closed-vocabulary snapping) -- the
+# fallback for whatever the templates refuse
 # ---------------------------------------------------------------------------
 
 _YOU_ARE_IN = re.compile(r"(?i)\byou\s*are\s*in\b\s*:?\s*")
@@ -598,12 +773,21 @@ def read_location(frame: Optional[np.ndarray],
                   ) -> Optional[LocationReading]:
     """Read the "You are in:" box off a map-page frame.
 
-    Returns None if no OCR backend is available (paddle not installed) or the
-    frame is empty; otherwise a :class:`LocationReading` (possibly with
-    unresolved fields if the text could not be snapped).
+    Template matching first (:func:`read_location_by_template` -- the box is a
+    closed vocabulary in a rendered font, and matching it costs milliseconds
+    where PaddleOCR costs seconds plus a many-second first-call engine build);
+    the OCR runs only for whatever the templates refuse.
+
+    Returns None if the templates refused AND no OCR backend is available
+    (paddle not installed) or the frame is empty; otherwise a
+    :class:`LocationReading` (possibly with unresolved fields if the text
+    could not be snapped).
     """
     if frame is None or frame.size == 0:
         return None
+    loc = read_location_by_template(frame)
+    if loc is not None:
+        return loc
     if ocr is None:
         ocr = get_default_ocr()
     if ocr is None:

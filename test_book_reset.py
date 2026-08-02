@@ -290,6 +290,59 @@ class TestLocationOcrGolden(unittest.TestCase):
         self.assertEqual(loc.street, "Punchline Place")
 
 
+@unittest.skipUnless(HAVE_CV2 and os.path.exists(MAP_IMG),
+                     "cv2 or map capture missing")
+class TestLocationTemplates(unittest.TestCase):
+    """The template matcher that replaced OCR as the location's primary read.
+
+    The "You are in:" box is a closed vocabulary in a rendered font, so it is
+    matched like a task card's body line (task_reader.RenderedLineReader)
+    instead of OCR'd: milliseconds against PaddleOCR's seconds-plus-engine
+    build.  OCR remains the fallback for whatever the templates refuse.
+    """
+
+    def test_street_map_reads_by_template(self):
+        loc = br.read_location_by_template(br._load_frame(MAP_IMG))
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertEqual(loc.street, "Punchline Place")
+        self.assertFalse(loc.in_playground)
+        self.assertGreater(loc.confidence, 0.0)
+
+    def test_playground_map_reads_in_playground(self):
+        if not os.path.exists(PLAYGROUND_MAP_IMG):
+            self.skipTest("playground map capture missing")
+        loc = br.read_location_by_template(br._load_frame(PLAYGROUND_MAP_IMG))
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertIsNone(loc.street)
+        self.assertTrue(loc.in_playground)
+
+    def test_non_map_pages_are_refused_not_guessed(self):
+        """A refusal hands over to OCR; a guess would teleport the wrong way."""
+        for path in (GAG_IMG, GAG_IMG_2, STREET_IMG):
+            if not os.path.exists(path):
+                continue
+            self.assertIsNone(
+                br.read_location_by_template(br._load_frame(path)), path)
+
+    def test_read_location_prefers_templates_over_ocr(self):
+        """On a readable map page the OCR backend must never be consulted."""
+
+        class MustNotBeCalled:
+            def read_lines(self, roi):
+                raise AssertionError("OCR ran despite a template read")
+
+        loc = br.read_location(br._load_frame(MAP_IMG), ocr=MustNotBeCalled())
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc.playground, "Toontown Central")
+
+    def test_none_and_empty_frames_are_safe(self):
+        self.assertIsNone(br.read_location_by_template(None))
+        self.assertIsNone(
+            br.read_location_by_template(np.zeros((0, 0, 3), np.uint8)))
+
+
 # --------------------------------------------------------------------------
 # Action sequences
 # --------------------------------------------------------------------------

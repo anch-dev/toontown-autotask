@@ -40,6 +40,7 @@ movement key is down, so this holds.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
@@ -198,29 +199,63 @@ def is_tasks_page(frame) -> bool:
     return page_title_score(frame, TASKS_PAGE_TITLE) >= PAGE_TITLE_ACCEPT
 
 
-def read_tasks_via_book(
+@dataclass
+class BookTasksRead:
+    """One trip's whole answer: the parsed slots plus the cheap poster census.
+
+    ``complete_posters`` / ``active_posters`` are counted by poster COLOUR
+    (:func:`task_reader.classify_posters` -- pure CV, no OCR) the moment the
+    page is reached, so they are trustworthy even when the parse itself fails.
+    """
+
+    slots: "list[SlotReading]"
+    page_reached: bool = False
+    complete_posters: int = 0
+    active_posters: int = 0
+
+    @property
+    def only_complete_posters(self) -> bool:
+        """Every poster on the page is a finished task's green turn-in card.
+
+        With single-task support this IS "the bot's task finished": its card
+        was replaced by a green poster and no cream (still running) poster is
+        left to be anybody's active task.  A cream poster alongside makes the
+        colours inconclusive -- the green card could be a stale user-completed
+        task next to the bot's still-running one (the 1_of_3_defeated fixture)
+        -- and the caller must fall back on the parse.
+        """
+        return self.complete_posters > 0 and self.active_posters == 0
+
+
+def read_tasks_via_book_ex(
     *,
     capture_fn,
     frame_size=None,
     offset=(0, 0),
     dry_run: bool = False,
     reader=None,
-):
-    """Book -> TASKS tab -> read the page -> close.  Returns [SlotReading].
+    quick_probe=None,
+) -> BookTasksRead:
+    """Book -> TASKS tab -> poster census -> OCR parse -> close.
 
     The tab-click predicate is :func:`is_tasks_page`, not "the book is open":
     the book remembers its last page, so an openness-only predicate lets
     ``_click_until`` return without ever clicking the tab (the bug that broke
     the map page -- see book_reset.BUTTON_BAND_FRAC).
 
-    Returns ``[]`` when the page could not be reached, and ``[]`` again for a
-    toon with no tasks -- INIT treats both as "no tasks offered", the same
-    outcome either way.  The two are no longer confused *upstream* of this,
-    though: the predicate reads the page title, so an empty page still satisfies
-    it and the tab is clicked once rather than ``retries`` times.
+    ``quick_probe(complete_posters, active_posters)``, if given, is called as
+    soon as the page frame is captured -- BEFORE the OCR parse -- so a caller
+    waiting only for "did my task finish?" can act seconds before the parse
+    lands (the census is worker-thread cheap; navigate_mission's progress
+    probe reads it mid-flight).
+
+    ``slots`` is ``[]`` when the page could not be reached, and ``[]`` again
+    for a toon with no tasks -- INIT treats both as "no tasks offered", the
+    same outcome either way; ``page_reached`` tells them apart when a caller
+    cares.
     """
     from book_reset import BookResetActions, TASKS_TAB_FRAC
-    from task_reader import read_task_page
+    from task_reader import classify_posters, read_task_page
 
     actions = BookResetActions(
         capture_fn=capture_fn,
@@ -229,10 +264,47 @@ def read_tasks_via_book(
         dry_run=dry_run,
     )
     if not actions.open_book():
-        return []
+        return BookTasksRead(slots=[])
     reached = actions._click_until(
         TASKS_TAB_FRAC, "goto tasks page", is_tasks_page
     )
-    slots = read_task_page(capture_fn(), reader) if reached else []
+    complete = active = 0
+    slots: "list[SlotReading]" = []
+    if reached:
+        frame = capture_fn()
+        for _box, is_complete in classify_posters(frame):
+            if is_complete:
+                complete += 1
+            else:
+                active += 1
+        if quick_probe is not None:
+            try:
+                quick_probe(complete, active)
+            except Exception:
+                pass
+        slots = read_task_page(frame, reader)
     actions.close_book()
-    return slots
+    return BookTasksRead(
+        slots=slots,
+        page_reached=bool(reached),
+        complete_posters=complete,
+        active_posters=active,
+    )
+
+
+def read_tasks_via_book(
+    *,
+    capture_fn,
+    frame_size=None,
+    offset=(0, 0),
+    dry_run: bool = False,
+    reader=None,
+):
+    """Back-compat wrapper: :func:`read_tasks_via_book_ex`'s slots alone."""
+    return read_tasks_via_book_ex(
+        capture_fn=capture_fn,
+        frame_size=frame_size,
+        offset=offset,
+        dry_run=dry_run,
+        reader=reader,
+    ).slots

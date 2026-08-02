@@ -263,7 +263,16 @@ Perception → planning → keys, one tick at a time:
   `book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
-  BOOK_RESET.md). **In a playground that button is not drawn** — there is
+  BOOK_RESET.md. **The location is TEMPLATE-MATCHED first, OCR only as
+  fallback** — 2026-08-02: the box is a closed vocabulary in the rendered GUI
+  font, so `read_location_by_template` reads it in ~10 ms with
+  `task_reader.RenderedLineReader` where PaddleOCR cost seconds plus an
+  engine build. The STREET line decides (0.75-0.93 with wide margins, and a
+  street names its playground uniquely); the "You are in:" line is weaker —
+  every candidate shares the prefix — so it is prefix-cropped and only
+  decisive when line 2 reads "Playground"; any miss or disagreement REFUSES
+  into the OCR fallback rather than guessing, because a wrong playground
+  teleports the reset the wrong way. BOOK_RESET.md has the measured scores). **In a playground that button is not drawn** — there is
   nowhere to go back to — so the click lands on empty page and the reset that a
   stall watchdog just fired does nothing at all (FM-31). A narrow band over the
   button alone (`BookState.has_back_to_playground`, 0.575 on a street vs exactly
@@ -462,6 +471,25 @@ Perception → planning → keys, one tick at a time:
   sends the toon back to hunting, agreement acks. The book is opened once per
   believed completion, **not** after every defeated cog, which is what it used
   to do purely to refresh a dashboard number.
+  **That one trip now answers everything a completion needs** (2026-08-02).
+  The verdict itself is POSTER COLOUR, not OCR: a finished card is replaced by
+  its pale-green turn-in, so `task_reader.classify_posters` censuses the page
+  the moment it is captured and a page of ONLY green posters is the single
+  supported task done — `BookProgressProbe.pump` hands the executor
+  `pending=False` before (and independent of) the parse. A cream poster
+  alongside makes colour inconclusive (`1_of_3_defeated.png`: a user-completed
+  task's green card above the bot's still-running hunt) and the OCR verdict
+  decides as before, as it does whenever no green is seen (the part-done N/M
+  read is unchanged). And the parse that follows in the same trip IS the
+  after-ack task-list refresh: `take_refresh` hands it to `task_finished`,
+  which used to open the book a SECOND time for the identical page —
+  `on_refresh` lands it if the ack beat the parse, `on_refresh_failed` falls
+  back to the old separate read, and a book-COUNT completion (card still
+  listed) deliberately never folds, since re-offering the finished card is
+  FM-22's re-run shape. The third book open — the return leg's actual Back to
+  Playground — is NOT folded: it is decided after the next START (preflight
+  can refuse, auto can park), so firing it from the verify trip could teleport
+  a toon whose next task never starts.
   A battle that interrupts the check is **fled, not fought** (FM-30): the tally
   already says done, so winning buys a defeat nobody needs, and clicking RUN
   drops the toon in the playground — a better place to re-open the book than the
@@ -592,6 +620,21 @@ Perception → planning → keys, one tick at a time:
   user's own walk-out still ends the visit because the exit watcher runs in every
   phase from ENTERING onwards. The camera is restored on every one of those
   routes out too — the bot pressed Tab, so it owes the presses back.
+  **But the park is no longer forever** (2026-08-02, the indoor recovery
+  pipeline): a HOPELESS park — interior unknown, exit route dead, or nothing
+  ever observed at the NPC (no UI recognised AND the panel never occluded,
+  which is what entering the WRONG door's "mission complete" looks like) —
+  raises `indoor_visit.ESCALATE` after `give_up_s` (opt-in, executor-only,
+  default 30 s, armed only when a UI reader is wired) and the executor answers
+  with `MissionRunner.request_reset`, the same book reset every watchdog
+  escalates into; `_after_reset` then resumes the task from the playground on
+  the ordinary `max_resets` budget. A FAILED mission (RUN or VERIFY phase)
+  takes the same route instead of `_park_failed` — with two guards, a FAILED
+  that follows a RESET parks (the chain itself failed) and an exhausted budget
+  parks — and an exit route that died after a FINISHED conversation flags
+  `_complete_after_reset`, so that reset ACKS the visit from the playground
+  rather than driving back to an empty building. Evidence of a conversation
+  clears the give-up clock; the user's walk-out still beats everything.
   Two seams the FSM does not cover on its own, and **FM-32 was one bug from
   each, reported as two unrelated symptoms** (the first live run of the whole
   thing). Both trace to the same fact: the door leg is the visit mission's LAST

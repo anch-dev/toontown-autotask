@@ -76,7 +76,19 @@ Phases of a single task
       coordinate panel that never comes back.  Each of them falls back to the
       pre-interiors behaviour -- park with the controls off and wait for the
       USER to walk out -- which the exit watcher inside the machine is running
-      the whole time to catch.
+      the whole time to catch.  **But the park is no longer forever** (the
+      indoor recovery pipeline, 2026-08-02): once such a park has stood for
+      ``indoor_give_up_s`` with no evidence of progress -- and in particular
+      when the mission reported "complete" but the expected NPC UI never
+      appeared, which is what entering the WRONG door looks like -- the
+      machine raises :data:`indoor_visit.ESCALATE` and the executor asks the
+      runner for the same book return-to-playground RESET every watchdog
+      escalates into.  The reset parks in IDLE and :meth:`_after_reset`
+      resumes the task from the playground, bounded by ``max_resets`` exactly
+      like any other reset.  One refinement: an exit route that failed AFTER a
+      finished conversation means the visit is complete bar the walk-out, so
+      there the reset IS the walk-out and the task is acked from the
+      playground instead of resumed.
 
   Either way the visit is over on the confirmed exit blackout, never before.
 
@@ -91,7 +103,13 @@ Phases of a single task
   next stage of the chain), so the honest signal is the task list itself: on the
   way out the run parks and the caller re-reads the tasks (``on_finished``).
 
-A mission FAILED fails the task (no ack).  An IDLE reached via a *completed*
+A mission FAILED is first answered with the same return-to-playground reset
+(``runner.request_reset``) rather than by parking where the toon stands: the
+playground is the one place every task can be re-planned from, so the retry
+budget (``max_resets``) is spent on retries instead of on a user pressing
+START.  Only when the reset chain is unavailable, already failed (a FAILED
+that FOLLOWS a RESET must not request another), or out of budget does the
+FAILED park the task un-acked as before.  An IDLE reached via a *completed*
 RESET is NOT a failure: the toon is standing in the playground, a perfectly
 startable place, so the executor re-plans from there and carries on with the
 same task (``max_resets`` times; see :meth:`TaskExecutor._after_reset`).  Any
@@ -250,6 +268,7 @@ class TaskExecutor:
         verify_timeout: float = 45.0,
         max_verify_rounds: int = 6,
         read_ui: Optional[Callable[[Optional[str]], Any]] = None,
+        indoor_give_up_s: Optional[float] = indoor_visit.DEFAULT_GIVE_UP_S,
         log: Callable[..., None] = print,
     ) -> None:
         self.runner = runner
@@ -275,6 +294,12 @@ class TaskExecutor:
         # indoor half falls back to the coordinate-panel watcher exactly as it
         # did before this seam existed.
         self.read_ui = read_ui
+        # How long a hopeless indoor park stands before the visit escalates to
+        # the return-to-playground reset (see indoor_visit.ESCALATE). Gated on
+        # a wired UI reader in _begin_inside: without one, "no UI ever seen" is
+        # not evidence -- the bot never looked -- and the old wait-for-the-user
+        # behaviour is the only honest option. None disables it outright.
+        self.indoor_give_up_s = indoor_give_up_s
         self.log = log
 
         self.active = False
@@ -292,6 +317,10 @@ class TaskExecutor:
         # the playground (see :meth:`_step_verify`): when the reset lands, go
         # straight back to VERIFY there instead of resuming the hunt.
         self._verify_after_reset = False
+        # The visit's conversation finished but its exit route would not build,
+        # so the reset now in flight IS the walk-out: when it lands, ack the
+        # task from the playground instead of resuming it (see _step_indoor).
+        self._complete_after_reset = False
         self.resets = 0
         self.failure_reason: Optional[str] = None
         self.phase_text: Optional[str] = None
@@ -417,6 +446,7 @@ class TaskExecutor:
         self._verify_started = False
         self._verify_since = None
         self._verify_after_reset = False
+        self._complete_after_reset = False
         self.resets = 0
         self.failure_reason = None
         self._prev_state = None
@@ -558,6 +588,40 @@ class TaskExecutor:
         except AttributeError:          # pragma: no cover - exotic fake
             return None
 
+    def _return_to_playground(self, reason: str, snapshot: Any) -> bool:
+        """Ask the runner for the book's return-to-playground RESET chain.
+
+        The indoor recovery pipeline's teeth: a FAILED mission or a hopeless
+        indoor park is answered with the same reset every watchdog escalates
+        into, after which :meth:`_after_reset` resumes (or, flagged, acks) the
+        task from the playground.  Best-effort by design -- False means the
+        caller should fall back to parking exactly as it did before this
+        existed.  Three refusals:
+
+        * no ``request_reset`` on the runner (older runner, every fake);
+        * the previous directive was already RESET -- the chain itself just
+          failed, and asking again is a loop, not a recovery;
+        * the reset budget is spent (``_after_reset`` would park anyway, so
+          spend nothing getting there).
+        """
+        request = getattr(self.runner, "request_reset", None)
+        if not callable(request):
+            return False
+        if self._prev_state == _RESET:
+            self.log(
+                "executor: the reset chain itself failed -- not asking again"
+            )
+            return False
+        if self.resets >= self.max_resets:
+            return False
+        self.log(f"executor: {reason} -- returning to the playground")
+        try:
+            request(reason, snapshot)
+        except Exception as exc:      # pragma: no cover - defensive
+            self.log(f"executor: could not request a reset ({exc!r})")
+            return False
+        return True
+
     def _request_flee(self, reason: str) -> bool:
         """Ask the BATTLE handler to run from this fight rather than win it.
 
@@ -669,7 +733,13 @@ class TaskExecutor:
             return ExecutorTick(handled=True, release_keys=True)
 
         if state == _FAILED:
-            self._park_failed(getattr(directive, "failure", None) or "mission failed")
+            failure = getattr(directive, "failure", None) or "mission failed"
+            if self._return_to_playground(
+                f"mission failed ({failure})", snapshot
+            ):
+                self.phase_text = "mission failed - returning to the playground"
+                return ExecutorTick(handled=True, release_keys=True)
+            self._park_failed(failure)
             return ExecutorTick(handled=True, release_keys=True)
 
         if state == _IDLE:
@@ -736,7 +806,19 @@ class TaskExecutor:
             self._resume_run()
             return ExecutorTick(handled=False)
         if state == _FAILED:
-            self._park_failed(getattr(directive, "failure", None) or "mission failed")
+            failure = getattr(directive, "failure", None) or "mission failed"
+            if self._return_to_playground(
+                f"mission failed during the book check ({failure})", snapshot
+            ):
+                # The check is still what has to happen -- from the playground.
+                # Drop back to RUN for the reset's duration (its ticks route
+                # through _step_run like any watchdog reset's); the flag brings
+                # the resume back to VERIFY.
+                self._verify_after_reset = True
+                self._resume_run()
+                self.phase_text = "returning to the playground to re-check"
+                return ExecutorTick(handled=True, release_keys=True)
+            self._park_failed(failure)
             return ExecutorTick(handled=True, release_keys=True)
         if state == _IDLE:
             # STOP / a reset landed mid-check: hand back to the RUN handling,
@@ -897,6 +979,12 @@ class TaskExecutor:
             exit_confirm_s=self.exit_confirm_s,
             expect_ui=npc_interaction.expectation_for(
                 getattr(self.task, "kind", None)
+            ),
+            # The give-up escalation needs the UI reader: without one, "no UI
+            # ever seen" is not evidence of a wrong room -- the bot never
+            # looked -- so the visit keeps the old wait-for-the-user parks.
+            give_up_s=(
+                self.indoor_give_up_s if self.read_ui is not None else None
             ),
         )
         self.phase_text = self._indoor.describe()
@@ -1063,6 +1151,31 @@ class TaskExecutor:
             # without a reason reads as a hang.
             self.log(f"executor: indoors -- {indoor.describe()}")
 
+        if action == indoor_visit.ESCALATE:
+            # The park is hopeless and has been for the machine's give-up
+            # window: the expected UI never appeared (the wrong door's
+            # "mission complete"), the interior could not be driven at all, or
+            # the exit route died. Ask for the return-to-playground reset; the
+            # resume (or, exit-route case, the ack) happens in _after_reset.
+            why = indoor.reason or "the indoor visit cannot continue"
+            if self._return_to_playground(f"indoor visit stuck ({why})",
+                                          snapshot):
+                self._complete_after_reset = (
+                    indoor.exit_route_failed and indoor.conversation_over
+                )
+                if self._complete_after_reset:
+                    self.log(
+                        "executor: the conversation DID finish -- the reset "
+                        "is the walk-out, acking once it lands"
+                    )
+                self._indoor = None
+                self.phase = self.RUN
+                self.phase_text = "returning to the playground"
+                return ExecutorTick(handled=True, release_keys=True)
+            # No reset available: the machine has latched its one ESCALATE, so
+            # this parks exactly as the pre-recovery behaviour did.
+            return self._parked_inside()
+
         if action in indoor_visit.UI_ACTIONS:
             # Working the NPC's own screen. Parked, controls off, and the click
             # itself is the loop's -- see :class:`ExecutorTick`.
@@ -1215,6 +1328,19 @@ class TaskExecutor:
         Bounded by ``max_resets`` so a task that resets every time fails loudly
         instead of walking the same doomed route forever.
         """
+        if self._complete_after_reset:
+            # The reset WAS the walk-out: the visit's conversation had already
+            # finished when its exit route died, so the toon has done
+            # everything the task wanted and is now parked in the playground.
+            # Ack from here rather than drive back to a building with nothing
+            # left in it. Does not spend a reset -- nothing is being retried.
+            self._complete_after_reset = False
+            self.log(
+                "executor: back in the playground -- the visit was already "
+                "complete, acking"
+            )
+            self._complete_task(position)
+            return
         self.resets += 1
         if self.resets > self.max_resets:
             self._park_failed(

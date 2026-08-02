@@ -49,6 +49,23 @@ class FakeRunner:
         return handler
 
 
+class ResettableRunner(FakeRunner):
+    """A FakeRunner with the RESET chain wired, as the live runner has it.
+
+    ``request_reset`` mirrors ``MissionRunner.request_reset``'s effect at this
+    seam: the runner leaves its terminal state for RESET.  The test then plays
+    the chain out by ticking RESET and IDLE directives at the executor.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.reset_requests = []
+
+    def request_reset(self, reason="", snapshot=None):
+        self.reset_requests.append(reason)
+        self.state = "RESET"
+
+
 class FakeBattleHandler:
     """Just enough BattleHandler for the executor's two duck-typed reaches."""
 
@@ -1687,6 +1704,201 @@ class NpcScreenRelayTests(IndoorVisitTests):
         self._arrive(ex)
         self._talk(ex)
         self.assertTrue(ex._indoor.leaving)
+
+
+class MissionFailureRecoveryTests(unittest.TestCase):
+    """A FAILED mission is answered with the return-to-playground reset.
+
+    With no ``request_reset`` on the runner (every older fake) the old park
+    behaviour holds byte-for-byte -- the classes above prove that; here the
+    chain is wired, as it is live.
+    """
+
+    def _failing_task(self, runner=None):
+        runner = runner if runner is not None else ResettableRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _cog_dest(count=3)})
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex
+
+    def test_a_failed_mission_asks_for_the_reset(self) -> None:
+        runner, provider, ex = self._failing_task()
+        tick = ex.post_update(
+            FakeDirective("FAILED", "no progress"), _SNAP, (0.0, 0.0)
+        )
+        self.assertTrue(tick.handled)
+        self.assertEqual(len(runner.reset_requests), 1)
+        self.assertIn("no progress", runner.reset_requests[0])
+        # Not parked, not failed: the task is being retried, not given up on.
+        self.assertTrue(ex.active)
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(runner.park_calls, 0)
+        self.assertEqual(len(provider), 1)
+
+    def test_the_completed_reset_resumes_from_the_playground(self) -> None:
+        runner, provider, ex = self._failing_task()
+        ex.post_update(FakeDirective("FAILED", "no progress"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        runner.state = "IDLE"
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))
+        ex.pre_update((0.0, 0.0))                  # the pending resume lands
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.resets, 1)
+        self.assertEqual(len(ex._loaded), 2)       # the retry's fresh mission
+        self.assertEqual(len(provider), 1)         # nothing acked
+
+    def test_a_failure_on_the_heels_of_a_failed_reset_parks(self) -> None:
+        """The reset chain itself failing must not request another reset."""
+        runner, provider, ex = self._failing_task()
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        ex.post_update(
+            FakeDirective("FAILED", "reset failed: escalated"), _SNAP,
+            (0.0, 0.0),
+        )
+        self.assertEqual(runner.reset_requests, [])
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.park_calls, 1)
+        self.assertIn("reset failed", ex.failure_reason)
+
+    def test_an_exhausted_reset_budget_parks(self) -> None:
+        runner, provider, ex = self._failing_task()
+        ex.resets = ex.max_resets
+        ex.post_update(FakeDirective("FAILED", "no progress"), _SNAP, (0.0, 0.0))
+        self.assertEqual(runner.reset_requests, [])
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.park_calls, 1)
+
+    def test_a_runner_without_the_chain_parks_as_before(self) -> None:
+        runner, provider, ex = self._failing_task(runner=FakeRunner())
+        ex.post_update(FakeDirective("FAILED", "no progress"), _SNAP, (0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.park_calls, 1)
+        self.assertIn("no progress", ex.failure_reason)
+
+    def test_a_verify_failure_resets_and_rechecks(self) -> None:
+        """The tally is full, so the resume must land back in VERIFY -- resumed
+        into RUN a full tally never re-opens the book and hunts forever."""
+        runner = ResettableRunner()
+        cog = object()
+        runner.current_task = cog
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([cog])
+        verifier = FakeVerifier([ProgressReading(progress=(1, 1))])
+        ex = _make(
+            runner, provider, resolve_map={cog: _cog_dest(count=1)},
+            verifier=verifier,
+        )
+        ex.pre_update((0.0, 0.0))
+        _win(ex, FakeSnap(0.0))
+        self.assertEqual(ex.phase, TaskExecutor.VERIFY)
+        ex.post_update(
+            FakeDirective("FAILED", "no coordinate lock"), FakeSnap(1.0),
+            (0.0, 0.0),
+        )
+        self.assertEqual(len(runner.reset_requests), 1)
+        ex.post_update(FakeDirective("RESET"), FakeSnap(2.0), (0.0, 0.0))
+        runner.state = "IDLE"
+        ex.post_update(FakeDirective("IDLE"), FakeSnap(3.0), (0.0, 0.0))
+        ex.pre_update((0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.VERIFY)
+        self.assertTrue(ex.active)
+
+
+class IndoorRecoveryTests(IndoorVisitTests):
+    """The indoor recovery pipeline: a hopeless park returns to the playground.
+
+    'Mission complete' with the expected NPC UI never appearing -- the wrong
+    door's signature -- and an indoor route that died both end in the same
+    book reset every watchdog escalates into, instead of a forever-park.
+    """
+
+    def _recoverable_visit(self, dest=None, script=None):
+        runner = ResettableRunner()
+        visit = type("_VisitTask", (), {"kind": "VISIT"})()
+        runner.current_task = visit
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([visit])
+        script = list(script or ())
+
+        def read_ui(expect):
+            return script.pop(0) if script else _Reading(
+                npc_interaction.UI_NONE)
+
+        ex = _make(
+            runner, provider, resolve_map={visit: dest or _hq_dest()},
+            read_ui=read_ui, indoor_give_up_s=10.0,
+        )
+        ex.pre_update((0.0, 0.0))
+        return runner, provider, ex, visit
+
+    def test_no_ui_after_mission_complete_returns_to_the_playground(self):
+        runner, provider, ex, _ = self._recoverable_visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)                           # t=9: parked at the "NPC"
+        self._tick(ex, 12.0)                       # the give-up clock starts
+        tick = self._tick(ex, 23.0)                # 10s of nothing on screen
+        self.assertEqual(len(runner.reset_requests), 1)
+        self.assertIn("indoor visit stuck", runner.reset_requests[0])
+        self.assertTrue(tick.handled)
+        self.assertIsNone(ex._indoor)
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+        self.assertEqual(len(provider), 1)         # nothing acked
+        # The reset lands; the task resumes from the playground.
+        self._tick(ex, 24.0, state="RESET")
+        runner.state = "IDLE"
+        self._tick(ex, 25.0, state="IDLE")
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.resets, 1)
+
+    def test_a_dead_exit_route_acks_after_the_reset(self):
+        """The conversation DID finish, so the reset is the walk-out: the task
+        is complete and is acked from the playground, not retried."""
+        runner, provider, ex, _ = self._recoverable_visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._talk(ex, t0=12.0)                    # conversation over -> LEAVE
+        self._tick(ex, 18.0, state="FAILED", failure="no route")
+        self._tick(ex, 19.0)                       # the give-up clock starts
+        self._tick(ex, 30.0)                       # escalate
+        self.assertEqual(len(runner.reset_requests), 1)
+        self._tick(ex, 31.0, state="RESET")
+        runner.state = "IDLE"
+        self._tick(ex, 32.0, state="IDLE")
+        self.assertEqual(len(provider), 0)         # acked
+        ex.pre_update((0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertEqual(runner.park_calls, 1)
+
+    def test_without_the_chain_the_hopeless_park_stays_a_park(self):
+        """Old runner: the escalation is refused and the visit waits for the
+        user exactly as it did before the pipeline existed."""
+        runner = FakeRunner()
+        visit = type("_VisitTask", (), {"kind": "VISIT"})()
+        runner.current_task = visit
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([visit])
+        ex = _make(
+            runner, provider, resolve_map={visit: _hq_dest()},
+            read_ui=lambda expect: _Reading(npc_interaction.UI_NONE),
+            indoor_give_up_s=10.0,
+        )
+        ex.pre_update((0.0, 0.0))
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        for now in (12.0, 23.0, 60.0, 300.0):
+            tick = self._tick(ex, now)
+            self.assertTrue(tick.handled)
+            self.assertFalse(tick.controls_enabled)
+        self.assertEqual(ex.phase, TaskExecutor.INSIDE)
+        self.assertIsNotNone(ex._indoor)
+        self.assertEqual(runner.park_calls, 0)
 
 
 if __name__ == "__main__":

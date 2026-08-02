@@ -1476,6 +1476,156 @@ class BookProgressProbeTests(unittest.TestCase):
         self.assertFalse(self.probe.can_verify(None))
 
 
+class FoldedVerifyReadTests(unittest.TestCase):
+    """The one-trip completion check (2026-08-02).
+
+    Two behaviours share the verify read's single book trip: the poster-colour
+    census delivers the executor's verdict BEFORE (and independently of) the
+    OCR parse, and a read that concluded "complete" keeps its parsed report so
+    ``task_finished`` never opens the book a second time to ask "what's next?".
+    """
+
+    def setUp(self) -> None:
+        self.reader = _FakeReader()
+        self.quick = {"armed": False, "complete": False}
+        self.refreshed = []
+        self.refresh_failures = []
+        self.probe = BookProgressProbe(
+            self.reader,
+            start_read=self.reader.start,
+            on_progress=lambda p: None,
+            verifiable=lambda task: True,
+            quick_state=self.quick,
+            on_refresh=self.refreshed.append,
+            on_refresh_failed=lambda: self.refresh_failures.append(True),
+            log=lambda *a, **k: None,
+        )
+
+    def _quick_complete(self) -> None:
+        self.quick["armed"] = True
+        self.quick["complete"] = True
+
+    def test_all_green_posters_deliver_the_verdict_before_the_parse(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self._quick_complete()
+        self.probe.pump()                       # reader still busy: no report
+        reading = self.probe.poll()
+        self.assertIsNotNone(reading)
+        self.assertIs(reading.pending, False)   # complete, said by colour alone
+
+    def test_a_cream_poster_keeps_the_verdict_with_the_parse(self) -> None:
+        """The 1_of_3_defeated page: a green card beside a running hunt."""
+        task = _Task("DEFEAT_COG", cog="Flunky")
+        self.probe.start(task)
+        self.quick["armed"] = True
+        self.quick["complete"] = False          # census saw a cream poster
+        self.probe.pump()
+        self.assertIsNone(self.probe.poll())    # nothing until the parse lands
+
+    def test_a_turn_in_tasks_own_green_card_is_not_a_completion(self) -> None:
+        """For a COMPLETE task an all-green page means still PENDING."""
+        self.probe.start(_Task("COMPLETE", npc="HQ Officer"))
+        self._quick_complete()
+        self.probe.pump()
+        self.assertIsNone(self.probe.poll())
+
+    def test_the_parse_that_follows_is_kept_as_the_refresh(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self._quick_complete()
+        self.probe.pump()
+        self.probe.poll()
+        report = _report(_Task("COMPLETE", npc="HQ Officer"))
+        self.reader.finish(report)
+        self.probe.pump()
+        status, got = self.probe.take_refresh(task)
+        self.assertEqual(status, "ready")
+        self.assertIs(got, report)
+        # handed over exactly once
+        self.assertEqual(self.probe.take_refresh(task), ("none", None))
+
+    def test_an_ack_that_beats_the_parse_gets_the_refresh_on_landing(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self._quick_complete()
+        self.probe.pump()
+        self.probe.poll()
+        # task_finished runs while the parse is still in the book
+        self.assertEqual(self.probe.take_refresh(task), ("pending", None))
+        report = _report(_Task("COMPLETE", npc="HQ Officer"))
+        self.reader.finish(report)
+        self.probe.pump()
+        self.assertEqual(self.refreshed, [report])
+
+    def test_a_parse_failure_after_the_verdict_asks_for_a_fresh_read(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self._quick_complete()
+        self.probe.pump()
+        self.probe.poll()
+        self.assertEqual(self.probe.take_refresh(task), ("pending", None))
+        self.reader.finish(None, "book never opened")
+        self.probe.pump()
+        self.assertEqual(self.refresh_failures, [True])
+        self.assertEqual(self.refreshed, [])
+        self.assertEqual(self.probe.take_refresh(task), ("none", None))
+
+    def test_a_card_gone_ocr_completion_also_folds_the_refresh(self) -> None:
+        """No census needed: the parse itself said the card was replaced."""
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        report = _report(_Task("COMPLETE", npc="HQ Officer"))
+        self.reader.finish(report)
+        self.probe.pump()
+        self.assertIs(self.probe.poll().pending, False)
+        status, got = self.probe.take_refresh(task)
+        self.assertEqual(status, "ready")
+        self.assertIs(got, report)
+
+    def test_a_book_count_completion_does_not_fold(self) -> None:
+        """The finished card is still ON that report -- re-offering it as an
+        option is how a completed hunt gets run twice (FM-22's shape)."""
+        task = _Task("DEFEAT_COG", cog="Flunky")
+        self.probe.start(task)
+        self.reader.finish(_report(_Task("DEFEAT_COG", progress=(5, 5),
+                                         cog="Flunky")))
+        self.probe.pump()
+        self.assertEqual(self.probe.poll().progress, (5, 5))
+        self.assertEqual(self.probe.take_refresh(task), ("none", None))
+
+    def test_a_different_tasks_refresh_is_not_handed_over(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self.reader.finish(_report(_Task("COMPLETE", npc="HQ Officer")))
+        self.probe.pump()
+        self.probe.poll()
+        other = _Task("VISIT", npc="Honey Haha")
+        self.assertEqual(self.probe.take_refresh(other), ("none", None))
+
+    def test_a_new_read_drops_a_stale_refresh(self) -> None:
+        task = _Task("RECOVER", cog="Cogs", item="A Goldfish Receipt")
+        self.probe.start(task)
+        self.reader.finish(_report(_Task("COMPLETE", npc="HQ Officer")))
+        self.probe.pump()
+        self.probe.poll()
+        self.probe.start(task)                  # a fresh read supersedes it
+        self.assertEqual(self.probe.take_refresh(task), ("none", None))
+
+    def test_a_probe_without_quick_state_behaves_as_before(self) -> None:
+        plain = BookProgressProbe(
+            self.reader,
+            start_read=self.reader.start,
+            on_progress=lambda p: None,
+            verifiable=lambda task: True,
+            log=lambda *a, **k: None,
+        )
+        task = _Task("DEFEAT_COG", cog="Flunky")
+        plain.start(task)
+        plain.pump()
+        self.assertIsNone(plain.poll())
+
+
 class PerfCounterClosureTests(unittest.TestCase):
     """The perf line's counters must be declared ``nonlocal`` in render_tick.
 

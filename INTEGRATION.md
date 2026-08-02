@@ -88,7 +88,16 @@ the toon still standing on the street, so `_active_handler(RETURNING)` returns
 - Into `RECOVER_DOOR`: `AnomalyEvent(WRONG_INTERIOR)`.
 - Into `RESET`: `AnomalyEvent(COORDS_LOST)`, **or** an `ESCALATE` from any other
   handler state (BATTLE/RECOVER_DOOR/RETURNING/RECOVER_LAFF/RECOVER_STUCK) —
-  which is how STALLED and LOW_LAFF still get here, one handler later.
+  which is how STALLED and LOW_LAFF still get here, one handler later —
+  **or** `MissionRunner.request_reset(reason, snapshot)` (2026-08-02): the
+  TaskExecutor's escape hatch for the indoor recovery pipeline. Callable from
+  any state *outside* a running handler — including the terminals `DONE` and
+  `FAILED`, which is where the executor stands when it decides (a FAILED
+  mission; the DONE an indoor approach parked on with no NPC UI ever seen).
+  It clears `failure` (an unhandled failure tick exits the live loop),
+  re-enables controls, enters `RESET` and fires the handler's `enter` hook
+  with the caller's snapshot. A request made while any handler state is
+  running is ignored rather than allowed to stomp it.
 - Into `RECOVER_STUCK`: `AnomalyEvent(STALLED)`. The stub escalates on its first
   step, so an unregistered `RECOVER_STUCK` is the old `STALLED → RESET`.
 - Into `RETURNING`: the active leg carries `teleport_to` AND a RESET handler is

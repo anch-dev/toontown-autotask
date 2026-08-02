@@ -1427,6 +1427,39 @@ class MissionRunner:
         # the executor parked killed the bot on the VERY NEXT tick.
         self.failure = None
 
+    def request_reset(
+        self, reason: str = "", snapshot: TickSnapshot | None = None
+    ) -> None:
+        """Divert into the return-to-playground RESET chain on request.
+
+        The TaskExecutor's escape hatch (the indoor recovery pipeline): a
+        mission that FAILED, or a building visit with no way forward, is
+        answered with the same book reset every watchdog escalates into -- the
+        registered RESET handler drives Shticker book -> Back to Playground,
+        reports DONE, the runner parks in IDLE, and the executor's post-reset
+        resume re-plans the task from the playground.
+
+        Callable from the terminal states on purpose: that is where the
+        executor stands when it decides (a FAILED mission, or the DONE the
+        approach mission parked on).  ``failure`` is cleared for the same
+        reason :meth:`park` clears it -- the live loop exits the process on an
+        unhandled failure tick.  A request made while a recovery handler is
+        already running is ignored rather than allowed to stomp it; the
+        executor only fires on DONE/FAILED ticks, so this is belt-and-braces.
+
+        ``snapshot`` feeds the handler's ``enter`` hook exactly as an anomaly's
+        would (the book machine re-arms there); without one the handler is
+        still entered on the next ticked ``update``.
+        """
+        if self.state in self.HANDLER_STATES:
+            return
+        print(f"RESET requested: {reason or 'no reason given'}")
+        self.failure = None
+        self._controls_enabled = True
+        self._battle_ticks = 0
+        self._enter(self.RESET, self._last_now)
+        self._enter_handler(self.RESET, snapshot)
+
     # ---- anomaly detectors --------------------------------------------------
 
     def _poll_detectors(
@@ -2173,6 +2206,26 @@ class BookProgressProbe:
 
     The read opens the Shticker book over the F1 panel for seconds, so it is
     deliberately rare: once per *believed completion*, not once per defeated cog.
+
+    Two economies live here (2026-08-02), both riding the same trip:
+
+    * **The completion verdict does not wait for OCR.**  ``quick_state`` is a
+      dict the reader's worker fills the moment the page frame is captured
+      (``live_task_reader.read_tasks_via_book_ex``'s poster census -- colour
+      only).  A page whose every poster is green IS the single supported task
+      finished, so pump() hands the executor ``pending=False`` seconds before
+      the parse lands -- and independently of whether it lands, which also
+      makes the verdict immune to a parse failure.  A cream poster alongside,
+      or a task that is itself a COMPLETE turn-in, says nothing cheaply and the
+      OCR verdict decides exactly as before.
+    * **The parse that follows IS the after-completion task-list refresh.**
+      A completed task used to cost two book trips back to back: the verify
+      read, then ``task_finished``'s tasks-only re-read asking "so what's
+      next?" -- of the very page the verify read had just parsed.  When a read
+      concludes "complete", the report is kept and :meth:`take_refresh` hands
+      it to ``task_finished`` (or promises it, if the parse is still running:
+      ``on_refresh``/``on_refresh_failed`` land it later), so the second trip
+      only happens when the first one's parse genuinely failed.
     """
 
     def __init__(
@@ -2182,15 +2235,26 @@ class BookProgressProbe:
         start_read,
         on_progress,
         verifiable,
+        quick_state=None,
+        on_refresh=None,
+        on_refresh_failed=None,
         log=print,
     ) -> None:
         self.reader = reader
         self._start_read = start_read
         self._on_progress = on_progress
         self._verifiable = verifiable
+        self._quick_state = quick_state
+        self._on_refresh = on_refresh
+        self._on_refresh_failed = on_refresh_failed
         self.log = log
         self._task = None
         self._result = None
+        # The verdict-before-OCR latch, and the folded-refresh handoff.
+        self._early = False
+        self._refresh_task = None      # task whose read doubles as the refresh
+        self._refresh_report = None    # the landed parse, until taken
+        self._refresh_wanted = False   # task_finished ran before the parse landed
 
     @property
     def busy(self) -> bool:
@@ -2206,6 +2270,10 @@ class BookProgressProbe:
             return False
         self._result = None
         self._task = task
+        self._early = False
+        self._refresh_task = None
+        self._refresh_report = None
+        self._refresh_wanted = False
         if not self._start_read():
             return False
         self.log(f"progress: reading the task page ({reason})")
@@ -2220,14 +2288,83 @@ class BookProgressProbe:
         """A read nobody is waiting on: refresh the dashboard if it can."""
         return self.start(task, reason=reason)
 
+    def take_refresh(self, task):
+        """Did ``task``'s completion read double as the task-list refresh?
+
+        Returns ``("ready", report)`` when the parse from that read is in hand,
+        ``("pending", None)`` when it is still running (``on_refresh`` /
+        ``on_refresh_failed`` will land it), and ``("none", None)`` when the
+        caller must do its own read -- the task was never read here, or its
+        read's parse failed.
+        """
+        if self._refresh_task is None or not (
+            self._refresh_task is task or self._refresh_task == task
+        ):
+            return "none", None
+        if self._refresh_report is not None:
+            report = self._refresh_report
+            self._refresh_report = None
+            self._refresh_task = None
+            return "ready", report
+        self._refresh_wanted = True
+        return "pending", None
+
+    def _quick_complete(self) -> bool:
+        """The poster census's word, valid only for a non-turn-in task.
+
+        A COMPLETE task's own card IS a green poster, so for it the census
+        reading "all green" means *still pending* -- only the parse can verify
+        that one (in practice it never gets here: a turn-in is finished at the
+        NPC, not by tally).
+        """
+        state = self._quick_state
+        return bool(
+            state is not None
+            and state.get("armed")
+            and state.get("complete")
+            and self._task is not None
+            and getattr(self._task, "kind", None) != "COMPLETE"
+        )
+
     def pump(self) -> None:
         """Land a finished read: dashboard first, then stash it for poll()."""
         from task_executor import ProgressReading
 
+        if self._task is not None and not self._early and self._quick_complete():
+            # The page held nothing but green (finished) posters: the task is
+            # done, said by colour alone. Hand the verdict over now -- the OCR
+            # parse still running behind it is only needed for the NEXT task's
+            # option list, and lands below as the folded refresh.
+            self.log(
+                "progress: only finished-task posters on the page -- complete "
+                "(no OCR needed for the verdict)"
+            )
+            self._result = ProgressReading(pending=False)
+            self._early = True
+            self._refresh_task = self._task
         done = self.reader.poll()
         if done is None:
             return
         report, error = done
+        if self._early:
+            # The verdict already went out on the poster colours; this landing
+            # is the task-list refresh (or the news that there isn't one).
+            self._task = None
+            if error is not None or report is None:
+                self._refresh_task = None
+                self.log(f"progress: folded task-list read failed ({error})")
+                if self._refresh_wanted and self._on_refresh_failed is not None:
+                    self._refresh_wanted = False
+                    self._on_refresh_failed()
+                return
+            if self._refresh_wanted:
+                self._refresh_wanted = False
+                self._refresh_task = None
+                if self._on_refresh is not None:
+                    self._on_refresh(report)
+            else:
+                self._refresh_report = report
+            return
         if error is not None or report is None:
             self.log(f"progress: re-read failed ({error})")
             self._result = ProgressReading(error=error or "task page read failed")
@@ -2242,6 +2379,14 @@ class BookProgressProbe:
                 + ("" if pending is None
                    else f" (its card is {'still there' if pending else 'gone'})")
             )
+            if pending is False:
+                # Complete -- and this very report already lists what replaced
+                # the card, so it doubles as the after-completion refresh. (Only
+                # here: a "still there" or unreadable page refreshes nothing,
+                # and a book-count completion still lists the finished card,
+                # which must never be re-offered as an option.)
+                self._refresh_task = self._task
+                self._refresh_report = report
             self._result = ProgressReading(
                 pending=pending, error="no progress on the task's card")
             return
@@ -3356,6 +3501,21 @@ def main() -> None:
             auto.note_task_finished(task)
         if window is None:
             return
+        # The completion check may already have read the page this refresh
+        # would go and read again (the folded refresh -- see BookProgressProbe).
+        # Applied HERE, after note_task_finished, because note_options must
+        # follow the drop of the stale list, never precede it.
+        status, folded = progress_probe.take_refresh(task)
+        if status == "ready":
+            print("tasks: list already read during the completion check "
+                  "- no second book trip")
+            apply_task_refresh(folded)
+            return
+        if status == "pending":
+            # The verdict beat the parse out of the book; the list lands via
+            # the probe's on_refresh the moment the parse finishes.
+            window.set_message("task finished - finishing the task-list read...")
+            return
         if init_runner.busy:
             # Something else already has the book open; say so rather than
             # leaving the picker quietly showing the task that just finished.
@@ -3664,17 +3824,51 @@ def main() -> None:
         nonlocal task_progress
         task_progress = progress
 
+    # Written by the verify read's WORKER thread the moment the tasks page is
+    # captured (before its OCR parse), read by BookProgressProbe.pump on the
+    # mission thread: the poster-colour census that answers "did my only task
+    # finish?" without waiting for -- or needing -- the parse. Plain dict
+    # writes; the GIL makes the two flags safe enough for a one-way signal.
+    verify_quick = {"armed": False, "complete": False}
+
+    def _note_verify_posters(complete_posters: int, active_posters: int) -> None:
+        verify_quick["complete"] = complete_posters > 0 and active_posters == 0
+        verify_quick["armed"] = True
+
+    def _read_task_slots_verify():
+        """The verify read: the same book trip, plus the poster census."""
+        from live_task_reader import read_tasks_via_book_ex
+
+        return read_tasks_via_book_ex(
+            capture_fn=capture.get_screenshot,
+            frame_size=(capture.w, capture.h),
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=args.dry_run,
+            quick_probe=_note_verify_posters,
+        ).slots
+
     def _start_task_page_read() -> bool:
         """Kick the ToonTasks read onto the INIT worker thread."""
         if runner.state == MissionRunner.BATTLE:
             return False
+        verify_quick["armed"] = False
+        verify_quick["complete"] = False
         return bool(
             progress_reader.start(
-                slots_fn=_read_task_slots,
+                slots_fn=_read_task_slots_verify,
                 location_fn=None,
                 laff_fn=None,
                 gag_fn=None,
                 graph_path=args.graph,
+                # The verify read's report can double as the after-completion
+                # task-list refresh (BookProgressProbe.take_refresh), and that
+                # refresh reads no map page -- so hand over the playground INIT
+                # established, exactly as start_task_refresh does, or the Toon
+                # HQ pickup option resolves against no graph.
+                known_playground_graph=getattr(
+                    init_report, "playground_graph", None
+                ),
+                known_playground_name=getattr(init_report, "area_name", None),
                 log=lambda *a, **k: None,
             )
         )
@@ -3701,11 +3895,27 @@ def main() -> None:
             return getattr(option, "source", None) != SOURCE_JSON
         return args.inject_task is None
 
+    def _apply_folded_refresh(report) -> None:
+        """The verify read's parse landed after the ack: it IS the refresh."""
+        print("tasks: list came back with the completion check "
+              "- no second book trip")
+        apply_task_refresh(report)
+
+    def _folded_refresh_failed() -> None:
+        """The poster colours said complete but the parse died: read afresh."""
+        print("tasks: the folded task-list read failed - re-reading")
+        if window is not None:
+            window.set_message("task finished - re-reading your tasks...")
+        start_task_refresh()
+
     progress_probe = BookProgressProbe(
         progress_reader,
         start_read=_start_task_page_read,
         on_progress=_set_task_progress,
         verifiable=_task_is_in_the_book,
+        quick_state=verify_quick,
+        on_refresh=_apply_folded_refresh,
+        on_refresh_failed=_folded_refresh_failed,
     )
 
     def render_tick(base_status: str, leg, task_phase) -> None:

@@ -1918,6 +1918,44 @@ def detect_task_cards(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
     return boxes
 
 
+# A finished task's poster (its COMPLETE turn-in card) is pale green over most
+# of its area, and an active card over almost none of it.  Measured with the
+# DONE band over every tasks_book fixture card (2026-08-02): green posters
+# 0.79-0.80, cream posters <= 0.013.  The gap is what makes the poster's
+# COLOUR usable as a completion probe on its own, with no normalization and no
+# OCR: `parse_card` itself trusts the same signal (green_frac -> COMPLETE
+# "whatever it once was").
+COMPLETE_POSTER_GREEN_FRAC = 0.30
+
+
+def classify_posters(frame: np.ndarray) -> list[tuple[tuple[int, int, int, int], bool]]:
+    """``[(box, is_complete)]`` for every ToonTasks poster on the page.
+
+    Pure CV -- :func:`detect_task_cards` plus a per-box DONE-hue fraction --
+    so a caller can ask "did my only task just finish?" for microseconds
+    instead of an OCR parse.  A page whose every poster is green carries
+    nothing but finished tasks; a cream poster alongside means SOME task is
+    still running, and only the parse can say whose (a toon can carry a
+    finished task's turn-in card next to another toon-picked task --
+    reference_ui/tasks_book/1_of_3_defeated.png shows exactly that page).
+    """
+    if frame is None or frame.size == 0:
+        return []
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    done = (
+        (hue > DONE_HUE[0]) & (hue < DONE_HUE[1])
+        & (sat > DONE_SAT[0]) & (sat < DONE_SAT[1])
+        & (val > CARD_VAL_MIN)
+    )
+    out = []
+    for box in detect_task_cards(frame):
+        x0, y0, x1, y1 = box
+        frac = float(done[y0:y1, x0:x1].mean()) if y1 > y0 and x1 > x0 else 0.0
+        out.append((box, frac >= COMPLETE_POSTER_GREEN_FRAC))
+    return out
+
+
 # --- page identity ---------------------------------------------------------
 # Every Shticker-book page prints its name in the game GUI font at the top of
 # the spread ("ToonTasks", "Gags", ...).  That title is the ONLY thing on the

@@ -66,13 +66,18 @@ answer (``coordinates_ready and not dead_reckoned``, i.e.
 consumer that must see through the bridge; the other two are named in
 CLAUDE.md.
 
-**Everything degrades to "wait for the user".**  An interior nobody has
-graphed, a spawn that matches nothing, a coordinate lock that never comes, a
-route that will not build -- each of them parks the bot exactly where the old
-code parked it, and the user's own walk back out still ends the visit, because
-the exit watcher runs in every phase from ENTERING onwards.  The camera is
-still restored on the way out in all of them: the bot pressed Tab, so it owes
-the three presses back.
+**Everything degrades to "wait for the user" -- unless the caller opts into
+the escalation.**  An interior nobody has graphed, a spawn that matches
+nothing, a coordinate lock that never comes, a route that will not build --
+each of them parks the bot exactly where the old code parked it, and the
+user's own walk back out still ends the visit, because the exit watcher runs
+in every phase from ENTERING onwards.  A caller that passes ``give_up_s``
+(the task executor, for its unattended runs) additionally gets one
+:data:`ESCALATE` once such a park has stood that long with no evidence of
+progress -- its cue to ask for the book's return-to-playground reset instead
+of waiting for a user who may not be there.  The camera is still restored on
+the way out in all of them: the bot pressed Tab, so it owes the three presses
+back.
 
 Pure and clock-injected like :mod:`building_exit`, which it owns one of: feed
 it a tick and apply the action it returns.  Stdlib only -- the spawn table is
@@ -97,7 +102,7 @@ AT_NPC = "AT_NPC"
 LEAVING = "LEAVING"
 EXITED = "EXITED"
 
-# What the caller should do about this tick.  Each of the four non-WAIT actions
+# What the caller should do about this tick.  Each of the five non-WAIT actions
 # is an EDGE and fires exactly once.
 WAIT = "WAIT"                # nothing; stay parked or keep driving
 CAMERA_IN = "CAMERA_IN"      # tap Tab `CAMERA_IN_PRESSES` times
@@ -105,6 +110,13 @@ APPROACH = "APPROACH"        # load the walk-to-the-NPC mission (see `interior`)
 LEAVE = "LEAVE"              # load the exit mission
 CAMERA_OUT = "CAMERA_OUT"    # tap Tab `CAMERA_OUT_PRESSES` times
 DONE = "DONE"                # confirmed back outside; the visit is over
+# The visit is HOPELESS -- parked with no way forward -- and has been for
+# `give_up_s`: ask the caller for its recovery (the book's return to the
+# playground).  Raised at most once, and only when the caller opted in
+# (`give_up_s` is None by default, which keeps every park a wait-for-the-user
+# exactly as before).  A caller that ignores it loses nothing: the machine
+# latches and the visit parks as it always did.
+ESCALATE = "ESCALATE"
 
 # The NPC's own UI, relayed verbatim from `npc_interaction` so there is exactly
 # one vocabulary for them -- the same trick `preflight` plays with the camera
@@ -132,6 +144,14 @@ DEFAULT_CAMERA_SETTLE_S = 1.0
 # interior. Generous: this is the first read after a zone change and a camera
 # change, and failing it costs the user the whole indoor drive.
 DEFAULT_LOCATE_TIMEOUT_S = 12.0
+# How long a HOPELESS park may stand before :data:`ESCALATE` is raised, when
+# the caller opts in.  Hopeless means one of: the interior could not be
+# identified / routed at all, the exit route failed after a finished
+# conversation, or the toon is parked at the NPC and NOTHING has ever been
+# seen -- no UI recognised and the coordinate panel never once occluded.  The
+# clock clears the moment any of that evidence appears, so the floor only has
+# to beat the few seconds a real NPC takes to put its first screen up.
+DEFAULT_GIVE_UP_S = 30.0
 # A spawn further than this from every candidate is not one of them.
 DEFAULT_MAX_SPAWN_DISTANCE = 12.0
 # The nearest candidate must beat the runner-up by this much. indoor0 and
@@ -291,6 +311,7 @@ class IndoorVisit:
         spawn_margin: float = DEFAULT_SPAWN_MARGIN,
         expect_ui: Optional[str] = None,
         npc_ui: Optional[Any] = None,
+        give_up_s: Optional[float] = None,
     ) -> None:
         self.candidates = dict(candidates or {})
         self.outside_graph = outside_graph
@@ -298,6 +319,9 @@ class IndoorVisit:
         self.locate_timeout_s = locate_timeout_s
         self.max_spawn_distance = max_spawn_distance
         self.spawn_margin = spawn_margin
+        # None keeps every give-up a park-for-the-user, today's behaviour and
+        # the default; the task executor opts in (see :data:`ESCALATE`).
+        self.give_up_s = give_up_s
 
         self.phase = ENTERING
         self.interior: Optional[str] = None    # decided in LOCATING
@@ -327,6 +351,15 @@ class IndoorVisit:
         self._clear_since: Optional[float] = None
         self._locating_since: Optional[float] = None
         self._camera_restored = False
+        # The exit route died AFTER a finished conversation (abandon_exit).
+        # Public because the caller's recovery reads it: a visit in this state
+        # is COMPLETE bar the walk-out, so a book teleport that carries the
+        # toon home has finished it rather than interrupted it.
+        self.exit_route_failed = False
+        # The give-up clock (see :data:`ESCALATE`): since when the AT_NPC park
+        # has been hopeless, and whether the one-shot escalation already fired.
+        self._hopeless_since: Optional[float] = None
+        self._escalated = False
         # Set for the one tick a phase boundary is crossed, so the caller can
         # put :meth:`describe` on the console. Every give-up route through this
         # machine parks silently otherwise -- it reports its reason to
@@ -415,6 +448,15 @@ class IndoorVisit:
         if self.phase == LEAVING:
             self.phase = AT_NPC
             self.reason = "could not route back to the door"
+            self.exit_route_failed = True
+
+    @property
+    def conversation_over(self) -> bool:
+        """Did either machine actually see the conversation END?"""
+        return (
+            self.npc_ui.finished
+            or self.npc.phase == NpcInteractionWatcher.FINISHED
+        )
 
     # -- the tick ----------------------------------------------------------
 
@@ -588,6 +630,72 @@ class IndoorVisit:
         return APPROACH
 
     def _step_at_npc(
+        self, now: float, coords_ready: bool, black_screen: bool,
+        reading: Any = None,
+    ) -> str:
+        """One AT_NPC tick: the normal machinery first, then the give-up clock.
+
+        The escalation only ever replaces a WAIT -- a tick with a real action
+        (or a phase change) is progress, and progress clears the clock through
+        :meth:`_hopeless` anyway.
+        """
+        action = self._at_npc_action(now, coords_ready, black_screen, reading)
+        if action == WAIT:
+            escalation = self._maybe_escalate(now)
+            if escalation is not None:
+                return escalation
+        return action
+
+    def _hopeless(self) -> bool:
+        """Is this park one that nothing on the screen will ever resolve?
+
+        Three shapes, and each names a different broken thing:
+
+        * ``interior is None`` -- the bot cannot drive at all (unplaceable
+          spawn, a panel that never came back, an approach route that would
+          not build).  Only the user's own walk-out ends it.
+        * ``exit_route_failed`` -- the conversation finished but the walk back
+          to the door would not build.  The visit is DONE bar the walk-out.
+        * Nothing was ever observed at the NPC: no UI recognised
+          (``npc_ui.seen_any``) and the coordinate panel never once occluded
+          (the fallback watcher still BEFORE).  The expected UI simply is not
+          there -- the wrong building's "mission complete", live 2026-08-01.
+        """
+        if self.interior is None:
+            return True
+        if self.exit_route_failed:
+            return True
+        return (
+            not self.npc_ui.seen_any
+            and self.npc.phase == NpcInteractionWatcher.BEFORE
+        )
+
+    def _maybe_escalate(self, now: float) -> Optional[str]:
+        """The one-shot :data:`ESCALATE`, once a hopeless park has aged."""
+        if self.give_up_s is None or self._escalated:
+            return None
+        if not self._hopeless():
+            self._hopeless_since = None
+            return None
+        if self._hopeless_since is None:
+            self._hopeless_since = now
+            return None
+        if now - self._hopeless_since < self.give_up_s:
+            return None
+        self._escalated = True
+        if self.exit_route_failed:
+            self.reason = (
+                "the conversation is over but no route leads back to the door"
+            )
+        elif self.interior is not None:
+            self.reason = (
+                f"no NPC UI appeared in {self.give_up_s:.0f}s at the NPC"
+            )
+        # else: keep the reason LOCATING / abandon_approach already wrote --
+        # it names the actual broken thing (spawn, panel, route).
+        return ESCALATE
+
+    def _at_npc_action(
         self, now: float, coords_ready: bool, black_screen: bool,
         reading: Any = None,
     ) -> str:

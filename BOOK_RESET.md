@@ -172,6 +172,41 @@ IDLE with a warning, never a spurious failure. Resume-after-reset itself is
 still future work — the bot parks in IDLE; the swap only makes the *later*
 localization target the playground graph.
 
+## The location is template-matched first; OCR is the fallback (2026-08-02)
+
+The "You are in:" box is two centred lines of the game GUI font drawn from a
+closed vocabulary (7 playgrounds × ~20 street words), which is exactly the
+shape `task_reader.RenderedLineReader` reads card body lines with — so
+`read_location_by_template` now answers first and `read_location` only runs
+PaddleOCR (seconds per read, plus a many-second first-call engine build) for
+whatever the templates refuse. Measured 8–26 ms on the reference captures.
+
+How it decides, and why in this order:
+
+* The box is split into per-line ink strips (ink = all three channels ≤
+  `LOCATION_INK_LEVEL`, the same channel-order-independent gate as
+  `_location_text_score`).
+* **Line 2 (the street line) outranks line 1.** Whole-line matches separate
+  strongly there — `Punchline Place` 0.754 vs 0.516 runner-up, `Playground`
+  0.929 vs 0.454 — and every street name belongs to exactly one playground,
+  so a confidently-read street *is* the playground.
+* **Line 1 is read in two steps and only decides when line 2 says
+  "Playground".** Every candidate shares the "You are in:" prefix (~40% of
+  the line's width), which compresses whole-line separation to nothing; the
+  prefix is located on its own (0.752 on both captures), cropped off, and
+  the remainder matched against the playground names alone: 0.451 vs 0.335.
+  The accept/margin constants (`LOC_TMPL_*`) hug that measured separation.
+* **Any miss refuses rather than guesses**: an unmatched line, a failed
+  margin, or line 1 naming a different playground than line 2's street owner
+  all return None, and the OCR fallback runs exactly as before. An estate
+  ("…'s Estate" is in no vocabulary), a cog HQ, and every synthetic test
+  frame land there. Wrongness budget: a wrong playground teleports the reset
+  the wrong way, so refusal is always the cheap error.
+
+One capture caveat, stated honestly: both real map captures are Toontown
+Central, so line 1's 0.451-vs-0.335 rests on a single playground's pixels.
+The street-line dominance and the OCR fallback are what make that acceptable.
+
 ## The close affordance (finding)
 
 The bottom-right **corner icon toggles** the book. When the book is **closed**
