@@ -28,7 +28,8 @@ UNDO_DEPTH = 200
 DEFAULT_AUTO_SPACING = 20.0
 TEXT_FIELDS = ("label", "building")
 
-# Square side length stamped on a node created under each create mode.
+# Square side length stamped on a node created under each create mode, until
+# the user edits one -- see StudioState.create_area_size.
 # waypoint/door match the type's effective default (so area_size stays None
 # and untouched graphs remain diff-clean); tunnel is deliberately smaller than
 # the waypoint default, so it is persisted explicitly.
@@ -47,6 +48,17 @@ class StudioState:
     Every mutating method snapshots the graph for undo first. Consecutive
     text edits to the same node field coalesce into one undo step so typing
     a label is a single Ctrl+Z, not one per keystroke.
+
+    Sizes are STICKY: the square a node is created with and the corridor
+    width an edge is created with are whatever the user last set in the
+    inspectors (``create_area_size`` / ``create_edge_width``), not the fixed
+    defaults. Graphing a street means walking it dropping nodes, so a width
+    typed once is meant for the whole run of them -- re-typing it on every
+    node is the bug. Node sizes are remembered PER TYPE, because the type's
+    size is what the create mode is for (a door is a zero-size target
+    whatever square the last waypoint wanted). Like ``create_mode`` these are
+    editor settings, not graph state: never snapshotted, so undo leaves them
+    alone.
     """
 
     def __init__(self, path: Path | str, name: str | None = None) -> None:
@@ -59,6 +71,9 @@ class StudioState:
         self.auto_record_enabled = False
         self.auto_record_spacing = DEFAULT_AUTO_SPACING
         self.create_mode = DEFAULT_CREATE_MODE
+        self.create_area_size: dict[str, float] = dict(CREATE_AREA_SIZE)
+        # None means "no explicit width" -- the fixed planner default.
+        self.create_edge_width: float | None = None
         self._undo: list[tuple] = []
         self._redo: list[tuple] = []
         self._coalesce_tag: object = None
@@ -234,14 +249,17 @@ class StudioState:
         return max(integer_ids, default=-1) + 1
 
     def _add_edge(self, left: Hashable, right: Hashable) -> None:
-        self.graph.add_edge(
-            left,
-            right,
-            weight=distance(
+        attributes: dict[str, object] = {
+            "weight": distance(
                 tuple(self.graph.nodes[left]["pos"]),
                 tuple(self.graph.nodes[right]["pos"]),
-            ),
-        )
+            )
+        }
+        # Only a width the user actually chose is stamped; the default stays
+        # omitted so untouched graphs remain diff-clean on disk.
+        if self.create_edge_width is not None:
+            attributes["width"] = self.create_edge_width
+        self.graph.add_edge(left, right, **attributes)
 
     def set_create_mode(self, mode: str) -> None:
         """Set the node type (and per-type size) new nodes are created with.
@@ -258,7 +276,7 @@ class StudioState:
         self._snapshot()
         node = self._next_id()
         node_type = self.create_mode
-        create_size = CREATE_AREA_SIZE.get(node_type, DEFAULT_NODE_AREA_SIZE)
+        create_size = self.create_area_size.get(node_type, DEFAULT_NODE_AREA_SIZE)
         # Keep area_size omitted (None) when the mode's create size already
         # equals the type's effective default, so waypoints/doors stay
         # diff-clean; only tunnels persist an explicit smaller square.
@@ -337,6 +355,14 @@ class StudioState:
             value = None if value in (None, "") else float(value)
             if value is not None and value < 0.0:
                 raise ValueError("Node area size must not be negative")
+            # Remembered for the next placement of this type, whether or not
+            # the edit changes anything: re-typing the value the node already
+            # has is the user stating it, and the early return below is about
+            # the GRAPH, not about what they said.
+            edited_type = self.graph.nodes[node].get("type", "waypoint")
+            self.create_area_size[edited_type] = (
+                default_area_for_type(edited_type) if value is None else value
+            )
         else:
             raise ValueError(f'Unknown field "{field}"')
         data = self.graph.nodes[node]
@@ -359,6 +385,9 @@ class StudioState:
         width = None if value in (None, "") else float(value)
         if width is not None and width <= 0.0:
             raise ValueError("Edge corridor width must be positive")
+        # Remembered for every edge created from here on, unchanged edit
+        # included -- same reasoning as area_size in set_field.
+        self.create_edge_width = width
         if self.graph.edges[left, right].get("width") == width:
             return
         self._snapshot()
@@ -461,6 +490,8 @@ class StudioState:
                 "spacing": self.auto_record_spacing,
             },
             "create_mode": self.create_mode,
+            "create_area_size": dict(self.create_area_size),
+            "create_edge_width": self.create_edge_width,
             "can_undo": self.can_undo,
             "can_redo": self.can_redo,
         }

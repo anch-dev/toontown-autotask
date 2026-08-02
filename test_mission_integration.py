@@ -146,15 +146,19 @@ class ContractShapeTests(unittest.TestCase):
             ANOMALY_TARGET_STATE[AnomalyKind.WRONG_INTERIOR],
             MissionRunner.RECOVER_DOOR,
         )
-        for kind in (
-            AnomalyKind.STALLED,
-            AnomalyKind.COORDS_LOST,
-        ):
-            self.assertEqual(ANOMALY_TARGET_STATE[kind], MissionRunner.RESET)
-        # Not RESET: a book teleport heals nobody (FM-34).
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.COORDS_LOST], MissionRunner.RESET
+        )
+        # Not RESET: a book teleport heals nobody (FM-34), and a wedged toon is
+        # usually one jump away from free (unstick_recovery). Both still REACH
+        # the reset -- their stubs escalate into it -- one tick later.
         self.assertEqual(
             ANOMALY_TARGET_STATE[AnomalyKind.LOW_LAFF],
             MissionRunner.RECOVER_LAFF,
+        )
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.STALLED],
+            MissionRunner.RECOVER_STUCK,
         )
         # Every target must be a state the runner actually dispatches on --
         # a hand-written tuple is how RECOVER_LOCALIZATION was first added and
@@ -163,7 +167,7 @@ class ContractShapeTests(unittest.TestCase):
             self.assertIn(state, MissionRunner.HANDLER_STATES)
 
     def test_anomaly_event_target_state_property(self) -> None:
-        event = AnomalyEvent(AnomalyKind.STALLED)
+        event = AnomalyEvent(AnomalyKind.COORDS_LOST)
         self.assertEqual(event.target_state, MissionRunner.RESET)
 
     def test_handler_result_constructors(self) -> None:
@@ -287,7 +291,7 @@ class DoorRecoveryEscalationTests(unittest.TestCase):
         self.assertFalse(directive.controls_enabled)
 
     def test_detector_polled_once_per_driving_tick(self) -> None:
-        detector = OneShotDetector(AnomalyKind.STALLED)
+        detector = OneShotDetector(AnomalyKind.COORDS_LOST)
         runner = MissionRunner(loopylane_loop(), detectors=[detector])
         # Tick 0 enters DRIVING from ACQUIRING (branch dispatched while still
         # ACQUIRING), so the detector is first polled on tick 1.
@@ -303,7 +307,10 @@ class DoorRecoveryEscalationTests(unittest.TestCase):
 
 class ResetHandlerTests(unittest.TestCase):
     def _reach_reset(self, handler) -> MissionRunner:
-        detector = OneShotDetector(AnomalyKind.STALLED)
+        # COORDS_LOST rather than STALLED: it is the anomaly that still maps
+        # STRAIGHT to RESET, so these tests exercise the reset handler without
+        # also travelling through unstick recovery's escalation.
+        detector = OneShotDetector(AnomalyKind.COORDS_LOST)
         runner = MissionRunner(
             loopylane_loop(),
             detectors=[detector],
@@ -513,7 +520,9 @@ class PlaygroundResetLocalizationTests(unittest.TestCase):
     def _reset_from_a_street_leg(self, handler) -> MissionRunner:
         # loopylane_loop: leg 0 is the ttc playground approach; legs 1-2 are
         # loopylane street legs. The live failure resets from a street leg.
-        detector = OneShotDetector(AnomalyKind.STALLED)
+        # COORDS_LOST is the anomaly that still targets RESET directly (STALLED
+        # now detours through unstick recovery first).
+        detector = OneShotDetector(AnomalyKind.COORDS_LOST)
         runner = MissionRunner(
             loopylane_loop(),
             detectors=[detector],

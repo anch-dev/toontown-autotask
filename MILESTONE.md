@@ -1667,6 +1667,136 @@ idea (an ambiguous read is not an answer) is measured, its exact value is not.
 `laff_reader.py <frame.png>` now prints each eye's value, confidence and margin
 so a live run that starts abstaining says which eye refused and by how much.
 
+## A VISIT card read as a cog hunt, and always could have (2026-08-01, from a user report)
+
+**Reported.** A fresh capture of the book's ToonTasks page — the same "Honey
+Haha / The Laughin' Place / Silly Street" VISIT that has been fixture
+`toontasks_1_visit.png` since 2026-07-26 — parsed as `DEFEAT_COG`. Saved as
+`toontasks_1_visit_2.png`; nothing about the card or the reader had changed
+between the two.
+
+**What made it dangerous** is not the label. The card came out `supported=True`
+with a street and a playground, so it *routes*: the resolver would arm a
+generic cog hunt on Silly Street. And the wrong kind cost the card its layout
+too — only `CAPTIONED_KINDS` read the name under the icon as a caption, so on a
+DEFEAT reading "Honey Haha" joined the building line into
+`cog="Honey Haha The Laughin' Place"`, a name that snaps to nothing. That is
+the FM-24 / FM-28 shape arriving through a third door.
+
+**Why nothing caught it.** A VISIT card is the one shape where the slab-font
+header is the *only* witness of kind: not green (that settles COMPLETE), no
+progress bar, and no icon-band label (`from:` / `to:` / `Return to:` settle the
+other three). `parse_card` takes the classifier's argmax with no margin test.
+The vote:
+
+| capture | VISIT | DEFEAT | margin |
+|---|---|---|---|
+| `toontasks_1_visit` | **0.3558** | 0.3511 | 0.0047 |
+| `toontasks_1_visit_2` | 0.3582 | **0.3596** | 0.0014 |
+
+The two 30x102 header strips differ by **45 pixels of 3060, max delta 32/255**
+— antialiasing between two frames of the same page. The old capture was never
+working; it was on the lucky side of a tie, and the test suite had been
+recording that luck as a pass since July.
+
+**Cause: one bad template.** `_HARVEST_SPEC` cut VISIT from a Realms webp as
+the `(0.6, 1.0)` tail of a strip with a neighbouring card's corner merged into
+it — its own comment said so — giving 98x38 for a word whose ink on a book card
+is 102x30, aspect **2.58 against the 3.40 it is matched on**.
+`HeaderClassifier` scales by HEIGHT alone, so that template renders 0.60 of a
+real strip's width: it could only ever match a *piece* of the word, while
+DEFEAT's clean 117x27 renders 0.85 and matches all of it. Every other template
+is harvested from a clean strip. This one had been quietly handicapped from the
+day it was made.
+
+**Fix, and why the obvious half of it is not enough.** Re-harvested from the
+book poster (the same crop the DELIVER template already uses), VISIT scores
+**0.755** on the failing capture against DEFEAT's unchanged 0.360, and the
+card's confidence goes 0.36 → 0.75. But shipping that alone is the same bug
+mirrored: a full-width template lifted VISIT on every *other* card by
+0.06–0.11, enough to beat DEFEAT on its own fixture 0.4264 to 0.4050. So
+`classify` also prefers candidates that **span** the strip (`COVERAGE_FLOOR`
+0.70) — over all 16 header fixtures the true word covers 0.74–1.03 of its strip
+and the wrong words that outscore it cover 0.42–0.67. It is a preference and
+not a filter: a strip with junk merged into it has no candidate that spans it
+(`visit_blake_ice` tops out at 0.57), and there the width is no evidence.
+
+**Verified** over every header fixture: all classify as before except the
+failing capture, which is fixed, and `visit_blake_ice`, which drops 0.920 →
+0.817 and stays correct. Full parse of both book VISIT captures is now
+identical, field for field. FM-44; `SecondCaptureOfTheSameVisitTests` and
+`HeaderTemplateCoverageTests` in `test_tasks_book.py`.
+
+**Still open — and this is the real lesson.** The *margin* failed here, not the
+winner, and `parse_card` still has no abstain: on a card nothing else can
+corroborate it takes the argmax however close the top two are. `laff_reader`
+and `indoor_visit.match_interior` both refuse a near-tie for exactly this
+reason. The coverage rule makes ties rarer; the next bad template will be
+silent in precisely the same way, and the fixture that "passes" will be the
+thing hiding it.
+
+## A wedged toon now jumps instead of going home (2026-08-02, offline)
+
+**Asked for.** The bot's answer to "coordinates read fine, the toon is not
+getting anywhere" was the universal one: `ANOMALY STALLED -> RESET`, open the
+book, teleport to the playground, re-plan the leg. It works — it is the
+accepted behaviour in the live logs — and it costs about a minute of the run
+every time, which on a cog hunt is several fights. The user asked for the toon
+to try to dislodge itself first: hold jump (Ctrl) and forward, turning left and
+right in progressively bigger arcs, until the usual return policy kicks in.
+
+**Shape of the fix.** `STALLED` now maps to a new handler state,
+`RECOVER_STUCK`, and `unstick_recovery.UnstickRecovery` gets first refusal.
+Nothing about the reset changed: an exhausted handler returns `ESCALATE`, which
+is the ordinary handler-state escalation into `RESET`, and with **no** handler
+registered the `EscalateHandler` stub does that on its first step — so
+`--no-unstick`, and every caller that registers nothing, reaches the reset one
+tick later than before and otherwise identically. That is the same pattern
+FM-34 used to put `RECOVER_LAFF` in front of the same reset.
+
+One round is a TURN phase (forward + one rotation key for `turn_seconds ×
+round`, capped at 2 s ≈ 180° at the measured 91 deg/s, LEFT on odd rounds and
+RIGHT on even) followed by a straight SURGE, with jump pulsed through both.
+Defaults: 6 rounds, ~32° / 64° / 95° / 127° / 159° / 180°, about 12 s of
+wiggling before the book gets its turn.
+
+**Three decisions worth keeping.**
+
+*Jump is a fourth key, not a fourth field on `ControlCommand`.* That dataclass
+is the follower/avoidance seam — every producer and consumer of it means "where
+do I steer", and the recorder, replay and visualizer read its shape. So
+`HandlerResult.jump` → `Directive.jump` → `KeyController.set_jump` travels
+beside the command, and is kept out of `KeyController.motion` so dead reckoning
+never integrates a hop into a pose.
+
+*The escape test refuses the dead-reckoning bridge.* This handler holds forward
+into the very obstacle that stopped the toon, which is exactly the input the
+reckoner turns into 20.5 units/s of imaginary progress — the same reason
+`StallDetector` bars a reckoned pose from re-arming it. `snapshot.dead_reckoned`
+is a third consumer that must see through the bridge.
+
+*The budget is per episode, not per entry.* `round` survives a DONE, so a toon
+that breaks free, drives four seconds and wedges again resumes at the next turn
+size up instead of re-trying the nudge that already failed — otherwise the pair
+(15 s stall window, 12 s of the same small wiggle) loops indefinitely and the
+reset never arrives. Only a quiet minute, or the escalation itself, clears it.
+
+**One real bug, caught by the tests.** The phase clock read
+`now - (self._phase_started or now)`: a handler entered at wall-clock 0.0 has a
+falsy start stamp, so `elapsed` was 0 forever — the turn never gave way to the
+surge and the jump duty cycle never left its ON phase. Explicit `is None` tests
+now, which is worth remembering anywhere a *time* is optional.
+
+24 tests in `test_unstick_recovery.py`: the manoeuvre, the escape rules, the
+budget, the FSM wiring (including "with no handler this is still the old
+reset"), and the key seam through a faked `pyautogui`.
+
+**Untested live**, and three things only the game can settle: whether the client
+hops on a HELD Ctrl or only on its rising edge (the handler pulses, so it should
+hop either way), whether an arc at walking speed frees the geometry the bot
+actually gets caught on, and whether `escape_units` 8 is the right line between
+"slid free" and "shuffled in place". Every round prints one `unstick:` line.
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.
@@ -1977,6 +2107,21 @@ unclassifiable sign rejects the row through the same placeholder path as a
 weak glyph so the x/y/z/h keying cannot shift. Adjacent-frame sign flips over
 ~22 000 recorded frames: 28+ → 0. FAILURE_MODES.md **FM-42** has the full
 story; fixtures in `test_coordinate_detector.py::SignFlipFixtureTests`.
+
+## The book reset clicked the Options phone (2026-08-01, offline, from `20260731-183120`)
+
+A battle forming around the toon freezes the F1 panel while leaving it
+readable, so the battle detector (which requires coordinates *lost*) never
+fires, the stall watchdog does, and the RESET's open-book click lands on the
+Options phone — which slides into the book's corner slot whenever the game
+will not serve the book — opening the Settings page (FM-15's "click opens
+Settings" ending, finally caught on film). `book_reset` now template-matches
+the corner before clicking it (`detect_options_icon`: phone-in-corner
+0.96–1.00 vs ≤ 0.53 for every book corner over a ~16 000-frame sweep) and
+waits instead of clicking, and `BookResetHandler` holds the machine while
+`snapshot.battle` is up, since battle entry never preempts RESET. Every
+give-up route escalates to a clean park. FAILURE_MODES.md **FM-43**;
+`test_book_reset.py::TestOptionsIconGuard`. Not yet validated live.
 
 ## M6 — Cog nametag classification improvement (may need user help)
 

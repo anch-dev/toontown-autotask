@@ -138,7 +138,9 @@ class ResetGroundTruthTests(unittest.TestCase):
     def _reset_from_street(self, handler) -> MissionRunner:
         runner = MissionRunner(
             street_mission(),
-            detectors=[OneShotDetector(AnomalyKind.STALLED)],
+            # COORDS_LOST: the anomaly that still targets RESET directly
+            # (STALLED detours through unstick recovery first).
+            detectors=[OneShotDetector(AnomalyKind.COORDS_LOST)],
             handlers={MissionRunner.RESET: handler},
         )
         runner.update(obs(0.0, ready=True), snap(0.0, ready=True))  # DRIVING

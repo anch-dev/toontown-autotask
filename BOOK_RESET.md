@@ -37,6 +37,38 @@ retries and a per-step timeout (`step_timeout`, `poll_interval`, `retries`).
 `ocr`, `sleep_fn`, `time_fn`) and `dry_run`-able, mirroring
 `combat_actions.py`.
 
+### The Options phone in the book's corner: never click it (FM-43, 2026-08-01)
+
+The toon's Options phone is always on screen, hanging in the right-edge icon
+column; whenever the game will **not serve the book** — a battle forming
+around the toon, the reward screen, an NPC conversation, a door transition —
+the book icon is hidden and the phone slides down into the book's corner
+slot, exactly where `BOOK_TOGGLE_FRAC` clicks. Live 2026-07-31 a stall-fired
+reset during a forming street battle clicked it and parked the run on the
+Gameplay settings page (`recordings/20260731-183120`, ~t 22 393–22 408 s;
+FAILURE_MODES.md FM-43 has the full chain).
+
+So before the corner is clicked it is **template-matched**
+(`detect_options_icon` / `options_icon_score`): the phone icon
+(`reference_ui/return_to_pg/options_phone_icon.png`, cropped from
+`battle_wait_options_in_corner.png`, the failure recording's own frame) is
+matched inside `OPTIONS_ICON_ROI_FRAC`, a tight window around the click
+point. Phone-in-corner scores 0.96–1.00; the highest no-phone corner in a
+~16 000-frame sweep of three recordings is the playground's green "?" book at
+0.53 (open-book corners ≤ 0.40); the threshold is 0.65. While the icon holds
+the corner, both `open_book()` and the machine's OPEN stage **wait without
+clicking** — the icon clears by itself when the game gives the book back —
+and give up (escalate) after `options_wait_timeout` (60 s), because clicking
+the phone is always wrong. Missing cv2 or a missing template degrade the
+detector to "never fires", i.e. the pre-guard behaviour.
+
+Mid-fight the phone rides *above* the round timer, outside the corner
+window, so `BookResetHandler.step` additionally refuses to advance the
+machine while `snapshot.battle` (the red gag panel) is up — battle entry
+does not preempt RESET at the FSM level, so the handler is the only place
+the fight can be respected. Uncapped: the screen being a battle is ground
+truth, and it clears when the fight ends.
+
 ### Explicit MAP page-tab click stage (live bug, Part B1)
 
 The book does **not** reliably open on the map page — the game reopens it on

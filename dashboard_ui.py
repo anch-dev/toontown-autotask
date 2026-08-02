@@ -111,7 +111,8 @@ def state_line(status: Any) -> tuple[str, str]:
     if state in ("IDLE", "DONE"):
         return state, MUTED
     if state in (
-        "BATTLE", "RESET", "RECOVER DOOR", "RECOVER LAFF", "RETURNING",
+        "BATTLE", "RESET", "RECOVER DOOR", "RECOVER LAFF", "RECOVER STUCK",
+        "RETURNING",
     ):
         return state, WARN
     return state, ACCENT

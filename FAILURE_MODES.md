@@ -16,6 +16,155 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-44: a VISIT task reads as a cog hunt — the header vote was a coin flip — MITIGATED 2026-08-01
+
+*Observed 2026-08-01 on a fresh capture of a card the reader had always got
+right: `reference_ui/tasks_book/toontasks_1_visit_2.png`, the same "Honey Haha
+/ The Laughin' Place / Silly Street" VISIT already in the fixtures as
+`toontasks_1_visit.png`.*
+
+**Seen.** The card parses as
+
+```
+DEFEAT_COG  cog="Honey Haha The Laughin' Place"  street='Silly Street'
+            playground='Toontown Central'  supported=True  conf=0.36
+```
+
+— not merely mislabelled but *routable*: `supported=True` with a location, so
+the resolver arms a generic cog hunt on Silly Street (the target snaps to no
+suit name, the FM-24 / FM-28 shape) instead of a door visit. The wrong kind
+also costs the card its layout: only `CAPTIONED_KINDS` treat the name under
+the icon as a caption, so on a DEFEAT reading it joined the building line
+into one wrapped target.
+
+**Root cause.** A VISIT card is the one shape where the slab-font header is
+the *only* witness of kind — it is not green (COMPLETE), carries no progress
+bar, and prints no icon-band label (`from:` / `to:` / `Return to:` are what
+settle RECOVER / DELIVER / COMPLETE). `parse_card` then takes the classifier's
+argmax unconditionally (`kind = kind or header_word or 'WANTED'`), and on this
+word pair the classifier had no opinion:
+
+| capture | VISIT | DEFEAT | margin |
+|---|---|---|---|
+| `toontasks_1_visit` (old) | **0.3558** | 0.3511 | 0.0047 |
+| `toontasks_1_visit_2` (new) | 0.3582 | **0.3596** | 0.0014 |
+
+The two 30x102 header strips differ by **45 pixels of 3060, max delta 32/255**
+— antialiasing between two frames of the same book page. The first capture was
+never working; it was on the lucky side of a tie.
+
+What made it a tie is the VISIT **template**. `_HARVEST_SPEC` cut it from
+`reference_ui/tasks/25-10-11_toonnewshascompetition.webp` as the `(0.6, 1.0)`
+tail of a strip with a corner of the neighbouring DEFEAT card merged in — 98x38
+for a word whose ink on a book card is 102x30, i.e. aspect **2.58 against the
+3.40 it is matched on**. `HeaderClassifier` scales templates by HEIGHT alone,
+so that template renders 0.60 of a real strip's width and can only ever match a
+*piece* of the word, while DEFEAT's clean 117x27 renders 0.85 and matches all
+of it. Every other template is harvested from a clean strip; VISIT was the only
+bad one.
+
+**Mitigated 2026-08-01,** two changes in `task_reader.py`:
+
+* **VISIT is re-harvested from the book poster** (`toontasks_1_visit.png`, the
+  same `(142, 105, 386, 277)` crop the DELIVER template already uses, no
+  sub-slice): 102x30, aspect 3.40. VISIT on the failing capture goes
+  **0.358 → 0.755** against DEFEAT's unchanged 0.360, and the whole-card
+  confidence 0.36 → 0.75. No other template changed a byte.
+* **`classify` prefers candidates that SPAN the strip** (`COVERAGE_FLOOR`
+  0.70). Scaling by height alone leaves the correlation blind to how much of
+  the strip a word explains — a template at two thirds width slides inside it
+  and scores like a whole-word match. Measured over every header fixture the
+  true word covers **0.74–1.03** of its strip and the wrong words that outscore
+  it cover **0.42–0.67**. This is not optional polish: the better VISIT
+  template raised VISIT's score on every *other* card by 0.06–0.11, enough to
+  beat DEFEAT on its own fixture 0.4264 to 0.4050 — the same bug mirrored. It
+  is a **preference, not a filter**, because a strip with junk merged into it
+  has no candidate that spans it at all (the `visit_blake_ice` golden carries a
+  card corner beside the word, best coverage 0.57), and there the width is no
+  evidence and the plain best score is taken.
+
+Verified offline over all 16 header fixtures (both book VISIT captures, the
+`visit_blake_ice` / `defeat_buildings` / `6_bloodsuckers` goldens, four
+`examples0` WANTED cards, and the RECOVER / DELIVER / COMPLETE book pages):
+every one classifies as before except the failing capture, which is fixed, and
+`visit_blake_ice`, which drops 0.920 → 0.817 and stays correct. Unit coverage:
+`SecondCaptureOfTheSameVisitTests` and `HeaderTemplateCoverageTests` in
+`test_tasks_book.py`.
+
+**Left open.** The margin, not the winner, is what failed here, and
+`parse_card` still has **no abstain**: it takes the argmax however close the
+top two are. On a card whose kind nothing else can corroborate, a near-tie is
+no opinion at all — the rule `laff_reader` and `indoor_visit.match_interior`
+both apply — and marking such a card unsupported is cheaper than routing a
+VISIT as a cog hunt. The coverage rule makes ties rarer; it does not make them
+impossible, and the next bad template will be silent in exactly the same way.
+
+## FM-43: the book reset clicks the Options phone while a battle forms — MITIGATED 2026-08-01
+
+*Observed live 2026-07-31 (`recordings/20260731-183120`, frames 22392109..22408171),
+and it is the mechanism behind FM-15's "the click opens Settings" ending.*
+
+**Seen.** The toon bumps a Cashbot on Silly Street while a second toon joins
+the fight. During the ~15 s pre-battle window the F1 bubble stays READABLE but
+FROZEN (`-150.654` on every frame), so the battle detector — which requires
+coordinates *lost* — never fires, the stall watchdog does (frozen pose, no
+progress), and the runner enters RESET at t=22406390. The reset's first act is
+clicking the book toggle in the bottom-right corner — but a forming battle
+hides the book icon and slides the toon's Options phone down into the book's
+slot, so the click lands on the phone and opens the Gameplay settings page
+(`rec_22408078`). From there every retry clicks deeper into a UI the reset
+cannot read, and a book left on a Settings page is exactly the sticky state
+that derails every later INIT and reset.
+
+**Root cause.** The phone is always on screen, hanging in the right-edge icon
+column at a height that depends on what else is stacked there (street y≈0.65,
+playground/mid-battle y≈0.75). Whenever the game will not serve the book —
+battle forming, reward screen, NPC conversation, door transition — the book
+icon is hidden and the phone drops into its corner slot (y≈0.90), which is
+precisely where `BOOK_TOGGLE_FRAC` clicks. `open_book` had no notion that the
+corner might hold something other than the book. And battle entry cannot
+rescue it: `BATTLE_ENTRY_STATES` excludes RESET, so once the reset starts,
+even a confirmed fight never preempts it.
+
+**Mitigated 2026-08-01,** two guards in `book_reset.py`, both measured:
+
+* **The corner is template-matched before it is clicked**
+  (`detect_options_icon`: the phone icon, cropped from the failure recording
+  into `reference_ui/return_to_pg/options_phone_icon.png`, matched over the
+  tight window `OPTIONS_ICON_ROI_FRAC` around the click point). Phone-in-corner
+  scores 0.96–1.00 on street/battle frames; the highest no-phone corner
+  anywhere in ~16 000 swept frames across three recordings is the playground's
+  green "?" book at 0.53, every open-book corner ≤ 0.40; threshold 0.65.
+  (Door-transition fades and indoor lighting dim a real phone to 0.57–0.76, so
+  the guard can miss *there* — a miss is the old behaviour, and the reset does
+  not run indoors.) While the icon holds the corner, `BookResetMachine` waits
+  BUSY without clicking — the icon clears on its own when the game gives the
+  book back (fight resolved, conversation closed) and the reset resumes; if it
+  never clears within `options_wait_timeout` (60 s) the reset finishes as a
+  failure and escalates, because clicking the phone is *always* wrong. The
+  blocking `BookResetActions.open_book` (INIT's `survey_book`, the CLI) takes
+  the same wait.
+* **`BookResetHandler.step` holds while `snapshot.battle` is up** — mid-fight
+  the phone rides *above* the round timer, outside the corner window, so the
+  corner check alone would resume too early and click into the battle UI the
+  game will not serve (FM-30's lesson). The red-gag-panel signal is already
+  computed every tick; the handler simply refuses to advance the machine while
+  it is set, uncapped, because the screen being a battle is ground truth and
+  it clears when the fight ends.
+
+Verified offline: the frame the failure clicked on scores 1.000 and every
+battle-phase reference capture (waiting, choosing, info panel, run-confirm,
+reward) ≥ 0.96; sweep numbers above. Unit coverage:
+`TestOptionsIconGuard` in `test_book_reset.py` (golden detection, negative
+corners, machine hold/give-up/resume, blocking-flow wait, handler battle hold).
+
+**Left open.** The window between the fight's phases — attack movies hide the
+gag panel AND put the timer, not the phone, in the corner — is covered by
+neither guard: a reset entered exactly there clicks a dead corner, exhausts
+its retries and escalates to a clean park, which is the acceptable ending.
+The stall watchdog firing on a frozen pre-battle panel at all is FM-15's
+remaining "wait out an unexplained coords freeze" work, not this fix's.
+
 ## FM-42: the X coordinate loses its minus sign — a 5x3 minus is not "no sign" — MITIGATED 2026-07-29
 
 *Observed live four times across three runs (HANDOVER_COORD_SIGN.md has the

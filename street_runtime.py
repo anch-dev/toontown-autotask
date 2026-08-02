@@ -272,9 +272,16 @@ def signed_heading_delta(to_heading: float, from_heading: float) -> float:
 
 
 class KeyController:
+    # Toontown's JUMP. Held separately from ``state`` on purpose: that dict is
+    # the STEERING intent and is what ``motion`` hands to dead reckoning, which
+    # integrates a pose out of "up/left/right" -- a jump moves the toon up, not
+    # along, so it must not appear there.
+    JUMP_KEY = "ctrl"
+
     def __init__(self, *, enabled: bool) -> None:
         self.enabled = enabled
         self.state = {"up": False, "left": False, "right": False}
+        self.jump = False
 
     def _set(self, key: str, pressed: bool) -> None:
         if self.state[key] == pressed:
@@ -304,9 +311,32 @@ class KeyController:
         self._set("left", command.left)
         self._set("right", command.right)
 
+    def set_jump(self, pressed: bool) -> None:
+        """Hold or release the jump key (unstick recovery's one non-steering key).
+
+        ``apply`` deliberately does not touch it -- a ControlCommand says where
+        to steer and nothing about jumping -- so a caller that wants both sends
+        both, and one that never jumps is byte-for-byte unaffected.
+
+        A repeat press re-sends ``keyDown`` for the same reason the movement
+        keys do (an F1 refresh can clear the game's held-key state), and here it
+        buys something extra: if the client only hops on the key's rising edge,
+        the re-press is what keeps the toon hopping instead of standing on one
+        crouch. The caller pulses it anyway (:mod:`unstick_recovery`), so the
+        toon hops either way.
+        """
+        if self.jump == pressed:
+            if pressed and self.enabled:
+                pg.keyDown(self.JUMP_KEY)
+            return
+        self.jump = pressed
+        if self.enabled:
+            (pg.keyDown if pressed else pg.keyUp)(self.JUMP_KEY)
+
     def stop(self) -> None:
         for key in self.state:
             self._set(key, False)
+        self.set_jump(False)
 
     def set_enabled(self, enabled: bool) -> None:
         """Toggle synthetic key output (IDLE / controls-off gating).

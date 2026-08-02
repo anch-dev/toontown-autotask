@@ -528,6 +528,12 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
        same primitive, whatever a recovery handler is pulsing for.
     3. ``handler_command`` is a recovery state steering explicitly (door
        recovery walking back out of a shop); it wins the tick outright.
+
+    ``jump`` is layered on last and is not part of any of the three: it is a
+    handler asking for Toontown's Ctrl (unstick recovery hopping the toon off
+    the geometry it is wedged on), and it is set on every tick -- including the
+    False ticks, which is what releases the key when the manoeuvre's OFF phase
+    comes round or the handler stops asking.
     """
     if perceived.fix.lost and not directive.suppress_coordinate_loss:
         controller.stop()
@@ -546,6 +552,7 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
         )
     if directive.handler_command is not None:
         controller.apply(directive.handler_command)
+    controller.set_jump(directive.jump)
     if perceived.fix.ready:
         drive.position = perceived.fix.position
         drive.heading = perceived.fix.heading
@@ -788,6 +795,11 @@ class Directive:
     # release_keys / hold_forward as before.
     controls_enabled: bool = True
     handler_command: ControlCommand | None = None
+    # Hold Toontown's JUMP key (Ctrl) this tick. Only a state handler asks for
+    # it (unstick recovery); it rides beside ``handler_command`` rather than
+    # inside it because ControlCommand is the steering seam -- see
+    # HandlerResult.jump.
+    jump: bool = False
 
 
 @dataclass
@@ -934,6 +946,7 @@ class MissionRunner:
     RECOVER_DOOR = "RECOVER DOOR"
     RECOVER_LOCALIZATION = "RECOVER LOCALIZATION"
     RECOVER_LAFF = "RECOVER LAFF"
+    RECOVER_STUCK = "RECOVER STUCK"
     RESET = "RESET"
     RETURNING = "RETURNING"
     DONE = "DONE"
@@ -941,8 +954,8 @@ class MissionRunner:
 
     # States whose per-tick body is delegated to an injected StateHandler.
     HANDLER_STATES = (
-        BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION, RECOVER_LAFF, RESET,
-        RETURNING,
+        BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION, RECOVER_LAFF,
+        RECOVER_STUCK, RESET, RETURNING,
     )
 
     # States that are actively navigating the mission (as opposed to IDLE, a
@@ -964,6 +977,7 @@ class MissionRunner:
         RECOVER_DOOR: "RECOVERING - WRONG DOOR",
         RECOVER_LOCALIZATION: "RECOVERING - POSITION OFF-GRAPH",
         RECOVER_LAFF: "HEALING - WAITING FOR LAFF",
+        RECOVER_STUCK: "RECOVERING - WEDGED, WIGGLING FREE",
         RESET: "RESETTING - RETURN TO PLAYGROUND",
         RETURNING: "BOOK - BACK TO PLAYGROUND",
         DONE: "MISSION COMPLETE",
@@ -1030,6 +1044,7 @@ class MissionRunner:
         self._handler_detail = ""
         self._handler_wiggle_forward = False
         self._handler_wiggle_turn = 0
+        self._handler_jump = False
         self.leg_index = 0
         self.failure: str | None = None
         self.state_entered: float | None = None
@@ -1116,6 +1131,7 @@ class MissionRunner:
         self._handler_detail = ""
         self._handler_wiggle_forward = False
         self._handler_wiggle_turn = 0
+        self._handler_jump = False
         if self.state == self.IDLE:
             return self._idle_tick(observation)
         if self.state in (self.DONE, self.FAILED):
@@ -1686,6 +1702,7 @@ class MissionRunner:
         self._handler_detail = result.detail
         self._handler_wiggle_forward = result.wiggle_forward
         self._handler_wiggle_turn = result.wiggle_turn
+        self._handler_jump = result.jump
         if result.wiggle_forward:
             # The ON phase of a pulse must not be stopped the tick it starts.
             # A handler produces the OFF phase by not setting the flag, so it
@@ -1955,6 +1972,7 @@ class MissionRunner:
             self._handler_command is not None
             or self._handler_hold_forward
             or self._handler_wiggle_forward
+            or self._handler_jump
         )
         status = self.STATUS[self.state]
         if wiggle:
@@ -1984,6 +2002,7 @@ class MissionRunner:
             wiggle_turn=wiggle_turn,
             controls_enabled=self._controls_enabled,
             handler_command=self._handler_command,
+            jump=self._handler_jump,
         )
         self._pending.clear()
         return directive
@@ -2357,6 +2376,17 @@ def build_parser() -> argparse.ArgumentParser:
         "return-to-playground reset they trigger (default: on)",
     )
     parser.add_argument(
+        "--unstick",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="when the stall watchdog fires with the coordinates still "
+        "reading, try to dislodge the toon in place first -- hold jump (ctrl) "
+        "and forward while turning left/right in progressively bigger arcs -- "
+        "and only escalate to the return-to-playground reset if that fails; "
+        "with --no-unstick a stall resets immediately as it used to "
+        "(default: on)",
+    )
+    parser.add_argument(
         "--localization-recovery",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2618,6 +2648,7 @@ def main() -> None:
     #                   detectors.append(CoordsLostWatchdog(...))
     #                   detectors.append(LowLaffWatchdog(...))
     #                   handlers[MissionRunner.RESET] = BookResetHandler(...)
+    # unstick:          handlers[MissionRunner.RECOVER_STUCK] = UnstickRecovery()
     # localization:     detectors.append(PlanFailedDetector(...))
     #                   handlers[MissionRunner.RECOVER_LOCALIZATION] = ...
     # task-pipeline:    task_provider = LiveTaskReaderProvider(...)
@@ -2679,6 +2710,16 @@ def main() -> None:
             resume_margin=args.laff_resume_margin,
             heals_here=lambda: heals_at(runner.current_area.graph_key),
         )
+    if args.unstick:
+        # ...and the stall answer that is not a reset either. STALLED lands in
+        # RECOVER_STUCK, where the toon jumps and drives itself off whatever it
+        # walked into before the book teleport (which costs a minute of the run)
+        # gets its turn. Registered separately from --watchdogs so the nudge can
+        # be turned off without disarming the detector that escalates into the
+        # reset: with nothing registered here the stub escalates on the first
+        # tick, which IS the old STALLED -> RESET behaviour.
+        from unstick_recovery import UnstickRecovery
+        handlers[MissionRunner.RECOVER_STUCK] = UnstickRecovery()
     if args.localization_recovery:
         # localization-recovery: the planner refused the toon's position as
         # too far off the navigation graph. Registering the detector is what

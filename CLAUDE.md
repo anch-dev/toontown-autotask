@@ -161,7 +161,7 @@ Perception → planning → keys, one tick at a time:
   BotStatus, AnomalyKind→state map) — the contract layer, documented in
   **INTEGRATION.md** (read it before touching the FSM). `navigate_mission.py`
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
-  + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RECOVER_LAFF/RESET/RETURNING; recovery
+  + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RECOVER_LAFF/RECOVER_STUCK/RESET/RETURNING; recovery
   modules register detectors + handlers ONLY in the marked
   `wave-2 registrations` seam in `main()`. **Adding a recovery is four edits**:
   an `AnomalyKind`, a row in `ANOMALY_TARGET_STATE`, a state constant added to
@@ -199,7 +199,8 @@ Perception → planning → keys, one tick at a time:
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
   (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
-  (stall / coords-lost → RESET, laff-floor-10 → RECOVER_LAFF. `StallDetector` may
+  (coords-lost → RESET, laff-floor-10 → RECOVER_LAFF, stall → RECOVER_STUCK.
+  `StallDetector` may
   only count evidence the toon really is or is not getting anywhere, and net
   displacement is not that evidence: a cog hunt is a **shuttle** whose every
   turnaround puts the toon back where it was 45 s and 900 units ago, which the
@@ -209,6 +210,31 @@ Perception → planning → keys, one tick at a time:
   the hard threshold takes the same *spread* escape the soft one always had, at
   `hard_spread_units` 30, which a homing excursion inside a single leg clears
   and a cog standoff shuffling in 8 units does not);
+  `unstick_recovery.py` (2026-08-02 — the toon is wedged on street geometry, so
+  **jump and drive out of it** before the book teleport gets its turn. STALLED
+  used to map straight to RESET, and that is a minute of the run to fix
+  something a hop and a turn usually fix in three seconds; now it lands in
+  RECOVER_STUCK, whose ESCALATE *is* the old path, one handler later. One round
+  is forward-plus-one-rotation-key for `turn_seconds × round` (LEFT on odd
+  rounds, RIGHT on even, capped at 2 s ≈ 180° at the measured 91 deg/s) then a
+  straight surge, with **jump pulsed through both** — `HandlerResult.jump` →
+  `Directive.jump` → `KeyController.set_jump`, a fourth key held BESIDE the
+  three steering ones rather than a fourth field on `ControlCommand`, which is
+  the follower/avoidance seam and is read by the recorder, replay and
+  visualizer. Three things carry it. The turns **grow and alternate**, because
+  the cheap nudge frees a toon on a kerb and only a cornered one needs walking
+  out through an arc, and which side works is a property of the geometry, so
+  trying one side harder and harder spends the budget on the wrong answer. The
+  escape test is **the screen's pose, never the bridge's** — this handler holds
+  forward into the very obstacle that stopped the toon, which is exactly the
+  input dead reckoning turns into 20 units/s of imaginary progress, so
+  `snapshot.dead_reckoned` is consulted here for the same reason `StallDetector`
+  consults it; that is a third consumer that must see through the bridge. And
+  the budget is **per episode, not per entry**: `round` survives a DONE, so a
+  toon that breaks free, drives four seconds and wedges again resumes at the
+  next turn size up rather than re-trying the nudge that already failed, and the
+  episode ends in the reset after `max_rounds` instead of looping the 15 s stall
+  window forever — only a quiet minute, or the escalation itself, clears it);
   `localization_recovery.py` (the planner refused the position as off-graph →
   wiggle → re-plan → escalate after 2 attempts, FM-21. The cheap explanation is
   an **OCR misread**, so it is tested before the expensive one; verification is
@@ -247,6 +273,24 @@ Perception → planning → keys, one tick at a time:
   re-read happens at the estate, which names no playground, while the first one
   names where the toon was — which is where the book returns it and what the
   runner localizes against.
+  **The corner is template-matched before it is clicked** (FM-43, 2026-08-01):
+  whenever the game will not serve the book — a battle FORMING around the toon,
+  the reward screen, an NPC conversation, a door transition — the book icon is
+  hidden and the toon's Options phone slides down into its corner slot, so the
+  open-book click landed on the phone and opened Settings (live 2026-07-31, a
+  stall-fired reset during a forming street battle; the pre-battle panel is
+  readable-but-FROZEN, so the battle detector — which requires coordinates
+  lost — never fires and the stall watchdog wins the race). `detect_options_icon`
+  matches the phone (`reference_ui/return_to_pg/options_phone_icon.png`) in a
+  tight window around the click point — phone-in-corner 0.96-1.00 vs 0.53 for
+  the worst no-phone corner over ~16 000 swept frames, threshold 0.65 — and
+  both `open_book` and the machine's OPEN stage WAIT while it is there (the
+  icon clears by itself when the game gives the book back), escalating after
+  `options_wait_timeout` because clicking the phone is always wrong. Mid-fight
+  the phone rides above the round timer, outside the window, so
+  `BookResetHandler.step` also holds while `snapshot.battle` is up — battle
+  entry does not preempt RESET (`BATTLE_ENTRY_STATES` excludes it), so the
+  handler is the only place a fight can pause a running reset.
   Every completed RESET parks in IDLE with controls off.
   **Any bot-driven book read must appear in the loop's `panel_blocked` term**
   (`progress_reader` / `gag_reread` / `init_runner`): an open book covers the F1
@@ -354,7 +398,31 @@ Perception → planning → keys, one tick at a time:
   the card leaves open — one word to corroborate when the label already settled
   it, else the three `UNLABELLED_HEADERS`. Adding a sixth template (DELIVER) to
   an unrestricted vote was enough to outscore DEFEAT on the DEFEAT fixture,
-  0.411 to 0.405. **DELIVER is a VISIT carrying something**: item caption on the
+  0.411 to 0.405.
+  **A VISIT card is where that weakness bites, because nothing else on it can
+  vote** — not green, no bar, no icon-band label — so the header IS the kind,
+  and it was a coin flip (FM-44, 2026-08-01): a second capture of a card the
+  reader had always got right came back `DEFEAT_COG cog="Honey Haha The
+  Laughin' Place"`, `supported=True`, i.e. a generic cog hunt on Silly Street.
+  VISIT scored 0.3558 against DEFEAT's 0.3511 on the old capture and 0.3582
+  against 0.3596 on the new one; the two header strips differ by **45 pixels of
+  3060**. The template was the cause — harvested from a Realms webp as the
+  `(0.6, 1.0)` tail of a strip with a neighbouring card's corner merged in,
+  98x38 for a word whose ink is 102x30, so scaled by HEIGHT (which is all
+  `HeaderClassifier` does) it covered 0.60 of a real strip and could only ever
+  match a *piece* of the word. Re-harvested from the book poster it scores
+  0.755. But a full-width template is not the whole fix and shipping it alone
+  is the bug mirrored: it lifted VISIT on every OTHER card by 0.06-0.11, enough
+  to beat DEFEAT on its own fixture 0.4264 to 0.4050. So `classify` also
+  prefers candidates COVERING `COVERAGE_FLOOR` (0.70) of the strip — over every
+  fixture the true word covers 0.74-1.03 and the wrong words that outscore it
+  cover 0.42-0.67 — and it is a **preference, not a filter**, because a strip
+  with junk merged into it has no candidate that spans it (`visit_blake_ice`
+  tops out at 0.57) and there the width is no evidence at all. What is still
+  open is that `parse_card` takes the argmax with **no margin test**: a near-tie
+  on a card nothing else corroborates is no opinion, and `laff_reader` and
+  `indoor_visit.match_interior` both refuse one.
+  **DELIVER is a VISIT carrying something**: item caption on the
   left, NPC on the right, same building/street block, so it resolves, plans and
   runs down the identical DOOR path. Three card-level fixes
   2026-07-28: a RECOVER card's `from:` caption is read against
@@ -912,15 +980,18 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
-1. **Unstick recovery** — the top blocker for an unattended cog hunt. The toon
-   walks into street geometry, the stall watchdog's only answer is a full
-   return-to-playground reset (the executor now resumes rather than giving up,
-   but the run still loses a minute). Wants a bounded back-up-and-turn nudge
-   at the `mission_contracts` seam before escalating. Note the new interaction:
-   a wedged toon is exactly where `dead_reckoning` is most wrong (it reckons
-   forward at full speed while the toon goes nowhere), which is why a reckoned
-   pose is barred from re-arming `StallDetector` — the unstick nudge inherits
-   that rule rather than re-litigating it.
+1. **Unstick recovery — landed offline 2026-08-02, WANTS A LIVE READ.**
+   `unstick_recovery.py` above: STALLED → RECOVER_STUCK → jump + forward +
+   growing alternating turns → escalate to the same reset as before. What no
+   offline test can settle is the part that touches the game: whether the
+   client hops on a HELD Ctrl or only on its rising edge (the handler pulses,
+   so it should hop either way — watch the toon, not the log), whether an arc
+   at walking speed actually frees the geometry the bot gets caught on, and
+   whether `escape_units` 8 is the right line between "slid free" and "shuffled
+   in place". Every round prints one `unstick:` console line and the dashboard
+   state reads `RECOVERING - WEDGED, WIGGLING FREE`; a run that reaches RESET
+   anyway prints the give-up reason. `--no-unstick` restores the old
+   straight-to-reset behaviour if it makes things worse.
 1b. **Dead reckoning wants a live read** (landed offline 2026-07-28,
    MILESTONE.md). Watch `reckon %` in the perf line on a real street leg: it
    says what share of ticks the bridge covered, and next to `coord-lock` it

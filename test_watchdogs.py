@@ -19,6 +19,7 @@ from mission_contracts import (
     ANOMALY_TARGET_STATE,
     DRIVING,
     RECOVER_LAFF,
+    RECOVER_STUCK,
     RESET,
     TRANSITION,
     AnomalyKind,
@@ -411,9 +412,16 @@ class LowLaffDetectorTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class MappingTests(unittest.TestCase):
-    def test_the_two_pose_watchdogs_target_reset(self) -> None:
-        for kind in (AnomalyKind.STALLED, AnomalyKind.COORDS_LOST):
-            self.assertEqual(ANOMALY_TARGET_STATE[kind], RESET)
+    def test_a_lost_lock_targets_the_reset(self) -> None:
+        self.assertEqual(ANOMALY_TARGET_STATE[AnomalyKind.COORDS_LOST], RESET)
+
+    def test_a_stall_targets_the_unstick_state(self) -> None:
+        # A wedged toon reads its coordinates fine and is usually one jump and
+        # one turn from free, so the reset is the FALLBACK, not the answer:
+        # RECOVER_STUCK tries in place and escalates into RESET when it fails.
+        self.assertEqual(
+            ANOMALY_TARGET_STATE[AnomalyKind.STALLED], RECOVER_STUCK
+        )
 
     def test_low_laff_targets_the_healing_state(self) -> None:
         # A reset does not heal a toon: it walks it home and starts the same

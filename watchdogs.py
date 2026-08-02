@@ -2,18 +2,26 @@
 
 Three watchdogs, all implementing the :class:`~mission_contracts.AnomalyDetector`
 protocol (``check(snapshot) -> AnomalyEvent | None``), polled once per DRIVING
-tick.  The two pose-based ones map to ``RESET`` via ``ANOMALY_TARGET_STATE`` -- a
+tick.  ``COORDS_LOST`` maps to ``RESET`` via ``ANOMALY_TARGET_STATE`` -- a
 completed RESET parks the bot in IDLE with controls off (see MissionRunner),
 which is exactly the "stop safely" behaviour the user asked for; resuming the
 leg after a reset is a future feature (task-resolution's call, INTEGRATION.md
-§7).  ``LOW_LAFF`` maps to ``RECOVER_LAFF`` instead: a book teleport does not
-heal a toon, so answering a low dial with a reset just walks it home and starts
-the same run again with the same 5 laff (FM-34, :mod:`laff_recovery`).
+§7).  The other two are answered somewhere cheaper FIRST, and both still reach
+that same reset by escalating out of it:  ``LOW_LAFF`` maps to ``RECOVER_LAFF``
+because a book teleport does not heal a toon, so answering a low dial with a
+reset just walks it home and starts the same run again with the same 5 laff
+(FM-34, :mod:`laff_recovery`); and ``STALLED`` maps to ``RECOVER_STUCK``,
+because a stall with the coordinates still reading is a toon wedged on street
+geometry, and jumping and turning out of it costs a couple of seconds against
+the reset's minute (:mod:`unstick_recovery`).
 
   * :class:`StallDetector` -- route progress has dried up.  A *hard* stall
     (no net movement over ``hard_window_s``, default 45 s) fires regardless of
     cause; a *soft* stall (no net movement over ``soft_window_s``, default
-    15 s) fires only when the toon is not actively manoeuvring.
+    15 s) fires only when the toon is not actively manoeuvring.  Both go to
+    the unstick handler, which is why this detector may keep its thresholds
+    honest: the price of firing is now a few seconds of wiggling, not a
+    return-to-playground.
   * :class:`CoordsLostDetector` -- the coordinate lock has been gone for
     ``lost_timeout_s`` (default 10 s) of continuous driving, with no black
     screen to explain it.  Dead reckoning (:mod:`dead_reckoning`) reports

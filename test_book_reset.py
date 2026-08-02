@@ -27,6 +27,16 @@ GAG_IMG_2 = os.path.join(REF_DIR, "map_button_highlighted.png")
 # The map page as seen FROM the playground: only "Go Home" is drawn, because
 # there is nowhere to go back to. Captured live 2026-07-26.
 PLAYGROUND_MAP_IMG = os.path.join(REF_DIR, "map_page_in_playground.png")
+# A street battle forming around the toon (recorded live 2026-07-31): the
+# book icon is gone and the Options phone occupies its corner slot -- the
+# frame whose corner click opened Settings (FM-43).
+BATTLE_WAIT_IMG = os.path.join(REF_DIR, "battle_wait_options_in_corner.png")
+
+try:
+    import cv2 as _cv2  # noqa: F401  (the options-icon detector needs it)
+    HAVE_CV2 = True
+except ImportError:
+    HAVE_CV2 = False
 
 
 # --------------------------------------------------------------------------
@@ -605,6 +615,182 @@ class TestBookResetMachine(unittest.TestCase):
         machine = br.BookResetMachine(self._actions(game))
         first = machine.advance()
         self.assertEqual(first, br.BookResetMachine.BUSY)
+
+
+# --------------------------------------------------------------------------
+# FM-43: the Options phone squats in the book's corner while a battle forms,
+# and the reset's open-book click used to open Settings instead.
+# --------------------------------------------------------------------------
+
+
+class FakeClock:
+    """Injectable monotonic clock whose sleep() advances it."""
+
+    def __init__(self, t: float = 0.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += max(seconds, 0.05)
+
+
+class TestOptionsIconGuard(unittest.TestCase):
+    """The corner guard: never click the book toggle at the Options phone."""
+
+    def _battle_frame(self):
+        return br._load_frame(BATTLE_WAIT_IMG)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_battle_wait_golden_is_detected(self):
+        frame = self._battle_frame()
+        self.assertGreaterEqual(br.options_icon_score(frame), 0.9)
+        self.assertTrue(br.detect_options_icon(frame))
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_book_corners_are_not_the_icon(self):
+        # Every reference corner that shows the BOOK (open or closed, street
+        # or playground) must stay clear of the threshold: a guard that fires
+        # on the book itself would deadlock every ordinary reset.
+        for path in (MAP_IMG, STREET_IMG, GAG_IMG, PLAYGROUND_MAP_IMG):
+            if not os.path.exists(path):
+                continue
+            score = br.options_icon_score(br._load_frame(path))
+            self.assertLess(score, br.OPTIONS_ICON_MATCH_THRESHOLD, path)
+
+    def test_empty_and_synthetic_frames_are_not_the_icon(self):
+        # Also the safe degrade: with no frame (or, on machines without cv2,
+        # no matcher at all) the detector answers False and the reset behaves
+        # exactly as it did before the guard existed.
+        self.assertFalse(br.detect_options_icon(None))
+        self.assertFalse(br.detect_options_icon(np.zeros((0, 0, 3), np.uint8)))
+        self.assertFalse(br.detect_options_icon(
+            make_frame(is_open=False, is_map=False)))
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_machine_holds_instead_of_clicking_the_phone(self):
+        frame = self._battle_frame()
+        clicks = []
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: frame,
+            click_fn=lambda x, y: clicks.append((x, y)),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(5):
+            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            clock.t += 1.0
+        self.assertEqual(clicks, [], "clicked the corner at the Options phone")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_machine_gives_up_when_the_icon_never_clears(self):
+        frame = self._battle_frame()
+        clicks = []
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: frame,
+            click_fn=lambda x, y: clicks.append((x, y)),
+            dry_run=False, click_delay=0, poll_interval=0,
+            options_wait_timeout=10.0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+        clock.t += 11.0
+        self.assertEqual(machine.advance(), br.BookResetMachine.DONE)
+        self.assertFalse(machine.result.success)
+        self.assertIn("Options", machine.result.detail)
+        self.assertEqual(clicks, [], "gave up but still clicked the phone")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_machine_resumes_when_the_icon_clears(self):
+        # A battle that resolves gives the corner back to the book; the held
+        # reset must then run to completion, not stay parked.
+        battle = self._battle_frame()
+        game = FakeGame()
+        state = {"battle": True}
+        acts = br.BookResetActions(
+            capture_fn=lambda: battle if state["battle"] else game.capture(),
+            click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(3):
+            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+        self.assertEqual(game.clicks, [])
+        state["battle"] = False
+        for _ in range(40):
+            if machine.advance() == br.BookResetMachine.DONE:
+                break
+        else:
+            self.fail("machine never finished after the icon cleared")
+        self.assertTrue(machine.result.teleport_initiated)
+        self.assertTrue(game.clicks, "the book was never clicked open")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_blocking_open_book_waits_out_the_icon(self):
+        battle = self._battle_frame()
+        game = FakeGame()
+        state = {"battle_captures": 3}
+
+        def capture():
+            if state["battle_captures"] > 0:
+                state["battle_captures"] -= 1
+                return battle
+            return game.capture()
+
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=capture, click_fn=game.click,
+            dry_run=False, click_delay=0, poll_interval=0.25,
+            sleep_fn=clock.sleep, time_fn=clock, log=lambda *a: None)
+        self.assertTrue(acts.open_book())
+        self.assertTrue(game.clicks)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_blocking_open_book_gives_up_on_a_stuck_icon(self):
+        battle = self._battle_frame()
+        clicks = []
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: battle,
+            click_fn=lambda x, y: clicks.append((x, y)),
+            dry_run=False, click_delay=0, poll_interval=0.25,
+            options_wait_timeout=2.0,
+            sleep_fn=clock.sleep, time_fn=clock, log=lambda *a: None)
+        self.assertFalse(acts.open_book())
+        self.assertEqual(clicks, [], "gave up but still clicked the phone")
+
+    def test_handler_holds_while_a_battle_is_on_screen(self):
+        # snapshot.battle (the red gag panel) preempts the reset: battle entry
+        # does not preempt RESET at the FSM level, so the handler itself must
+        # respect a fight the guard's corner check cannot see (mid-battle the
+        # phone rides ABOVE the timer, outside the corner window).
+        acts = br.BookResetActions(
+            capture_fn=lambda: make_frame(is_open=True, is_map=True),
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=True, click_delay=0, sleep_fn=lambda s: None,
+            log=lambda *a: None)
+        handler = br.BookResetHandler(acts, log=lambda *a: None)
+        snap_battle = TickSnapshot(now=0.0, state="RESET", leg_index=0,
+                                   leg_description="leg", battle=True)
+        handler.enter(snap_battle)
+        for _ in range(3):
+            self.assertEqual(handler.step(snap_battle).status,
+                             HandlerResult.BUSY)
+        self.assertIsNone(handler._machine, "the reset ran during a battle")
+        snap_clear = TickSnapshot(now=1.0, state="RESET", leg_index=0,
+                                  leg_description="leg", battle=False)
+        result = drive_reset(handler, snap_clear)
+        self.assertEqual(result.status, HandlerResult.DONE)
 
 
 if __name__ == "__main__":

@@ -11,8 +11,8 @@ current key issues with bot:
 - bot does not do wiggling when coords are known but stuck
 - bot did not attempt back-to-playground after failing to enter door for a long time. an even better recovery strategy would be to travel to a nearby building and try again
 - also, bot sometimes fails to enter even with good door coordinates. 
-- fix silly street graph position PLZ
+- fix silly street graph position
 - incorrect door entry leads to "mission complete" rather than unexpected door entry.
 - bot once failed to click clearly available gags
 - bot sometimes decides not to return to pg when it enters recovering laff mode....
-- (important) after returning task to toonhq, the toon may bump into officer again prompting task selection, confusing the bot
+- after returning task to toonhq, the toon may bump into officer again prompting task selection, confusing the bot

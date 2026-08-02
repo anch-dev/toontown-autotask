@@ -36,9 +36,9 @@ New/changed files created by agent 1:
         └── resume leg ◄─────┤   ─── per-tick anomaly hooks (DRIVING only) ───►
                              │        BATTLE_ENTERED  → BATTLE
    TRANSITION ──lock──► DRIVING       WRONG_INTERIOR  → RECOVER_DOOR
-        └─timeout─► FAILED            STALLED         → RESET
+        └─timeout─► FAILED            STALLED         → RECOVER_STUCK (→ RESET)
                                      COORDS_LOST     → RESET
-                                     LOW_LAFF        → RESET (→ IDLE, controls off)
+                                     LOW_LAFF        → RECOVER_LAFF (→ RESET)
 
    (ACQUIRING|TRANSITION|DRIVING) ─leg.teleport_to─► RETURNING ─done─► TRANSITION
                                    (+ a RESET handler)      └escalate─► RESET
@@ -57,13 +57,14 @@ New/changed files created by agent 1:
 | `RECOVER_DOOR` | `"RECOVER DOOR"` | Wrong interior recovery. Handler-delegated. **NEW** |
 | `RECOVER_LOCALIZATION` | `"RECOVER LOCALIZATION"` | Position refused by the planner as off-graph. Handler-delegated. **NEW 2026-07-27** |
 | `RECOVER_LAFF` | `"RECOVER LAFF"` | Laff below the floor: stand still and heal. Handler-delegated. **NEW 2026-07-29** |
+| `RECOVER_STUCK` | `"RECOVER STUCK"` | Stalled with the coordinates still reading: jump/turn out of the geometry. Handler-delegated. **NEW 2026-08-02** |
 | `RESET` | `"RESET"` | Return-to-playground reset. Handler-delegated. **NEW** |
 | `RETURNING` | `"RETURNING"` | **Planned** book teleport for a `teleport_to` leg. Borrows the RESET handler. **NEW** |
 | `DONE` | `"DONE"` | Mission complete (terminal). |
 | `FAILED` | `"FAILED"` | Terminal failure; `directive.failure` explains. |
 
 `MissionRunner.HANDLER_STATES == (BATTLE, RECOVER_DOOR, RECOVER_LOCALIZATION,
-RECOVER_LAFF, RESET, RETURNING)`. **`update()` dispatches handler states off this tuple**, not
+RECOVER_LAFF, RECOVER_STUCK, RESET, RETURNING)`. **`update()` dispatches handler states off this tuple**, not
 off a hand-written list — adding a state to it is what makes the state tick at
 all. (Listing them by hand is how RECOVER_LOCALIZATION was first added and
 silently never ticked; caught by a test, but only because one existed.)
@@ -85,8 +86,11 @@ the toon still standing on the street, so `_active_handler(RETURNING)` returns
 - Into `BATTLE`: the built-in battle-signal preempt (unchanged) **or** an
   `AnomalyEvent(BATTLE_ENTERED)` from a detector.
 - Into `RECOVER_DOOR`: `AnomalyEvent(WRONG_INTERIOR)`.
-- Into `RESET`: `AnomalyEvent(STALLED | COORDS_LOST | LOW_LAFF)`, **or** an
-  `ESCALATE` from the BATTLE/RECOVER_DOOR/RETURNING handler.
+- Into `RESET`: `AnomalyEvent(COORDS_LOST)`, **or** an `ESCALATE` from any other
+  handler state (BATTLE/RECOVER_DOOR/RETURNING/RECOVER_LAFF/RECOVER_STUCK) —
+  which is how STALLED and LOW_LAFF still get here, one handler later.
+- Into `RECOVER_STUCK`: `AnomalyEvent(STALLED)`. The stub escalates on its first
+  step, so an unregistered `RECOVER_STUCK` is the old `STALLED → RESET`.
 - Into `RETURNING`: the active leg carries `teleport_to` AND a RESET handler is
   registered (`_teleport_ready`). Checked before the ACQUIRING/DRIVING bodies,
   so the shortcut waits for neither a coordinate lock nor a route.
@@ -166,9 +170,14 @@ data: dict[str, Any] = {}     # free-form bag (e.g. {"laff": 8, "cogs": 2})
 ```
 `ANOMALY_TARGET_STATE`: BATTLE_ENTERED→BATTLE, WRONG_INTERIOR→RECOVER_DOOR,
 PLAN_FAILED→RECOVER_LOCALIZATION, LOW_LAFF→RECOVER_LAFF,
-STALLED/COORDS_LOST→RESET. (LOW_LAFF pointed at RESET until FM-34: a book
-teleport heals nobody, so it just walked the toon home and started the same run
-again with the same 5 laff.)
+STALLED→RECOVER_STUCK, COORDS_LOST→RESET. (LOW_LAFF pointed at RESET until
+FM-34: a book teleport heals nobody, so it just walked the toon home and
+started the same run again with the same 5 laff. STALLED pointed at RESET until
+2026-08-02, for the mirror-image reason: a book teleport is a *fine* answer to a
+wedged toon and an absurdly expensive one — a minute of the run to fix something
+a jump and a turn usually fix in three seconds. Both still END at RESET; they
+just try the cheap thing first, and both stubs escalate immediately, so an
+un-registered handler reproduces the old mapping exactly.)
 
 ### `AnomalyDetector` (runtime_checkable Protocol)
 ```python
@@ -197,10 +206,19 @@ reset_graph: str | None = None   # DONE: graphs.json key the toon landed in
 reset_area: str | None = None    # DONE: its human-readable name
 wiggle_forward: bool = False # BUSY: pulse forward (motor primitive below)
 wiggle_turn: int = 0         # BUSY: +1 left / -1 right sweep
+jump: bool = False           # BUSY: hold the JUMP key (Ctrl) this tick
 ```
 Constructors: `HandlerResult.busy(release_keys=, hold_forward=, command=,
-detail=, wiggle_forward=, wiggle_turn=)`, `HandlerResult.done(detail="", *,
-reset_graph=None, reset_area=None)`, `HandlerResult.escalate(detail="")`.
+detail=, wiggle_forward=, wiggle_turn=, jump=)`, `HandlerResult.done(detail="",
+*, reset_graph=None, reset_area=None)`, `HandlerResult.escalate(detail="")`.
+
+`jump` (additive, 2026-08-02) is deliberately **not** part of `ControlCommand`:
+that dataclass is the follower/avoidance seam and its shape is read by the
+recorder, replay and visualizer, while a jump is not steering at all. It rides
+beside the command as `Directive.jump` → `KeyController.set_jump`, is set on
+every tick (including the False ones, which is what releases the key), and is
+kept out of `KeyController.motion` so dead reckoning never integrates it into a
+pose. `unstick_recovery` is the only user.
 
 `reset_graph`/`reset_area` say **where a DONE left the toon**, and are honoured
 in every handler state (widened 2026-07-27; RESET-only before):
@@ -326,13 +344,15 @@ must re-capture.
 
 ### Default stub handlers
 `EscalateHandler` (immediately ESCALATE — default for RECOVER_DOOR,
-RECOVER_LOCALIZATION and RECOVER_LAFF), `StopHandler` (immediately DONE → IDLE —
-default for RESET), `NoOpHandler` (BUSY forever). `DEFAULT_HANDLERS =
-{RECOVER_DOOR: EscalateHandler(), RECOVER_LOCALIZATION: EscalateHandler(),
-RECOVER_LAFF: EscalateHandler(), RESET: StopHandler()}`. RECOVER_LAFF's stub
+RECOVER_LOCALIZATION, RECOVER_LAFF and RECOVER_STUCK), `StopHandler`
+(immediately DONE → IDLE — default for RESET), `NoOpHandler` (BUSY forever).
+`DEFAULT_HANDLERS = {RECOVER_DOOR: EscalateHandler(), RECOVER_LOCALIZATION:
+EscalateHandler(), RECOVER_LAFF: EscalateHandler(), RECOVER_STUCK:
+EscalateHandler(), RESET: StopHandler()}`. RECOVER_LAFF's stub
 reproduces the pre-FM-34 straight-to-RESET behaviour, which is the right
 fallback: a caller that wired no laff handler has no dial reader either, so it
-cannot know when to resume. **BATTLE is intentionally absent** so it falls back to inline,
+cannot know when to resume. RECOVER_STUCK's does the same for the pre-unstick
+`STALLED → RESET`, one tick later than it used to. **BATTLE is intentionally absent** so it falls back to inline,
 and so is **RETURNING** — a stub that reports DONE without driving the book
 would advance a teleport leg with the toon still on the street, so no handler
 means no shortcut and the leg is walked.
@@ -414,7 +434,10 @@ their inputs written down (and unit-tested — `test_drive_tick.py`):
 New, defaulted so old consumers are unaffected: `controls_enabled: bool =
 True`, `handler_command: ControlCommand | None = None`, `wiggle_turn: int = 0`
 (coord-loss cosine sweep direction: +1 LEFT / -1 RIGHT / 0 straight, non-zero
-only while `wiggle_forward` is set — Part B2).
+only while `wiggle_forward` is set — Part B2), `jump: bool = False` (hold Ctrl;
+mirrors `HandlerResult.jump`, applied by `apply_directive_keys` via
+`KeyController.set_jump` — **a controller passed to `apply_directive_keys` must
+now implement `set_jump`**, which is the one non-additive part of that field).
 
 ---
 
@@ -470,6 +493,10 @@ handlers[MissionRunner.RECOVER_LAFF] = LaffRecovery(
     laff_floor=args.laff_floor,
     heals_here=lambda: heals_at(runner.current_area.graph_key),
 )
+
+# unstick (the stall answer that is not a reset either)
+from unstick_recovery import UnstickRecovery
+handlers[MissionRunner.RECOVER_STUCK] = UnstickRecovery()
 
 # localization-recovery
 from localization_recovery import PlanFailedDetector, LocalizationRecovery

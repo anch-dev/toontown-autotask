@@ -26,6 +26,11 @@ user confirms are pixel-identical to TTR -- see BOOK_RESET.md):
     STREET scene (Pet Shop) with the F1 coordinate bubble open and the book
     CLOSED.  A negative golden (book not open) and the source of the
     closed-book toggle icon in the bottom-right corner.
+  * ``reference_ui/return_to_pg/battle_wait_options_in_corner.png`` -- a
+    street battle FORMING around the toon (recorded live 2026-07-31,
+    ``recordings/20260731-183120``).  The book icon is gone and the Options
+    phone has slid down into its corner slot; source of
+    ``options_phone_icon.png``, the template behind ``detect_options_icon``.
 
 All geometry is stored as FRACTIONS of the frame so other window sizes scale
 automatically.  Colour gates are written to be channel-order independent
@@ -35,6 +40,7 @@ two), so a frame may be RGB or the pipeline's raw BGR -- both work.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -74,6 +80,32 @@ BACK_TO_PLAYGROUND_FRAC = (560 / 800, 459 / 600)   # (0.7000, 0.7650)
 # Same corner opens the book (closed -> green "?" book icon) and closes it
 # (open -> open-book icon); clicking it toggles.
 BOOK_TOGGLE_FRAC = (762 / 800, 560 / 600)      # (0.9525, 0.9333)
+
+# The Options phone in the book's corner slot.  The toon's phone is ALWAYS on
+# screen, hanging in the icon column down the right edge, and its height
+# depends on what else is stacked there (street y~0.65, playground/mid-battle
+# y~0.75).  Whenever the game will not serve the Shticker book -- a battle
+# forming around the toon, the reward screen, an NPC conversation, a door
+# transition -- the BOOK icon is hidden and the phone slides DOWN into the
+# book's slot, which is exactly where BOOK_TOGGLE_FRAC clicks.  That click
+# opens the Settings panel instead of the book (observed live 2026-07-31: a
+# watchdog-fired reset during a forming street battle clicked the phone and
+# parked the run on the Gameplay settings page -- FM-43).  So before clicking
+# the corner, the phone is template-matched inside this tight window around
+# the click point; the phone at any of its NORMAL (book-visible) heights sits
+# wholly above it and cannot match.
+OPTIONS_ICON_ROI_FRAC = (0.90, 0.86, 1.0, 1.0)          # (x0, y0, x1, y1)
+# Measured over recordings 20260731-183120 / 20260729-143306 / 20260727-020833
+# (~16 000 frames): phone-in-corner scores 0.96-1.00 on street and battle
+# frames (down to 0.57-0.76 only through door-transition fades and indoor
+# lighting); the highest NO-phone frame anywhere is the playground's green
+# "?" book at 0.53, and every open-book corner sits at or below 0.40.
+OPTIONS_ICON_MATCH_THRESHOLD = 0.65
+_OPTIONS_ICON_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "reference_ui", "return_to_pg", "options_phone_icon.png")
+# Template geometry provenance: 800x600.  Scaled by frame_width/800 elsewhere.
+_OPTIONS_ICON_TEMPLATE_WIDTH = 800
 
 # "You are in:" location text box (x, y, w, h) as fractions.
 LOCATION_ROI_FRAC = (158 / 800, 442 / 600, 240 / 800, 36 / 600)
@@ -338,6 +370,65 @@ def is_black_screen(frame: Optional[np.ndarray],
     return black_screen_fraction(frame) > threshold
 
 
+_options_icon_template: Optional[np.ndarray] = None
+_options_icon_template_tried = False
+
+
+def _get_options_icon_template() -> Optional[np.ndarray]:
+    """The Options-phone template (BGR), lazily loaded and cached.
+
+    None when cv2 or the asset is unavailable -- the detector then always
+    answers False, i.e. the guard degrades to the old click-and-hope
+    behaviour rather than blocking the reset.
+    """
+    global _options_icon_template, _options_icon_template_tried
+    if not _options_icon_template_tried:
+        _options_icon_template_tried = True
+        try:
+            import cv2 as cv
+            img = cv.imread(_OPTIONS_ICON_TEMPLATE_PATH)
+            if img is not None and img.size:
+                _options_icon_template = img
+        except Exception:
+            _options_icon_template = None
+    return _options_icon_template
+
+
+def options_icon_score(frame: Optional[np.ndarray]) -> float:
+    """Best template match for the Options phone inside the book's corner.
+
+    High (>= ~0.78 measured, 0.96+ on the street) exactly when the phone
+    occupies the book's slot -- i.e. when clicking BOOK_TOGGLE_FRAC would
+    open Settings instead of the book.  0.0 on an unusable frame or when
+    cv2 / the template asset is missing, so callers degrade safely.
+    """
+    if frame is None or frame.size == 0:
+        return 0.0
+    tmpl = _get_options_icon_template()
+    if tmpl is None:
+        return 0.0
+    import cv2 as cv
+    crop = _crop_frac(frame, OPTIONS_ICON_ROI_FRAC)
+    w = frame.shape[1]
+    if w != _OPTIONS_ICON_TEMPLATE_WIDTH:
+        scale = w / _OPTIONS_ICON_TEMPLATE_WIDTH
+        tmpl = cv.resize(tmpl, (max(1, round(tmpl.shape[1] * scale)),
+                                max(1, round(tmpl.shape[0] * scale))))
+    if crop.shape[0] < tmpl.shape[0] or crop.shape[1] < tmpl.shape[1]:
+        return 0.0
+    return float(cv.matchTemplate(crop, tmpl, cv.TM_CCOEFF_NORMED).max())
+
+
+def detect_options_icon(frame: Optional[np.ndarray]) -> bool:
+    """Is the Options phone parked in the book's corner slot?
+
+    True means the game is not serving the book right now (battle forming /
+    reward screen / NPC conversation / door transition) and clicking the
+    corner is guaranteed wrong -- FM-43.
+    """
+    return options_icon_score(frame) >= OPTIONS_ICON_MATCH_THRESHOLD
+
+
 # ---------------------------------------------------------------------------
 # Location text OCR (lazy PaddleOCR; closed-vocabulary snapping)
 # ---------------------------------------------------------------------------
@@ -552,6 +643,7 @@ class BookResetActions:
                  step_timeout: float = 6.0, poll_interval: float = 0.25,
                  retries: int = 3, log=print,
                  zone_load_timeout: float = 30.0, home_settle: float = 1.5,
+                 options_wait_timeout: float = 60.0,
                  sleep_fn: Callable[[float], None] = time.sleep,
                  time_fn: Callable[[], float] = time.monotonic) -> None:
         self.capture_fn = capture_fn
@@ -569,6 +661,11 @@ class BookResetActions:
         # needs a moment after the blackout clears before the book is usable.
         self.zone_load_timeout = zone_load_timeout
         self.home_settle = home_settle
+        # How long the Options phone may occupy the book's corner before the
+        # reset gives up (FM-43).  Generous: a forming battle's pre-fight
+        # window is what this waits out, and once the fight's gag panel is up
+        # the handler's own battle hold takes over.
+        self.options_wait_timeout = options_wait_timeout
         self.sleep_fn = sleep_fn
         self.time_fn = time_fn
 
@@ -628,7 +725,32 @@ class BookResetActions:
 
     # -- steps -------------------------------------------------------------
 
+    def wait_for_book_corner(self) -> bool:
+        """Refuse to click the book toggle while the Options phone holds it.
+
+        The phone slides into the book's corner slot whenever the game will
+        not serve the book (battle forming, reward screen, NPC conversation,
+        door transition), and clicking it opens Settings -- FM-43.  Waiting
+        is the only correct answer: the icon clears on its own when the game
+        gives the book back.  Returns False when it never does.
+        """
+        if self.dry_run:
+            return True
+        if not detect_options_icon(self.capture_fn()):
+            return True
+        self.log("Options phone in the book corner (battle forming?): "
+                 "waiting for the book to come back")
+        deadline = self.time_fn() + self.options_wait_timeout
+        while self.time_fn() < deadline:
+            self.sleep_fn(self.poll_interval)
+            if not detect_options_icon(self.capture_fn()):
+                return True
+        self.log("FAILED: Options phone never left the book corner")
+        return False
+
     def open_book(self) -> bool:
+        if not self.wait_for_book_corner():
+            return False
         return self._click_until(
             BOOK_TOGGLE_FRAC, "open book",
             lambda f: detect_book_state(f).is_open)
@@ -770,6 +892,10 @@ class BookResetMachine:
         self._clicked_back = False
         self._clicked_home = False
         self._settle_until: Optional[float] = None
+        # Since when the Options phone has been squatting in the book's corner
+        # (FM-43); None while it is not.  Deliberately NOT cleared by
+        # _reset_stage: it tracks the icon, not the stage.
+        self._options_since: Optional[float] = None
         # Journey-level (survive _reset_stage): the Go Home detour is one-shot,
         # and whether the button was drawn is the useful half of a failure.
         self._went_home = False
@@ -823,6 +949,27 @@ class BookResetMachine:
         now = self._time_fn()
 
         if self._stage == self.OPEN:
+            # The Options phone in the book's corner means the game is not
+            # serving the book (battle forming / reward screen) and the click
+            # would open Settings -- FM-43.  Hold until it clears; give up if
+            # it never does.  Skipped in dry-run (no live game to change
+            # state), mirroring _click_until_step's shortcut.
+            if not self.a.dry_run:
+                frame = self.a.capture_fn()
+                if (not detect_book_state(frame).is_open
+                        and detect_options_icon(frame)):
+                    if self._options_since is None:
+                        self._options_since = now
+                        self.a.log("Options phone in the book corner (battle "
+                                   "forming?): holding the reset")
+                    elif (now - self._options_since
+                          >= self.a.options_wait_timeout):
+                        return self._finish(BookResetResult(
+                            False, False, False, None,
+                            "Options phone never left the book corner "
+                            "(battle UI?)"))
+                    return self.BUSY
+                self._options_since = None
             step = self._click_until_step(
                 BOOK_TOGGLE_FRAC, "open book",
                 lambda f: detect_book_state(f).is_open, now)
@@ -989,11 +1136,13 @@ class BookResetHandler(BaseStateHandler):
         self._done = False
         self._machine: Optional[BookResetMachine] = None
         self.last_result: Optional[BookResetResult] = None
+        self._battle_hold = False
 
     def enter(self, snapshot: TickSnapshot) -> None:
         self._done = False
         self._machine = None
         self.last_result = None
+        self._battle_hold = False
 
     def _available_graph_names(self) -> Optional[set]:
         """The set of graphs.json keys, or None if it cannot be determined.
@@ -1041,6 +1190,19 @@ class BookResetHandler(BaseStateHandler):
         if self._done:
             # Defensive: already ran; ask to finish.
             return HandlerResult.done("reset already completed")
+        # A fight on screen (red gag panel) preempts the reset the same way
+        # the corner guard does: the game will not serve the book mid-battle
+        # (FM-30), and battle entry does not preempt RESET (BATTLE_ENTRY_STATES
+        # excludes it), so this is the only place the fight can be respected.
+        # The signal clears when the fight resolves and the reset resumes
+        # where it paused.
+        if snapshot is not None and getattr(snapshot, "battle", False):
+            if not self._battle_hold:
+                self._battle_hold = True
+                self.log("battle on screen: holding the book reset until "
+                         "it resolves")
+            return HandlerResult.busy(release_keys=True)
+        self._battle_hold = False
         try:
             if self._machine is None:
                 self._machine = BookResetMachine(self.actions)
@@ -1117,6 +1279,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"buttons   : {state.button_score:.4f} "
           f"(threshold {BUTTON_YELLOW_THRESHOLD})")
     print(f"black     : {black_screen_fraction(frame):.4f}")
+    print(f"options   : {options_icon_score(frame):.4f} "
+          f"(threshold {OPTIONS_ICON_MATCH_THRESHOLD}; the phone in the "
+          f"book's corner slot)")
     if not args.no_ocr and state.is_map:
         loc = read_location(frame)
         if loc is None:

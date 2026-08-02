@@ -593,6 +593,16 @@ class _Renderer:
 
 _HEIGHT_FACTORS = (0.85, 0.93, 1.0, 1.08, 1.16)
 
+# How much of the header strip's width a scaled template must cover before
+# `HeaderClassifier.classify` treats it as an explanation of the whole word
+# rather than of a piece of it.  Measured over every header fixture: the true
+# word covers 0.74-1.03 of its strip, and the wrong words that outscore it do
+# so from 0.42-0.67.  It is a PREFERENCE, not a filter -- a strip with junk
+# merged into it (the `visit_blake_ice` golden carries a corner of the card
+# beside it) has no candidate that spans it, and there the width says nothing
+# and the plain best score is taken.
+COVERAGE_FLOOR = 0.70
+
 
 def _pad_strip(strip: np.ndarray, px: int, py: int = 4) -> np.ndarray:
     if strip.size == 0:
@@ -1036,6 +1046,12 @@ class HeaderClassifier:
         Restricting is not an optimisation: the matcher separates the six
         headings by hundredths, so every word the card demonstrably ISN'T is a
         way for it to be wrong (see parse_card's use of the icon-band label).
+
+        The templates are scaled by HEIGHT alone, which leaves the correlation
+        blind to how much of the strip a word actually explains: a template
+        scaled to two thirds of the strip's width slides inside it and scores
+        like a whole-word match.  So a candidate that spans the strip is
+        preferred over one that does not -- see COVERAGE_FLOOR.
         """
         candidates = {w: t for w, t in self.templates.items()
                       if words is None or w in words}
@@ -1044,8 +1060,9 @@ class HeaderClassifier:
         sh, sw = strip.shape
         base_h = max(8, sh - 6)
         padded = _pad_strip(strip, max(8, round(0.12 * sw)))
-        best = ('', 0.0)
+        scored: list[tuple[float, float, str]] = []   # score, coverage, word
         for word, master in candidates.items():
+            best = (0.0, 0.0)
             for f in _HEIGHT_FACTORS:
                 th = max(8, round(base_h * f))
                 s = th / master.shape[0]
@@ -1063,9 +1080,15 @@ class HeaderClassifier:
                     continue
                 score = float(cv.matchTemplate(padded, tpl,
                                                cv.TM_CCOEFF_NORMED).max())
-                if score > best[1]:
-                    best = (word, score)
-        return best
+                if score > best[0]:
+                    best = (score, tpl.shape[1] / sw)
+            if best[0] > 0.0:
+                scored.append((best[0], best[1], word))
+        if not scored:
+            return '', 0.0
+        spanning = [c for c in scored if c[1] >= COVERAGE_FLOOR]
+        score, _coverage, word = max(spanning or scored)
+        return word, score
 
 
 # ---------------------------------------------------------------------------
@@ -1641,9 +1664,17 @@ _HARVEST_SPEC = [
     ('RECOVER', 'reference_ui/tasks/key_from_legal_eagle.webp', None, None),
     ('DEFEAT', 'reference_ui/tasks/25-10-11_toonnewshascompetition.webp',
      (0, 0, 560, 330), None),
-    ('VISIT', 'reference_ui/tasks/25-10-11_toonnewshascompetition.webp',
-     (150, 300, 720, 716), (0.6, 1.0)),   # a corner of the DEFEAT card
-                                          # merges into the header strip
+    # VISIT was harvested from 25-10-11_toonnewshascompetition.webp as the
+    # (0.6, 1.0) tail of a strip with a corner of the DEFEAT card merged into
+    # it -- 98x38 for a word whose ink is 102x30, i.e. aspect 2.58 against the
+    # 3.40 it is matched on.  Scaled by height that template is only 0.60 of a
+    # real strip's width, so it could never explain a whole word and VISIT
+    # scored 0.356 on a card that plainly says VISIT, against DEFEAT's 0.351.
+    # 45 antialiased pixels between two captures of the SAME card were enough
+    # to flip it, and one did (2026-08-01, toontasks_1_visit_2.png).  Harvested
+    # from the book poster instead it is 102x30 and scores 0.755 there.
+    ('VISIT', 'reference_ui/tasks_book/toontasks_1_visit.png',
+     (142, 105, 386, 277), None),
     ('COMPLETE',
      'reference_ui/tasks/ttrealms-screenshot-2026-07-22-00-10-48-75326.png',
      (143, 133, 390, 318), None),

@@ -5,6 +5,11 @@ References, both captured live at 800x600:
 * ``reference_ui/tasks_book/toontasks_1_visit.png`` (2026-07-26) -- one VISIT
   card ("Honey Haha", The Laughin' Place, Silly Street, Toontown Central) with
   three empty slots.
+* ``reference_ui/tasks_book/toontasks_1_visit_2.png`` (2026-08-01) -- the SAME
+  card captured a second time, which read DEFEAT.  Nothing about the card
+  changed; 45 antialiased pixels in the header strip did, and the VISIT-vs-
+  DEFEAT template vote was decided by 0.0014.  See
+  SecondCaptureOfTheSameVisitTests.
 * ``reference_ui/tasks_book/toontasks_1_complete.png`` (2026-07-27) -- the same
   page holding a FINISHED task: the poster is pale GREEN, headed COMPLETE, and
   says to return to an HQ Officer at Toon HQ.
@@ -54,6 +59,7 @@ from pathlib import Path
 
 _BOOK_DIR = Path(__file__).with_name("reference_ui") / "tasks_book"
 REFERENCE = _BOOK_DIR / "toontasks_1_visit.png"
+SECOND_VISIT_REFERENCE = _BOOK_DIR / "toontasks_1_visit_2.png"
 COMPLETE_REFERENCE = _BOOK_DIR / "toontasks_1_complete.png"
 RECOVER_REFERENCE = _BOOK_DIR / "toontasks_1_recover.png"
 COMPLETE_BUILDING_REFERENCE = _BOOK_DIR / "toontasks_1_complete_at_building.png"
@@ -162,6 +168,132 @@ class ReadTaskPageTests(unittest.TestCase):
             ["VISIT", "Honey Haha", "The Laughin' Place", "Silly Street",
              "Toontown Central"],
         )
+
+
+@unittest.skipUnless(SECOND_VISIT_REFERENCE.exists(),
+                     "second VISIT page capture missing")
+class SecondCaptureOfTheSameVisitTests(unittest.TestCase):
+    """The SAME card, captured again, used to read DEFEAT (2026-08-01).
+
+    A VISIT card is the one shape where the slab-font header is the only
+    witness of kind: it is not green, carries no progress bar, and prints no
+    icon-band label (`from:` / `to:` / `Return to:` are what settle the other
+    three).  So `parse_card` takes the header vote unconditionally -- and the
+    vote was a coin flip.  Over the two captures the top two scored:
+
+        toontasks_1_visit    VISIT 0.3558  DEFEAT 0.3511   (margin 0.0047)
+        toontasks_1_visit_2  DEFEAT 0.3596 VISIT  0.3582   (margin 0.0014)
+
+    The strips differ by 45 pixels out of 3060, max delta 32/255 -- pure
+    antialiasing between two frames of the same book page.  The first capture
+    was not working, it was on the lucky side of a tie.
+
+    Cause was the VISIT TEMPLATE: harvested from a Realms webp as a hand-sliced
+    tail of a strip with a neighbouring card's corner merged into it, 98x38 for
+    a word whose ink is 102x30.  Scaled by height it covered 0.60 of a real
+    strip, so it could only ever match a piece of the word.  Re-harvested from
+    the book poster it scores 0.755 here.  See task_reader `_HARVEST_SPEC`.
+
+    The parse is asserted whole, not just the kind: with the kind wrong the
+    NPC name was not a caption either, so it joined the building line into
+    ``cog="Honey Haha The Laughin' Place"`` -- a name that snaps to nothing,
+    i.e. a GENERIC cog hunt on Silly Street (the FM-24 / FM-28 shape).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            cls.slots = tr.read_task_page(_load(SECOND_VISIT_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+
+    def test_kind_is_visit_not_defeat(self):
+        self.assertEqual(self.slots[0].task.kind, "VISIT")
+
+    def test_the_npc_is_a_caption_not_a_cog_name(self):
+        task = self.slots[0].task
+        self.assertEqual(task.npc, "Honey Haha")
+        self.assertIsNone(task.cog)
+
+    def test_parses_identically_to_the_first_capture(self):
+        import task_reader as tr
+
+        first = tr.read_task_page(_load(REFERENCE))[0].task
+        second = self.slots[0].task
+        for field in ("kind", "npc", "cog", "raw_lines"):
+            self.assertEqual(getattr(second, field), getattr(first, field),
+                             field)
+        self.assertEqual(second.location, first.location)
+
+    def test_the_header_vote_is_no_longer_a_tie(self):
+        """What actually broke: the margin, not the winner."""
+        import task_reader as tr
+
+        classifier = tr.HeaderClassifier()
+        card = tr.normalize_card(
+            _load(SECOND_VISIT_REFERENCE)[105:277, 142:386])
+        lines = tr.find_lines(card)
+        strip = lines[0].strip
+        scores = {word: classifier.classify(strip, (word,))[1]
+                  for word in tr.UNLABELLED_HEADERS}
+        runner_up = max(w for w in scores if w != "VISIT")
+        self.assertGreater(scores["VISIT"] - scores[runner_up], 0.2, scores)
+
+
+@unittest.skipUnless(REFERENCE.exists(), "ToonTasks page capture missing")
+class HeaderTemplateCoverageTests(unittest.TestCase):
+    """Why a better VISIT template alone was not the fix.
+
+    `HeaderClassifier` scales templates by HEIGHT alone, so the correlation
+    cannot tell a word that explains the whole strip from one that explains
+    two thirds of it and slides.  A full-width VISIT template raised VISIT's
+    score on every OTHER card by 0.06-0.11, which was enough to outscore
+    DEFEAT on its own fixture, 0.4264 to 0.4050 -- the reported bug mirrored.
+
+    So `classify` prefers candidates covering `COVERAGE_FLOOR` of the strip.
+    It is a preference and not a filter because a strip with junk merged into
+    it has no candidate that spans it (the `visit_blake_ice` golden carries a
+    corner of the neighbouring card), and there the width says nothing.
+    """
+
+    def test_the_defeat_fixture_needs_the_coverage_rule(self):
+        import cv2 as cv
+
+        import task_reader as tr
+
+        webp = (Path(__file__).with_name("reference_ui") / "tasks"
+                / "25-10-11_toonnewshascompetition.webp")
+        if not webp.is_file():
+            self.skipTest("DEFEAT fixture missing")
+        classifier = tr.HeaderClassifier()
+        card = tr.normalize_card(cv.imread(str(webp))[0:330, 0:560])
+        strip = tr.find_lines(card)[0].strip
+        scores = {word: classifier.classify(strip, (word,))[1]
+                  for word in tr.UNLABELLED_HEADERS}
+        # unrestricted-by-coverage, VISIT wins this DEFEAT card
+        self.assertGreater(scores["VISIT"], scores["DEFEAT"], scores)
+        # ...and with the coverage preference it does not
+        self.assertEqual(
+            classifier.classify(strip, tr.UNLABELLED_HEADERS)[0], "DEFEAT")
+
+    def test_a_strip_with_junk_falls_back_to_the_plain_best_score(self):
+        """No candidate spans `visit_blake_ice`; the width evidence is void."""
+        import cv2 as cv
+
+        import task_reader as tr
+
+        webp = (Path(__file__).with_name("reference_ui") / "tasks"
+                / "25-10-11_toonnewshascompetition.webp")
+        if not webp.is_file():
+            self.skipTest("VISIT fixture missing")
+        classifier = tr.HeaderClassifier()
+        card = tr.normalize_card(cv.imread(str(webp))[300:716, 150:720])
+        strip = tr.find_lines(card)[0].strip
+        word, score = classifier.classify(strip, tr.UNLABELLED_HEADERS)
+        self.assertEqual(word, "VISIT")
+        self.assertGreater(score, 0.4)
 
 
 @unittest.skipUnless(COMPLETE_REFERENCE.exists(), "COMPLETE page capture missing")

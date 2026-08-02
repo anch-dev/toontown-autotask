@@ -527,6 +527,101 @@ class CreateModeTests(StudioStateBase):
         self.assertEqual(view["create_mode"], "door")
 
 
+class StickySizeTests(StudioStateBase):
+    """The last square/width the user set is what new nodes and edges get."""
+
+    def _size_of(self, node: int) -> object:
+        return self.state.graph.nodes[node].get("area_size")
+
+    def test_placed_node_reuses_the_last_square_set(self) -> None:
+        self.state.set_field(1, "area_size", 25.0)
+        node = self.state.add_node(30.0, 0.0)
+        self.assertEqual(self._size_of(node), 25.0)
+
+    def test_recorded_node_reuses_the_last_square_set(self) -> None:
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.select(2)
+        recorded = self.state.record((30.0, 0.0))
+        self.assertEqual(self._size_of(recorded), 25.0)
+        self.state.set_auto_record(enabled=True, spacing=20.0)
+        auto = self.state.maybe_auto_record((60.0, 0.0))
+        self.assertEqual(self._size_of(auto), 25.0)
+
+    def test_square_is_remembered_per_type(self) -> None:
+        # A waypoint's square must not follow the create mode to a tunnel.
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_create_mode("tunnel")
+        tunnel = self.state.add_node(30.0, 0.0)
+        self.assertEqual(self._size_of(tunnel), 10.0)
+        self.state.set_field(tunnel, "area_size", 6.0)
+        self.assertEqual(self._size_of(self.state.add_node(40.0, 0.0)), 6.0)
+        self.state.set_create_mode("waypoint")
+        self.assertEqual(self._size_of(self.state.add_node(50.0, 0.0)), 25.0)
+
+    def test_blank_square_restores_the_type_default_diff_clean(self) -> None:
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_field(1, "area_size", None)
+        # Back to the type's effective default, so it stays omitted on disk.
+        self.assertIsNone(self._size_of(self.state.add_node(30.0, 0.0)))
+
+    def test_created_edges_reuse_the_last_width_set(self) -> None:
+        self.state.set_edge_width(0, 1, 18.0)
+        self.state.select(2)
+        node = self.state.add_node(30.0, 0.0, connect=True)
+        self.assertEqual(self.state.graph.edges[2, node]["width"], 18.0)
+        self.state.toggle_edge(1, node)
+        self.assertEqual(self.state.graph.edges[1, node]["width"], 18.0)
+
+    def test_blank_width_restores_the_default_diff_clean(self) -> None:
+        self.state.set_edge_width(0, 1, 18.0)
+        self.state.set_edge_width(0, 1, None)
+        self.state.select(2)
+        node = self.state.add_node(30.0, 0.0, connect=True)
+        # No explicit width means the planner's fixed default, omitted on disk.
+        self.assertNotIn("width", self.state.graph.edges[2, node])
+
+    def test_untouched_graph_stays_diff_clean(self) -> None:
+        self.state.select(2)
+        node = self.state.add_node(30.0, 0.0, connect=True)
+        self.state.save()
+        raw = json.loads(self.path.read_text())["street"]
+        entry = next(e for e in raw["edges"] if node in (e["start"], e["end"]))
+        self.assertNotIn("width", entry)
+        self.assertNotIn(
+            "area_size", next(n for n in raw["nodes"] if n["id"] == node)
+        )
+
+    def test_sticky_sizes_survive_undo_and_are_not_graph_state(self) -> None:
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_edge_width(0, 1, 18.0)
+        self.assertTrue(self.state.undo())
+        self.assertTrue(self.state.undo())
+        self.assertEqual(self.state.create_area_size["waypoint"], 25.0)
+        self.assertEqual(self.state.create_edge_width, 18.0)
+
+    def test_repeating_the_current_value_still_arms_it(self) -> None:
+        # Typing the size a node already has is the user stating it, even
+        # though the graph does not change.
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_edge_width(0, 1, 18.0)
+        depth = len(self.state._undo)
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_edge_width(0, 1, 18.0)
+        # The repeats changed nothing, so they are not extra undo steps...
+        self.assertEqual(len(self.state._undo), depth)
+        # ...and the memory is armed all the same.
+        self.assertEqual(self.state.create_area_size["waypoint"], 25.0)
+        self.assertEqual(self.state.create_edge_width, 18.0)
+
+    def test_view_reports_the_sticky_sizes(self) -> None:
+        self.state.set_field(1, "area_size", 25.0)
+        self.state.set_edge_width(0, 1, 18.0)
+        view = json.loads(json.dumps(self.state.view()))
+        self.assertEqual(view["create_area_size"]["waypoint"], 25.0)
+        self.assertEqual(view["create_area_size"]["tunnel"], 10.0)
+        self.assertEqual(view["create_edge_width"], 18.0)
+
+
 class ViewTests(StudioStateBase):
     def test_view_is_json_serialisable_and_complete(self) -> None:
         self.state.select(1)

@@ -128,15 +128,18 @@ _FAILED = "FAILED"
 _RECOVER_DOOR = "RECOVER DOOR"
 _RETURNING = "RETURNING"
 _RECOVER_LAFF = "RECOVER LAFF"
+_RECOVER_STUCK = "RECOVER STUCK"
 # States with a handler driving the toon. None of them can be verified through:
 # the book must not be opened while a fight, a book reset, a door walk-out or a
 # planned book teleport is in flight (both book states drive the book
 # themselves), and a read taken during one is worthless anyway. RECOVER_LAFF is
 # here for a gentler reason -- the toon is standing still healing, so the check
 # loses nothing by waiting, and the open book would cover the laff dial the
-# handler is watching.
+# handler is watching. RECOVER_STUCK is the opposite gentle reason: the toon is
+# being jumped and driven around, which is the worst moment to ask it to stand
+# still and read a book.
 _HANDLER_STATES = (
-    _BATTLE, _RESET, _RECOVER_DOOR, _RETURNING, _RECOVER_LAFF
+    _BATTLE, _RESET, _RECOVER_DOOR, _RETURNING, _RECOVER_LAFF, _RECOVER_STUCK
 )
 
 

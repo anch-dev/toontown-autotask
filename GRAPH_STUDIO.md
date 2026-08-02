@@ -71,14 +71,22 @@ position feed shows STALE and auto-record pauses.
    - each enterable shop: type `door` + exact in-game `building` name;
    - cog building doors and other hazards: tick `avoid`.
    Set a node's **square** side length and each selected edge's corridor
-   **width** where the fixed defaults (14 and 40 world units respectively)
-   do not match the map. Ordinary nodes default to a 40-unit square; doors
+   **width** where the defaults (40 world units each) do not match the
+   map. Ordinary nodes default to a 40-unit square; doors
    default to a zero-size target area. Leaving either field blank restores
    its default.
 
+   Both fields are **sticky**: the square you set is reused by every node
+   you place of that type afterwards, and the width you set is reused by
+   every edge you create afterwards, so a corridor whose width you typed
+   once is graphed at that width all the way down. Blanking a field goes
+   back to the default and makes *that* what the next placement gets. The
+   `rec:` readout in the status bar spells out what the next node and edge
+   will be given.
+
    To avoid retyping the type on every node, use the **new:** mode selector
    in the toolbar (see below) *before* placing/recording — every node then
-   drops as that type at its default size.
+   drops as that type at its current size.
 7. Watch the **Validation** panel — it flags disconnected graphs (via the
    real `GraphPlanner`), unlabeled tunnels, doors without building names,
    isolated non-avoid nodes, and zero-length edges. Warnings never block
@@ -102,19 +110,28 @@ type stamped on every node you create next — click-placed, recorded with **N**
 or auto-recorded — so you never have to retype the type per node. The active
 segment is highlighted, and the choice persists across placements (and across
 undo/redo and graph switches) until you pick another. Each type also carries a
-default **square** size on creation:
+**square** size stamped on creation, starting at:
 
-| Mode | Type | Default square (side length) |
-|------|------|------------------------------|
+| Mode | Type | Starting square (side length) |
+|------|------|-------------------------------|
 | Waypoint | `waypoint` | 40 u |
 | Tunnel | `tunnel` | 10 u |
 | Door | `door` | 0 u (a point target) |
 
 Because waypoint (40) and door (0) already equal their type's built-in default,
 those nodes leave `area_size` unset (diff-clean on disk); a tunnel node persists
-its explicit `area_size: 10`. The mode never touches already-placed nodes — edit
-their type/size in the inspector as before, and the inspector `square` field
-still overrides the per-type default on any node.
+its explicit `area_size: 10`.
+
+Those sizes are only the starting point: **the square a node is created with is
+the last one you set on a node of that type**, and the corridor width an edge is
+created with is the last width you set in the Edge inspector — a width still
+left at the default stays unset on disk, as before. Setting a square on a
+waypoint does not move the tunnel or door size, because that per-type size is
+what the mode is for. Like the mode itself, both are editor settings rather than
+graph state: undo never reverts them, and they carry across graph switches. The
+mode still never touches already-placed nodes — edit their type/size in the
+inspector as before, and the inspector `square` field still overrides the
+per-type size on any node.
 
 ## Controls
 

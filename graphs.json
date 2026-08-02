@@ -3235,8 +3235,8 @@
                 "label": null,
                 "type": "door",
                 "building": "Toon HQ",
-                "area_size": 0.0,
-                "interior": "toonhq"
+                "interior": "toonhq",
+                "area_size": 0.0
             },
             {
                 "id": 12,
@@ -3264,8 +3264,8 @@
             },
             {
                 "id": 15,
-                "x": 38.458496453853215,
-                "y": -154.88785916615575,
+                "x": 37.59178955099561,
+                "y": -163.87027191658416,
                 "label": "sillystreet",
                 "type": "tunnel",
                 "area_size": 10.0
@@ -3347,7 +3347,7 @@
             {
                 "start": 8,
                 "end": 15,
-                "distance": 30.89112070660712,
+                "distance": 39.812301278165904,
                 "width": 1.0
             },
             {
@@ -3808,8 +3808,8 @@
             },
             {
                 "id": 65,
-                "x": -72.63964020369673,
-                "y": -626.1299585502783,
+                "x": -72.64930608723652,
+                "y": -628.2703543643877,
                 "label": null,
                 "type": "door",
                 "building": "The Laughin' Place"

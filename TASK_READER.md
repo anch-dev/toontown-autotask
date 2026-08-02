@@ -116,6 +116,29 @@ an unrestricted six-way vote was enough to outscore DEFEAT on the DEFEAT
 fixture, 0.411 to 0.405. The fix is the narrower question, not a better matcher
 (`test_task_reader.TestHeaderClassifier` pins both halves).
 
+A **VISIT** card is where the narrower question runs out: it is not green, has
+no bar and prints no label, so the header *is* the kind and there is nothing
+left to corroborate it. That made it a coin flip (FM-44) — a second capture of
+an already-passing card read `DEFEAT_COG`, VISIT 0.3582 to DEFEAT 0.3596, the
+two header strips differing by 45 pixels of 3060. Two things came out of it:
+
+* **A template must be harvested at the aspect it is matched on.** VISIT's was
+  cut from a Realms webp as the tail of a strip with a neighbouring card's
+  corner merged in — 98x38 for a word whose ink is 102x30. `HeaderClassifier`
+  scales by HEIGHT alone, so it rendered 0.60 of a real strip's width and could
+  only match a piece of the word. From the book poster it scores 0.755.
+* **`COVERAGE_FLOOR`** (0.70): a candidate that spans the strip is preferred
+  over one that does not. Height-only scaling leaves the correlation blind to
+  how much of the word a template explains, and a full-width VISIT template
+  lifted VISIT on every other card by 0.06–0.11 — enough to beat DEFEAT on its
+  own fixture. Over every fixture the true word covers 0.74–1.03 of its strip
+  and the wrong words that outscore it cover 0.42–0.67. It is a *preference*:
+  a strip with junk merged in has no candidate that spans it, and there the
+  width says nothing.
+
+Still missing: a **margin test**. `parse_card` takes the argmax however close
+the top two are, which on an unlabelled card is the whole decision.
+
 `DELIVER` is a `VISIT` carrying something: item caption left, NPC right, the
 same building/street/playground block underneath, so it resolves to the same
 DOOR, plans the same mission and runs the same INSIDE phase — handing the item
@@ -210,9 +233,12 @@ reference set simply never showed):
   presence, not ink fraction); COMPLETE-card green tint thresholds;
   progress-bar hue/sat gates.
 - **Header templates**: `complete.png` is harvested from a Realms
-  capture; `wanted/recover/defeat/visit` come from TTR-style goldens.
-  Re-run `--harvest-headers` against TTR captures once available
-  (update `_HARVEST_SPEC`).
+  capture; `wanted/recover/defeat` come from TTR-style goldens and
+  `visit/deliver` from live TTR book pages (FM-44 — a template harvested at
+  the wrong aspect scores like a piece of its own word). Re-run
+  `--harvest-headers` against TTR captures once available (update
+  `_HARVEST_SPEC`), and check the coverage figures in
+  `test_tasks_book.HeaderTemplateCoverageTests` afterwards.
 - **Icon saturation gate** (s>=90) and caption geometry at 800x600.
 - Whether TTR's End view uses the same column-major slot numbering and
   red circled digits at all.

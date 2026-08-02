@@ -46,13 +46,24 @@ class FakeController:
         self.calls: list[str] = []
         self.commands: list[ControlCommand] = []
         self.state = {"up": False, "left": False, "right": False}
+        # Jump (Ctrl) is held beside the steering keys, not inside a
+        # ControlCommand -- see HandlerResult.jump / unstick_recovery.
+        self.jump = False
 
     def stop(self) -> None:
         self.calls.append("stop")
+        self.jump = False
 
     def apply(self, command) -> None:
         self.calls.append("apply")
         self.commands.append(command)
+
+    def set_jump(self, pressed: bool) -> None:
+        # Only recorded as a CALL when it changes something: every tick sets
+        # it, and the existing assertions read ``calls`` as a strict list.
+        if pressed != self.jump:
+            self.calls.append("jump" if pressed else "unjump")
+        self.jump = pressed
 
 
 class FakeFix:

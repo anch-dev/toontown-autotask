@@ -66,6 +66,13 @@ RECOVER_LOCALIZATION = "RECOVER LOCALIZATION"
 # because a reset does not heal a toon: only TIME in a playground does, so the
 # recovery is to stand still there (see laff_recovery, FM-34).
 RECOVER_LAFF = "RECOVER LAFF"
+# Route progress dried up while the coordinates kept reading -- the toon is
+# wedged on street geometry. Distinct from RESET because the cheap answer is to
+# WIGGLE OUT (jump + forward + a growing turn) where the toon stands, and the
+# expensive one -- walking it back to the playground and re-planning the whole
+# leg -- costs a minute of the run. See unstick_recovery; escalating is how the
+# return-to-playground policy still gets its turn.
+RECOVER_STUCK = "RECOVER STUCK"
 RESET = "RESET"
 # A PLANNED book teleport: the active leg carries a ``teleport_to`` shortcut and
 # the runner drives the RESET handler to take it. No anomaly maps here and it is
@@ -95,12 +102,16 @@ class AnomalyKind(Enum):
 # Which FSM state each anomaly drives the runner into.  LOW_LAFF used to map
 # straight to RESET; it now goes to RECOVER_LAFF, whose handler waits out the
 # healing and escalates to that same RESET only when the toon is somewhere a
-# playground teleport would actually help (FM-34).  With no handler registered
-# the default below escalates immediately, which reproduces the old mapping.
+# playground teleport would actually help (FM-34).  STALLED went the same way
+# and for the same reason: a wedged toon is usually one jump and a turn away
+# from free, and the reset is the answer to the case where it is not.  With no
+# handler registered the defaults below escalate immediately, which reproduces
+# the old mapping for both -- the STALLED -> RESET behaviour every existing test
+# asserts is what an unregistered RECOVER_STUCK still does.
 ANOMALY_TARGET_STATE: dict[AnomalyKind, str] = {
     AnomalyKind.BATTLE_ENTERED: BATTLE,
     AnomalyKind.WRONG_INTERIOR: RECOVER_DOOR,
-    AnomalyKind.STALLED: RESET,
+    AnomalyKind.STALLED: RECOVER_STUCK,
     AnomalyKind.COORDS_LOST: RESET,
     AnomalyKind.LOW_LAFF: RECOVER_LAFF,
     AnomalyKind.PLAN_FAILED: RECOVER_LOCALIZATION,
@@ -282,6 +293,15 @@ class HandlerResult:
     handler produces the OFF phase by simply not setting them.  Use
     :func:`wiggle_pulse` / :func:`wiggle_sweep` to compute them.
 
+    ``jump`` holds Toontown's JUMP key (Ctrl) for the tick.  It is the one
+    control the bot has that is not steering: it lifts the toon off whatever
+    it is caught on, which is why :mod:`unstick_recovery` layers it over the
+    ``command``.  Deliberately NOT part of ``ControlCommand`` -- that dataclass
+    is the follower/avoidance seam, whose every producer and consumer means
+    "where do I steer", and the recorder/replay/visualizer read its shape.  It
+    travels beside the command instead: honoured on a BUSY result, released the
+    moment a result stops asking for it.
+
     ``reset_graph`` / ``reset_area`` say WHERE a DONE result left the toon:
 
       * On a **RESET** DONE (the return-to-playground handler, book_reset)
@@ -322,6 +342,7 @@ class HandlerResult:
     reset_area: Optional[str] = None
     wiggle_forward: bool = False
     wiggle_turn: int = 0
+    jump: bool = False
 
     @classmethod
     def busy(
@@ -333,6 +354,7 @@ class HandlerResult:
         detail: str = "",
         wiggle_forward: bool = False,
         wiggle_turn: int = 0,
+        jump: bool = False,
     ) -> "HandlerResult":
         return cls(
             cls.BUSY,
@@ -342,6 +364,7 @@ class HandlerResult:
             detail,
             wiggle_forward=wiggle_forward,
             wiggle_turn=wiggle_turn,
+            jump=jump,
         )
 
     @classmethod
@@ -437,6 +460,9 @@ DEFAULT_HANDLERS: dict[str, StateHandler] = {
     # the pre-FM-34 behaviour, and the right fallback: a caller that wired no
     # laff handler has no dial reader either, so it cannot know when to resume.
     RECOVER_LAFF: EscalateHandler(),
+    # Likewise: unregistered, a stall escalates straight to RESET, which is
+    # byte-for-byte the pre-unstick behaviour (STALLED -> return to playground).
+    RECOVER_STUCK: EscalateHandler(),
     RESET: StopHandler(),
 }
 
