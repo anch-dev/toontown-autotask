@@ -483,6 +483,47 @@ class MissionRunnerTests(unittest.TestCase):
         self.assertTrue(directive.release_keys)
         self.assertIn("zone transition", directive.failure)
 
+    def test_missed_tunnel_replans_same_leg_in_normal_driving(self) -> None:
+        runner = self.make_runner()
+        runner.update(observation(0.0, ready=True))
+        runner.update(observation(1.0, ready=True, arrived=True))
+
+        directive = runner.update(
+            observation(2.0, ready=True, distance=14.1)
+        )
+
+        self.assertEqual(directive.state, MissionRunner.DRIVING)
+        self.assertEqual(directive.leg_index, 0)
+        self.assertTrue(directive.release_keys)
+        self.assertTrue(directive.needs_replan)
+        self.assertFalse(directive.hold_forward)
+        self.assertFalse(directive.suppress_coordinate_loss)
+        self.assertIsNone(directive.failure)
+
+    def test_tunnel_entry_does_not_flap_near_the_arrival_boundary(self) -> None:
+        runner = self.make_runner()
+        runner.update(observation(0.0, ready=True))
+        runner.update(observation(1.0, ready=True, arrived=True))
+
+        directive = runner.update(
+            observation(2.0, ready=True, distance=14.0)
+        )
+
+        self.assertEqual(directive.state, MissionRunner.ENTERING_TUNNEL)
+        self.assertFalse(directive.needs_replan)
+
+    def test_black_screen_wins_over_missed_tunnel_recovery(self) -> None:
+        runner = self.make_runner()
+        runner.update(observation(0.0, ready=True))
+        runner.update(observation(1.0, ready=True, arrived=True))
+
+        directive = runner.update(
+            observation(2.0, ready=True, distance=100.0, black=True)
+        )
+
+        self.assertEqual(directive.state, MissionRunner.TRANSITION)
+        self.assertEqual(directive.leg_index, 1)
+
     def test_non_cycling_mission_completes_after_the_last_leg(self) -> None:
         runner = self.make_runner(two_leg_street_mission())
         runner.update(observation(0.0, ready=True))

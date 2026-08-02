@@ -1847,10 +1847,16 @@ class IndoorRecoveryTests(IndoorVisitTests):
         self.assertIsNone(ex._indoor)
         self.assertEqual(ex.phase, TaskExecutor.RUN)
         self.assertEqual(len(provider), 1)         # nothing acked
-        # The reset lands; the task resumes from the playground.
+        # The reset lands; the camera debt is paid (the visit switched to the
+        # indoor angle and the teleport skipped the walk-out that pays it
+        # back), and only then does the task resume from the playground.
         self._tick(ex, 24.0, state="RESET")
         runner.state = "IDLE"
-        self._tick(ex, 25.0, state="IDLE")
+        self.assertIsNone(self._tick(ex, 25.0, state="IDLE").tap)
+        tap = self._tick(ex, 26.5, state="IDLE").tap
+        self.assertEqual(
+            tap, (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+        )
         ex.pre_update((0.0, 0.0))
         self.assertTrue(ex.active)
         self.assertEqual(ex.resets, 1)
@@ -1869,11 +1875,99 @@ class IndoorRecoveryTests(IndoorVisitTests):
         self.assertEqual(len(runner.reset_requests), 1)
         self._tick(ex, 31.0, state="RESET")
         runner.state = "IDLE"
+        # The camera debt gates the landing: paid first, acked on the same
+        # tick the payment goes out.
         self._tick(ex, 32.0, state="IDLE")
+        self.assertEqual(len(provider), 1)         # not yet -- still settling
+        tap = self._tick(ex, 33.5, state="IDLE").tap
+        self.assertEqual(
+            tap, (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+        )
         self.assertEqual(len(provider), 0)         # acked
         ex.pre_update((0.0, 0.0))
         self.assertFalse(ex.active)
         self.assertEqual(runner.park_calls, 1)
+
+    def test_the_camera_payback_waits_out_the_teleport_blackout(self):
+        """The reset machine reports DONE the moment the teleport blackout
+        BEGINS, so the first IDLE ticks land mid-load-screen -- where a key
+        press is dropped, leaving the camera an odd number of steps round the
+        8-cycle. No tap may go out until the screen has cleared and settled."""
+        runner, provider, ex, _ = self._recoverable_visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._tick(ex, 12.0)                       # the give-up clock starts
+        self._tick(ex, 23.0)                       # escalate -> reset
+        self._tick(ex, 24.0, state="RESET")
+        runner.state = "IDLE"
+        # Still black: the teleport is in flight.
+        for now in (25.0, 26.0):
+            tick = self._tick(ex, now, state="IDLE", ready=False, black=True)
+            self.assertTrue(tick.handled)
+            self.assertIsNone(tick.tap)
+        # Clears at 26.5; the settle (1s) must pass before the presses go out.
+        self.assertIsNone(self._tick(ex, 26.5, state="IDLE").tap)
+        self.assertIsNone(self._tick(ex, 27.0, state="IDLE").tap)
+        tap = self._tick(ex, 28.0, state="IDLE").tap
+        self.assertEqual(
+            tap, (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+        )
+        # Paid once, and only once: the debt is cleared with the payment.
+        self.assertFalse(ex._camera_owed)
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.resets, 1)
+
+    def test_a_watchdog_reset_mid_visit_is_not_a_walk_out(self):
+        """A RESET that fires while the toon is indoors tears the visit down
+        instead of feeding it: the teleport blackout is indistinguishable from
+        the door crossing to the exit watcher, so a live machine would confirm
+        a walk-out that never happened and ack a task the toon never finished.
+        The camera debt survives the teardown and is paid on the landing."""
+        runner, provider, ex, _ = self._recoverable_visit()
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        # A watchdog (not the visit) escalates while the toon is parked.
+        runner.state = "RESET"
+        self._tick(ex, 12.0, state="RESET")
+        self.assertIsNone(ex._indoor)
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+        self.assertTrue(ex._camera_owed)
+        # The teleport blackout ticks through RESET: nothing may ack.
+        self._tick(ex, 13.0, state="RESET", ready=False, black=True)
+        self._tick(ex, 14.0, state="RESET", ready=False, black=True)
+        self._tick(ex, 15.0, state="RESET")
+        self.assertEqual(len(provider), 1)         # nothing acked
+        runner.state = "IDLE"
+        self.assertIsNone(self._tick(ex, 16.0, state="IDLE").tap)
+        tap = self._tick(ex, 17.5, state="IDLE").tap
+        self.assertEqual(
+            tap, (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+        )
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)                 # resumed, not acked
+        self.assertEqual(ex.resets, 1)
+        self.assertEqual(len(provider), 1)
+
+    def test_a_reset_before_the_camera_switch_owes_nothing(self):
+        """Torn down while still ENTERING -- the Tab x5 never went out -- the
+        landing resumes straight away, with no tab presses owed."""
+        runner, provider, ex, _ = self._recoverable_visit()
+        # Through the door, still in the entry blackout: no camera tap yet.
+        self._tick(ex, 0.0, ready=False, black=True)
+        self.assertEqual(ex.phase, TaskExecutor.INSIDE)
+        runner.state = "RESET"
+        self._tick(ex, 1.0, state="RESET", ready=False, black=True)
+        self.assertIsNone(ex._indoor)
+        self.assertFalse(ex._camera_owed)
+        runner.state = "IDLE"
+        tick = self._tick(ex, 2.0, state="IDLE")
+        self.assertIsNone(tick.tap)
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.resets, 1)
 
     def test_without_the_chain_the_hopeless_park_stays_a_park(self):
         """Old runner: the escalation is refused and the visit waits for the

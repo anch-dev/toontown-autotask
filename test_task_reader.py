@@ -737,6 +737,68 @@ class TestGracefulDegradation(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Engine warm-up (the startup pre-build navigate_mission runs off-thread)
+# ---------------------------------------------------------------------------
+
+class TestEngineWarmup(unittest.TestCase):
+    def test_warm_up_without_paddle_returns_false_and_builds_nothing(self):
+        with mock.patch.object(tr.PaddleOcrReader, 'available',
+                               return_value=False), \
+             mock.patch.object(tr.PaddleOcrReader, '_engine', None):
+            self.assertFalse(tr.PaddleOcrReader.warm_up())
+            self.assertIsNone(tr.PaddleOcrReader._engine)
+
+    def test_warm_up_builds_engine_and_runs_one_predict(self):
+        fake = mock.Mock()
+        fake.predict.return_value = []
+        with mock.patch.object(tr.PaddleOcrReader, 'available',
+                               return_value=True), \
+             mock.patch.object(tr.PaddleOcrReader, '_get_engine',
+                               return_value=fake):
+            self.assertTrue(tr.PaddleOcrReader.warm_up())
+        self.assertEqual(fake.predict.call_count, 1)
+
+    def test_warm_up_failure_records_reason_not_raises(self):
+        fake = mock.Mock()
+        fake.predict.side_effect = RuntimeError('kernel init died')
+        with mock.patch.object(tr.PaddleOcrReader, 'available',
+                               return_value=True), \
+             mock.patch.object(tr.PaddleOcrReader, '_get_engine',
+                               return_value=fake), \
+             mock.patch.object(tr.PaddleOcrReader, 'unavailable_reason', None):
+            self.assertFalse(tr.PaddleOcrReader.warm_up())
+            self.assertIn('kernel init died',
+                          tr.PaddleOcrReader.unavailable_reason)
+
+    def test_shared_predict_serializes_on_the_engine_lock(self):
+        """A reader mid-predict must block warm_up's dummy predict (and vice
+        versa): the engine is one object and PaddleOCR promises nothing about
+        concurrent predict calls."""
+        import threading
+
+        fake = mock.Mock()
+        fake.predict.return_value = []
+        done = threading.Event()
+
+        def call_from_other_thread():
+            tr.PaddleOcrReader.shared_predict(np.zeros((8, 8, 3), np.uint8))
+            done.set()
+
+        with mock.patch.object(tr.PaddleOcrReader, '_get_engine',
+                               return_value=fake):
+            with tr.PaddleOcrReader._engine_lock:
+                worker = threading.Thread(target=call_from_other_thread)
+                worker.start()
+                # The lock is held here, so the other thread's predict must
+                # not have run yet.
+                self.assertFalse(done.wait(0.15))
+                self.assertEqual(fake.predict.call_count, 0)
+            worker.join(timeout=5)
+        self.assertTrue(done.is_set())
+        self.assertEqual(fake.predict.call_count, 1)
+
+
+# ---------------------------------------------------------------------------
 # Bake-off
 # ---------------------------------------------------------------------------
 

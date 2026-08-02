@@ -1844,8 +1844,17 @@ only decides when line 2 says "Playground" (prefix located at 0.752, cropped
 off, names matched 0.451 vs 0.335). Any miss, margin failure or
 line-1/line-2 disagreement returns None and PaddleOCR runs as before, so an
 estate, a cog HQ or a clipped frame degrade to today's behaviour, not to a
-guess. 8–26 ms measured on the reference captures, and the reset path no
-longer needs paddle at all when the templates hit.
+guess. 8–26 ms measured on the reference captures — and (follow-up, same
+day) the RESET flow no longer needs paddle *at all*: every return-to-PG read
+(`BookResetMachine` READ, the blocking `run_book_reset`,
+`read_location_via_book`) goes through `BookResetActions._read_location`,
+which passes `use_default_ocr=False` — templates plus only an explicitly
+injected backend, never the shared engine. A reset tolerates an unresolved
+location (parks unlocalized, FM-10 — the paddle-less behaviour that was
+always supported), and the estate re-read after Go Home names no playground
+by design, so the old fallback burned seconds mid-recovery to learn nothing.
+The OCR fallback remains for the location-first callers only: `survey_book`
+(INIT) and the CLI. `TestResetPathNeverBuildsDefaultOcr` pins all of it.
 
 **What was NOT folded:** the third book open — the RETURNING leg's actual
 Back-to-Playground teleport. It is a game action decided *after* the next
@@ -1915,6 +1924,102 @@ fallback). **Untested live:** whether the book serves "Back to Playground"
 from *inside* a toon building — if the button is absent there, the handler's
 existing Go Home detour (FM-31) is the degradation, which still ends in a
 playground.
+
+## Doors are entered squarely, not on an arc (2026-08-02, offline)
+
+**Asked for.** Door triggers reject a grazing approach, and the old entry
+produced exactly that: the door leg's `arrived` fires on PathFollower's
+7-unit radius — often while the toon is still tracking the corridor at a
+sharp bearing — and `tunnel_tick` then steered-while-walking, arcing into
+the door frame at whatever angle the arc happened to close on.
+
+**The entry is now sequenced: stop in front, square up, push straight in.**
+`navigation.door_standoff` names the point ~6 units out from the door into
+the street; the direction is derived the same two ways a route reaches the
+door (the virtual attachment's corridor perpendicular — the projection
+logic is now shared via `containing_or_nearest_corridor`, so standoff and
+route always agree — or the authored approach edge), and it REFUSES rather
+than guesses: a centreline door (gap < 1 unit, which side is "the street"
+is a coin flip) or a graph with no usable backbone edges returns None and
+the entry falls back to the old arcing hold. `tunnel_tick`'s door branch
+runs APPROACH (walk to the standoff, pivoting in place past 55°) → ALIGN
+(rotate WITHOUT forward until within 10° of the door — ~1 unit of lateral
+miss from 6 units out) → PUSH (forward only, no steering, until the
+blackout advances the leg). Phases only advance: re-litigating alignment on
+a mid-push heading wobble would swap forward for a turn key right at the
+trigger volume. State is `DrivingState.door_entry`, route group —
+`invalidate_route()` resets it. Tunnels keep the arcing entry untouched
+(wide mouths, head-on graphed approaches), and the dashboard status shows
+the phase (`... | TO STANDOFF / FACING DOOR / PUSHING IN`).
+
+**Street doors outdoors ONLY** (`door_entry_applies`): a playground door
+(Toon HQ, the gag shop — graph key in `PLAYGROUND_GRAPH_KEYS`, kept local
+from `book_reset.PLAYGROUND_GRAPHS` exactly as `task_missions` does) opens
+off a plaza the toon already approaches head-on, and an interior's doors —
+the walk back out — are driven in rooms the street-side standoff derivation
+knows nothing about. Both keep the old steer-while-walking hold. An
+interior is recognised by the `exit` label its driving contract requires
+(`graph_io.interior_problems`), so a half-graphed interior — which can
+never load an exit mission anyway — never reaches the question.
+
+Tests: `DoorStandoffTests` (perpendicular + authored-edge directions, the
+collinearity with the route's final approach line, both refusals, entrance
+edges excluded from the direction), `DoorEntryTests` (each phase's keys,
+the one-tick fall-through when already squared up, push never re-litigated,
+fallback, reset). **Untested live:** whether 6 units and 10° are the right
+numbers against real TTR door triggers, and whether the ALIGN rotation
+overshoots on OCR heading latency (the fix would be pulsed turns).
+
+## The battle exit starved on a two-9 pose (2026-08-02, from a live screenshot)
+
+**FM-45 — FM-37 one row worse.** A won fight left the toon standing at
+`x=-495.455, H: 49.782`: both rows carry the `9` the digit bank cannot read
+with margin at bubble size (FM-37's closing note), so only y/z parsed, the
+3-of-4 exit starved on every frame of a standing toon, and the run sat in
+BATTLE headed for the `stalled` → reset → defeat-unbanked tail. The
+dashboard made the cause legible: the coordinate crop drew every glyph
+green (score ≥ 0.28; margin is drawn nowhere) while the authoritative
+`lines:` readout had the x and h slots empty.
+
+`coordinate_panel_readable` now also accepts **registered** rows —
+`DetectionResult.baselines`, which the FM-42 placeholder path emits even
+for value-rejected rows — provided `EXIT_PARSED_ROWS` (2) rows genuinely
+parsed. The 2 is measured, not chosen: re-scoring FM-37-style over all 19
+recordings on disk (21 747 BATTLE-state frames), a ≥1-parsed variant hits a
+hazard FM-37's recordings never showed — the round-movie camera parks a
+fully drawn bubble in the ROI for ~5 s mid-fight parsing exactly one row,
+running the debounce to 12 of its 8 — while ≥2 rejects those windows and
+keeps the worst in-fight run at the shipped rule's 7, with one more
+post-fight block firing on the free set (12 of 19). FAILURE_MODES.md FM-45
+has the table and the frame names.
+
+**Still open:** the `9` itself (planner/follower still starve on such
+poses), and a hypothetical three-9 pose would starve even this rule — the
+wiggle-to-change-the-digits probe is the known next step if one is seen.
+
+## The bot's own pointer hid a dialogue button (2026-08-02, from a live video)
+
+**FM-46 — FM-41's trap, occlusion instead of rollover.** A live Visit to
+Will Wiseacre clicked one dialogue page at frame (619, 152) and then stood
+mute in front of a 5-line balloon whose forward arrow rendered at ≈(620,
+150): consecutive pages draw the button on the same few pixels, the pointer
+stays where `pyautogui.click` left it, and the pointer graphic covers the
+~9 px glyph whole. The balloon read present-but-button-less (correctly — the
+button IS the discrimination), the quiet clock ended the conversation, and
+the undismissed balloon then covered the coordinate ROI, wedging the
+walk-out leg in WAITING FOR COORDINATES until the reset chain fired. No
+recording was flushed; the root cause was pinned from the user's screen
+video by calibrating its geometry against a frame where the OCR read
+succeeded — the balloon passes every size/edge gate; only the button is
+missing, and only under the cursor.
+
+Fix in `indoor_ui_actions.py`: every dialogue click parks the pointer
+bottom-left afterwards (`park_pointer`), and `NpcUiSession.read` moves a
+pointer it finds inside a present-but-button-less balloon so the next
+throttled scan sees the button (`_unhide_button` — never a click from
+memory). **Wants a live multi-page conversation** to confirm end-to-end;
+watch for the `NPC: pulled my own pointer off the balloon` console line on
+the first visit after a task-panel Choose.
 
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
@@ -2241,6 +2346,27 @@ waits instead of clicking, and `BookResetHandler` holds the machine while
 `snapshot.battle` is up, since battle entry never preempts RESET. Every
 give-up route escalates to a clean park. FAILURE_MODES.md **FM-43**;
 `test_book_reset.py::TestOptionsIconGuard`. Not yet validated live.
+
+## The corner gate went positive + Settings gets dismissed (2026-08-02, offline)
+
+FM-43's guard could only refuse the one impostor it knew, and the unmasked
+matcher then failed the other way live: a real book icon on estate grass
+scored 0.35 (`reference_ui/bot_failed_read_shticker.png`) — below a no-icon
+transition card — so the reset couldn't tell "book there" from "book hidden"
+at all. Three changes in `book_reset.py`, all measured (BOOK_RESET.md):
+`corner_serves_book` clicks the corner only once the book icon POSITIVELY
+masked-matches there (closed or hover/rollover state, from the two new
+`shticker_*.png` captures; real icons 0.926–1.0 over bark / grass / indoor /
+occluded backdrops vs 0.882 worst fake, threshold 0.90); an unconfirmed
+corner HOLDS the tick-path reset indefinitely (the icon is hidden exactly
+while a battle/transition/reward another detector owns is happening —
+patience, not a timer, is what resolves it); and the Settings panel a
+confused run leaves covering the screen (FM-43's aftermath, four live
+occurrences found in the recordings sweep) is detected by its blue close X
+(0.9976–1.0 vs 0.607 worst fake, threshold 0.80) and DISMISSED by clicking
+the X, in both `open_book` and the machine's new SETTINGS stage.
+`test_book_reset.py::TestBookIconGate` / `TestSettingsPageGuard`. Not yet
+validated live.
 
 ## M6 — Cog nametag classification improvement (may need user help)
 

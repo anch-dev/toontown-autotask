@@ -8,6 +8,7 @@ end-to-end OCR golden is skipped when PaddleOCR is unavailable.
 
 import os
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -31,6 +32,24 @@ PLAYGROUND_MAP_IMG = os.path.join(REF_DIR, "map_page_in_playground.png")
 # book icon is gone and the Options phone occupies its corner slot -- the
 # frame whose corner click opened Settings (FM-43).
 BATTLE_WAIT_IMG = os.path.join(REF_DIR, "battle_wait_options_in_corner.png")
+# The Settings panel itself -- FM-43's aftermath, where a confused run parks
+# once something HAS clicked the phone.  Two tabs, because the close X the
+# dismissal clicks is panel chrome shared by all of them: the GAMEPLAY capture
+# the template was harvested from, and an AUDIO-tab frame recorded live
+# (recordings/20260731-080415).
+SETTINGS_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+                            "settings_page.png")
+SETTINGS_AUDIO_IMG = os.path.join(REF_DIR, "settings_page_audio_tab.png")
+# The book icon in both corner states (template sources), and the estate
+# frame whose low-contrast icon (green book on green grass) the old unmasked
+# matcher scored 0.35 -- the live "failed to read the shticker book" case the
+# masked matcher exists for.
+SHTICKER_CLOSED_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+                                   "shticker_closed.png")
+SHTICKER_HOVER_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+                                  "shticker_mouse_hovering.png")
+SHTICKER_ESTATE_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+                                   "bot_failed_read_shticker.png")
 
 try:
     import cv2 as _cv2  # noqa: F401  (the options-icon detector needs it)
@@ -68,6 +87,16 @@ def make_frame(*, is_open: bool, is_map: bool,
             x0, y0, x1, y1 = frac
             f[round(y0 * 600):round(y1 * 600),
               round(x0 * 800):round(x1 * 800)] = sage
+    else:
+        # A CLOSED book draws its icon in the corner, and the corner click is
+        # now gated on positively matching it (corner_serves_book) -- paste
+        # the real template pixels where the harvest took them from, so a
+        # synthetic closed-book frame is clickable exactly like a real one.
+        # Skipped without cv2, where the gate degrades to the old negative
+        # rule and needs no icon.
+        icon = br._get_template(br._BOOK_ICON_CLOSED_TEMPLATE_PATH)
+        if icon is not None:
+            f[536:536 + icon.shape[0], 744:744 + icon.shape[1]] = icon
     if is_map:
         x0, y0, x1, y1 = (br.BUTTON_BAND_FRAC if has_back
                           else GO_HOME_ONLY_BAND)
@@ -422,6 +451,73 @@ class TestActionsFakeGame(unittest.TestCase):
         self.assertFalse(result.teleport_initiated)
 
 
+class TestResetPathNeverBuildsDefaultOcr(unittest.TestCase):
+    """The return-to-PG flow must never construct the shared paddle engine.
+
+    Live, ``BookResetActions`` is built with NO ocr injected
+    (navigate_mission's reset_actions), and the reset's location read is
+    template matching alone: an unreadable box parks the toon unlocalized
+    (FM-10), which is exactly what a paddle-less install always did, so
+    seconds of OCR mid-recovery bought nothing.  An EXPLICITLY injected
+    backend (every other test in this file) is still honoured -- and the
+    location-first callers (survey_book, the CLI) keep the default fallback.
+    """
+
+    def _forbid_default_ocr(self):
+        return mock.patch.object(
+            br, "get_default_ocr",
+            side_effect=AssertionError("the reset path built the paddle engine"))
+
+    def _actions(self, game, **kwargs):
+        return br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None, **kwargs)
+
+    def test_blocking_reset_completes_ocr_free(self):
+        game = FakeGame()
+        with self._forbid_default_ocr():
+            result = self._actions(game).run_book_reset()
+        self.assertTrue(result.teleport_initiated)
+        # Synthetic frames carry no readable text: unresolved, never a failure.
+        self.assertTrue(result.location is None
+                        or not result.location.resolved)
+
+    def test_machine_reset_completes_ocr_free(self):
+        # The playground detour includes the estate RE-read -- the frame that
+        # used to cost seconds of OCR only to snap onto nothing.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(self._actions(game, home_settle=0.0))
+        with self._forbid_default_ocr():
+            for _ in range(60):
+                if machine.advance() == br.BookResetMachine.DONE:
+                    break
+            else:
+                raise AssertionError("machine never finished")
+        self.assertTrue(machine.result.teleport_initiated)
+
+    def test_read_location_via_book_is_ocr_free_too(self):
+        game = FakeGame()
+        game.state = "map"
+        with self._forbid_default_ocr():
+            self._actions(game).read_location_via_book()
+
+    def test_location_first_callers_keep_the_default_fallback(self):
+        # survey_book / the CLI still reach for the shared engine when the
+        # templates refuse: their whole OUTPUT is the location.
+        consulted = []
+        frame = make_frame(is_open=True, is_map=True)
+        with mock.patch.object(
+                br, "get_default_ocr",
+                side_effect=lambda: consulted.append(True) or None):
+            self.assertIsNone(br.read_location(frame))
+        self.assertEqual(consulted, [True])
+
+    def test_use_default_ocr_false_without_a_backend_refuses(self):
+        frame = make_frame(is_open=True, is_map=True)
+        self.assertIsNone(br.read_location(frame, use_default_ocr=False))
+
+
 # --------------------------------------------------------------------------
 # Handler protocol conformance
 # --------------------------------------------------------------------------
@@ -741,7 +837,11 @@ class TestOptionsIconGuard(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
                          "cv2 or the battle-wait capture missing")
-    def test_machine_gives_up_when_the_icon_never_clears(self):
+    def test_machine_holds_indefinitely_while_the_corner_is_unserved(self):
+        # The hold has NO timeout: the game hides the icon exactly while
+        # something another detector owns is happening (battle forming, door
+        # or tunnel transition), so the machine waits it out -- however long
+        # -- rather than escalating into clicks the game will not serve.
         frame = self._battle_frame()
         clicks = []
         clock = FakeClock()
@@ -752,12 +852,11 @@ class TestOptionsIconGuard(unittest.TestCase):
             options_wait_timeout=10.0,
             sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
         machine = br.BookResetMachine(acts)
-        self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
-        clock.t += 11.0
-        self.assertEqual(machine.advance(), br.BookResetMachine.DONE)
-        self.assertFalse(machine.result.success)
-        self.assertIn("Options", machine.result.detail)
-        self.assertEqual(clicks, [], "gave up but still clicked the phone")
+        for _ in range(10):
+            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            clock.t += 120.0                       # far past any old timeout
+        self.assertIsNone(machine.result, "escalated instead of waiting")
+        self.assertEqual(clicks, [], "clicked an unconfirmed corner")
 
     @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
                          "cv2 or the battle-wait capture missing")
@@ -844,6 +943,227 @@ class TestOptionsIconGuard(unittest.TestCase):
                                   leg_description="leg", battle=False)
         result = drive_reset(handler, snap_clear)
         self.assertEqual(result.status, HandlerResult.DONE)
+
+
+# --------------------------------------------------------------------------
+# The positive book-icon gate: the corner is clicked only once the book icon
+# itself template-matches there (closed or hover state).  Anything else --
+# the Options phone, a transition fade, a UI no capture has shown -- holds,
+# because an unconfirmed corner click is how Settings gets opened (FM-43).
+# --------------------------------------------------------------------------
+
+
+class TestBookIconGate(unittest.TestCase):
+    """Confirm the icon before clicking; wait indefinitely otherwise."""
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_icon_goldens_are_detected(self):
+        # Both corner states, plus the low-contrast estate frame the live bot
+        # failed on (green book on green grass: 0.35 unmasked, 0.9456 masked)
+        # and the plain street capture.
+        for path in (SHTICKER_CLOSED_IMG, SHTICKER_HOVER_IMG,
+                     SHTICKER_ESTATE_IMG, STREET_IMG):
+            if not os.path.exists(path):
+                continue
+            frame = br._load_frame(path)
+            self.assertGreaterEqual(br.book_icon_score(frame),
+                                    br.BOOK_ICON_MATCH_THRESHOLD, path)
+            self.assertTrue(br.detect_book_icon(frame), path)
+            self.assertTrue(br.corner_serves_book(frame), path)
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_impostor_corners_are_not_the_icon(self):
+        # The corners that must never be clicked: the Options phone (0.805
+        # here; its worst measured stand-in, an indoor phone, reached 0.882
+        # against the 0.90 threshold) and the Settings panel's own frames.
+        for path in (BATTLE_WAIT_IMG, SETTINGS_IMG, SETTINGS_AUDIO_IMG):
+            if not os.path.exists(path):
+                continue
+            frame = br._load_frame(path)
+            self.assertLess(br.book_icon_score(frame),
+                            br.BOOK_ICON_MATCH_THRESHOLD, path)
+            self.assertFalse(br.corner_serves_book(frame), path)
+
+    def test_empty_frames_are_not_the_icon(self):
+        self.assertFalse(br.detect_book_icon(None))
+        self.assertFalse(br.detect_book_icon(np.zeros((0, 0, 3), np.uint8)))
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_synthetic_closed_frame_passes_the_gate(self):
+        # make_frame pastes the real template pixels into the corner, so the
+        # scripted FakeGame flows stay clickable under the positive gate.
+        self.assertTrue(br.corner_serves_book(
+            make_frame(is_open=False, is_map=False)))
+
+    def test_gate_degrades_without_templates(self):
+        # No cv2 / assets -> the gate falls back to the old negative rule
+        # ("no Options phone detected") instead of refusing every reset.
+        blank = np.full((600, 800, 3), 140, np.uint8)
+        with mock.patch.object(br, "_book_icon_pairs", []):
+            self.assertTrue(br.corner_serves_book(blank))
+            with mock.patch.object(br, "detect_options_icon",
+                                   return_value=True):
+                self.assertFalse(br.corner_serves_book(blank))
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_machine_holds_on_an_unconfirmed_corner(self):
+        # A corner showing neither icon state nor the phone (a fade, an
+        # unknown UI) is not clicked and not escalated: the machine waits for
+        # whatever hid the icon to resolve through its own channel.
+        blank = np.full((600, 800, 3), 140, np.uint8)
+        clicks = []
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: blank,
+            click_fn=lambda x, y: clicks.append((x, y)),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(8):
+            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            clock.t += 300.0
+        self.assertIsNone(machine.result, "escalated instead of waiting")
+        self.assertEqual(clicks, [], "clicked an unconfirmed corner")
+
+
+# --------------------------------------------------------------------------
+# The Settings panel guard: a confused run's last resort.  Once something HAS
+# clicked the Options phone (FM-43's aftermath -- a killed run, a pre-guard
+# reset, the user), the panel covers the screen, swallows every book click
+# under it and never clears on its own; recovery must click its blue close X.
+# --------------------------------------------------------------------------
+
+
+class TestSettingsPageGuard(unittest.TestCase):
+    """Detect the Settings panel and click its X before touching the book."""
+
+    def _settings_frame(self):
+        return br._load_frame(SETTINGS_IMG)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(SETTINGS_IMG),
+                         "cv2 or the settings capture missing")
+    def test_settings_goldens_are_detected(self):
+        # Both tabs: the X is panel chrome, identical wherever the panel opens.
+        for path in (SETTINGS_IMG, SETTINGS_AUDIO_IMG):
+            if not os.path.exists(path):
+                continue
+            frame = br._load_frame(path)
+            self.assertGreaterEqual(br.settings_page_score(frame), 0.95, path)
+            self.assertTrue(br.detect_settings_page(frame), path)
+
+    @unittest.skipUnless(HAVE_CV2, "cv2 missing")
+    def test_book_frames_are_not_the_settings_page(self):
+        # Every ordinary reference frame -- book open or closed, battle
+        # forming -- must stay clear of the threshold: a guard that fires on
+        # a normal frame would click mid-screen on every reset.  Measured
+        # worst non-settings frame over reference_ui + ~2 900 sampled
+        # recording frames: 0.61 against the 0.80 threshold.
+        for path in (MAP_IMG, STREET_IMG, GAG_IMG, PLAYGROUND_MAP_IMG,
+                     BATTLE_WAIT_IMG):
+            if not os.path.exists(path):
+                continue
+            score = br.settings_page_score(br._load_frame(path))
+            self.assertLess(score, br.SETTINGS_X_MATCH_THRESHOLD, path)
+
+    def test_empty_and_synthetic_frames_are_not_the_settings_page(self):
+        # The safe degrade: no frame (or no cv2) answers False and the reset
+        # behaves exactly as it did before the guard existed.
+        self.assertFalse(br.detect_settings_page(None))
+        self.assertFalse(br.detect_settings_page(np.zeros((0, 0, 3), np.uint8)))
+        self.assertFalse(br.detect_settings_page(
+            make_frame(is_open=False, is_map=False)))
+
+    @staticmethod
+    def _near_x(sx, sy, tol=20):
+        return (abs(sx - br.SETTINGS_CLOSE_FRAC[0] * 800) < tol
+                and abs(sy - br.SETTINGS_CLOSE_FRAC[1] * 600) < tol)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(SETTINGS_IMG),
+                         "cv2 or the settings capture missing")
+    def test_machine_clicks_the_x_then_completes_the_reset(self):
+        # Settings up -> the machine's first click is the panel's X, and once
+        # the panel closes the ordinary open/map/read/back flow runs to DONE.
+        settings = self._settings_frame()
+        game = FakeGame()
+        state = {"settings": True}
+
+        def capture():
+            return settings if state["settings"] else game.capture()
+
+        def click(sx, sy):
+            if state["settings"] and self._near_x(sx, sy):
+                state["settings"] = False
+                return
+            game.click(sx, sy)
+
+        acts = br.BookResetActions(
+            capture_fn=capture, click_fn=click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(40):
+            if machine.advance() == br.BookResetMachine.DONE:
+                break
+        else:
+            self.fail("machine never finished after the panel closed")
+        self.assertTrue(machine.result.teleport_initiated)
+        self.assertFalse(state["settings"], "the X was never clicked")
+        self.assertTrue(game.clicks, "the book was never clicked open")
+        # No book click may land before the panel was dismissed.
+        self.assertTrue(all(not self._near_x(x, y) for x, y in game.clicks))
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(SETTINGS_IMG),
+                         "cv2 or the settings capture missing")
+    def test_machine_gives_up_when_the_panel_never_closes(self):
+        # Bounded like every click stage: retries exhausted -> escalate, and
+        # every click it did spend was on the X, never on the book toggle.
+        settings = self._settings_frame()
+        clicks = []
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: settings,
+            click_fn=lambda x, y: clicks.append((x, y)),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(20):
+            if machine.advance() == br.BookResetMachine.DONE:
+                break
+            clock.t += acts.step_timeout + 1.0
+        else:
+            self.fail("machine never gave up on a stuck Settings panel")
+        self.assertFalse(machine.result.success)
+        self.assertIn("Settings", machine.result.detail)
+        self.assertTrue(clicks, "gave up without ever trying the X")
+        self.assertTrue(all(self._near_x(x, y) for x, y in clicks),
+                        "clicked something other than the X under Settings")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(SETTINGS_IMG),
+                         "cv2 or the settings capture missing")
+    def test_blocking_open_book_dismisses_settings_first(self):
+        # The blocking flow (survey_book / INIT) takes the same detour.
+        settings = self._settings_frame()
+        game = FakeGame()
+        state = {"settings": True}
+
+        def capture():
+            return settings if state["settings"] else game.capture()
+
+        def click(sx, sy):
+            if state["settings"] and self._near_x(sx, sy):
+                state["settings"] = False
+                return
+            game.click(sx, sy)
+
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=capture, click_fn=click,
+            dry_run=False, click_delay=0, poll_interval=0.25,
+            sleep_fn=clock.sleep, time_fn=clock, log=lambda *a: None)
+        self.assertTrue(acts.open_book())
+        self.assertFalse(state["settings"])
+        self.assertTrue(game.clicks)
 
 
 if __name__ == "__main__":

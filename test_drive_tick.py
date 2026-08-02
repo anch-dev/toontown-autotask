@@ -23,12 +23,14 @@ from mission_contracts import PlanFailure
 from navigation import ControlCommand, GraphPlanner
 from navigate_mission import (
     Directive,
+    DoorEntry,
     DrivingState,
     Leg,
     LabelTarget,
     MissionRunner,
     NavigationResources,
     apply_directive_keys,
+    door_entry_command,
     drive_tick,
     plan_leg,
     tunnel_tick,
@@ -530,7 +532,7 @@ class TunnelTickTests(unittest.TestCase):
     def test_it_holds_forward_toward_the_tunnel_node(self) -> None:
         nav, controller = resources(), FakeController()
         drive = DrivingState(position=(0.0, 0.0), heading=270.0)
-        tunnel_tick(
+        status = tunnel_tick(
             nav,
             a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
             drive,
@@ -539,6 +541,10 @@ class TunnelTickTests(unittest.TestCase):
         self.assertEqual(controller.calls, ["apply"])
         self.assertTrue(controller.commands[0].forward)
         self.assertIsNotNone(drive.command)
+        # A waypoint/tunnel target keeps the plain hold: no entry sequencer,
+        # no dashboard suffix.
+        self.assertIsNone(status)
+        self.assertIsNone(drive.door_entry)
 
     def test_it_steers_on_the_last_known_pose(self) -> None:
         # The pose deliberately survives a coordinate loss so the toon keeps
@@ -562,6 +568,153 @@ class TunnelTickTests(unittest.TestCase):
             controller,
         )
         self.assertEqual(controller.calls, [])
+
+
+# ---------------------------------------------------------------------------
+# Door entry: stop at the standoff, square up, push straight in
+# ---------------------------------------------------------------------------
+
+class DoorEntryTests(unittest.TestCase):
+    """The door leg's entry sequencer (tunnel_tick + door_entry_command).
+
+    Corridor on the +X axis, edgeless door at (20, 10) off its north wall:
+    the standoff is (20, 4) and "facing the door" means facing +Y (game
+    heading 0; game 270 faces +X).
+    """
+
+    DOOR = (20.0, 10.0)
+    STANDOFF = (20.0, 4.0)
+
+    def door_resources(self):
+        graph = a_graph()
+        graph.add_node("shop", pos=self.DOOR, label="Gag Shop", type="door")
+        return resources(graph, target="shop")
+
+    def tick(self, drive):
+        controller = FakeController()
+        status = tunnel_tick(
+            self.door_resources(),
+            a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            drive,
+            controller,
+        )
+        return status, controller
+
+    def test_the_first_door_tick_builds_the_sequencer(self) -> None:
+        drive = DrivingState(position=(10.0, 0.0), heading=270.0)
+        status, controller = self.tick(drive)
+        self.assertEqual(status, "TO STANDOFF")
+        self.assertIsNotNone(drive.door_entry)
+        self.assertAlmostEqual(drive.door_entry.standoff[0], self.STANDOFF[0])
+        self.assertAlmostEqual(drive.door_entry.standoff[1], self.STANDOFF[1])
+        # A shallow turn toward the standoff keeps walking.
+        self.assertTrue(controller.commands[0].forward)
+
+    def test_a_sharp_approach_turn_pivots_in_place(self) -> None:
+        # The standoff is dead behind the toon: forward is vetoed while the
+        # pivot brings it round, exactly PathFollower's stop-to-turn rule.
+        entry = DoorEntry(standoff=self.STANDOFF)
+        command, status = door_entry_command(
+            entry, (30.0, 4.0), 270.0, self.DOOR
+        )
+        self.assertEqual(status, "TO STANDOFF")
+        self.assertFalse(command.forward)
+        self.assertTrue(command.left or command.right)
+
+    def test_at_the_standoff_it_rotates_in_place_toward_the_door(self) -> None:
+        # Within reach of the standoff, still facing along the street: the
+        # door is 90 degrees to the left, so turn WITHOUT walking.
+        drive = DrivingState(position=(20.0, 4.5), heading=270.0)
+        status, controller = self.tick(drive)
+        self.assertEqual(status, "FACING DOOR")
+        command = controller.commands[0]
+        self.assertFalse(command.forward)
+        self.assertTrue(command.left)
+        self.assertFalse(command.right)
+        self.assertEqual(drive.door_entry.phase, "ALIGN")
+
+    def test_squared_up_it_pushes_straight_in(self) -> None:
+        # At the standoff already facing the door: both phase boundaries fall
+        # through in one tick and the push starts immediately.
+        drive = DrivingState(position=(20.0, 4.0), heading=0.0)
+        status, controller = self.tick(drive)
+        self.assertEqual(status, "PUSHING IN")
+        command = controller.commands[0]
+        self.assertTrue(command.forward)
+        self.assertFalse(command.left)
+        self.assertFalse(command.right)
+        self.assertEqual(drive.door_entry.phase, "PUSH")
+
+    def test_the_push_is_never_relitigated(self) -> None:
+        # A mid-push heading wobble past the align threshold must NOT swap
+        # forward for a rotation key right at the trigger volume.
+        entry = DoorEntry(standoff=self.STANDOFF, phase="PUSH")
+        command, status = door_entry_command(
+            entry, (20.0, 6.0), 330.0, self.DOOR
+        )
+        self.assertEqual(status, "PUSHING IN")
+        self.assertTrue(command.forward)
+        self.assertFalse(command.left or command.right)
+        self.assertEqual(entry.phase, "PUSH")
+
+    def test_a_refused_standoff_falls_back_to_the_arcing_entry(self) -> None:
+        entry = DoorEntry(standoff=None)
+        command, status = door_entry_command(
+            entry, (10.0, 0.0), 270.0, self.DOOR
+        )
+        self.assertEqual(status, "DIRECT")
+        self.assertTrue(command.forward)
+
+    def test_invalidate_route_resets_the_sequencer(self) -> None:
+        drive = DrivingState(
+            door_entry=DoorEntry(standoff=self.STANDOFF, phase="PUSH")
+        )
+        drive.invalidate_route()
+        self.assertIsNone(drive.door_entry)
+
+    def test_a_playground_door_keeps_the_arcing_entry(self) -> None:
+        # Toon HQ / gag shop off the playground plaza: the old
+        # steer-while-walking hold, no sequencer, no status suffix.
+        graph = a_graph()
+        graph.add_node(
+            "hq", pos=self.DOOR, label="Toon HQ", type="door",
+            interior="toonhq",
+        )
+        nav = NavigationResources(
+            graphs={"ttc": graph},
+            planners={"ttc": GraphPlanner(graph)},
+            targets=["hq"],
+        )
+        leg = Leg("ttc", LabelTarget("hq"))
+        drive = DrivingState(position=(10.0, 0.0), heading=270.0)
+        controller = FakeController()
+        status = tunnel_tick(
+            nav,
+            a_directive(MissionRunner.ENTERING_TUNNEL, leg),
+            drive,
+            controller,
+        )
+        self.assertIsNone(status)
+        self.assertIsNone(drive.door_entry)
+        self.assertTrue(controller.commands[0].forward)
+
+    def test_an_interior_door_keeps_the_arcing_entry(self) -> None:
+        # The walk back out of a building: the graph is an interior (it
+        # carries the contract's "exit" label), where the street-side
+        # standoff derivation means nothing.
+        graph = a_graph()
+        graph.add_node("out", pos=self.DOOR, label="exit", type="door")
+        drive = DrivingState(position=(10.0, 0.0), heading=270.0)
+        controller = FakeController()
+        status = tunnel_tick(
+            resources(graph, target="out"),
+            a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            drive,
+            controller,
+        )
+        self.assertIsNone(status)
+        self.assertIsNone(drive.door_entry)
+        self.assertTrue(controller.commands[0].forward)
 
 
 # ---------------------------------------------------------------------------

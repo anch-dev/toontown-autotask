@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, degrees
 from pathlib import Path
 from typing import Hashable, Sequence
@@ -44,7 +44,11 @@ from combat_vision import find_panel
 from dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from door_avoidance import DoorGuard
 from dxcam_capture import DXCamCapture
-from graph_io import load_graph as load_named_graph, serialise_graph
+from graph_io import (
+    INTERIOR_EXIT_LABEL,
+    load_graph as load_named_graph,
+    serialise_graph,
+)
 from mission_contracts import (
     DEFAULT_HANDLERS,
     AnomalyDetector,
@@ -75,6 +79,7 @@ from navigation import (
     PathFollower,
     Point,
     distance,
+    door_standoff,
     game_heading_to_math,
     signed_angle_error,
 )
@@ -129,6 +134,13 @@ STATUS_REFRESH_S = 0.2
 REACQUIRE_TIMEOUT_S = 15.0
 STUCK_TIMEOUT_S = 20.0
 TRANSITION_GRACE_S = 2.0
+# PathFollower normally declares an entrance reached within 7 units.  Entry
+# steering deliberately ignores that arrival radius and keeps walking toward
+# the entrance until a loading blackout appears.  If the toon misses the
+# trigger, however, that same hold can carry it indefinitely across the map.
+# Two arrival radii give the final push generous room (and avoid flapping on
+# coordinate jitter) while still recognizing that the approach has escaped.
+ENTRANCE_ESCAPE_DISTANCE = 14.0
 # Coordinate-loss wiggle: after a zone entry the camera sits close to the
 # toon, the F1 info bubble renders large and off-ROI, and OCR fails until the
 # camera settles — which it only does once the toon MOVES (FM-3, recording
@@ -711,23 +723,174 @@ def drive_tick(
     return status
 
 
-def tunnel_tick(nav, directive, drive, controller) -> None:
-    """Hold forward into the tunnel mouth until the loading screen goes black.
+# --- Door entry: stop in front, square up, walk straight in -----------------
+# Doors reject oblique approaches (the trigger volume is small and hugs the
+# door face), and the old steer-while-walking entry arced in at whatever
+# bearing arrival happened to fire on -- often a grazing one, because arrival
+# can fire while the toon is still tracking the corridor. Tunnels keep the
+# arcing entry: their mouths are wide and the graphed approach is head-on.
+
+# How far out from the door the toon squares up. Inside PathFollower's 7.0
+# arrival radius, so arrival has already carried the toon to roughly this
+# ring and the walk to the standoff is a nudge, not a leg.
+DOOR_STANDOFF_UNITS = 6.0
+# Close enough to the standoff to stop and turn.
+DOOR_STANDOFF_REACHED_UNITS = 2.0
+# |heading error| below which the toon counts as squarely facing the door.
+# From 6 units out a 10 deg residual misses the door centre by ~1 unit.
+DOOR_ALIGN_DEGREES = 10.0
+# |heading error| above which the standoff approach pivots in place instead
+# of arcing (PathFollower.stop_to_turn_angle's default, applied here because
+# drive_toward_command never vetoes forward on its own).
+DOOR_PIVOT_DEGREES = 55.0
+
+# Playground graph keys, for door_entry_applies. Source of truth is
+# book_reset.PLAYGROUND_GRAPHS (display name -> key); kept local exactly as
+# task_missions.PLAYGROUND_GRAPHS does, so the driving path adds no import.
+PLAYGROUND_GRAPH_KEYS: frozenset[str] = frozenset({"ttc"})
+
+
+def door_entry_applies(graph_name: str, graph) -> bool:
+    """Only a STREET door, approached from outside, gets the squared-up entry.
+
+    A playground door (Toon HQ, the gag shop) opens off a plaza the toon
+    already approaches head-on, and an interior's doors are driven inside a
+    room whose geometry the street-side standoff derivation knows nothing
+    about -- both keep the old steer-while-walking hold. A playground is
+    known by its graph key; an interior by the ``exit`` label its driving
+    contract requires (graph_io.interior_problems), so a half-graphed
+    interior -- which can never load an exit mission anyway -- never
+    reaches this question.
+    """
+    if graph_name in PLAYGROUND_GRAPH_KEYS:
+        return False
+    return all(
+        data.get("label") != INTERIOR_EXIT_LABEL
+        for _, data in graph.nodes(data=True)
+    )
+
+
+@dataclass
+class DoorEntry:
+    """One door leg's entry-sequencer progress (``DrivingState.door_entry``).
+
+    ``standoff`` is None when :func:`navigation.door_standoff` refused to name
+    a street-side direction; the entry then falls back to the old
+    steer-while-walking behaviour for the whole hold.
+
+    Phases only ever advance (APPROACH -> ALIGN -> PUSH): once the toon has
+    squared up, re-litigating the alignment on a mid-push heading wobble
+    would swap forward for a rotation key right at the trigger volume.
+    """
+
+    standoff: Point | None
+    phase: str = "APPROACH"
+
+
+def _turn_toward(position: Point, heading: float, target: Point) -> ControlCommand:
+    """Rotate in place toward ``target``: turn keys only, forward vetoed."""
+    target_angle = degrees(
+        atan2(target[1] - position[1], target[0] - position[0])
+    )
+    error = signed_angle_error(target_angle, game_heading_to_math(heading))
+    return ControlCommand(
+        forward=False,
+        left=error > 0,
+        right=error < 0,
+        arrived=False,
+        heading_error=error,
+        lookahead_point=(float(target[0]), float(target[1])),
+        distance_to_target=distance(position, target),
+        segment_index=0,
+    )
+
+
+def door_entry_command(
+    entry: DoorEntry, position: Point, heading: float, door_position: Point
+) -> tuple[ControlCommand, str]:
+    """One tick of the door-entry sequencer: (command, dashboard phase).
+
+    APPROACH walks to the standoff (pivoting in place when the turn is
+    sharper than ``DOOR_PIVOT_DEGREES``), ALIGN rotates in place until the
+    facing is within ``DOOR_ALIGN_DEGREES`` of the door, PUSH holds forward
+    with no steering at all until the blackout ends the state. Mutates
+    ``entry.phase``; falls through phase boundaries so the tick that
+    completes one phase already acts on the next.
+    """
+    if entry.standoff is None:
+        return drive_toward_command(position, heading, door_position), "DIRECT"
+    if entry.phase == "APPROACH":
+        if distance(position, entry.standoff) <= DOOR_STANDOFF_REACHED_UNITS:
+            entry.phase = "ALIGN"
+        else:
+            command = drive_toward_command(position, heading, entry.standoff)
+            if abs(command.heading_error) > DOOR_PIVOT_DEGREES:
+                command = replace(command, forward=False)
+            return command, "TO STANDOFF"
+    if entry.phase == "ALIGN":
+        command = _turn_toward(position, heading, door_position)
+        if abs(command.heading_error) > DOOR_ALIGN_DEGREES:
+            return command, "FACING DOOR"
+        entry.phase = "PUSH"
+    # PUSH: squared up on the perpendicular -- straight in, no steering,
+    # until the loading-screen blackout advances the leg.
+    return (
+        ControlCommand(
+            forward=True,
+            left=False,
+            right=False,
+            arrived=False,
+            heading_error=0.0,
+            lookahead_point=(float(door_position[0]), float(door_position[1])),
+            distance_to_target=distance(position, door_position),
+            segment_index=0,
+        ),
+        "PUSHING IN",
+    )
+
+
+def tunnel_tick(nav, directive, drive, controller) -> str | None:
+    """Hold into the entrance until the loading screen goes black.
+
+    A tunnel is entered the old way: steer-while-walking at the mouth. A
+    STREET door (``door_entry_applies`` -- playground and interior doors
+    keep the old hold) is entered squarely -- walk to a standoff point ~6
+    units out on the door's street-side perpendicular, rotate in place until
+    facing the door, then hold forward only (``door_entry_command``) --
+    because door triggers reject the grazing approach the arc produces.
+    Sequencer state lives on ``drive.door_entry``, which
+    ``invalidate_route`` resets with the rest of the leg's steering.
 
     On coordinate loss the last known pose keeps the keys held, which is the
     whole reason ``drive.position``/``heading`` survive a brief loss.
+
+    Returns a dashboard status suffix, or None for the plain tunnel hold.
     """
     if drive.position is None or drive.heading is None:
-        return
-    tunnel_position = tuple(
-        nav.graph_for(directive.leg).nodes[
-            nav.target_for(directive.leg_index)
-        ]["pos"]
-    )
-    drive.command = drive_toward_command(
-        drive.position, drive.heading, tunnel_position
-    )
+        return None
+    graph = nav.graph_for(directive.leg)
+    target = nav.target_for(directive.leg_index)
+    node = graph.nodes[target]
+    target_position = tuple(node["pos"])
+    status = None
+    if node.get("type", "waypoint") == "door" and door_entry_applies(
+        directive.leg.graph_name, graph
+    ):
+        if drive.door_entry is None:
+            drive.door_entry = DoorEntry(
+                door_standoff(
+                    graph, target, standoff_distance=DOOR_STANDOFF_UNITS
+                )
+            )
+        drive.command, status = door_entry_command(
+            drive.door_entry, drive.position, drive.heading, target_position
+        )
+    else:
+        drive.command = drive_toward_command(
+            drive.position, drive.heading, target_position
+        )
     controller.apply(drive.command)
+    return status
 
 
 @dataclass(frozen=True)
@@ -869,6 +1032,11 @@ class DrivingState:
     door_shaped: bool = False
     door_masked: bool = False
     plan_failure: PlanFailure | None = None
+    # The door-entry sequencer's progress (see tunnel_tick). Belongs to the
+    # route group: it describes one leg's final approach, so anything that
+    # invalidates the route has also invalidated where "in front of the
+    # door" is.
+    door_entry: "DoorEntry | None" = None
 
     def invalidate_route(self) -> None:
         """Drop the route and the steering derived from it (replan pending)."""
@@ -876,6 +1044,7 @@ class DrivingState:
         self.route = None
         self.command = None
         self.unbiased_command = None
+        self.door_entry = None
 
     def clear_perception(self) -> None:
         """Drop the pose and the vision state (a zone transition happened).
@@ -912,6 +1081,8 @@ class MissionRunner:
                           teleport), or after stuck_timeout without progress
       ENTERING_TUNNEL  holding forward into the tunnel mouth.
                        -> TRANSITION on black screen (leg advances)
+                       -> DRIVING when a valid fix shows the toon escaped the
+                          entrance (same leg is replanned from the new pose)
                        -> FAILED after stuck_timeout without a black screen
       RETURNING        the active leg carries a ``teleport_to`` shortcut and a
                        book-reset handler is registered: instead of walking the
@@ -990,6 +1161,7 @@ class MissionRunner:
         *,
         reacquire_timeout: float = REACQUIRE_TIMEOUT_S,
         stuck_timeout: float = STUCK_TIMEOUT_S,
+        entrance_escape_distance: float = ENTRANCE_ESCAPE_DISTANCE,
         transition_grace: float = TRANSITION_GRACE_S,
         progress_epsilon: float = 1.0,
         wiggle_after: float = WIGGLE_AFTER_S,
@@ -1007,6 +1179,7 @@ class MissionRunner:
         self.mission = mission
         self.reacquire_timeout = reacquire_timeout
         self.stuck_timeout = stuck_timeout
+        self.entrance_escape_distance = entrance_escape_distance
         self.transition_grace = transition_grace
         self.progress_epsilon = progress_epsilon
         self.wiggle_after = wiggle_after
@@ -1312,6 +1485,24 @@ class MissionRunner:
             if observation.black_screen:
                 release_keys = True
                 self._advance(now, via_transition=True)
+            elif (
+                observation.coordinates_ready
+                and observation.distance_to_target is not None
+                and observation.distance_to_target
+                > self.entrance_escape_distance
+            ):
+                # Arrival is only a proximity event.  A grazing approach can
+                # enter this state without touching the entrance trigger, and
+                # the direct entry steering then has no route/corridor context
+                # with which to recover.  Once a trustworthy pose says the
+                # toon has left the entrance neighbourhood, restore ordinary
+                # navigation on this SAME leg and rebuild the route from the
+                # current position.  The generous threshold above prevents
+                # coordinate noise at the arrival boundary from oscillating
+                # DRIVING <-> ENTERING_TUNNEL.
+                release_keys = True
+                self._pending.add("replan")
+                self._enter(self.DRIVING, now)
             elif now - self.state_entered >= self.stuck_timeout:
                 release_keys = True
                 self._fail(
@@ -2576,6 +2767,18 @@ def build_parser() -> argparse.ArgumentParser:
         "existed. The global --dry-run overrides this to no-clicks",
     )
     parser.add_argument(
+        "--ocr-warmup",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="build the PaddleOCR engine on a background thread at startup "
+        "instead of lazily inside the first book read (default: on). The lazy "
+        "build cost many seconds and was paid with the Shticker book open "
+        "over the F1 panel -- a parked, blind window -- whenever the first "
+        "task parse happened mid-run. Skipped automatically on runs that "
+        "never OCR (--no-visualization without --inject-task); --no-ocr-"
+        "warmup restores the old first-use build",
+    )
+    parser.add_argument(
         "--laff-floor",
         type=int,
         default=10,
@@ -2766,6 +2969,36 @@ def main() -> None:
         ghost_memory=args.ghost_danger,
         classify=not args.no_cog_classify,
     )
+
+    # Warm the shared PaddleOCR engine off-thread. Lazily built, it cost many
+    # seconds inside the FIRST book trip that OCRed anything -- with the book
+    # open over the F1 panel, i.e. a parked, blind window mid-run. Started
+    # AFTER CogPipeline so the process keeps the import order it has always
+    # had (cog stack first, then paddle -- see PaddleOcrReader's
+    # _import_paddle_first); thread-safe against the INIT worker via the
+    # reader's engine lock. Gated off for runs that never OCR: a plain street
+    # mission with no dashboard has no task pipeline and no survey, and would
+    # pay the engine's memory for nothing.
+    if args.ocr_warmup and (not args.no_visualization
+                            or args.inject_task is not None):
+        import threading
+
+        def _warm_ocr() -> None:
+            from task_reader import PaddleOcrReader, _warn_no_ocr
+
+            t0 = time.perf_counter()
+            if PaddleOcrReader.warm_up():
+                print(f"ocr: paddle engine warmed in "
+                      f"{time.perf_counter() - t0:.1f}s")
+            else:
+                # Same once-only warning the first read would print, just
+                # minutes earlier -- a broken paddle install now announces
+                # itself at startup instead of mid-run.
+                _warn_no_ocr(PaddleOcrReader.unavailable_reason)
+
+        threading.Thread(
+            target=_warm_ocr, name="ocr-warmup", daemon=True
+        ).start()
 
     nav = NavigationResources(graphs={}, planners={}, targets=[])
     for name in sorted({leg.graph_name for leg in mission.legs}):
@@ -4747,7 +4980,9 @@ def main() -> None:
                     perceived, dry_run=args.dry_run,
                 )
             elif directive.state == MissionRunner.ENTERING_TUNNEL:
-                tunnel_tick(nav, directive, drive, controller)
+                entry_status = tunnel_tick(nav, directive, drive, controller)
+                if entry_status is not None:
+                    base_status = f"{base_status} | {entry_status}"
 
             render_tick(base_status, leg, task_phase)
     except KeyboardInterrupt:

@@ -885,6 +885,59 @@ class ClickPointTests(unittest.TestCase):
         self.assertEqual(seen, [(140, 260)])
 
 
+class PointerParkingTests(unittest.TestCase):
+    """FM-46: the pointer left on a click point hides the next page's button."""
+
+    def _actions(self, moved, clicked=None, cursor=None, **kwargs):
+        return actions.IndoorUiActions(
+            capture_fn=lambda: None,
+            click_fn=(lambda x, y: clicked.append((x, y)))
+            if clicked is not None else lambda x, y: None,
+            move_fn=lambda x, y: moved.append((x, y)),
+            cursor_fn=cursor,
+            offset=(10, 20), log=lambda *_: None,
+            click_delay=0.0, sleep_fn=lambda _s: None, **kwargs)
+
+    def test_a_dialogue_click_parks_the_pointer_afterwards(self) -> None:
+        """The next page draws its button on the same pixels the click used."""
+        moved, clicked = [], []
+        act = self._actions(moved, clicked)
+        self.assertTrue(act.advance_dialogue(point=(619, 152)))
+        self.assertEqual(clicked, [(629, 172)])
+        park_x = int(800 * actions.PARK_POINT_FRAC[0]) + 10
+        park_y = int(600 * actions.PARK_POINT_FRAC[1]) + 20
+        self.assertEqual(moved, [(park_x, park_y)],
+                         "the pointer must leave the button it clicked")
+
+    def test_no_click_means_no_park(self) -> None:
+        moved = []
+        act = self._actions(moved)
+        self.assertFalse(
+            act.advance_dialogue(ui.DialogueState(present=True)))
+        self.assertEqual(moved, [])
+
+    def test_dry_run_parks_nothing_but_says_so(self) -> None:
+        lines = []
+        act = actions.IndoorUiActions(
+            capture_fn=lambda: None, dry_run=True,
+            move_fn=lambda x, y: self.fail("dry-run must not move the mouse"),
+            log=lines.append, click_delay=0.0, sleep_fn=lambda _s: None)
+        act.park_pointer("test")
+        self.assertTrue(any("park pointer" in ln for ln in lines))
+
+    def test_pointer_in_box_is_answered_in_frame_coordinates(self) -> None:
+        act = self._actions([], cursor=lambda: (629, 172))   # frame (619, 152)
+        self.assertTrue(act.pointer_in_box((600, 140, 650, 170)))
+        self.assertFalse(act.pointer_in_box((0, 0, 100, 100)))
+
+    def test_an_unknowable_pointer_is_never_inside(self) -> None:
+        """dry-run with no injected cursor: a guess must not move the mouse."""
+        act = actions.IndoorUiActions(
+            capture_fn=lambda: None, dry_run=True, log=lambda *_: None,
+            click_delay=0.0, sleep_fn=lambda _s: None)
+        self.assertFalse(act.pointer_in_box((0, 0, 800, 600)))
+
+
 # ---------------------------------------------------------------------------
 # The live loop's session: throttled reads, and the action relay
 # ---------------------------------------------------------------------------
@@ -946,6 +999,57 @@ class NpcUiSessionTests(unittest.TestCase):
         session, _ = self._session()
         self.assertIsNone(session.read(None))
         self.assertEqual(session.scans, 0)
+
+    # -- FM-46: a button-less balloon under the bot's own pointer ----------
+
+    def _balloon_session(self, *, has_button, cursor, moved):
+        """A session whose screen is one bare balloon, pointer injectable."""
+
+        class _BalloonVision:
+            def identify(self, frame, expect=None):
+                d = ui.DialogueState(
+                    present=True, box=(430, 15, 650, 180),
+                    has_button=has_button,
+                    button_point=(620, 150) if has_button else None,
+                    button_kind=ui.BUTTON_FORWARD if has_button else None)
+                kind = ui.UI_DIALOGUE if has_button else ui.UI_NONE
+                return ui.UiReading(kind=kind, dialogue=d)
+
+        session = actions.NpcUiSession(
+            actions.IndoorUiActions(
+                capture_fn=lambda: None,
+                move_fn=lambda x, y: moved.append((x, y)),
+                cursor_fn=cursor,
+                log=lambda *_: None,
+                click_delay=0.0, sleep_fn=lambda _s: None),
+            vision=_BalloonVision(),
+            log=lambda *_: None)
+        return session
+
+    def test_a_buttonless_balloon_under_the_pointer_parks_it(self) -> None:
+        """The pointer is the only thing that can hide a button from us."""
+        moved = []
+        session = self._balloon_session(
+            has_button=False, cursor=lambda: (620, 150), moved=moved)
+        session.read(np.zeros((600, 800, 3), np.uint8))
+        self.assertEqual(len(moved), 1, "the pointer should have been parked")
+
+    def test_a_buttonless_balloon_with_the_pointer_elsewhere_is_left_alone(
+            self) -> None:
+        """Pointer off the balloon: the button really is absent -- an NPC
+        talking at a panel -- and moving the mouse would fix nothing."""
+        moved = []
+        session = self._balloon_session(
+            has_button=False, cursor=lambda: (30, 560), moved=moved)
+        session.read(np.zeros((600, 800, 3), np.uint8))
+        self.assertEqual(moved, [])
+
+    def test_an_actionable_balloon_never_triggers_the_heal(self) -> None:
+        moved = []
+        session = self._balloon_session(
+            has_button=True, cursor=lambda: (620, 150), moved=moved)
+        session.read(np.zeros((600, 800, 3), np.uint8))
+        self.assertEqual(moved, [])
 
     def test_the_expectation_is_passed_through_to_the_detector(self) -> None:
         vision = _ScriptedVision()

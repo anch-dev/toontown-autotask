@@ -364,6 +364,7 @@ import networkx as nx
 
 from navigation import GraphPlanner as _GraphPlanner  # noqa: E402
 from navigation import distance as _distance  # noqa: E402
+from navigation import door_standoff as _door_standoff  # noqa: E402
 
 
 def _door_street_graph() -> nx.Graph:
@@ -459,6 +460,67 @@ class VirtualDoorAttachmentTests(unittest.TestCase):
         route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
         self.assertEqual(route.node_ids[-1], 3)
         self.assertNotIn(_GraphPlanner.DOOR_ATTACH_NODE, route.node_ids)
+
+
+class DoorStandoffTests(unittest.TestCase):
+    """door_standoff: the squared-up entry point in front of a door.
+
+    The direction "into the street" must match how a route reaches the door
+    (the virtual attachment's perpendicular, or the authored approach edge),
+    and an ill-conditioned direction must be refused rather than guessed --
+    the caller falls back to the old steer-while-walking entry.
+    """
+
+    def test_edgeless_door_stands_off_along_the_perpendicular(self) -> None:
+        # Door 3 at (50, 12), corridor on the +X axis: the attachment foot is
+        # (50, 0), so the standoff is 6 units from the door toward it.
+        standoff = _door_standoff(_door_street_graph(), 3)
+        self.assertIsNotNone(standoff)
+        self.assertAlmostEqual(standoff[0], 50.0)
+        self.assertAlmostEqual(standoff[1], 6.0)
+
+    def test_standoff_lies_on_the_routes_final_approach_line(self) -> None:
+        graph = _door_street_graph()
+        route = _GraphPlanner(graph).plan((0.0, 0.0), target_id=3)
+        attach, door = route.points[-2], route.points[-1]
+        standoff = _door_standoff(graph, 3)
+        # Collinear with attach -> door (cross product ~ 0) and between them.
+        cross = (door[0] - attach[0]) * (standoff[1] - attach[1]) - (
+            door[1] - attach[1]
+        ) * (standoff[0] - attach[0])
+        self.assertAlmostEqual(cross, 0.0)
+        self.assertLess(_distance(standoff, door), _distance(attach, door))
+
+    def test_connected_door_stands_off_along_its_authored_edge(self) -> None:
+        graph = _door_street_graph()
+        graph.add_edge(1, 3, weight=12.0, width=None)
+        # Node 1 is at (50, 0), straight below the door: same standoff.
+        standoff = _door_standoff(graph, 3)
+        self.assertAlmostEqual(standoff[0], 50.0)
+        self.assertAlmostEqual(standoff[1], 6.0)
+
+    def test_a_door_on_the_corridor_centreline_is_refused(self) -> None:
+        # Which side of the centreline is "the street" is a coin flip, so no
+        # direction may be reported.
+        graph = _door_street_graph()
+        graph.add_node(5, pos=(60.0, 0.5), type="door", avoid=False)
+        self.assertIsNone(_door_standoff(graph, 5))
+
+    def test_entrance_approach_edges_do_not_supply_the_direction(self) -> None:
+        # A tunnel's own approach edge passes nearer door 4 than the street
+        # backbone does; the direction must still come off the backbone,
+        # because that is what the route drives.
+        graph = _door_street_graph()
+        graph.add_node(6, pos=(80.0, 18.0), type="tunnel", avoid=False)
+        graph.add_edge(6, 2, weight=27.0, width=None)
+        standoff = _door_standoff(graph, 4)
+        self.assertAlmostEqual(standoff[0], 80.0)
+        self.assertAlmostEqual(standoff[1], 6.0)
+
+    def test_a_graph_with_no_usable_edges_is_refused(self) -> None:
+        graph = nx.Graph()
+        graph.add_node("door", pos=(0.0, 0.0), type="door")
+        self.assertIsNone(_door_standoff(graph, "door"))
 
 
 class RouteDistanceRemainingTests(unittest.TestCase):

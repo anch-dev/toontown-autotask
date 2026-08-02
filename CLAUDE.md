@@ -271,8 +271,15 @@ Perception → planning → keys, one tick at a time:
   street names its playground uniquely); the "You are in:" line is weaker —
   every candidate shares the prefix — so it is prefix-cropped and only
   decisive when line 2 reads "Playground"; any miss or disagreement REFUSES
-  into the OCR fallback rather than guessing, because a wrong playground
-  teleports the reset the wrong way. BOOK_RESET.md has the measured scores). **In a playground that button is not drawn** — there is
+  rather than guessing, because a wrong playground teleports the reset the
+  wrong way. **Where the refusal lands differs by caller**: the location-first
+  readers (`survey_book`/INIT, the CLI) fall back to PaddleOCR, but the
+  RESET flow itself (`_read_location`: the machine's READ stage, the blocking
+  reset, `read_location_via_book`) passes `use_default_ocr=False` and never
+  builds the paddle engine — a reset tolerates an unresolved location (it
+  parks unlocalized, FM-10, what a paddle-less install always did), and the
+  estate re-read after Go Home names no playground BY DESIGN, so OCR there
+  was seconds of pure waste. BOOK_RESET.md has the measured scores). **In a playground that button is not drawn** — there is
   nowhere to go back to — so the click lands on empty page and the reset that a
   stall watchdog just fired does nothing at all (FM-31). A narrow band over the
   button alone (`BookState.has_back_to_playground`, 0.575 on a street vs exactly
@@ -282,20 +289,37 @@ Perception → planning → keys, one tick at a time:
   re-read happens at the estate, which names no playground, while the first one
   names where the toon was — which is where the book returns it and what the
   runner localizes against.
-  **The corner is template-matched before it is clicked** (FM-43, 2026-08-01):
-  whenever the game will not serve the book — a battle FORMING around the toon,
-  the reward screen, an NPC conversation, a door transition — the book icon is
-  hidden and the toon's Options phone slides down into its corner slot, so the
+  **The corner is clicked only once the book icon POSITIVELY matches there**
+  (FM-43, 2026-08-01; tightened to the positive rule 2026-08-02): whenever the
+  game will not serve the book — a battle FORMING around the toon, the reward
+  screen, an NPC conversation, a door transition — the book icon is hidden and
+  the toon's Options phone slides down into its corner slot, so the old
   open-book click landed on the phone and opened Settings (live 2026-07-31, a
   stall-fired reset during a forming street battle; the pre-battle panel is
   readable-but-FROZEN, so the battle detector — which requires coordinates
   lost — never fires and the stall watchdog wins the race). `detect_options_icon`
-  matches the phone (`reference_ui/return_to_pg/options_phone_icon.png`) in a
-  tight window around the click point — phone-in-corner 0.96-1.00 vs 0.53 for
-  the worst no-phone corner over ~16 000 swept frames, threshold 0.65 — and
-  both `open_book` and the machine's OPEN stage WAIT while it is there (the
-  icon clears by itself when the game gives the book back), escalating after
-  `options_wait_timeout` because clicking the phone is always wrong. Mid-fight
+  (phone 0.96-1.00 vs 0.53 worst no-phone corner, threshold 0.65) can only
+  refuse the one impostor it knows, so `corner_serves_book` now demands the
+  ICON itself: `detect_book_icon` masked-SQDIFF-matches the closed green "?"
+  book or its HOVER rollover (open book + red arrow — the state the bot's own
+  parked cursor triggers, FM-41's lesson) from `reference_ui/shticker_closed.png`
+  / `shticker_mouse_hovering.png`. Masked, because plain correlation scored a
+  real icon on estate grass 0.35 (`bot_failed_read_shticker.png`, the live
+  miss) vs 0.36 for a no-icon transition card; masked, real icons run
+  0.926-1.0 (occluded / bark / grass / indoors) vs 0.882 for the worst fake
+  (the phone, indoors), threshold 0.90, miss-safe by design — a missed icon
+  WAITS, and the machine's hold is INDEFINITE (log every ~30 s), because the
+  game hides the icon exactly while something another detector owns is
+  happening and escalation would fire at the moments patience fixes for free
+  (blocking `open_book` keeps its 60 s bound; template-less installs degrade
+  to the old phone-negative rule). **The Settings panel itself — FM-43's
+  aftermath, left up by a killed run or a pre-guard reset — is dismissed, not
+  waited out**: it never clears on its own, so `detect_settings_page` (the
+  panel's blue close X, chrome on every tab, 0.9976-1.0 vs 0.607 worst fake
+  over ~2 900 frames, threshold 0.80) routes both `open_book` and the
+  machine's SETTINGS stage to click the X (`SETTINGS_CLOSE_FRAC`), checked
+  BEFORE the corner gate since dismissing is actionable where waiting is not.
+  Mid-fight
   the phone rides above the round timer, outside the window, so
   `BookResetHandler.step` also holds while `snapshot.battle` is up — battle
   entry does not preempt RESET (`BATTLE_ENTRY_STATES` excludes it), so the
@@ -340,7 +364,18 @@ Perception → planning → keys, one tick at a time:
   debounce; on the free frames it fires where the old rule never did. The
   bubble is not *hidden* by a battle — it hangs over the toon's head and the
   battle camera parks it outside the ROI, which is exactly why the debounce
-  exists: between rounds the camera can put it back). COMBAT.md has remaining
+  exists: between rounds the camera can put it back. **FM-45, 2026-08-02, is
+  the same failure through TWO weak rows** — a toon standing at
+  `x=-495.455, H: 49.782` has a margin-starved `9` in each, so only y/z parse
+  forever and 3-of-4 starves too. The exit therefore also accepts rows the
+  detector REGISTERED (`DetectionResult.baselines` — structure found, value
+  rejected via the FM-42 placeholder path) with **at least `EXIT_PARSED_ROWS`
+  (2) rows genuinely parsed**. Not 1: the round-movie camera parks a fully
+  drawn bubble in the ROI for ~5 s mid-fight parsing exactly one row (z or h),
+  which at ≥1 runs the debounce to 12 of 8 — a live false exit; at ≥2 the
+  worst in-fight run stays the old rule's 7, measured over 21 747 BATTLE-state
+  frames across the 19 recordings of 2026-08-02. FAILURE_MODES.md FM-45 has
+  the table). COMBAT.md has remaining
   coverage gaps (target-selection UI, non-green bars, sad state, reward
   screen).
 - **The combat→task seam**: `battle_report.py` (pure — stdlib + `gag_stock`,
@@ -761,6 +796,18 @@ Perception → planning → keys, one tick at a time:
   runs hue 10..18. Note what is NOT the fix — parking the cursor elsewhere after
   a click: the game re-hovers the moment the bot moves to press, and a reader
   that can see only one of a button's states also fails on the user's mouse.
+  **That note is about rollovers; occlusion finally forced the parking too**
+  (FM-46, 2026-08-02): consecutive pages draw their button on the same few
+  pixels, and the pointer left on page N's arrow sat ON page N+1's — a ~9 px
+  glyph the pointer graphic covers whole, which no reader can see around — so
+  the balloon read button-less, the quiet clock ended a live conversation
+  mid-page, and the undismissed balloon blinded the walk-out leg's coordinates.
+  Every dialogue click now parks the pointer bottom-left afterwards
+  (`indoor_ui_actions.park_pointer`), and `NpcUiSession.read` moves a pointer
+  it finds sitting inside a present-but-button-less balloon (`_unhide_button`
+  — no click from memory, just get the hand off the screen; the next throttled
+  scan sees the button normally). The rollover bands stay, for the hover every
+  intentional click still causes.
   **The second arrow on the screen belongs to the subtitle box**, Toontown's
   low-centre repeat of the same line; it is grey rather than paper (none of it
   passes the balloon mask) and 110 px wide against the 0.18 width floor, so two

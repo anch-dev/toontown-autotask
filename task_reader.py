@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -842,6 +843,13 @@ class PaddleOcrReader:
 
     name = 'ocr'
     _engine = None
+    # Guards the build AND every predict. The build is guarded because the
+    # startup warm-up thread (navigate_mission) races the INIT worker's first
+    # read; predicts are serialized because book_reset's location fallback now
+    # shares this engine and PaddleOCR makes no thread-safety promise. The
+    # callers never legitimately overlap (the book is one physical resource),
+    # so the lock costs nothing in the common case.
+    _engine_lock = threading.RLock()
 
     @staticmethod
     def _import_paddle_first() -> None:
@@ -870,21 +878,61 @@ class PaddleOcrReader:
     @classmethod
     def _get_engine(cls):
         if cls._engine is None:
-            cls._import_paddle_first()
-            from paddleocr import PaddleOCR
-            cls._engine = PaddleOCR(
-                use_textline_orientation=False,
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                lang='en',
-                # oneDNN off: the CPU paddle build cannot run PP-OCRv5
-                # detection through its oneDNN kernels (NotImplementedError
-                # on ConvertPirAttribute2RuntimeAttribute) and the failure
-                # surfaces as EMPTY TEXT, not as an error. Harmless on a GPU
-                # build -- oneDNN is a CPU-only backend either way.
-                enable_mkldnn=False,
-            )
+            with cls._engine_lock:
+                if cls._engine is None:
+                    cls._import_paddle_first()
+                    from paddleocr import PaddleOCR
+                    cls._engine = PaddleOCR(
+                        use_textline_orientation=False,
+                        use_doc_orientation_classify=False,
+                        use_doc_unwarping=False,
+                        lang='en',
+                        # oneDNN off: the CPU paddle build cannot run PP-OCRv5
+                        # detection through its oneDNN kernels
+                        # (NotImplementedError on
+                        # ConvertPirAttribute2RuntimeAttribute) and the failure
+                        # surfaces as EMPTY TEXT, not as an error. Harmless on
+                        # a GPU build -- oneDNN is a CPU-only backend either
+                        # way.
+                        enable_mkldnn=False,
+                    )
         return cls._engine
+
+    @classmethod
+    def shared_predict(cls, bgr: np.ndarray):
+        """Predict on the process-wide engine, serialized (see _engine_lock).
+
+        Every paddle inference in the process goes through here --
+        ``raw_text`` below and ``book_reset.PaddleLocationOcr`` -- so there is
+        exactly one engine to build, and the startup warm-up covers them all.
+        """
+        engine = cls._get_engine()
+        with cls._engine_lock:
+            return engine.predict(bgr)
+
+    @classmethod
+    def warm_up(cls) -> bool:
+        """Build the shared engine NOW and pay its first-inference lazy init.
+
+        The build costs many seconds and, left lazy, is paid inside the FIRST
+        book trip that OCRs anything -- with the Shticker book open over the
+        F1 panel, i.e. a blind, parked window mid-run. navigate_mission calls
+        this from a background daemon thread at startup instead, so every
+        book read runs at steady-state speed. Returns False (recording
+        ``unavailable_reason``) rather than raising when paddle is missing or
+        broken; safe to race against any reader thanks to _engine_lock.
+        """
+        if not cls.available():
+            return False
+        try:
+            # A dummy predict flushes the one-off kernel/graph setup the
+            # constructor defers; content is irrelevant.
+            blank = np.full((48, 160, 3), 128, dtype=np.uint8)
+            cls.shared_predict(blank)
+            return True
+        except Exception as exc:
+            cls.unavailable_reason = f"{type(exc).__name__}: {exc}"
+            return False
 
     def raw_text(self, strip: np.ndarray) -> tuple[str, float]:
         """OCR one gray line strip -> (text, mean rec confidence)."""
@@ -895,9 +943,8 @@ class PaddleOcrReader:
         img = cv.copyMakeBorder(img, 16, 16, 24, 24, cv.BORDER_CONSTANT,
                                 value=int(np.median(img)))
         bgr = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
-        engine = self._get_engine()
         try:
-            results = engine.predict(bgr)
+            results = self.shared_predict(bgr)
         except Exception:
             return '', 0.0
         pieces: list[tuple[float, str, float]] = []

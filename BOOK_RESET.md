@@ -18,7 +18,8 @@ paddle/torch/cv2/pyautogui into the process.
 
 ```
 detect_book_state(frame)          # open? which page?
-  ├─ open_book()                  # click bottom-right toggle, verify open
+  ├─ open_book()                  # dismiss Settings if up → confirm the book
+  │                               # icon in the corner → click it, verify open
   ├─ goto_map_page()              # click the 3rd page-tab, verify map page
   ├─ read_location(frame)         # OCR "You are in:" → (playground, street)
   ├─ needs_go_home_first()        # is the Back-to-Playground button DRAWN?
@@ -48,19 +49,72 @@ reset during a forming street battle clicked it and parked the run on the
 Gameplay settings page (`recordings/20260731-183120`, ~t 22 393–22 408 s;
 FAILURE_MODES.md FM-43 has the full chain).
 
-So before the corner is clicked it is **template-matched**
+The guard grew up in two stages, and the current rule is the second one.
+
+**Stage 1 (2026-08-01), the negative rule**: the phone is **template-matched**
 (`detect_options_icon` / `options_icon_score`): the phone icon
 (`reference_ui/return_to_pg/options_phone_icon.png`, cropped from
 `battle_wait_options_in_corner.png`, the failure recording's own frame) is
 matched inside `OPTIONS_ICON_ROI_FRAC`, a tight window around the click
 point. Phone-in-corner scores 0.96–1.00; the highest no-phone corner in a
 ~16 000-frame sweep of three recordings is the playground's green "?" book at
-0.53 (open-book corners ≤ 0.40); the threshold is 0.65. While the icon holds
-the corner, both `open_book()` and the machine's OPEN stage **wait without
-clicking** — the icon clears by itself when the game gives the book back —
-and give up (escalate) after `options_wait_timeout` (60 s), because clicking
-the phone is always wrong. Missing cv2 or a missing template degrade the
-detector to "never fires", i.e. the pre-guard behaviour.
+0.53 (open-book corners ≤ 0.40); the threshold is 0.65. Missing cv2 or a
+missing template degrade the detector to "never fires".
+
+**Stage 2 (2026-08-02), the positive rule — `corner_serves_book`**: the
+negative rule can only refuse the one impostor it knows, and anything *else*
+in the corner (a fade, an unseen UI state) was still clicked on hope. Now the
+corner is clicked only once **the book icon itself matches** there
+(`detect_book_icon` / `book_icon_score`), in either state the corner draws
+it: **CLOSED** (the green "?" book, `reference_ui/shticker_closed.png`) or
+**HOVER** (open white book + red page-turn arrow — the rollover the bot's own
+parked cursor triggers, FM-41's lesson again;
+`reference_ui/shticker_mouse_hovering.png`). The match is **masked SQDIFF**
+(`1 - TM_SQDIFF_NORMED` over each template's foreground mask), NOT plain
+correlation: the corner's backdrop is whatever the toon stands on, and
+unmasked matching scored a real icon on estate grass at 0.35
+(`reference_ui/bot_failed_read_shticker.png`, the live failure) while a
+no-icon transition card scored 0.36 — inseparable. Masks are derived at load
+time (closed: colour-distance from the border's sand; hover: the red arrow
+only, because the white pages match any pale floor at 0.88+), or taken from
+the template's own alpha channel if one is saved (hover keeps the red
+restriction even then). Measured over ~5 600 sampled recording frames plus
+the goldens: real closed icons 0.926 (nametag-occluded) / 0.943 (tree bark,
+estate grass) / 0.961 (indoors) — 1.0; the worst fake 0.882 (the Options
+phone seen indoors). Hover: real 0.95–1.0, fakes ≤ 0.84. Threshold
+`BOOK_ICON_MATCH_THRESHOLD` **0.90**, and the asymmetry is deliberate: a
+missed icon merely waits, an accepted fake clicks blind. If the icon
+templates cannot load, the gate degrades to the stage-1 negative rule, never
+to a permanent refusal.
+
+While the corner is unconfirmed, `open_book()` waits (`options_wait_timeout`,
+60 s — a blocking call must return) and the machine's OPEN stage waits
+**indefinitely**, logging every ~30 s: the game hides the icon exactly while
+something another detector owns is happening (battle forming, door/tunnel
+transition, reward screen), and that channel is what resolves the hold —
+escalating on a timer fired at precisely the moments patience fixes for free.
+An already-open book skips the gate entirely (its corner draws the open-book
+art, which the gate deliberately does not know).
+
+### The Settings panel: FM-43's aftermath, and the one click recovery owes it
+
+Once something *has* clicked the phone — a killed run, a pre-guard reset, the
+user — the Settings panel covers the screen, swallows every book click under
+it, and **never clears on its own**: INIT's survey and every reset stall
+under it forever. It is detected by its **blue close X**, panel chrome
+identical on every tab (`detect_settings_page` / `settings_page_score`;
+template `reference_ui/return_to_pg/settings_close_x.png`, harvested from
+`reference_ui/settings_page.png` and matched in `SETTINGS_X_ROI_FRAC`).
+Measured over every reference capture and ~2 900 sampled recording frames:
+true settings pages 0.9976–1.0 (GAMEPLAY, AUDIO and VIDEO tabs, four live
+occurrences in the recordings), worst non-settings frame 0.607 — threshold
+0.80. Both `open_book()` (`dismiss_settings_page`) and the machine (its
+`SETTINGS` stage) click the X (`SETTINGS_CLOSE_FRAC`) until the panel is
+gone, then retry the book; it is checked **before** the corner gate, because
+dismissing the panel is actionable where waiting on the corner is not. A
+panel that refuses to close exhausts retries and escalates — the game is in
+a state no reset click can fix. `reference_ui/return_to_pg/settings_page_audio_tab.png`
+(promoted from `recordings/20260731-080415`) is the second golden.
 
 Mid-fight the phone rides *above* the round timer, outside the corner
 window, so `BookResetHandler.step` additionally refuses to advance the
@@ -206,6 +260,19 @@ How it decides, and why in this order:
 One capture caveat, stated honestly: both real map captures are Toontown
 Central, so line 1's 0.451-vs-0.335 rests on a single playground's pixels.
 The street-line dominance and the OCR fallback are what make that acceptable.
+
+**The reset flow itself never runs the OCR fallback** (same day). Every
+return-to-PG location read — `BookResetMachine`'s READ stage, the blocking
+`run_book_reset`, `read_location_via_book` — goes through
+`BookResetActions._read_location`, which calls `read_location(...,
+use_default_ocr=False)`: templates plus only an *explicitly injected* backend
+(tests, the CLI), never the shared paddle engine. The reset tolerates an
+unresolved location — it parks unlocalized (FM-10), exactly what a paddle-less
+install always did — so seconds of OCR mid-recovery bought nothing, and the
+estate re-read after Go Home *by design* names no playground, which made the
+old fallback pure waste there. A refused read logs
+`location: templates could not read the map page`. The default fallback
+remains for the location-first callers: `survey_book` (INIT) and the CLI.
 
 ## The close affordance (finding)
 

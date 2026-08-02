@@ -49,6 +49,16 @@ not waiting for a click at all -- it is the NPC talking at a panel that is
 already up (both reference task screens show one) -- so `indoor_ui` refuses to
 call that actionable, and this method inherits the refusal rather than
 second-guessing it.
+
+With one exception, and it is this module's own doing (FM-46): consecutive
+pages draw their button on the same few pixels, and a pointer left where it
+clicked page N sits ON page N+1's button and hides it -- the glyph is ~9 px
+and the pointer graphic covers it whole, so the balloon reads button-less and
+the conversation dies of a quiet clock.  Hence every dialogue click parks the
+pointer afterwards (:meth:`IndoorUiActions.park_pointer`), and
+:meth:`NpcUiSession.read` moves it off a present-but-button-less balloon it is
+found sitting on (`_unhide_button`), which covers pointers parked by clicks
+this module cannot bracket.
 """
 
 from __future__ import annotations
@@ -161,6 +171,18 @@ def restock_order(stock: Any = None, *,
 # The click layer
 # ---------------------------------------------------------------------------
 
+# Where the pointer is PARKED after a dialogue click, as fractions of the
+# frame.  Bottom-left: nothing the bot reads lives there -- the balloon and the
+# coordinate readout are top-centre/right, the task panel hugs the left edge
+# well above it, the laff dial and subtitle box are bottom-CENTRE, and the
+# Shticker book icon is bottom-right.  It must be somewhere, because leaving
+# the pointer where it clicked is FM-46: consecutive dialogue pages draw their
+# page button on the same few pixels, so the pointer parked on page N's arrow
+# sits exactly on top of page N+1's -- occluding a ~9 px glyph entirely -- and
+# the reader concludes the balloon wants no click at all.
+PARK_POINT_FRAC = (0.04, 0.93)
+
+
 class IndoorUiActions:
     """Read the indoor UIs and click them.
 
@@ -191,6 +213,8 @@ class IndoorUiActions:
         self, *,
         capture_fn: Callable[[], Any],
         click_fn: Optional[Callable[[int, int], None]] = None,
+        move_fn: Optional[Callable[[int, int], None]] = None,
+        cursor_fn: Optional[Callable[[], Tuple[int, int]]] = None,
         offset: Tuple[int, int] = (0, 0),
         frame_size: Tuple[int, int] = (ui.REF_W, ui.REF_H),
         dry_run: bool = False,
@@ -206,6 +230,8 @@ class IndoorUiActions:
         self.capture_fn = capture_fn
         self.vision = vision
         self._click_fn = click_fn
+        self._move_fn = move_fn
+        self._cursor_fn = cursor_fn
         self.offset = offset
         self.frame_size = frame_size
         self.dry_run = dry_run
@@ -235,6 +261,61 @@ class IndoorUiActions:
             pyautogui.click(sx, sy)
         if self.click_delay > 0:
             self.sleep_fn(self.click_delay)
+
+    def park_pointer(self, reason: str) -> None:
+        """Move the pointer to a neutral corner of the frame, clicking nothing.
+
+        The pointer is part of the screen the bot reads, so where it rests is
+        vision state, not cosmetics.  FM-41 was the CLOSE cross re-drawn in its
+        gold rollover image under a parked pointer; FM-46 is the harder version
+        -- the forward arrow physically HIDDEN under it, because consecutive
+        pages draw their button on the same few pixels and the previous click
+        left the pointer exactly there.  A rollover can be read around; an
+        occlusion cannot, so after acting on a balloon the pointer must leave
+        it.  Runs AFTER ``click_delay`` at the call sites, so the click has
+        landed before the pointer moves off the button.
+        """
+        w, h = self.frame_size
+        fx, fy = int(w * PARK_POINT_FRAC[0]), int(h * PARK_POINT_FRAC[1])
+        sx, sy = fx + self.offset[0], fy + self.offset[1]
+        if self.dry_run:
+            self.log(f"[dry-run] park pointer ({reason}) frame=({fx},{fy}) "
+                     f"screen=({sx},{sy})")
+            return
+        if self._move_fn is not None:
+            self._move_fn(sx, sy)
+            return
+        import pyautogui                  # deferred: game-only dependency
+        try:
+            # _pause=False: this can run on the live loop thread and must not
+            # spend pyautogui's global 0.1 s pause on a pointer move.
+            pyautogui.moveTo(sx, sy, _pause=False)
+        except TypeError:                 # pragma: no cover - older pyautogui
+            pyautogui.moveTo(sx, sy)
+
+    def pointer_in_box(self, box: Tuple[int, int, int, int]) -> bool:
+        """Is the OS pointer inside this FRAME box right now?
+
+        False whenever the answer is unknowable (dry-run with no injected
+        ``cursor_fn``, or a cursor query that fails) -- the one caller uses a
+        True to justify moving the mouse, and a guess is not justification.
+        """
+        fn = self._cursor_fn
+        if fn is None:
+            if self.dry_run:
+                return False
+
+            def fn() -> Tuple[int, int]:
+                import pyautogui          # deferred: game-only dependency
+                pos = pyautogui.position()
+                return int(pos[0]), int(pos[1])
+        try:
+            sx, sy = fn()
+        except Exception:                 # pragma: no cover - defensive
+            return False
+        fx, fy = sx - self.offset[0], sy - self.offset[1]
+        x0, y0, x1, y1 = (int(v) for v in box)
+        return x0 <= fx < x1 and y0 <= fy < y1
 
     def _settle(self) -> None:
         """Let the UI catch up with a burst of clicks before re-reading."""
@@ -277,6 +358,10 @@ class IndoorUiActions:
         ``point`` short-circuits the read, which is what a tick-driven caller
         wants: it already has the reading that told it to call this, and
         re-capturing here would click a frame nobody looked at.
+
+        The pointer is parked off the balloon afterwards (FM-46): the next
+        page draws its button on the same few pixels, and a pointer left on
+        the click point sits on top of it and hides it from the reader.
         """
         if point is None:
             if state is None:
@@ -285,6 +370,7 @@ class IndoorUiActions:
         if point is None:
             return False
         self.click_point(point, "dialogue page button")
+        self.park_pointer("dialogue page clicked")
         return True
 
     # -- gag shop ----------------------------------------------------------
@@ -572,7 +658,32 @@ class NpcUiSession:
         self._last_scan = now
         self.scans += 1
         self.last_reading = self.vision.identify(frame, expect=expect)
+        self._unhide_button(self.last_reading)
         return self.last_reading
+
+    def _unhide_button(self, reading: Any) -> None:
+        """FM-46's heal: a balloon with no button under our own pointer.
+
+        `identify` carries the bare balloon on ``reading.dialogue`` even when
+        it found no button to make it actionable.  A present, button-less
+        balloon with the OS pointer inside its box is the occlusion signature
+        -- the button is a ~9 px glyph and the pointer graphic covers it whole
+        -- so the pointer is moved off and the NEXT throttled scan sees the
+        button through the ordinary path.  No click is issued from memory;
+        the heal is only ever "get the hand off the screen".  It also covers
+        pointers parked by clicks this module cannot bracket (the task panel's
+        Choose lands where a later balloon's button appears).  Self-limiting:
+        once parked, the pointer is no longer in the box.
+        """
+        dialogue = getattr(reading, "dialogue", None)
+        if (getattr(reading, "kind", None) == ui.UI_NONE
+                and dialogue is not None and dialogue.present
+                and not dialogue.has_button
+                and getattr(dialogue, "box", None) is not None
+                and self.actions.pointer_in_box(dialogue.box)):
+            self.actions.park_pointer("pointer was covering the balloon")
+            self.log("NPC: pulled my own pointer off the balloon -- it was "
+                     "parked on the page button and hiding it")
 
     def perform(self, action: str,
                 point: Optional[Tuple[int, int]] = None) -> str:

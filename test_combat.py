@@ -1702,8 +1702,9 @@ class BattleMachineTickTests(unittest.TestCase):
 class _Reading:
     """The shape ``coordinate_panel_readable`` consumes (a DetectionResult)."""
 
-    def __init__(self, **coordinates):
+    def __init__(self, baselines=(), **coordinates):
         self.coordinates = coordinates
+        self.baselines = baselines
 
 
 class CoordinatePanelReadableTests(unittest.TestCase):
@@ -1743,6 +1744,41 @@ class CoordinatePanelReadableTests(unittest.TestCase):
     def test_a_full_read_is_readable(self):
         self.assertTrue(coordinate_panel_readable(
             _Reading(x=1.0, y=2.0, z=3.0, h=4.0)))
+
+    def test_the_fm45_shape_is_readable(self):
+        # FM-45: TWO 9-bearing rows (x=-495.455, h=49.782) margin-rejected on
+        # every frame of a standing toon, so only y/z parse -- but all four
+        # rows REGISTERED (baselines + decimal anchors, confidence 0.916).
+        # Structure plus two parsed rows is the panel on screen.
+        self.assertTrue(coordinate_panel_readable(
+            _Reading(baselines=(10, 30, 50, 70), y=34.326, z=-0.475)))
+
+    def test_three_registered_rows_are_structure_enough(self):
+        self.assertTrue(coordinate_panel_readable(
+            _Reading(baselines=(10, 30, 50), y=34.326, z=-0.475)))
+
+    def test_the_round_movie_bubble_is_not_readable(self):
+        # 20260731-092044 / 20260731-183120: the round-movie camera parks a
+        # fully drawn bubble in the ROI for ~5 s mid-fight, parsing exactly
+        # ONE row (z or h) frame after frame -- long enough to run the
+        # debounce to 12 of its 8 if one parsed row were accepted.  Structure
+        # plus a single parsed row must NOT be an exit.
+        self.assertFalse(coordinate_panel_readable(
+            _Reading(baselines=(10, 30, 50), z=-0.5)))
+        self.assertFalse(coordinate_panel_readable(
+            _Reading(baselines=(10, 30, 50, 70), h=204.492)))
+
+    def test_structure_without_parsed_rows_is_not_readable(self):
+        # An entirely value-rejected stack could be a clipped or occluded
+        # bubble faked by row-shaped junk; without confident rows the exit
+        # keeps waiting (FM-4's spirit: no evidence, no opinion).
+        self.assertFalse(coordinate_panel_readable(
+            _Reading(baselines=(10, 30, 50, 70))))
+
+    def test_parsed_rows_without_structure_are_not_readable(self):
+        # Two registered rows is what a nametag or a health plate can fake.
+        self.assertFalse(coordinate_panel_readable(
+            _Reading(baselines=(10, 30), y=34.326, z=-0.475)))
 
 
 class BattleExitDebounceTests(unittest.TestCase):

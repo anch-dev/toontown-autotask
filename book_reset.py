@@ -110,6 +110,66 @@ _OPTIONS_ICON_TEMPLATE_PATH = os.path.join(
 # Template geometry provenance: 800x600.  Scaled by frame_width/800 elsewhere.
 _OPTIONS_ICON_TEMPLATE_WIDTH = 800
 
+# The Settings panel itself -- where a confused run ends up once something HAS
+# clicked the Options phone (a killed run, a pre-guard reset, the user).  The
+# panel covers the screen centre, swallows the book clicks, and never clears on
+# its own, so every subsequent book open (INIT's survey and every reset) stalls
+# under it.  The way out is its little blue X, top-right of the panel chrome,
+# which is panel-anchored and identical on every tab: the template below is
+# harvested from ``reference_ui/settings_page.png`` (GAMEPLAY tab) and scores
+# 0.999 on the AUDIO-tab frame the FM-43 live session actually recorded
+# (recordings/20260731-080415).  Measured over every reference_ui capture and
+# ~2 900 sampled recording frames: true settings pages score 0.999-1.0, the
+# worst non-settings frame 0.60, so 0.80 sits mid-gap.
+SETTINGS_CLOSE_FRAC = (659 / 800, 135 / 600)
+SETTINGS_X_ROI_FRAC = (0.78, 0.17, 0.88, 0.29)   # (x0, y0, x1, y1)
+SETTINGS_X_MATCH_THRESHOLD = 0.80
+_SETTINGS_X_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "reference_ui", "return_to_pg", "settings_close_x.png")
+
+# The book icon ITSELF, confirmed positively before the corner is ever
+# clicked.  detect_options_icon can only refuse the one impostor it knows
+# about; anything else in the corner -- a fade, an indoor variant, a UI state
+# no capture has shown -- was clicked on hope, and hope is how the Settings
+# panel gets opened.  So the corner click now requires the book icon to
+# MATCH, in either of the two states the corner can draw it: CLOSED (the
+# green "?" book, ``reference_ui/shticker_closed.png``) or HOVER (an open
+# white book with a red page-turn arrow -- the rollover image the bot's own
+# parked cursor triggers, exactly the FM-41 close-cross lesson; harvested
+# from ``reference_ui/shticker_mouse_hovering.png``).  The ROI is a little
+# wider than the phone's: the hover art overflows the click slot.  When the
+# templates cannot be loaded (no cv2 / assets missing) the gate degrades to
+# the old negative rule -- "no Options phone detected" -- rather than
+# refusing every reset forever.
+#
+# The match is MASKED SQDIFF, not plain correlation, because the corner's
+# BACKDROP is whatever the toon is standing on and plain TM_CCOEFF_NORMED
+# scores the template's sandy background as hard as its icon: over ~5 600
+# sampled recording frames real icons ranged 0.35 (green book on estate
+# grass) to 1.0 while a no-icon transition card scored 0.36 -- no threshold
+# separates them.  So each template carries a foreground MASK and the score
+# is 1 - TM_SQDIFF_NORMED over masked pixels only: the CLOSED mask keeps
+# everything far in colour from the border's sand (the book blob), the HOVER
+# mask keeps only the red page-turn arrow (the white pages match any pale
+# floor -- the arrow is the only pixels no impostor has).  Measured over the
+# same sweep: real closed icons 0.926 (nametag-occluded) / 0.943 (tree bark,
+# estate grass) / 0.961 (indoors) up to 1.0, the worst fake 0.882 (the
+# Options phone, indoors) -- 0.90 splits the gap, and the safe failure is
+# the miss, which merely waits (the FSM's other detectors own whatever is
+# actually happening).  Hover: real 0.95-1.0, fakes at or below 0.84.
+BOOK_ICON_ROI_FRAC = (0.88, 0.83, 1.0, 1.0)              # (x0, y0, x1, y1)
+BOOK_ICON_MATCH_THRESHOLD = 0.90
+_BOOK_ICON_CLOSED_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "reference_ui", "return_to_pg", "book_icon_closed.png")
+_BOOK_ICON_HOVER_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "reference_ui", "return_to_pg", "book_icon_hover.png")
+# Mask construction constants (see _book_icon_masked_templates).
+_BOOK_ICON_BG_COLOUR_DIST = 45     # closed: "not the sandy background" radius
+_BOOK_ICON_RED_MIN, _BOOK_ICON_RED_OTHER_MAX = 150, 110   # hover: arrow red
+
 # "You are in:" location text box (x, y, w, h) as fractions.
 LOCATION_ROI_FRAC = (158 / 800, 442 / 600, 240 / 800, 36 / 600)
 
@@ -373,45 +433,48 @@ def is_black_screen(frame: Optional[np.ndarray],
     return black_screen_fraction(frame) > threshold
 
 
-_options_icon_template: Optional[np.ndarray] = None
-_options_icon_template_tried = False
+_template_cache: dict = {}
 
 
-def _get_options_icon_template() -> Optional[np.ndarray]:
-    """The Options-phone template (BGR), lazily loaded and cached.
+def _get_template(path: str) -> Optional[np.ndarray]:
+    """A corner-guard template (BGR), lazily loaded and cached per path.
 
     None when cv2 or the asset is unavailable -- the detector then always
     answers False, i.e. the guard degrades to the old click-and-hope
     behaviour rather than blocking the reset.
     """
-    global _options_icon_template, _options_icon_template_tried
-    if not _options_icon_template_tried:
-        _options_icon_template_tried = True
+    if path not in _template_cache:
+        img = None
         try:
             import cv2 as cv
-            img = cv.imread(_OPTIONS_ICON_TEMPLATE_PATH)
-            if img is not None and img.size:
-                _options_icon_template = img
+            got = cv.imread(path)
+            if got is not None and got.size:
+                img = got
         except Exception:
-            _options_icon_template = None
-    return _options_icon_template
+            img = None
+        _template_cache[path] = img
+    return _template_cache[path]
 
 
-def options_icon_score(frame: Optional[np.ndarray]) -> float:
-    """Best template match for the Options phone inside the book's corner.
+def _get_options_icon_template() -> Optional[np.ndarray]:
+    return _get_template(_OPTIONS_ICON_TEMPLATE_PATH)
 
-    High (>= ~0.78 measured, 0.96+ on the street) exactly when the phone
-    occupies the book's slot -- i.e. when clicking BOOK_TOGGLE_FRAC would
-    open Settings instead of the book.  0.0 on an unusable frame or when
-    cv2 / the template asset is missing, so callers degrade safely.
+
+def _template_score_in_roi(frame: Optional[np.ndarray], roi_frac,
+                           template_path: str) -> float:
+    """Best TM_CCOEFF_NORMED match for a template inside a fractional ROI.
+
+    Templates are 800x600-provenance and scaled by frame_width/800.  0.0 on
+    an unusable frame or when cv2 / the asset is missing, so callers degrade
+    safely.
     """
     if frame is None or frame.size == 0:
         return 0.0
-    tmpl = _get_options_icon_template()
+    tmpl = _get_template(template_path)
     if tmpl is None:
         return 0.0
     import cv2 as cv
-    crop = _crop_frac(frame, OPTIONS_ICON_ROI_FRAC)
+    crop = _crop_frac(frame, roi_frac)
     w = frame.shape[1]
     if w != _OPTIONS_ICON_TEMPLATE_WIDTH:
         scale = w / _OPTIONS_ICON_TEMPLATE_WIDTH
@@ -422,6 +485,18 @@ def options_icon_score(frame: Optional[np.ndarray]) -> float:
     return float(cv.matchTemplate(crop, tmpl, cv.TM_CCOEFF_NORMED).max())
 
 
+def options_icon_score(frame: Optional[np.ndarray]) -> float:
+    """Best template match for the Options phone inside the book's corner.
+
+    High (>= ~0.78 measured, 0.96+ on the street) exactly when the phone
+    occupies the book's slot -- i.e. when clicking BOOK_TOGGLE_FRAC would
+    open Settings instead of the book.  0.0 on an unusable frame or when
+    cv2 / the template asset is missing, so callers degrade safely.
+    """
+    return _template_score_in_roi(frame, OPTIONS_ICON_ROI_FRAC,
+                                  _OPTIONS_ICON_TEMPLATE_PATH)
+
+
 def detect_options_icon(frame: Optional[np.ndarray]) -> bool:
     """Is the Options phone parked in the book's corner slot?
 
@@ -430,6 +505,170 @@ def detect_options_icon(frame: Optional[np.ndarray]) -> bool:
     corner is guaranteed wrong -- FM-43.
     """
     return options_icon_score(frame) >= OPTIONS_ICON_MATCH_THRESHOLD
+
+
+def settings_page_score(frame: Optional[np.ndarray]) -> float:
+    """Best template match for the Settings panel's blue close-X.
+
+    The X is panel-anchored chrome, identical on every settings tab
+    (GAMEPLAY / CONTROLS / AUDIO / VIDEO), so one template covers the whole
+    panel.  0.0 on an unusable frame or when cv2 / the asset is missing.
+    """
+    return _template_score_in_roi(frame, SETTINGS_X_ROI_FRAC,
+                                  _SETTINGS_X_TEMPLATE_PATH)
+
+
+def detect_settings_page(frame: Optional[np.ndarray]) -> bool:
+    """Is the Settings panel covering the screen?
+
+    True means something clicked the Options phone (FM-43's aftermath -- a
+    killed run, a pre-guard reset, the user) and left the panel up.  It never
+    clears on its own and swallows the book clicks under it, so recovery must
+    click its X (SETTINGS_CLOSE_FRAC) before the book can open.
+    """
+    return settings_page_score(frame) >= SETTINGS_X_MATCH_THRESHOLD
+
+
+_book_icon_pairs: Optional[list] = None
+
+
+def _book_icon_masked_templates() -> list:
+    """[(template, mask), ...] for the closed and hover icons, cached.
+
+    A template saved WITH an alpha channel (a transparent-background PNG of
+    the icon) is used as-is: its alpha IS the mask, which beats any derived
+    one -- especially around the anti-aliased rim.  For the plain-BGR
+    harvests shipped today the masks are DERIVED at load time rather than
+    shipped as assets, so re-harvesting a template cannot silently outdate
+    its mask:
+
+      * CLOSED -- foreground is everything far in colour from the border's
+        median (the sandy street the golden was captured on): the green book,
+        its yellow cover and the blue "?" survive, the floor does not.
+      * HOVER -- only the saturated RED of the page-turn arrow.  The open
+        book's white pages match any pale floor (paving, gazebo rails), so
+        keeping them is what made the unmasked hover template score 0.88+ on
+        frames with no icon at all; the arrow is the one feature nothing
+        else in the corner ever draws.
+
+    Empty when cv2 / the assets are unavailable -- the gate then degrades
+    (see corner_serves_book).
+    """
+    global _book_icon_pairs
+    if _book_icon_pairs is None:
+        pairs = []
+        try:
+            import cv2 as cv
+
+            def load_rgba(path):
+                """(bgr, alpha_mask_or_None); alpha wins over derivation."""
+                img = cv.imread(path, cv.IMREAD_UNCHANGED)
+                if img is None or not img.size or img.ndim != 3:
+                    return None, None
+                if img.shape[2] == 4:
+                    alpha = (img[:, :, 3] > 127).astype(np.uint8) * 255
+                    return np.ascontiguousarray(img[:, :, :3]), alpha
+                return img, None
+
+            closed, closed_alpha = load_rgba(_BOOK_ICON_CLOSED_TEMPLATE_PATH)
+            if closed is not None and closed_alpha is not None:
+                pairs.append((closed, closed_alpha))
+            elif closed is not None:
+                border = np.concatenate([closed[0, :], closed[-1, :],
+                                         closed[:, 0], closed[:, -1]])
+                sand = np.median(border, axis=0)
+                dist = np.linalg.norm(
+                    closed.astype(np.float32) - sand[None, None, :], axis=2)
+                mask = (dist > _BOOK_ICON_BG_COLOUR_DIST).astype(np.uint8) * 255
+                mask = cv.morphologyEx(mask, cv.MORPH_OPEN,
+                                       np.ones((3, 3), np.uint8))
+                mask = cv.morphologyEx(mask, cv.MORPH_CLOSE,
+                                       np.ones((5, 5), np.uint8))
+                pairs.append((closed, mask))
+            hover, hover_alpha = load_rgba(_BOOK_ICON_HOVER_TEMPLATE_PATH)
+            if hover is not None:
+                b = hover[:, :, 0].astype(np.int16)
+                g = hover[:, :, 1].astype(np.int16)
+                r = hover[:, :, 2].astype(np.int16)
+                # "Red" written channel-explicitly: the template is loaded by
+                # cv2 and is always BGR, unlike live frames.
+                red = ((r > _BOOK_ICON_RED_MIN)
+                       & (g < _BOOK_ICON_RED_OTHER_MAX)
+                       & (b < _BOOK_ICON_RED_OTHER_MAX))
+                mask = red.astype(np.uint8) * 255
+                mask = cv.morphologyEx(mask, cv.MORPH_OPEN,
+                                       np.ones((3, 3), np.uint8))
+                # The red restriction survives an alpha channel: hover alpha
+                # would keep the white pages, and pages-on-pale-floor is the
+                # 0.88 false match the red mask exists to kill.  Alpha only
+                # trims red pixels that are actually outside the icon.
+                if hover_alpha is not None:
+                    mask = cv.bitwise_and(mask, hover_alpha)
+                pairs.append((hover, mask))
+        except Exception:
+            pairs = []
+        _book_icon_pairs = pairs
+    return _book_icon_pairs
+
+
+def book_icon_score(frame: Optional[np.ndarray]) -> float:
+    """Best masked match for the book icon in the corner, either state.
+
+    The corner draws the icon CLOSED (green "?" book) or, whenever the mouse
+    rests on it -- which the bot's own last click often leaves it doing --
+    as the HOVER rollover (open white book, red page-turn arrow).  Both are
+    "the book is being served; click here"; the max decides.  Score is
+    1 - TM_SQDIFF_NORMED over each template's mask (1.0 = pixel-perfect);
+    0.0 on an unusable frame or when cv2 / the assets are missing.
+    """
+    if frame is None or frame.size == 0:
+        return 0.0
+    pairs = _book_icon_masked_templates()
+    if not pairs:
+        return 0.0
+    import cv2 as cv
+    crop = _crop_frac(frame, BOOK_ICON_ROI_FRAC)
+    w = frame.shape[1]
+    best = 0.0
+    for tmpl, mask in pairs:
+        if w != _OPTIONS_ICON_TEMPLATE_WIDTH:
+            scale = w / _OPTIONS_ICON_TEMPLATE_WIDTH
+            size = (max(1, round(tmpl.shape[1] * scale)),
+                    max(1, round(tmpl.shape[0] * scale)))
+            tmpl = cv.resize(tmpl, size)
+            mask = cv.resize(mask, size, interpolation=cv.INTER_NEAREST)
+        if crop.shape[0] < tmpl.shape[0] or crop.shape[1] < tmpl.shape[1]:
+            continue
+        res = cv.matchTemplate(crop, tmpl, cv.TM_SQDIFF_NORMED, mask=mask)
+        res = np.nan_to_num(res, nan=1.0, posinf=1.0, neginf=1.0)
+        best = max(best, float(1.0 - res.min()))
+    return best
+
+
+def detect_book_icon(frame: Optional[np.ndarray]) -> bool:
+    """Is the Shticker book icon positively drawn in its corner slot?"""
+    return book_icon_score(frame) >= BOOK_ICON_MATCH_THRESHOLD
+
+
+def book_icon_templates_available() -> bool:
+    """Can the positive book-icon gate run at all (cv2 + at least one asset)?"""
+    return bool(_book_icon_masked_templates())
+
+
+def corner_serves_book(frame: Optional[np.ndarray]) -> bool:
+    """May the corner be clicked to OPEN the book on this frame?
+
+    The positive rule: the book icon itself must template-match, in either
+    its closed or hover state -- anything else in the slot (the Options
+    phone, a door fade, a UI state no capture has shown) is not clicked,
+    because an unconfirmed corner click is how the Settings panel gets
+    opened in the first place (FM-43).  When the icon templates cannot be
+    loaded the gate degrades to the old negative rule ("no Options phone
+    detected"), never to a permanent refusal.
+    """
+    if book_icon_templates_available():
+        return detect_book_icon(frame)
+    return not detect_options_icon(frame)
 
 
 # ---------------------------------------------------------------------------
@@ -664,18 +903,14 @@ class PaddleLocationOcr:
     @classmethod
     def _get_engine(cls):
         if cls._engine is None:
-            cls._import_paddle_first()
-            from paddleocr import PaddleOCR
-            cls._engine = PaddleOCR(
-                use_textline_orientation=False,
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                lang="en",
-                # Same oneDNN opt-out as task_reader.PaddleOcrReader: the CPU
-                # paddle build cannot run PP-OCRv5 detection through oneDNN and
-                # fails to empty text rather than to an error.
-                enable_mkldnn=False,
-            )
+            # One engine per process: task_reader.PaddleOcrReader builds an
+            # identically-configured PaddleOCR (same flags, same oneDNN
+            # opt-out), and each build costs many seconds plus its own model
+            # memory -- paid, when lazy, inside an open-book blind window.
+            # Sharing it also means navigate_mission's startup warm-up covers
+            # this fallback. Import deferred, as everything heavy here is.
+            from task_reader import PaddleOcrReader
+            cls._engine = PaddleOcrReader._get_engine()
         return cls._engine
 
     def read_lines(self, roi: np.ndarray) -> List[str]:
@@ -688,7 +923,10 @@ class PaddleLocationOcr:
                                  value=int(np.median(gray)))
         bgr = cv.cvtColor(gray, cv.COLOR_GRAY2BGR)
         try:
-            results = self._get_engine().predict(bgr)
+            # shared_predict, not a bare predict: serialized on the same lock
+            # as the task reader's calls, since it is the same engine.
+            from task_reader import PaddleOcrReader
+            results = PaddleOcrReader.shared_predict(bgr)
         except Exception:
             return []
         rows: list[tuple[float, str]] = []
@@ -769,7 +1007,8 @@ def parse_location_lines(lines: Sequence[str]) -> LocationReading:
 
 
 def read_location(frame: Optional[np.ndarray],
-                  ocr: Optional[PaddleLocationOcr] = None
+                  ocr: Optional[PaddleLocationOcr] = None,
+                  *, use_default_ocr: bool = True
                   ) -> Optional[LocationReading]:
     """Read the "You are in:" box off a map-page frame.
 
@@ -778,10 +1017,18 @@ def read_location(frame: Optional[np.ndarray],
     where PaddleOCR costs seconds plus a many-second first-call engine build);
     the OCR runs only for whatever the templates refuse.
 
+    ``use_default_ocr=False`` keeps the shared paddle engine out of the
+    fallback entirely: only an EXPLICITLY injected ``ocr`` may then be
+    consulted.  This is what the return-to-playground flow passes -- a reset
+    tolerates an unresolved location (it parks unlocalized, FM-10, the same
+    thing a paddle-less install always did), so seconds of OCR mid-recovery
+    buy it nothing.  Callers whose whole *output* is the location (INIT's
+    ``survey_book``, the CLI) keep the default fallback.
+
     Returns None if the templates refused AND no OCR backend is available
-    (paddle not installed) or the frame is empty; otherwise a
-    :class:`LocationReading` (possibly with unresolved fields if the text
-    could not be snapped).
+    (not installed, or barred by ``use_default_ocr=False``) or the frame is
+    empty; otherwise a :class:`LocationReading` (possibly with unresolved
+    fields if the text could not be snapped).
     """
     if frame is None or frame.size == 0:
         return None
@@ -789,6 +1036,8 @@ def read_location(frame: Optional[np.ndarray],
     if loc is not None:
         return loc
     if ocr is None:
+        if not use_default_ocr:
+            return None
         ocr = get_default_ocr()
     if ocr is None:
         return None
@@ -811,7 +1060,11 @@ class BookResetActions:
         state between clicks.
       * ``click_fn`` -- ``(screen_x, screen_y) -> None``; defaults to a lazy
         pyautogui click.  Never imported unless a real click is issued.
-      * ``ocr`` -- a location OCR backend (defaults to the shared paddle one).
+      * ``ocr`` -- an OPTIONAL location OCR backend.  The reset flow reads the
+        location by template matching and consults an OCR backend only when one
+        is explicitly injected here (tests, the CLI); it never builds the
+        shared paddle engine itself (``read_location``'s
+        ``use_default_ocr=False``).
       * ``sleep_fn`` / ``time_fn`` -- injectable clocks for polling.
 
     ``dry_run`` logs clicks instead of issuing them and treats every
@@ -845,10 +1098,12 @@ class BookResetActions:
         # needs a moment after the blackout clears before the book is usable.
         self.zone_load_timeout = zone_load_timeout
         self.home_settle = home_settle
-        # How long the Options phone may occupy the book's corner before the
-        # reset gives up (FM-43).  Generous: a forming battle's pre-fight
-        # window is what this waits out, and once the fight's gag panel is up
-        # the handler's own battle hold takes over.
+        # How long the BLOCKING flow may wait for the book icon to be
+        # confirmed in its corner (FM-43) before giving up -- a blocking call
+        # must return.  Generous: a forming battle's pre-fight window is what
+        # this waits out.  The tick-based BookResetMachine deliberately does
+        # NOT use it: its hold is indefinite, since whatever hid the icon
+        # resolves through its own detector's channel.
         self.options_wait_timeout = options_wait_timeout
         self.sleep_fn = sleep_fn
         self.time_fn = time_fn
@@ -910,29 +1165,62 @@ class BookResetActions:
     # -- steps -------------------------------------------------------------
 
     def wait_for_book_corner(self) -> bool:
-        """Refuse to click the book toggle while the Options phone holds it.
+        """Refuse to click the corner until the book icon is CONFIRMED there.
 
-        The phone slides into the book's corner slot whenever the game will
-        not serve the book (battle forming, reward screen, NPC conversation,
-        door transition), and clicking it opens Settings -- FM-43.  Waiting
-        is the only correct answer: the icon clears on its own when the game
-        gives the book back.  Returns False when it never does.
+        Positive template confirmation (:func:`corner_serves_book`): the icon
+        must match in its closed or hover state.  The game hides it -- and
+        slides the Options phone into its slot -- whenever it will not serve
+        the book (battle forming, reward screen, NPC conversation, door
+        transition), and clicking anything unconfirmed there opens Settings,
+        FM-43.  Waiting is the only correct answer: the icon returns on its
+        own when the game gives the book back.  Returns False when it never
+        does.
         """
         if self.dry_run:
             return True
-        if not detect_options_icon(self.capture_fn()):
+        frame = self.capture_fn()
+        if corner_serves_book(frame):
             return True
-        self.log("Options phone in the book corner (battle forming?): "
-                 "waiting for the book to come back")
+        why = ("Options phone in the book corner (battle forming?)"
+               if detect_options_icon(frame)
+               else "book icon not confirmed in its corner")
+        self.log(f"{why}: waiting for the book to come back")
         deadline = self.time_fn() + self.options_wait_timeout
         while self.time_fn() < deadline:
             self.sleep_fn(self.poll_interval)
-            if not detect_options_icon(self.capture_fn()):
+            if corner_serves_book(self.capture_fn()):
                 return True
-        self.log("FAILED: Options phone never left the book corner")
+        self.log("FAILED: the book icon never came back to its corner")
         return False
 
+    def dismiss_settings_page(self) -> bool:
+        """Close a lingering Settings panel by clicking its X.
+
+        The panel is where a confused run ends up once something has clicked
+        the Options phone (FM-43's aftermath), and it never clears on its own
+        -- it swallows every book click under it, so INIT and every reset
+        stall until it is dismissed.  Checked and closed BEFORE the corner
+        guard: with the panel up, waiting on the corner answers nothing.
+        Returns False when the panel refuses to close.
+        """
+        if self.dry_run:
+            return True
+        if not detect_settings_page(self.capture_fn()):
+            return True
+        self.log("Settings panel is open (something clicked the Options "
+                 "phone?): clicking its close X")
+        return self._click_until(
+            SETTINGS_CLOSE_FRAC, "close Settings",
+            lambda f: not detect_settings_page(f))
+
     def open_book(self) -> bool:
+        # Already open?  Then the corner draws the open-book art, which the
+        # positive icon gate deliberately does not know -- skip the guards,
+        # there is nothing to click.
+        if not self.dry_run and detect_book_state(self.capture_fn()).is_open:
+            return True
+        if not self.dismiss_settings_page():
+            return False
         if not self.wait_for_book_corner():
             return False
         return self._click_until(
@@ -975,11 +1263,26 @@ class BookResetActions:
 
     # -- composites --------------------------------------------------------
 
+    def _read_location(self, frame: np.ndarray) -> Optional[LocationReading]:
+        """The reset flow's location read: templates, plus ONLY an injected ocr.
+
+        Never builds the default paddle engine (``use_default_ocr=False``): a
+        reset tolerates an unresolved location -- it parks unlocalized exactly
+        as a paddle-less install always did (FM-10) -- so the fallback's
+        seconds-per-read mid-recovery bought nothing.  Tests and the CLI that
+        WANT an OCR fallback inject one via the ``ocr`` ctor argument.
+        """
+        loc = read_location(frame, self.ocr, use_default_ocr=False)
+        if loc is None or not loc.resolved:
+            self.log("location: templates could not read the map page "
+                     "(the reset path never runs OCR)")
+        return loc
+
     def read_location_via_book(self) -> Optional[LocationReading]:
         """Open -> map page -> read location -> close, WITHOUT teleporting."""
         if not self.goto_map_page():
             return None
-        loc = read_location(self.capture_fn(), self.ocr)
+        loc = self._read_location(self.capture_fn())
         self.close_book()
         return loc
 
@@ -1000,7 +1303,7 @@ class BookResetActions:
         if not self.goto_map_page():
             return BookResetResult(False, False, True, None,
                                    "could not reach map page")
-        location = read_location(self.capture_fn(), self.ocr)
+        location = self._read_location(self.capture_fn())
         if self.needs_go_home_first():
             self.log("no Back to Playground button (already in a playground): "
                      "going Home first")
@@ -1048,6 +1351,20 @@ class BookResetMachine:
     state) each wait is treated as instantly satisfied, exactly as
     ``BookResetActions._wait_until`` does.
 
+    OPEN also owns two guards against the Options phone (FM-43).  The corner
+    is clicked only once the book icon is POSITIVELY confirmed there
+    (:func:`corner_serves_book` -- closed or hover template); anything else in
+    the slot holds the reset INDEFINITELY, because the game hides the icon
+    exactly while something another detector owns is happening (a battle
+    forming, a door or tunnel transition, the reward screen) and that other
+    channel is what resolves the hold -- escalating on a timer would fire at
+    precisely the moments patience fixes for free.  The one actionable
+    exception is a **Settings panel already covering the screen** -- the
+    aftermath of something having clicked that phone; it never clears on its
+    own -- which detours through the SETTINGS stage: click the panel's blue
+    close X (``SETTINGS_CLOSE_FRAC``) until the panel is gone, then retry the
+    book.
+
     **Already in the playground** the map page draws only "Go Home" -- there is
     nowhere to go back TO -- so the Back-to-Playground click lands on empty page
     and nothing at all happens.  READ therefore checks whether that button is
@@ -1066,6 +1383,7 @@ class BookResetMachine:
 
     OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
     GO_HOME, HOME_LOAD = "go-home", "home-load"
+    SETTINGS = "settings-x"
 
     def __init__(self, actions: "BookResetActions", *, time_fn=None) -> None:
         self.a = actions
@@ -1076,10 +1394,14 @@ class BookResetMachine:
         self._clicked_back = False
         self._clicked_home = False
         self._settle_until: Optional[float] = None
-        # Since when the Options phone has been squatting in the book's corner
-        # (FM-43); None while it is not.  Deliberately NOT cleared by
-        # _reset_stage: it tracks the icon, not the stage.
+        # Since when the corner has failed to confirm the book icon (FM-43);
+        # None while it is confirmed.  Deliberately NOT cleared by
+        # _reset_stage: it tracks the corner, not the stage.  The hold it
+        # times is INDEFINITE -- the game hides the icon exactly while
+        # something another detector owns is happening -- so this exists only
+        # to timestamp the periodic "still waiting" log.
         self._options_since: Optional[float] = None
+        self._corner_log_at: float = 0.0
         # Journey-level (survive _reset_stage): the Go Home detour is one-shot,
         # and whether the button was drawn is the useful half of a failure.
         self._went_home = False
@@ -1140,18 +1462,40 @@ class BookResetMachine:
             # state), mirroring _click_until_step's shortcut.
             if not self.a.dry_run:
                 frame = self.a.capture_fn()
-                if (not detect_book_state(frame).is_open
-                        and detect_options_icon(frame)):
+                book_open = detect_book_state(frame).is_open
+                if not book_open and detect_settings_page(frame):
+                    # The Settings panel is already up (FM-43's aftermath) and
+                    # never clears on its own: dismissing it is actionable
+                    # where waiting on the corner is not, so it is checked
+                    # first.
+                    self.a.log("Settings panel is open (something clicked the "
+                               "Options phone?): clicking its close X")
+                    self._stage = self.SETTINGS
+                    self._reset_stage()
+                    return self.BUSY
+                if not book_open and not corner_serves_book(frame):
+                    # The book icon is not CONFIRMED in its corner (positive
+                    # template match, closed or hover state).  Hold -- for as
+                    # long as it takes.  The game hides the icon exactly when
+                    # something else is happening (a battle forming, a tunnel
+                    # or door transition, the reward screen), and every one of
+                    # those has its own detector that will preempt or resolve
+                    # this reset; escalating here would fire at precisely the
+                    # moments patience fixes for free, and clicking would be
+                    # FM-43.  Logged on entry and every ~30 s so the hold
+                    # never reads as a hang.
                     if self._options_since is None:
                         self._options_since = now
-                        self.a.log("Options phone in the book corner (battle "
-                                   "forming?): holding the reset")
-                    elif (now - self._options_since
-                          >= self.a.options_wait_timeout):
-                        return self._finish(BookResetResult(
-                            False, False, False, None,
-                            "Options phone never left the book corner "
-                            "(battle UI?)"))
+                        why = ("Options phone in the book corner (battle "
+                               "forming?)" if detect_options_icon(frame)
+                               else "book icon not confirmed in its corner")
+                        self.a.log(f"{why}: holding the reset until the book "
+                                   "comes back")
+                        self._corner_log_at = now
+                    elif now - self._corner_log_at >= 30.0:
+                        self._corner_log_at = now
+                        self.a.log("still waiting for the book icon "
+                                   f"({now - self._options_since:.0f}s)")
                     return self.BUSY
                 self._options_since = None
             step = self._click_until_step(
@@ -1163,6 +1507,23 @@ class BookResetMachine:
             if step == "next":
                 self.book_opened = True
                 self._stage = self.MAP_TAB
+                self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.SETTINGS:
+            # Click the Settings panel's X until the panel is gone, then try
+            # the book again.  Bounded like every other click stage: a panel
+            # that refuses to close exhausts retries -> escalate, because the
+            # game is in a state no reset click can fix.
+            step = self._click_until_step(
+                SETTINGS_CLOSE_FRAC, "close Settings",
+                lambda f: not detect_settings_page(f), now)
+            if step == "failed":
+                return self._finish(BookResetResult(
+                    False, False, False, None,
+                    "Settings panel would not close"))
+            if step == "next":
+                self._stage = self.OPEN
                 self._reset_stage()
             return self.BUSY
 
@@ -1189,7 +1550,7 @@ class BookResetMachine:
             # the playground the toon was in -- and is where the book's own
             # "Back to Playground" returns it to.
             if self.location is None or not self.location.resolved:
-                fresh = read_location(frame, self.a.ocr)
+                fresh = self.a._read_location(frame)
                 if fresh is not None:
                     self.location = fresh
             self._saw_back_button = \
@@ -1466,6 +1827,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"options   : {options_icon_score(frame):.4f} "
           f"(threshold {OPTIONS_ICON_MATCH_THRESHOLD}; the phone in the "
           f"book's corner slot)")
+    print(f"settings  : {settings_page_score(frame):.4f} "
+          f"(threshold {SETTINGS_X_MATCH_THRESHOLD}; the Settings panel's "
+          f"close X)")
+    print(f"book icon : {book_icon_score(frame):.4f} "
+          f"(threshold {BOOK_ICON_MATCH_THRESHOLD}; closed or hover state, "
+          f"masked match)")
     if not args.no_ocr and state.is_map:
         loc = read_location(frame)
         if loc is None:

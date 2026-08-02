@@ -347,6 +347,20 @@ class TaskExecutor:
         # The indoor half of a visit into a GRAPHED interior: parked at the
         # NPC, watching for the UI to close, then driving back to the door.
         self._indoor: Optional[indoor_visit.IndoorVisit] = None
+        # The indoor camera debt. A visit switches to the indoor camera
+        # (Tab x5) and pays it back (Tab x3, completing the 8-cycle) on the
+        # door crossing out -- but a RESET teleports the toon out without ever
+        # crossing the door, so any reset-driven teardown of ``_indoor`` lifts
+        # the machine's ``camera_owed`` onto this flag. It is paid on the tick
+        # the reset's IDLE lands, AFTER the teleport blackout has cleared and
+        # settled (``_camera_restore_tap``): the reset machine reports DONE
+        # the moment the blackout BEGINS, and keys pressed into a load screen
+        # are dropped -- which would leave the camera an odd number of steps
+        # round the 8-cycle, the exact hazard indoor_visit's entry settle
+        # exists for.
+        self._camera_owed = False
+        self._awaiting_camera = False
+        self._camera_clear_since: Optional[float] = None
 
     # ------------------------------------------------------------------
     # Pre-update: activation + deferred mission swaps (must precede update)
@@ -447,6 +461,11 @@ class TaskExecutor:
         self._verify_since = None
         self._verify_after_reset = False
         self._complete_after_reset = False
+        # The wait-for-the-blackout latch is per-landing; the DEBT survives a
+        # new plan -- an unpaid camera is 5 steps off default however the next
+        # task started, and the next reset landing is still the place to fix it.
+        self._awaiting_camera = False
+        self._camera_clear_since = None
         self.resets = 0
         self.failure_reason = None
         self._prev_state = None
@@ -622,6 +641,32 @@ class TaskExecutor:
             return False
         return True
 
+    def _camera_restore_tap(self, snapshot: Any) -> Optional[tuple[str, int]]:
+        """The owed CAMERA_OUT presses, once the screen can take them.
+
+        None means "not yet".  The reset machine reports DONE the moment the
+        teleport blackout BEGINS (``book_reset`` confirms the blackout, not
+        the arrival), so the first IDLE ticks land mid-load-screen -- where a
+        key press is simply dropped, and a dropped press does not just lose
+        the angle, it leaves the camera an odd number of steps round the
+        8-cycle so the NEXT visit's restore lands somewhere else again.  So:
+        wait out any blackout, then the same settle the entry camera uses,
+        then pay.  A snapshot with no clock (a fake) pays immediately --
+        eventually-wrong beats never.
+        """
+        now = getattr(snapshot, "now", None)
+        if now is None:
+            return (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+        if bool(getattr(snapshot, "black_screen", False)):
+            self._camera_clear_since = None
+            return None
+        if self._camera_clear_since is None:
+            self._camera_clear_since = now
+            return None
+        if now - self._camera_clear_since < indoor_visit.DEFAULT_CAMERA_SETTLE_S:
+            return None
+        return (indoor_visit.CAMERA_KEY, indoor_visit.CAMERA_OUT_PRESSES)
+
     def _request_flee(self, reason: str) -> bool:
         """Ask the BATTLE handler to run from this fight rather than win it.
 
@@ -743,6 +788,37 @@ class TaskExecutor:
             return ExecutorTick(handled=True, release_keys=True)
 
         if state == _IDLE:
+            if self._prev_state == _RESET and self._camera_owed:
+                # The reset that just landed tore down an indoor visit, so
+                # the Tab presses the visit's walk-out would have paid are
+                # still owed -- and the toon is now in the playground with
+                # the camera 5 steps round the 8-cycle. Latch, and pay below
+                # once the teleport blackout has cleared: the resume waits
+                # behind the payment on purpose, because the next mission
+                # starts by reading the F1 panel through whatever angle the
+                # camera is left at.
+                self._awaiting_camera = True
+                self._camera_clear_since = None
+                self.phase_text = "back from the reset - restoring the camera"
+                self.log(
+                    "executor: the reset interrupted an indoor visit -- "
+                    "restoring the street camera before resuming"
+                )
+            if self._awaiting_camera:
+                tap = self._camera_restore_tap(snapshot)
+                if tap is None:
+                    # Mid-teleport, or just out of it: keys pressed into a
+                    # load screen are dropped, and a dropped press leaves the
+                    # camera an ODD number of steps round the 8-cycle.
+                    return ExecutorTick(handled=True, release_keys=True)
+                self._awaiting_camera = False
+                self._camera_owed = False
+                self.log(
+                    f"executor: camera restored ({tap[0]} x{tap[1]}) -- "
+                    "carrying on"
+                )
+                self._after_reset(position)
+                return ExecutorTick(handled=True, release_keys=True, tap=tap)
             if self._prev_state == _RESET:
                 self._after_reset(position)
             else:
@@ -1007,12 +1083,30 @@ class TaskExecutor:
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
     ) -> ExecutorTick:
         state = getattr(directive, "state", None)
+        if state == _RESET:
+            # A watchdog escalated into the book reset while the toon was
+            # indoors (coords lost on an indoor drive, a stall on interior
+            # geometry). Tear the visit down NOW rather than keep feeding it:
+            # the teleport out never crosses the door, but its blackout is
+            # indistinguishable from the door crossing to the exit watcher,
+            # so a live machine would confirm a walk-out that never happened
+            # -- and ack a task the toon never finished. The camera debt is
+            # lifted onto the executor first; the reset's landing pays it.
+            self._abandon_visit_for_reset()
+            return self._step_run(directive, snapshot, position)
         if state == _IDLE:
-            # STOP (or a reset) while the toon was inside: hand back to the RUN
-            # handling, which knows the difference. Not acked either way.
-            self.phase = self.RUN
-            self._exit_watcher = None
-            self._indoor = None
+            if self._prev_state == _RESET:
+                # A reset ran while the toon was inside and its RESET ticks
+                # never reached this phase (a stub handler that parks in one
+                # step): same teardown, debt and all, before the RUN handling
+                # resumes from the playground.
+                self._abandon_visit_for_reset()
+            else:
+                # User pressed STOP while the toon was inside: hand back to
+                # the RUN handling, which knows what a STOP means. Not acked.
+                self.phase = self.RUN
+                self._exit_watcher = None
+                self._indoor = None
             return self._step_run(directive, snapshot, position)
         if self._indoor is not None:
             return self._step_indoor(directive, snapshot, position)
@@ -1032,6 +1126,26 @@ class TaskExecutor:
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False
         )
+
+    def _abandon_visit_for_reset(self) -> None:
+        """A reset is carrying the toon out of the building: drop the visit.
+
+        The teleport ends the visit without the door crossing that would have
+        paid the camera back (:data:`indoor_visit.CAMERA_OUT` only fires from
+        the exit blackout), so the machine's ``camera_owed`` is lifted onto
+        ``_camera_owed`` before the machine goes -- ``_step_run``'s IDLE
+        handling pays it once the reset lands and the load screen has cleared.
+        """
+        if self._indoor is not None and self._indoor.camera_owed:
+            self._camera_owed = True
+        if self._indoor is not None or self._exit_watcher is not None:
+            self.log(
+                "executor: a reset took over while the toon was indoors -- "
+                "abandoning the visit, resuming from the playground"
+            )
+        self.phase = self.RUN
+        self._exit_watcher = None
+        self._indoor = None
 
     def _outside_graph(self) -> Optional[str]:
         """The graph the toon walks back out ONTO -- the door leg's graph.
@@ -1168,6 +1282,11 @@ class TaskExecutor:
                         "executor: the conversation DID finish -- the reset "
                         "is the walk-out, acking once it lands"
                     )
+                # The reset leaves the building without the door crossing
+                # that pays the camera back: take the debt before dropping
+                # the machine, so the landing can settle it (Tab x3).
+                if indoor.camera_owed:
+                    self._camera_owed = True
                 self._indoor = None
                 self.phase = self.RUN
                 self.phase_text = "returning to the playground"

@@ -130,6 +130,103 @@ def corridor_area(start: Point, end: Point, edge_data: dict) -> CorridorArea:
     return CorridorArea(start, end, half_width, half_width)
 
 
+def containing_or_nearest_corridor(
+    graph: nx.Graph, position: Point, *, backbone_only: bool = False
+) -> tuple[Hashable, Hashable, Point, float] | None:
+    """The corridor edge to approach ``position`` from: (left, right, projected, t).
+
+    Corridors whose rectangle contains the position win outright; otherwise
+    the smallest perpendicular gap decides. Shared by
+    :meth:`GraphPlanner._attach_target_door` (routing to an edgeless door)
+    and :func:`door_standoff` (deriving the street-side entry direction), so
+    both always pick the same corridor and the standoff lies on the route's
+    final approach line.
+
+    ``backbone_only`` skips edges touching avoid or entrance nodes -- for
+    callers working on the full authored graph rather than a planning copy
+    that has already removed them.
+    """
+    best: tuple[bool, float, Hashable, Hashable, Point, float] | None = None
+    for left, right in graph.edges:
+        if backbone_only and any(
+            graph.nodes[node].get("avoid")
+            or graph.nodes[node].get("type", "waypoint") in ENTRANCE_TYPES
+            for node in (left, right)
+        ):
+            continue
+        left_pos = tuple(graph.nodes[left]["pos"])
+        right_pos = tuple(graph.nodes[right]["pos"])
+        if distance(left_pos, right_pos) <= 0.0:
+            # Self-loops and coincident-node edges carry no direction, so
+            # there is nothing to project onto and their ``t`` is
+            # meaningless. Graph editors can author them by accident;
+            # skipping is the only sane reading.
+            continue
+        projected, t = project_to_segment(position, left_pos, right_pos)
+        gap = distance(position, projected)
+        contains = corridor_area(
+            left_pos, right_pos, dict(graph.edges[left, right])
+        ).contains(position)
+        candidate = (not contains, gap, left, right, projected, t)
+        if best is None or candidate[:2] < best[:2]:
+            best = candidate
+    if best is None:
+        return None
+    return best[2], best[3], best[4], best[5]
+
+
+def door_standoff(
+    graph: nx.Graph,
+    door: Hashable,
+    *,
+    standoff_distance: float = 6.0,
+    minimum_gap: float = 1.0,
+) -> Point | None:
+    """The point ``standoff_distance`` units out from ``door`` into the street.
+
+    "Into the street" is never authored on a door node, so it is derived the
+    same two ways a route reaches the door:
+
+    * A door with a persisted edge is approached along that edge, so the
+      street direction points at its nearest non-coincident neighbour.
+    * An edgeless door is approached along the perpendicular that
+      :meth:`GraphPlanner._attach_target_door` splices -- the door projected
+      onto its containing-or-nearest backbone corridor -- so the same
+      projection is reused and the standoff lies ON the route's final
+      approach line.
+
+    Returns ``None`` when no direction can be trusted: no usable edges, or a
+    projection gap under ``minimum_gap`` (a door authored on the corridor
+    centreline has an ill-conditioned perpendicular -- which side of it is
+    "the street" is a coin flip). Callers fall back to the plain
+    steer-while-walking entry rather than aiming at a guessed point.
+    """
+    door_position = tuple(graph.nodes[door]["pos"])
+    toward: Point | None = None
+    if graph.degree(door) > 0:
+        best_gap: float | None = None
+        for neighbor in graph.neighbors(door):
+            neighbor_position = tuple(graph.nodes[neighbor]["pos"])
+            gap = distance(neighbor_position, door_position)
+            if gap >= minimum_gap and (best_gap is None or gap < best_gap):
+                best_gap, toward = gap, neighbor_position
+    else:
+        corridor = containing_or_nearest_corridor(
+            graph, door_position, backbone_only=True
+        )
+        if corridor is not None:
+            projected = corridor[2]
+            if distance(projected, door_position) >= minimum_gap:
+                toward = projected
+    if toward is None:
+        return None
+    gap = distance(toward, door_position)
+    return (
+        door_position[0] + (toward[0] - door_position[0]) / gap * standoff_distance,
+        door_position[1] + (toward[1] - door_position[1]) / gap * standoff_distance,
+    )
+
+
 def route_geometry(
     graph: nx.Graph, nodes: Iterable[Hashable]
 ) -> tuple[tuple[Point, ...], tuple[CorridorArea, ...], tuple[NodeArea, ...]]:
@@ -296,32 +393,12 @@ class GraphPlanner:
         if self.graph.degree(target) > 0:
             return
         door_position = tuple(data["pos"])
-        # (not_contained, gap) orders containing corridors first, then the
-        # smallest perpendicular distance — "the corridor whose area contains
-        # or is nearest the door position".
-        best: tuple[bool, float, Hashable, Hashable, Point, float] | None = None
-        for left, right in graph.edges:
-            left_pos = tuple(graph.nodes[left]["pos"])
-            right_pos = tuple(graph.nodes[right]["pos"])
-            if distance(left_pos, right_pos) <= 0.0:
-                # Self-loops and coincident-node edges carry no direction, so
-                # there is nothing to splice an attachment node onto and their
-                # ``t`` is meaningless. Graph editors can author them by
-                # accident; skipping is the only sane reading.
-                continue
-            projected, t = project_to_segment(door_position, left_pos, right_pos)
-            gap = distance(door_position, projected)
-            contains = corridor_area(
-                left_pos, right_pos, dict(graph.edges[left, right])
-            ).contains(door_position)
-            candidate = (not contains, gap, left, right, projected, t)
-            if best is None or candidate[:2] < best[:2]:
-                best = candidate
-        if best is None:
+        corridor = containing_or_nearest_corridor(graph, door_position)
+        if corridor is None:
             raise ValueError(
                 f"Cannot attach door {target}: the graph has no corridor edges"
             )
-        _, _, left, right, projected, t = best
+        left, right, projected, t = corridor
         edge_data = dict(graph.edges[left, right])
         original_weight = float(
             edge_data.get(

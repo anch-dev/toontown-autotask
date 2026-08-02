@@ -412,7 +412,19 @@ Per tick, in order:
    `suppress_coordinate_loss`) → `wiggle_forward` → `handler_command` →
    copy a fresh fix onto `DrivingState.position/heading`.
 9. State steering: DRIVING → `drive_tick(...)` (plan if needed, then steer);
-   ENTERING_TUNNEL → `tunnel_tick(...)`.
+   ENTERING_TUNNEL → `tunnel_tick(...)`. A tunnel is entered steering-while-
+   walking at the mouth; a STREET door is entered squarely (2026-08-02, door
+   triggers reject grazing approaches — `door_entry_applies` gates it to
+   outdoor street doors: playground doors (graph key in
+   `PLAYGROUND_GRAPH_KEYS`) and interior doors (the graph carries the
+   contract's `exit` label) keep the old hold): walk to a standoff ~6 units
+   out on the door's
+   street-side perpendicular (`navigation.door_standoff` — the same corridor
+   projection the virtual door attachment routes along, or the authored
+   approach edge; it REFUSES a centreline door rather than guessing a side,
+   falling back to the old arcing entry), rotate in place until facing the
+   door, then hold forward only until the blackout. Phase state is
+   `DrivingState.door_entry`, reset by `invalidate_route()`.
 10. Render dashboard, record telemetry, sleep to frame budget.
 
 Detectors see the frame/pose for the tick that is *about to be steered*.

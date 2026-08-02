@@ -77,7 +77,11 @@ in every phase from ENTERING onwards.  A caller that passes ``give_up_s``
 progress -- its cue to ask for the book's return-to-playground reset instead
 of waiting for a user who may not be there.  The camera is still restored on
 the way out in all of them: the bot pressed Tab, so it owes the three presses
-back.
+back.  A caller that tears the machine down for that reset must take the debt
+with it -- the teleport leaves the building without ever crossing the door,
+so :data:`CAMERA_OUT` never fires -- which is what :attr:`IndoorVisit.camera_owed`
+is for: read it before dropping the machine, and pay the
+:data:`CAMERA_OUT_PRESSES` back once the teleport has landed.
 
 Pure and clock-injected like :mod:`building_exit`, which it owns one of: feed
 it a tick and apply the action it returns.  Stdlib only -- the spawn table is
@@ -389,6 +393,21 @@ class IndoorVisit:
         walking to the NPC and walking back out are ordinary planned missions.
         """
         return self.phase in (APPROACHING, LEAVING)
+
+    @property
+    def camera_owed(self) -> bool:
+        """Was the camera switched to the indoor angle and never switched back?
+
+        True from the tick :data:`CAMERA_IN` was raised (the ENTERING ->
+        CAMERA edge) until :meth:`_finish` has raised :data:`CAMERA_OUT`.
+        For the caller that tears this machine down mid-visit -- the
+        return-to-playground reset, which teleports the toon out without ever
+        crossing the door -- the Tab presses are a debt the teleport does not
+        cancel: the camera cycle is client state, not zone state, so the toon
+        lands in the playground still :data:`CAMERA_OUT_PRESSES` short of the
+        default angle.
+        """
+        return self.phase != ENTERING and not self._camera_restored
 
     @property
     def wants_ui(self) -> bool:

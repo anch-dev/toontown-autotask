@@ -16,6 +16,117 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-46: the bot parks its pointer on the next page's button and blinds itself — MITIGATED 2026-08-02
+
+*FM-41's trap one step worse. There the parked cursor put the CLOSE cross into
+its gold rollover image and the fix was reading both states; here the pointer
+graphic sits ON the forward arrow and there is nothing left to read.*
+
+**Seen:** live 2026-08-02 ~22:27, Visit Will Wiseacre (Loopy Lane, indoor0).
+No recording flushed; the evidence is the user's screen video
+(`~/Videos/2026-08-02 22-18-32.mp4`, the visit spans t≈510 s to the end) and
+the dashboard in it. The toon entered, the reader worked the conversation
+("NPC: next line (clicked frame (619, 152))" on the panel), and then a 5-line
+balloon — "Why, you can teleport to your friends using the Friends List, or to
+any neighborhood using the Shticker Book." — sat unclicked while the machine
+moved on to `LEG 1/1 indoor0 -> exit | WAITING FOR COORDINATES | WIGGLING
+FORWARD`. The balloon covered the coordinate ROI (the dashboard's OCR crop
+shows the balloon's own text), so the walk-out leg had no coordinates and the
+run wedged, eventually escalating through a book reset that a battle-formed
+Options phone turned into open Settings (FM-43's tail).
+
+**Root cause:** consecutive dialogue pages draw their page button on the same
+few pixels. The video's geometry, calibrated against a frame where the OCR
+read succeeded (ROI y 78..175 as the ruler), puts this page's forward arrow at
+frame ≈(620, 150) — the previous click was (619, 152), and `pyautogui.click`
+leaves the pointer where it clicked. The pointer graphic covers the ~9 px
+glyph whole (the video shows a sliver of blue peeking out from under the
+cursor), so `_find_button` finds no paint blob, `detect_dialogue` reports the
+balloon present but button-less, `identify` correctly refuses to call that
+actionable (the button IS the discrimination — 0 false positives over 7622
+frames rest on it), and `npc_interaction`'s quiet clock — armed, because
+earlier pages WERE recognised — ended the conversation. Every layer behaved
+as designed; the bot's own hand was on the screen. Ruled out on the same
+video: the balloon's size and edge gates (top edge lands at frame y≈13,
+inside `BALLOON_EDGE_MARGIN`'s reach only below y=3; width/height/aspect all
+pass with margin).
+
+**Fix (two ends, `indoor_ui_actions.py`):** every dialogue click now parks
+the pointer at a neutral corner afterwards (`park_pointer`, `PARK_POINT_FRAC`
+= bottom-left, where no reader looks), and `NpcUiSession.read` heals the
+stale-pointer case the click path cannot bracket — a present, button-less
+balloon with the OS pointer inside its box gets the pointer moved off, no
+click issued from memory, and the next throttled scan sees the button through
+the ordinary path (`_unhide_button`). FM-41's "parking is not the fix" note
+still stands for what it was about — the rollover reader is still needed for
+the hover an intentional click causes — but occlusion cannot be read around,
+only removed. Verified by unit tests (`PointerParkingTests`, session heal
+tests); wants a live multi-page conversation to confirm end-to-end.
+
+## FM-45: the bot wins a fight and never notices, again — two 9-bearing rows starve the 3-of-4 exit — MITIGATED 2026-08-02
+
+*FM-37 one row worse. Its mitigation assumed at most one coordinate row would
+be unreadable at a time; a pose can hold two.*
+
+**Seen:** live 2026-08-02 (dashboard screenshot, no recording; the pose is
+what makes it reproducible). A Loopy Lane RECOVER hunt won a fight and the
+toon stood free at `(-495.455, 34.326, -0.475) H: 49.782` with the F1 bubble
+plainly on screen — coordinate detector confidence 0.916, all four baselines
+found. The battle panel read `coords: unreadable (in battle)` on every frame;
+the runner sat in BATTLE for over a minute, headed for `max_wait_ticks` →
+`stalled` → book reset with the defeat unbanked, exactly FM-37's tail.
+
+**Cause.** `x = -495.455` and `H: 49.782` are precisely the rows containing a
+`9` — the digit FM-37's closing note says the bank cannot read with margin at
+bubble size (0.0037–0.0138 against `minimum_margin` 0.015). Both rows were
+therefore value-rejected — correctly, per FM-4 — on every frame of a standing
+toon, so only y/z parsed and `coordinate_panel_readable`'s two clauses (3 of 4
+rows parsed; x-and-y) both starved, forever. The dashboard shows the
+distinction that matters: the annotated crop draws every glyph green (score ≥
+0.28 — margin is drawn nowhere), while the authoritative `lines:` readout has
+the x and h slots empty.
+
+**Fix.** `combat_controller.coordinate_panel_readable` gains a genuinely
+structural clause: rows **registered** by the detector (digit slots + a
+decimal anchor on a shared baseline — `DetectionResult.baselines`, which the
+FM-42 placeholder path emits even for value-rejected rows) count toward
+`EXIT_COORD_ROWS`, provided at least `EXIT_PARSED_ROWS` (**2**) rows actually
+parsed. Both old clauses are kept, so no exit that fired before can regress.
+
+**Two parsed rows, not one, and that number is measured.** Scored FM-37-style
+over the 19 recordings on disk 2026-08-02 (21 747 BATTLE-state frames: 8 408
+in-fight by `find_panel` ground truth with panel segments ≤ 25 s merged,
+13 339 free tails/phantoms; consecutive accepts at the 0.4 s cadence,
+phase-swept, worst phase):
+
+| rule | in-fight accepts | worst in-fight run (8 fires) | free blocks fired |
+|---|---|---|---|
+| shipped (3-of-4 ∪ x&y) | 55 | 7 † | 11 of 19 |
+| + structure, ≥1 parsed | 424 | **12 — fires mid-fight** | 12 of 19 |
+| + structure, ≥2 parsed (**ships**) | 58 | 7 † | 12 of 19 |
+
+The ≥1 variant fails because of a hazard FM-37's recordings never showed: the
+round-movie camera parks a fully drawn bubble inside the ROI for ~5 s
+mid-fight (`20260731-092044` rec_176473859–176478921, `20260731-183120`
+rec_22188765–22193703, both ending < 0.3 s before the next CHOOSING panel),
+during which exactly ONE row parses — z or h — frame after frame. † The old
+rule's 7 is not a near-miss: eyeballed, that stretch (`20260801-212849`
+rec_29246156+) is a toon standing free between two fights < 25 s apart that
+the segment-merge glued together — the healthy exit firing, cut short by the
+state change. The FM-45 frame itself (y+z parsed, 4 registered) exits under
+the shipping rule.
+
+Regression tests: `test_combat.CoordinatePanelReadableTests` (the FM-45
+shape, the round-movie shape, structure-without-parses, parses-without-
+structure). Scoring scripts in the session scratchpad; re-run needs only
+`recordings/` and mirrors `measure_battle_exit.py --coords`.
+
+**Still open, same as FM-37:** the digit bank's `9` is the root cause and
+still starves the planner/follower whenever a standing pose contains one; and
+a pose could in principle reject THREE rows (three 9-bearing values), which
+would starve even this rule — the active-probe idea (wiggle to change the
+digits, FM-21's pattern) is the known next step if that is ever seen.
+
 ## FM-44: a VISIT task reads as a cog hunt — the header vote was a coin flip — MITIGATED 2026-08-01
 
 *Observed 2026-08-01 on a fresh capture of a card the reader had always got
@@ -158,12 +269,35 @@ reward) ≥ 0.96; sweep numbers above. Unit coverage:
 `TestOptionsIconGuard` in `test_book_reset.py` (golden detection, negative
 corners, machine hold/give-up/resume, blocking-flow wait, handler battle hold).
 
-**Left open.** The window between the fight's phases — attack movies hide the
-gag panel AND put the timer, not the phone, in the corner — is covered by
-neither guard: a reset entered exactly there clicks a dead corner, exhausts
-its retries and escalates to a clean park, which is the acceptable ending.
-The stall watchdog firing on a frozen pre-battle panel at all is FM-15's
-remaining "wait out an unexplained coords freeze" work, not this fix's.
+**Tightened 2026-08-02, three ways** (`corner_serves_book`, BOOK_RESET.md has
+the measurements):
+
+* **The negative rule became a positive one**: the corner is clicked only
+  once the book ICON itself masked-matches there, closed ("?" book) or hover
+  (open book + red arrow, the bot's-own-cursor rollover) state — so the
+  attack-movie window, transition fades and every UI state no capture has
+  shown are all refused by construction, not just the one phone the old
+  guard knew. Real icons 0.926–1.0 across bark / grass / indoor / occluded
+  backdrops, worst fake 0.882 (the phone, indoors), threshold 0.90. A
+  template-less install degrades to the old phone-negative rule.
+* **The machine's hold is now INDEFINITE** (the old 60 s
+  `options_wait_timeout` escalation is gone from the tick path; the blocking
+  `open_book` keeps it because a blocking call must return): the icon is
+  hidden exactly while something another detector owns is happening, so the
+  fight/transition/reward resolves through its own channel and the reset
+  resumes — a timer would escalate at precisely the moments patience fixes.
+* **The Settings panel FM-43 leaves behind is dismissed, not waited out**
+  (`detect_settings_page` → the SETTINGS stage clicks the panel's blue close
+  X): it never clears on its own, and it is what a killed run or a pre-guard
+  reset parks the screen on. Settings pages score 0.9976–1.0 on the X
+  template vs 0.607 for the worst non-settings frame, threshold 0.80.
+
+**Left open.** The stall watchdog firing on a frozen pre-battle panel at all
+is FM-15's remaining "wait out an unexplained coords freeze" work, not this
+fix's. And the indefinite hold trades a clean escalation for patience: a
+corner that never confirms for a reason no other detector owns now waits
+(loudly, one log line every 30 s) instead of parking — the accepted cost of
+never again clicking blind.
 
 ## FM-42: the X coordinate loses its minus sign — a 5x3 minus is not "no sign" — MITIGATED 2026-07-29
 

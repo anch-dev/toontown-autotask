@@ -51,6 +51,11 @@ def _default_escape_pressed() -> bool:
 # How many of the coordinate panel's four numeric rows must PARSE for the
 # panel to count as on screen.  See :func:`coordinate_panel_readable`.
 EXIT_COORD_ROWS = 3
+# The structural fallback (FM-45): rows REGISTERED (structure found) may
+# stand in for rows parsed, provided at least this many rows parsed too.
+# One is not enough: the round-movie camera shows a bubble that parses
+# exactly one row for seconds at a time (see the docstring's measurement).
+EXIT_PARSED_ROWS = 2
 
 
 def coordinate_panel_readable(result) -> bool:
@@ -99,11 +104,40 @@ def coordinate_panel_readable(result) -> bool:
     mid-fight), which is why the number that matters is the longest in-fight
     run: 1 of 8.  Not a licence to lower ``exit_coords_reads`` — the margin IS
     the debounce.
+
+    FM-45 (2026-08-02) is FM-37 one row worse, and why parsed rows alone are
+    not the structural test the paragraph above claims: the toon finished a
+    fight standing at ``x = -495.455, h = 49.782`` — TWO rows containing the
+    ``9`` the digit bank cannot read with margin at bubble size — so only
+    ``y``/``z`` parsed, forever, and the exit starved until ``max_wait_ticks``
+    reset the run.  But the detector had *registered* all four rows (digit
+    slots + a decimal anchor on a shared baseline — the FM-42 placeholder path
+    keeps a value-rejected row in its slot) and reported their baselines at
+    confidence 0.916.  So the structural clause counts REGISTERED rows,
+    ``result.baselines``, and asks only ``EXIT_PARSED_ROWS`` (2) of them to
+    parse.
+
+    TWO parsed rows, not one, and the difference is measured, not aesthetic
+    (2026-08-02, 21 747 BATTLE-state frames over the 19 recordings then on
+    disk, ground truth from ``find_panel`` with panel segments <= 25 s apart
+    merged into one fight): the round-movie camera parks a fully drawn bubble
+    inside the ROI for stretches of ~5 s mid-fight (``20260731-092044``,
+    ``20260731-183120``), during which exactly ONE row parses — z or h —
+    frame after frame.  With ``>= 1`` the structural clause accepts those
+    stretches, worst in-fight run 12 of the 8 the debounce needs: a live
+    false exit.  With ``>= 2`` the movie windows are rejected and the worst
+    in-fight run is 7, identical to the shipped rule's — while the FM-45
+    frame (y+z parsed, four rows registered) exits, and one more post-fight
+    block than the old rule fires on the free set (12 of 19).
     """
     coordinates = getattr(result, "coordinates", None) or {}
     if len(coordinates) >= EXIT_COORD_ROWS:
         return True
-    return "x" in coordinates and "y" in coordinates
+    if "x" in coordinates and "y" in coordinates:
+        return True
+    baselines = getattr(result, "baselines", None) or ()
+    return (len(baselines) >= EXIT_COORD_ROWS
+            and len(coordinates) >= EXIT_PARSED_ROWS)
 
 
 def _default_coords_probe() -> Callable[[object], bool]:
