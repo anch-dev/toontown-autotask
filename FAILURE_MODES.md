@@ -16,6 +16,171 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-50: an on-screen 0 reads as a confident 6 — the badge argmax has no margin — MITIGATED 2026-08-03
+
+*FM-35's outcome (an empty bag passes the START gate) through the opposite
+door: not an abstention nobody mentioned, but a wrong number stated with
+confidence.*
+
+**Seen:** live capture 2026-08-03 (`reference_ui/gag_page_level3_no_gags.png`,
+levels 1-3 unlocked, every count 0, sticky note 0/25). The reader returned
+`THROW 1:0 2:0 3:6 | SQUIRT 1:0 2:0 3:0` — and THROW's deciding cell reading
+6 means the track is not LOW, so `sufficient` held and a toon with **zero
+gags** passed the START gate silently. The user's question was the right one:
+the two level-3 zeros are the *same glyph* — why does only one misread?
+
+**Cause.** The two badge windows sit one row-pitch apart, so they sample the
+glyph at different sub-pixel phases and the anti-aliased skirt crosses the
+`DIGIT_MAX_SAT` mask differently — the masks come out `.###../##..#./…` vs
+`.##.#./##..#./…`. At ~6x8 px the rendered "0", "6" and "9" are the same ring
+give or take a pixel, so shape-normalised IoU packs all three within
+hundredths and the argmax flips on that phase alone: THROW L3 scored
+**6:0.650, 9:0.643, 0:0.634** (wrong, margin 0.007) while SQUIRT L3 scored
+**0:0.594, 9:0.584** (right, margin 0.010 — the same coin flip landing
+heads). `_Atlas.match_digit` took the argmax with **no margin test** — the
+gap `parse_card` is documented as still having, and the rule `laff_reader`
+and `indoor_visit.match_interior` both already apply.
+
+**Fix (`gag_reader.MIN_DIGIT_MARGIN` 0.025):** a non-bar glyph whose winner
+beats the runner-up by less than the floor abstains. Measured over all 28
+known glyphs on the six captures: every CORRECT read wins by ≥ 0.042, the
+wrong 6 by 0.007 and the lucky 0 by 0.010 — a 4x gap, floor mid-gap. The
+"1"-bar path keeps its no-margin sanity check (the aspect rule narrowed the
+alphabet to one before the matcher was asked). Both level-3 cells now
+abstain — deliberately including the one that was right by luck — which
+lands both tracks in `GagStock.unread_tracks`, the loud FM-35 degradation
+preflight warns about, where the wrong count was silent everywhere (it also
+poisoned the dashboard's Gags row and `restock_order`'s top-ups). All 26
+previously-correct reads are unchanged. Regression:
+`test_gag_reader.NearTieAbstainsTests`, including a corpus sweep that fails
+if a template or mask change compresses the 0.042/0.025 gap.
+
+**Still open:** the margin abstains rather than *reads* the 0. Reading it
+needs what `laff_reader` did — grey-level, aligned matching instead of a
+binarised shape-normalised IoU — and a capture of a real 6 or 9 badge to
+calibrate against, which no reference yet shows.
+
+## FM-49: gags spent mid-run never route to the gag shop — the START gate is the only gag check — MITIGATED 2026-08-03
+
+**Seen:** live (user report, 2026-08-03): "the bot does not go to the gag shop
+once it realizes it's out of gags mid run." A hunt long enough to empty both
+attack tracks kept hunting: every battle folds its post-fight bag into
+`init_report.gags` (FM-40's seam, working as designed), but the ONLY consumer
+of the sufficiency rule was `preflight.evaluate` — which runs at START and
+never again. So the bot knew the bag was empty, displayed it on the Gags row,
+and drove into the next fight anyway, where an unwinnable battle ends in a
+flee/timeout → reset → resume → still gagless, around again until
+`max_resets` failed the task.
+
+**Cause.** The restock machinery (`RestockTrip` / `restock_tick`) was built
+for the START flow, where the executor is held BEFORE activation —
+`TaskExecutor.hold` deliberately did nothing to a running task ("a hold placed
+on an already-running task is not a thing today"), and nothing re-evaluated
+`GagStock.sufficient` between START and the next START.
+
+**Fix (three seams).** `TaskExecutor.post_update` now goes inert while held —
+an ACTIVE executor can be suspended without it mis-reading the detour
+mission's DONE as its own task arriving — and the new
+`TaskExecutor.resume_from_detour` re-plans the SAME task from wherever the
+toon stands with the tally preserved (the `"resume"` pending, `_after_reset`'s
+mechanism, applied immediately so the trip's stale terminal DONE is never
+observed). The loop's new `maybe_start_midrun_restock` applies the START
+gate's own rule each driving tick to the freshest stock: executor active in
+RUN phase, plain ACQUIRING/DRIVING tick, no return leg, stock read
+insufficient → hold, drive the same `RestockTrip` detour
+(`resume_task=True`), work the counter, resume. It runs AFTER `post_update`
+(the fight that emptied the bag banks its defeat first) and a started trip
+ends the tick (a mission swap invalidates the computed directive). An
+unroutable shop denies ONCE per battle (`midrun_restock_denied`) rather than
+retrying every tick. Because the trigger also fires on a task resumed after a
+reset, the flee-loop above now converges: fled fight → reset (in place, FM-48)
+→ resume in the playground → shop trip → hunt continues stocked. Verified:
+`test_task_executor.MidRunRestockTests` (suspension freezes the tally and
+consumes nothing; resume re-plans with defeats preserved and re-arms the
+runner before any post_update can look); full suite green. Live read pending.
+
+## FM-48: a fled battle's reset Go-Homes to the estate from the very playground RUN landed in — MITIGATED 2026-08-03
+
+**Seen:** live (user report, 2026-08-03): running away from a street battle
+teleports the toon to the playground, but no graph transition follows — the
+ran-away escalation lands in RESET with `CurrentArea` still naming the street,
+the book's map page draws no "Back to Playground" button (there is nowhere to
+go back to), and the FM-31 detour fires: Go Home → estate load → re-open the
+book → Back to Playground → arrive where the toon was already standing. The
+better part of a minute of teleports, per fled fight ("go home → back to
+playground spam", the user's notes).
+
+**Cause.** The reset machine's missing-button branch had one answer (the
+Go Home round trip) because it could not tell WHY it was running: for a wedged
+toon the round trip is the whole point (it physically moves the toon, FM-31),
+while for a post-RUN toon it is pure waste. The location read already
+distinguished the cases — `LocationReading.in_playground` — but nothing
+consulted it there.
+
+**Fix (`book_reset` + `MissionRunner.reset_context`).** The runner now stamps
+WHY at every entry into RESET/RETURNING (`anomaly:<kind>`,
+`escalated:<state>`, `requested:<reason>`, `returning`), and the registered
+`BookResetHandler` reads it (`reset_context_fn`). For causes where the game
+itself relocated the toon (`IN_PLACE_CONTEXTS`: the battle escalation, the
+RETURNING leg and its RESET retry), the machine is armed `allow_in_place`: at
+READ, a missing button **plus a location read positively naming the
+playground hub** finishes the reset by closing the book —
+`BookResetResult.in_place`, no teleport — and the handler still localizes
+(`reset_graph`) off the read, so the graph transition the RUN never produced
+happens here. Both channels must agree: an unresolved read, a street-naming
+read, or an unarmed machine all degrade to the old detour, because the
+missing-button detector being wrong must cost a round trip, not strand a
+closed book as a "completed" reset. Wedge/coords-lost causes are deliberately
+NOT whitelisted — an in-place completion changes nothing physical and would
+loop the very watchdog that fired it. Verified:
+`test_book_reset` (machine: armed+playground-read closes in place, book ends
+closed, no Go Home; flag-less, unresolved-read and street-read cases all still
+detour; street resets untouched — handler: `escalated:BATTLE` finishes in
+place with `reset_graph`, `escalated:RECOVER STUCK` still teleports) and
+`test_mission_integration.ResetContextStampTests`. Live read pending.
+
+## FM-47: the rendered fallback eats a building line as a location — "Toonfown Post Office" becomes a third "Toontown Central" — MITIGATED 2026-08-03
+
+*FM-24's lesson through a different door. There the rendered fallback answered
+"Big Wigs" to "The Cogs" on a RECOVER source; here it answered "Toontown
+Central" to a building name, and the LOCATION SCAN believed it.*
+
+**Seen:** offline 2026-08-03, on the first capture of the Postmaster Pete card
+(`reference_ui/tasks_book/toontasks_1_visit_post_office.png` — VISIT /
+Toontown Post Office / Loopy Lane / Toontown Central). The card parsed with
+`raw_lines` reading `['VISIT', 'Postmaster Pete', 'Toontown Central', 'Loopy
+Lane', 'Toontown Central']`, `building=None`, and `task_resolver` refused it —
+"VISIT task has no building name to match" — for a door that has been in the
+loopylane graph as `Toontown Post Office` all along.
+
+**Cause.** Three layers, each behaving as specified. PaddleOCR reads the
+building line as **"Toonfown Post Office"** (the Impress font's `t` passes for
+`f`; both the rec-only and pipeline paths read the identical string, so this is
+the font, not the engine). That snaps onto no location — 50.0 against
+"Toontown Central" at cutoff 72 — so the reading comes back `source='ocr'` at
+0.38, under `ACCEPT`. The composite then consults `RenderedLineReader`, which
+**cannot say "not in vocabulary"** — it returns the nearest candidate whatever
+the line says — and its rendered "Toontown" prefix matches the strip at 0.62.
+That clears `LOC_ACCEPT` (0.55), the bottom-up location scan claims the line
+as a THIRD location, and `claim_building` — whose own 85-cutoff snap against
+the graph-harvested building names reads the same misread text at **95** —
+never sees a leftover line to claim.
+
+**Fix (`task_reader.parse_card`, the location scan):** with a real OCR
+primary, a line may be claimed as a location only by an **`ocr+snap`**
+reading. A `'render'`-sourced answer there means the primary READ different
+text that snapped to nothing — evidence the line is NOT a location, the same
+asymmetry FM-24 applied to the cog source ("only evidence actually read may
+decide"). Unsnapped raw OCR caps at 0.4 confidence and cannot reach
+`LOC_ACCEPT`, so with paddle present the rule is exactly "snapped or
+leftover". Render-only installs are exempt — there every reading is
+`'render'`, and that degradation already announces itself loudly at
+`default_reader`. Verified: the card parses to the full VISIT and resolves to
+loopylane door 37 (fuzzy 100); every existing golden and book-page fixture
+still passes (they never leaned on the fallback for a location line), 329
+tests across the reader/resolver/book modules. Regression:
+`test_tasks_book.PostOfficeVisitTests`.
+
 ## FM-46: the bot parks its pointer on the next page's button and blinds itself — MITIGATED 2026-08-02
 
 *FM-41's trap one step worse. There the parked cursor put the CLOSE cross into

@@ -92,6 +92,21 @@ Phases of a single task
 
   Either way the visit is over on the confirmed exit blackout, never before.
 
+* **FISHING / SELLING** (a RECOVER_ACTIVITY / Fishing task) -- the same shape
+  as INSIDE, one storey down.  The dock mission ends by ARRIVING on the boards
+  (a dock is a place to stand, not a door to cross), and
+  :class:`fishing_session.FishingSession` then owns every tick with the
+  controls off: cast, dismiss the catch cards, and click the red X when the
+  bucket is full or the jellybeans run out.  SELLING walks to the fisherman --
+  the tick is handed back for that, it is an ordinary planned mission -- and
+  :class:`fishing_session.SellStop` clicks *Sell All*, which both empties the
+  bucket and refills the beans the casting spent.  Then the book decides,
+  through the same VERIFY phase a RECOVER hunt uses and for the same reason:
+  what drops is random, so the bot's own count is not evidence and only the
+  page can say the task is over.  A book that says "not yet" walks the toon
+  back to the dock (:meth:`TaskExecutor._back_to_the_dock`), bounded by
+  ``max_fishing_rounds`` because nothing else bounds it.
+
   *Entering the building is not completing the task, and neither is reaching
   the NPC.*  The executor used to drive a
   :class:`~door_recovery.DoorRecoveryHandler` straight back out of the door and
@@ -128,6 +143,7 @@ from typing import Any, Callable, Optional
 
 import battle_report
 from building_exit import BuildingExitWatcher
+import fishing_session
 import indoor_visit
 import npc_interaction
 from mission_contracts import TickSnapshot
@@ -217,12 +233,19 @@ class ExecutorTick:
     with the controls deliberately off so the toon cannot wander while the NPC
     panel is worked (see :func:`street_runtime.tap_key`).
 
-    ``ui_action`` is one of `npc_interaction`'s NPC-UI actions, relayed for the
-    loop to perform -- clicking a speech balloon, picking a task card, buying
-    gags.  It is relayed rather than done here for the same reason the camera
+    ``ui_action`` is one of `npc_interaction`'s NPC-UI actions or
+    `fishing_session`'s, relayed for the loop to perform -- clicking a speech
+    balloon, picking a task card, buying gags, dismissing a catch card, casting
+    a line.  It is relayed rather than done here for the same reason the camera
     and the indoor missions are: this class owns no mouse, and keeping it that
     way is what lets the whole executor be tested with no cv2 and no game.
     ``ui_point`` carries the click for :data:`npc_interaction.ADVANCE_DIALOGUE`.
+
+    ``ui_point2`` and ``ui_label`` are additive, for the one action that is not
+    a click: a cast is a DRAG, so it needs a release point as well as a press
+    point (:data:`fishing_session.CAST`).  Two nullable fields rather than a
+    tuple or a new dataclass, because the relay in `navigate_mission.main` is
+    three lines and every consumer of the old shape keeps working untouched.
     """
 
     handled: bool = False
@@ -233,6 +256,8 @@ class ExecutorTick:
     tap: Optional[tuple[str, int]] = None
     ui_action: Optional[str] = None
     ui_point: Optional[tuple[int, int]] = None
+    ui_point2: Optional[tuple[int, int]] = None
+    ui_label: str = ""
 
 
 def _forward_command() -> ControlCommand:
@@ -249,6 +274,13 @@ class TaskExecutor:
     RUN = "RUN"
     VERIFY = "VERIFY"
     INSIDE = "INSIDE"
+    # The two stops of a fishing trip. FISHING is the dock (parked, controls
+    # off, `fishing_session.FishingSession` driving); SELLING is the walk to
+    # the fisherman and the Sell All click. Both mirror INSIDE exactly: a pure
+    # machine decides, the executor relays, and the tick is handed back to the
+    # loop only while a mission this phase asked for is really being driven.
+    FISHING = "FISHING"
+    SELLING = "SELLING"
 
     def __init__(
         self,
@@ -269,6 +301,8 @@ class TaskExecutor:
         max_verify_rounds: int = 6,
         read_ui: Optional[Callable[[Optional[str]], Any]] = None,
         indoor_give_up_s: Optional[float] = indoor_visit.DEFAULT_GIVE_UP_S,
+        read_fishing: Optional[Callable[[], Any]] = None,
+        max_fishing_rounds: int = 12,
         log: Callable[..., None] = print,
     ) -> None:
         self.runner = runner
@@ -300,6 +334,19 @@ class TaskExecutor:
         # not evidence -- the bot never looked -- and the old wait-for-the-user
         # behaviour is the only honest option. None disables it outright.
         self.indoor_give_up_s = indoor_give_up_s
+        # ``read_fishing() -> fishing_vision.FishingReading | None`` -- the
+        # loop's throttled look at the fishing UI. None (no reader wired, or a
+        # tick it chose to skip) means "I did not look", which `fishing_session`
+        # treats quite differently from "nothing was there". Without one a
+        # fishing task cannot run at all, and the FISHING phase says so and
+        # escalates rather than standing on a dock forever.
+        self.read_fishing = read_fishing
+        # How many dock -> sell -> book laps before the trip is parked for a
+        # human. The book alone decides when a fishing task is done (the item
+        # drops at random, so there is no tally), which means nothing else
+        # bounds the loop -- exactly the shape `preflight.RestockTrip.max_rounds`
+        # exists for.
+        self.max_fishing_rounds = max_fishing_rounds
         self.log = log
 
         self.active = False
@@ -361,6 +408,14 @@ class TaskExecutor:
         self._camera_owed = False
         self._awaiting_camera = False
         self._camera_clear_since: Optional[float] = None
+        # The fishing trip: the dock machine, the fisherman machine, whether
+        # the walk to the fisherman has landed, and how many laps have been
+        # made. ``fishing_rounds`` survives a reset on purpose -- a trip that
+        # resets away and resumes has still spent the lap.
+        self._fishing: Optional[fishing_session.FishingSession] = None
+        self._sell: Optional[fishing_session.SellStop] = None
+        self._at_fisherman = False
+        self.fishing_rounds = 0
 
     # ------------------------------------------------------------------
     # Pre-update: activation + deferred mission swaps (must precede update)
@@ -386,6 +441,37 @@ class TaskExecutor:
     def release(self) -> None:
         """The detour is over (finished, cancelled or failed) -- resume duty."""
         self._held_reason = None
+
+    def resume_from_detour(self, position: Any = None) -> bool:
+        """A mid-run gag-shop detour is over -- re-plan the SAME task from here.
+
+        The mid-run twin of :meth:`_after_reset`'s resume (same task, fresh
+        plan, tally preserved via the ``"resume"`` pending), without spending
+        a reset: the toon is standing outside the shop it just restocked at,
+        which is a perfectly startable place, and the detour was the bot's own
+        idea rather than a recovery.  False = there was nothing to resume (the
+        executor was never suspended mid-task) or the re-plan failed, which
+        parks with the reason exactly as a failed post-reset re-plan does.
+        """
+        self.release()
+        if not self.active or self.task is None:
+            return False
+        if position is None:
+            position = self._last_position
+        try:
+            plan = self._plan_task(self.task, position)
+        except Exception as exc:
+            self._park_failed(f"cannot re-plan after the gag shop: {exc}")
+            return False
+        self.log(f"executor: restocked -- resuming {plan.describe}")
+        # Applied IMMEDIATELY, not left for the next pre_update: the runner is
+        # still parked on the shop trip's terminal DONE, and a post_update on
+        # this very tick would read that DONE as the TASK arriving (a COG plan
+        # acks on it). _start_plan loads the fresh mission, which re-enters
+        # ACQUIRING before anything else can look.
+        self._pending = ("resume", plan)
+        self._apply_pending(position)
+        return True
 
     def pre_update(self, position: Any = None) -> None:
         self._last_position = position
@@ -466,6 +552,10 @@ class TaskExecutor:
         # task started, and the next reset landing is still the place to fix it.
         self._awaiting_camera = False
         self._camera_clear_since = None
+        self._fishing = None
+        self._sell = None
+        self._at_fisherman = False
+        self.fishing_rounds = 0
         self.resets = 0
         self.failure_reason = None
         self._prev_state = None
@@ -527,6 +617,8 @@ class TaskExecutor:
             self.phase = None
             self._exit_watcher = None
             self._indoor = None
+            self._fishing = None
+            self._sell = None
             self.runner.park()
             self._notify_finished(pending[1] if len(pending) > 1 else None)
         elif kind == "park_fail":
@@ -536,10 +628,15 @@ class TaskExecutor:
             # along with anything a book verification already calibrated.
             defeats, resets = self.defeats, self.resets
             required, rounds = self.required, self.verify_rounds
+            # A fishing lap already spent is still spent: a trip that reset
+            # away and came back must not get its whole budget again, or the
+            # bound the budget exists to be is not one.
+            laps = self.fishing_rounds
             verify_next = self._verify_after_reset
             self._start_plan(pending[1])
             self.defeats, self.resets = defeats, resets
             self.required, self.verify_rounds = required, rounds
+            self.fishing_rounds = laps
             if verify_next:
                 # The reset was the way OUT of a battle that interrupted the
                 # book check, so the check is what still has to happen -- not
@@ -568,9 +665,20 @@ class TaskExecutor:
             self._last_position = position
         if not self.active:
             return ExecutorTick(handled=False)
+        if self.held:
+            # A mid-run detour (the gag-shop restock) owns the runner: the
+            # mission being driven is NOT this task's, so observing it would
+            # mis-count its DONE as the task's arrival (a VISIT would begin
+            # its INSIDE phase at the gag shop). Stay inert -- tally, phase
+            # and _prev_state frozen -- until resume_from_detour re-plans.
+            return ExecutorTick(handled=False)
         state = getattr(directive, "state", None)
         if self.phase == self.INSIDE:
             tick = self._step_inside(directive, snapshot, position)
+        elif self.phase == self.FISHING:
+            tick = self._step_fishing(directive, snapshot, position)
+        elif self.phase == self.SELLING:
+            tick = self._step_selling(directive, snapshot, position)
         elif self.phase == self.VERIFY:
             tick = self._step_verify(directive, snapshot, position)
         else:
@@ -773,6 +881,10 @@ class TaskExecutor:
                 # Through the door: the toon is inside and the rest of the visit
                 # (the NPC) is the user's. Wait for them to walk back out.
                 return self._begin_inside(directive, snapshot, position)
+            if self.plan is not None and self.plan.kind == "FISH":
+                # Standing on the dock. The fishing UI comes up by itself and
+                # the rest of the lap is the fishing machine's.
+                return self._begin_fishing(directive, snapshot, position)
             # A cycling COG mission should not reach DONE; treat it as complete.
             self._complete_task(position)
             return ExecutorTick(handled=True, release_keys=True)
@@ -853,7 +965,13 @@ class TaskExecutor:
         self.phase = self.VERIFY
         self._verify_started = False
         self._verify_since = getattr(snapshot, "now", None)
-        self.phase_text = f"checking the book ({self.defeats}/{self.required})"
+        # A countless hunt has no tally to print -- a fishing trip's
+        # ``required`` is None outright -- and "(0/None)" on the dashboard
+        # reads as a bug rather than as a book check.
+        self.phase_text = (
+            f"checking the book ({self.defeats}/{self.required})"
+            if self._count_is_evidence() else "checking the book"
+        )
         self.log("executor: believed done -- verifying against the book")
         return ExecutorTick(handled=True, release_keys=True)
 
@@ -924,7 +1042,7 @@ class TaskExecutor:
                 # The expected answer while a countless hunt is still running:
                 # keep going, and do NOT spend a verify round on it.
                 self.log("executor: the book still lists the task -- back to hunting")
-                self._resume_run()
+                self._resume_after_book()
             else:
                 self._verify_inconclusive(
                     reading.error
@@ -954,19 +1072,27 @@ class TaskExecutor:
 
         # Counted only here, on an actual disagreement -- a check deferred by a
         # battle or a reset must not spend one.
-        self.verify_rounds += 1
-        if self.verify_rounds >= self.max_verify_rounds:
-            # The tally and the book have now disagreed this many times, so the
-            # count is wrong systematically (defeating the wrong cog for a
-            # WANTED task looks exactly like this) -- stop and say so.
-            self._park_failed(
-                f"the book still reads {banked}/{needed} after "
-                f"{self.verify_rounds} checks -- the defeats are not counting"
-            )
-            return ExecutorTick(handled=True, release_keys=True)
+        #
+        # And only when the count IS evidence. For a countless hunt -- a
+        # RECOVER, a fishing trip -- "not done yet" is the expected answer on
+        # every lap rather than a disagreement, because the bot's own tally
+        # never claimed otherwise: it came here to ASK. Spending a round on
+        # that parks a perfectly healthy fishing run six buckets in, and those
+        # laps are bounded by ``max_fishing_rounds`` instead.
+        if self._count_is_evidence():
+            self.verify_rounds += 1
+            if self.verify_rounds >= self.max_verify_rounds:
+                # The tally and the book have now disagreed this many times, so
+                # the count is wrong systematically (defeating the wrong cog for
+                # a WANTED task looks exactly like this) -- stop and say so.
+                self._park_failed(
+                    f"the book still reads {banked}/{needed} after "
+                    f"{self.verify_rounds} checks -- the defeats are not counting"
+                )
+                return ExecutorTick(handled=True, release_keys=True)
 
-        self.log(f"executor: not done ({banked}/{needed}) -- back to hunting")
-        self._resume_run()
+        self.log(f"executor: not done ({banked}/{needed}) -- back to work")
+        self._resume_after_book()
         return ExecutorTick(handled=True, release_keys=True)
 
     def _verify_wait(self, now: Optional[float], position: Any) -> ExecutorTick:
@@ -1019,7 +1145,7 @@ class TaskExecutor:
                 f"executor: verification inconclusive ({why}) -- "
                 "nothing to trust but the book, back to hunting"
             )
-            self._resume_run()
+            self._resume_after_book()
             return
         self.log(f"executor: verification inconclusive ({why}) -- trusting my count")
         self._complete_task(position)
@@ -1029,6 +1155,21 @@ class TaskExecutor:
         self._verify_started = False
         self._verify_since = None
         self.phase_text = self._run_phase_text()
+
+    def _resume_after_book(self) -> None:
+        """Back to work because the BOOK said not yet -- not because of a STOP.
+
+        Distinct from :meth:`_resume_run`, which the deferrals (a battle, a
+        reset, an IDLE mid-check) use: those must leave the mission alone,
+        because something else is driving the toon and ``_after_reset`` will
+        re-plan.  This one is the book's verdict, and for a fishing trip the
+        verdict means "go and fish another bucket", which needs a mission
+        loading.  A cog hunt's mission is still cycling underneath, so for it
+        the two are the same thing.
+        """
+        self._resume_run()
+        if self.plan is not None and self.plan.kind == "FISH":
+            self._back_to_the_dock()
 
     # ------------------------------------------------------------------
     # Inside the building: the user's half of a visit
@@ -1375,12 +1516,21 @@ class TaskExecutor:
         self, *, tap: Optional[tuple[str, int]] = None,
         ui_action: Optional[str] = None,
         ui_point: Optional[tuple[int, int]] = None,
+        ui_point2: Optional[tuple[int, int]] = None,
+        ui_label: str = "",
     ) -> ExecutorTick:
         """Stand still indoors: keys released, controls off, optional tap."""
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False, tap=tap,
-            ui_action=ui_action, ui_point=ui_point,
+            ui_action=ui_action, ui_point=ui_point, ui_point2=ui_point2,
+            ui_label=ui_label,
         )
+
+    # The same tick, somewhere that is not indoors: parked on a fishing dock or
+    # up against the fisherman. One implementation, two names, because "parked
+    # inside" is what every existing caller and test calls it and a dock is
+    # emphatically not inside.
+    _parked = _parked_inside
 
     def _load_indoor(
         self, mission: Any, on_failure: Callable[[], None], what: str
@@ -1401,6 +1551,269 @@ class TaskExecutor:
             self.phase_text = (
                 self._indoor.describe() if self._indoor is not None else what
             )
+
+    # A mission loaded over the task's own, for a phase that needs one leg of
+    # walking in the middle of a wait: the indoor approach/exit, and both legs
+    # of a fishing trip. Same fallback contract -- report the failure by
+    # calling ``on_failure``, never by raising -- so the phase decides what a
+    # dead route means rather than the loader.
+    _load_side_mission = _load_indoor
+
+    # ------------------------------------------------------------------
+    # Fishing: the dock, the fisherman, and back round again
+    # ------------------------------------------------------------------
+
+    def _begin_fishing(
+        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
+    ) -> ExecutorTick:
+        """On the dock: hand the tick to :class:`fishing_session.FishingSession`.
+
+        The mission ends by ARRIVING (the dock leg is not drive-through -- a
+        dock is a place to stand, not a door to cross), so its DONE is the toon
+        on the boards with the fishing UI about to appear.  Everything from
+        here is parked with the controls off: the fishing UI pins the toon in
+        place anyway, and a key pressed into it would only fight the game.
+        """
+        self.phase = self.FISHING
+        self.fishing_rounds += 1
+        self._fishing = fishing_session.FishingSession()
+        self._sell = None
+        self._at_fisherman = False
+        self.phase_text = self._fishing.describe()
+        self.log(
+            f"executor: on the dock -- fishing (lap {self.fishing_rounds}"
+            f"/{self.max_fishing_rounds})"
+        )
+        if self.read_fishing is None:
+            # Nothing can read the pond, so nothing here can drive it. Say so
+            # rather than park on a dock waiting for a reading that is never
+            # coming -- the same honesty `indoor_visit` owes an ungraphed room.
+            self.log(
+                "executor: no fishing reader is wired -- I cannot fish; "
+                "cast by hand or restart with fishing available"
+            )
+        return self._step_fishing(directive, snapshot, position)
+
+    def _step_fishing(
+        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
+    ) -> ExecutorTick:
+        """One tick on the dock.  Every tick is CLAIMED, and that is the point.
+
+        The dock mission is parked on its terminal DONE for the whole bucket,
+        and the live loop ends the run on an unclaimed DONE -- so handing a
+        tick back here would print "Mission complete." somewhere in the middle
+        of the second cast.  Same rule, same reason, as the indoor phase
+        (FM-32).
+        """
+        state = getattr(directive, "state", None)
+        if state == _RESET:
+            self._abandon_fishing_for_reset()
+            return self._step_run(directive, snapshot, position)
+        if state == _IDLE:
+            if self._prev_state == _RESET:
+                self._abandon_fishing_for_reset()
+            else:
+                self.log(
+                    "executor: STOP while fishing -- the toon may still be in "
+                    "the fishing UI; click its red X before the next START"
+                )
+                self.phase = self.RUN
+                self._fishing = None
+            return self._step_run(directive, snapshot, position)
+        session = self._fishing
+        now = getattr(snapshot, "now", None)
+        if session is None or now is None:
+            # No clock (a fake tick in the tests): hold still rather than guess.
+            return self._parked()
+
+        action = session.update(now, self._fishing_reading())
+        self.phase_text = session.describe()
+        if session.phase_changed:
+            self.log(f"executor: fishing -- {session.describe()}")
+
+        if action == fishing_session.ESCALATE:
+            why = session.reason or "the dock cannot be fished"
+            if self._return_to_playground(f"fishing stuck ({why})", snapshot):
+                self._fishing = None
+                self.phase = self.RUN
+                self.phase_text = "returning to the playground"
+                return ExecutorTick(handled=True, release_keys=True)
+            # No reset available: the machine has latched its one ESCALATE, so
+            # this parks exactly as an un-recovered indoor visit does.
+            return self._parked()
+        if action == fishing_session.CAST:
+            return self._parked(
+                ui_action=action,
+                ui_point=session.press_point,
+                ui_point2=session.release_point,
+                ui_label="cast",
+            )
+        if action == fishing_session.CLICK:
+            return self._parked(
+                ui_action=action,
+                ui_point=session.click_point,
+                ui_label=session.click_label,
+            )
+        if action == fishing_session.DONE:
+            return self._begin_selling(session.reason)
+        return self._parked()
+
+    def _abandon_fishing_for_reset(self) -> None:
+        """A reset is teleporting the toon off the dock: drop the machines.
+
+        Nothing is owed on the way out -- unlike an indoor visit, fishing never
+        touched the camera -- and the teleport closes the fishing UI with the
+        zone change, so there is no click to pay back either.
+        """
+        if self._fishing is not None or self._sell is not None:
+            self.log(
+                "executor: a reset took over during the fishing trip -- "
+                "resuming from the playground"
+            )
+        self.phase = self.RUN
+        self._fishing = None
+        self._sell = None
+        self._at_fisherman = False
+
+    def _begin_selling(self, why: str) -> ExecutorTick:
+        """The bucket is done: walk to the fisherman and sell it."""
+        self.log(f"executor: off the dock ({why}) -- walking to the fisherman")
+        self._fishing = None
+        self.phase = self.SELLING
+        self._sell = fishing_session.SellStop()
+        self._at_fisherman = False
+        self.phase_text = "walking to the fisherman"
+        plan = self.plan
+        self._load_side_mission(
+            task_missions.build_fisherman_mission(
+                getattr(plan, "playground_graph", None),
+                getattr(plan, "fisherman_node", None),
+            ),
+            self._abandon_sell,
+            "walk to the fisherman",
+        )
+        return self._parked()
+
+    def _abandon_sell(self) -> None:
+        """The walk to the fisherman would not build.
+
+        Not a task failure by itself -- the bucket is still in the toon's hand
+        and the book is what ends the task -- but it IS a dead end: an unsold
+        bucket fills and then every cast is refused.  So the machine is told to
+        give up, which routes through the ordinary escalation on the next tick.
+        """
+        if self._sell is not None:
+            self._sell.gave_up = True
+            self._sell.reason = "no route to the fisherman"
+
+    def _step_selling(
+        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
+    ) -> ExecutorTick:
+        """Walk to the fisherman, then click *Sell All*.
+
+        The tick is handed BACK while the walk is being driven -- it is an
+        ordinary planned mission and there is no second follower here -- and
+        claimed from the moment it arrives, for the same terminal-DONE reason
+        the dock claims every tick.
+        """
+        state = getattr(directive, "state", None)
+        if state == _RESET:
+            self._abandon_fishing_for_reset()
+            return self._step_run(directive, snapshot, position)
+        if state == _IDLE:
+            if self._prev_state == _RESET:
+                self._abandon_fishing_for_reset()
+            else:
+                self.phase = self.RUN
+                self._sell = None
+                self._at_fisherman = False
+            return self._step_run(directive, snapshot, position)
+        if state == _FAILED and not self._at_fisherman:
+            failure = getattr(directive, "failure", None) or "the route failed"
+            self._abandon_sell()
+            self.log(f"executor: could not walk to the fisherman ({failure})")
+        elif not self._at_fisherman:
+            if state != _DONE:
+                return ExecutorTick(handled=False)      # the loop is driving
+            self._at_fisherman = True
+            self.log("executor: at the fisherman -- selling the bucket")
+
+        sell = self._sell
+        now = getattr(snapshot, "now", None)
+        if sell is None or now is None:
+            return self._parked()
+        action = sell.update(now, self._fishing_reading())
+        self.phase_text = sell.describe()
+        if sell.phase_changed:
+            self.log(f"executor: fisherman -- {sell.describe()}")
+
+        if action == fishing_session.ESCALATE or sell.gave_up:
+            why = sell.reason or "the bucket could not be sold"
+            if self._return_to_playground(f"selling stuck ({why})", snapshot):
+                self._sell = None
+                self.phase = self.RUN
+                self.phase_text = "returning to the playground"
+                return ExecutorTick(handled=True, release_keys=True)
+            return self._parked()
+        if action == fishing_session.CLICK:
+            return self._parked(
+                ui_action=action, ui_point=sell.click_point,
+                ui_label=sell.click_label,
+            )
+        if action == fishing_session.DONE:
+            self._sell = None
+            self.log("executor: bucket sold -- asking the book")
+            return self._begin_verify(snapshot, position)
+        return self._parked()
+
+    def _back_to_the_dock(self) -> None:
+        """The book says the item has not dropped: fish another bucket.
+
+        A fishing task has no tally worth trusting -- what drops is random --
+        so this is the loop the book closes, and ``max_fishing_rounds`` is the
+        only thing that bounds it.  Past the budget the run parks with the
+        count in the reason, because a pond that never yields the item is
+        something a human has to look at (the wrong pond, the wrong fish, a
+        card the reader mis-parsed), not something more laps will fix.
+        """
+        plan = self.plan
+        if plan is None:
+            return
+        if self.fishing_rounds >= self.max_fishing_rounds:
+            self._park_failed(
+                f"fished {self.fishing_rounds} bucket(s) and the book still "
+                "lists the task"
+            )
+            return
+        self.phase_text = "back to the fishing dock"
+        self._load_side_mission(
+            task_missions.build_dock_mission(
+                getattr(plan, "playground_graph", None),
+                getattr(plan, "dock_node", None),
+            ),
+            self._park_no_dock,
+            "walk back to the dock",
+        )
+
+    def _park_no_dock(self) -> None:
+        self._park_failed("no route back to the fishing dock")
+
+    def _fishing_reading(self) -> Any:
+        """This frame's read of the fishing UI, or None for "did not look".
+
+        One reader for both stops of the trip: the fisherman's sell panel is a
+        field on the same reading the dock is read from, so a second reader
+        would only mean a second throttle and a second copy of the None rule.
+        A reader that raises is treated as a skipped look rather than as an
+        empty screen -- a broken scan must not be allowed to end a bucket.
+        """
+        if self.read_fishing is None:
+            return None
+        try:
+            return self.read_fishing()
+        except Exception as exc:              # pragma: no cover - defensive
+            self.log(f"executor: could not read the fishing UI ({exc!r})")
+            return None
 
     # ------------------------------------------------------------------
     # Task lifecycle
@@ -1573,6 +1986,11 @@ class TaskExecutor:
             return "starting"
         if plan.kind == "VISIT":
             return f"driving to {plan.building or 'door'}"
+        if plan.kind == "FISH":
+            return (
+                f"heading for the fishing dock "
+                f"(lap {max(1, self.fishing_rounds)}/{self.max_fishing_rounds})"
+            )
         who = plan.home_target.name if plan.home_target else None
         if not self._count_is_evidence():
             # No requirement to count towards -- say what the toon is doing,

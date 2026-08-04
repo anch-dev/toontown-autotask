@@ -52,6 +52,16 @@ Leg shapes
   ends on its own; the executor counts won battles and stops it once
   ``defeat_count`` is reached.
 
+* **DOCK (RECOVER_ACTIVITY / Fishing)** -- ``[return-to-playground?, dock]``, a
+  non-cycling mission that ends STANDING ON the dock, where the fishing UI
+  appears by itself.  Everything after that is the executor's FISHING phase
+  driving :mod:`fishing_session`, plus two more missions built here on demand
+  (:func:`build_dock_mission` / :func:`build_fisherman_mission`) -- the walk to
+  the fisherman when a bucket is full, and the walk back when the book says
+  the item still has not dropped.  Same shape as the indoor half of a visit,
+  and for the same reason: the toon has to WAIT in each place for as long as
+  it takes, which no leg can express.
+
 ``start_on_street`` is decided by the executor (it tries to localize the toon
 on the street graph first); when True the playground prefix leg is dropped.
 
@@ -102,6 +112,16 @@ PLAYGROUND_GRAPHS: frozenset[str] = frozenset({"ttc"})
 # 19-21 units from doormat to NPC, so 7 leaves the toon a third of the room
 # away from the shopkeeper the leg exists to stand in front of.
 INTERIOR_ARRIVAL_RADIUS = 2.5
+
+# The same problem outdoors, and the same answer. A fishing dock and the
+# fisherman beside it are "stand exactly HERE" targets rather than street
+# waypoints: the fishing UI only appears with the toon on the boards, and the
+# fisherman's sell panel only opens with the toon up against him, so the street
+# default of 7.0 would park the toon near both and get neither. Not measured
+# against the real nodes -- nobody has graphed a pond yet -- so it borrows the
+# interior number, which is calibrated for exactly this shape of target; the
+# live read is what settles it (FISHING.md).
+STAND_ARRIVAL_RADIUS = 2.5
 
 
 def _load_graphs(graphs_path: Path | str) -> dict[str, Any]:
@@ -296,6 +316,59 @@ def build_exit_mission(interior: str) -> Mission:
     )
 
 
+# ---------------------------------------------------------------------------
+# Fishing
+# ---------------------------------------------------------------------------
+
+def _stand_leg(playground: str, node: Any, what: str) -> Leg:
+    """Walk to a node in a playground and STOP on it.
+
+    Not drive-through: a dock and a fisherman are places to stand, not doors to
+    cross, so the leg ends by arriving and the mission goes DONE with the toon
+    on the spot.  Avoidance off for the playground's usual reason -- no cogs
+    live here and toon nametags false-positive the detector -- and the tight
+    arrival radius because both targets only work at contact range
+    (:data:`STAND_ARRIVAL_RADIUS`).
+    """
+    return Leg(
+        playground,
+        NodeTarget(node, what),
+        drive_through=False,
+        avoidance=False,
+        arrival_radius=STAND_ARRIVAL_RADIUS,
+    )
+
+
+def build_dock_mission(playground: str, dock_node: Any) -> Mission:
+    """Walk (back) to the fishing dock.
+
+    Built on its own as well as being the tail of the task's first mission,
+    because a fishing task is a LOOP: fish a bucket, sell it, ask the book, and
+    if the item has not dropped yet walk back out and do it again.  The
+    executor loads this for every lap after the first, exactly as the indoor
+    half loads :func:`build_approach_mission` each time it needs it.
+    """
+    return Mission(
+        name=f"fishing-dock-{dock_node}",
+        legs=(_stand_leg(playground, dock_node, "the fishing dock"),),
+        cycle_from=None,
+    )
+
+
+def build_fisherman_mission(playground: str, fisherman_node: Any) -> Mission:
+    """Walk from the dock to the fisherman, to sell the bucket.
+
+    Separate from the dock mission for :func:`build_exit_mission`'s reason: the
+    toon has to STAY on the dock for as long as it takes to fill a bucket, and
+    a leg cannot wait -- it would walk straight from the boards to the NPC.
+    """
+    return Mission(
+        name=f"fishing-fisherman-{fisherman_node}",
+        legs=(_stand_leg(playground, fisherman_node, "the fisherman"),),
+        cycle_from=None,
+    )
+
+
 def home_target_for(spec: Any) -> HomeTarget:
     """Turn a :class:`task_resolver.CogSpec` into an armable homing spec.
 
@@ -328,12 +401,19 @@ class UnsupportedTaskError(ValueError):
 class TaskMissionPlan:
     """A task translated into a mission plus the executor's completion data."""
 
-    kind: str                       # "VISIT" | "COG"
+    kind: str                       # "VISIT" | "COG" | "FISH"
     mission: Mission
     describe: str = ""              # ResolvedDestination.describe() for status
     # DOOR / VISIT
     door_node: Any = None
     building: str | None = None
+    # DOCK / FISH. The graph everything in a fishing trip happens in, plus the
+    # two nodes the loop shuttles between: the executor loads
+    # `build_fisherman_mission` when a bucket is full and `build_dock_mission`
+    # when the book says the item still has not dropped.
+    playground_graph: str | None = None
+    dock_node: Any = None
+    fisherman_node: Any = None
     # Which interiors this door could lead to, ``{graph key: spawn point}``.
     # NOT a decision: a street's buildings share a handful of layouts, so which
     # one the toon walked into is settled indoors, from its first pose
@@ -444,6 +524,40 @@ def build_task_mission(
             interiors=interior_candidates_for_door(
                 street, dest.door_node, graphs_path
             ),
+        )
+
+    # A fishing dock is always in a playground, so like a playground DOOR it
+    # needs no tunnel leg -- only the walk back IN when the toon is out on a
+    # street, which the book teleport does in one click (_return_leg).
+    if dest.target_kind == tr.DOCK:
+        if dest.dock_node is None or dest.fisherman_node is None:
+            raise UnsupportedTaskError(
+                "fishing task resolved without a dock and a fisherman node"
+            )
+        approach: tuple[Leg, ...] = ()
+        if current_graph is not None and current_graph != street:
+            if _playground_of(current_graph, graphs_path) == street:
+                approach = (_return_leg(current_graph, street),)
+        mission = Mission(
+            name=f"task-fish-{dest.dock_node}",
+            legs=approach + (
+                _stand_leg(street, dest.dock_node, "the fishing dock"),
+            ),
+            cycle_from=None,
+        )
+        return TaskMissionPlan(
+            kind="FISH",
+            mission=mission,
+            describe=dest.describe(),
+            playground_graph=street,
+            dock_node=dest.dock_node,
+            fisherman_node=dest.fisherman_node,
+            # A fishing card prints "N of M", but the M is items and the bot
+            # cannot count them: what drops is random and the bucket holds
+            # fish, not task items. So the tally is not evidence and only the
+            # BOOK may end the hunt -- the same rule a RECOVER cog hunt runs
+            # under, reached from the other side.
+            count_known=False,
         )
 
     if street not in supported_streets(graphs_path):

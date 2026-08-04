@@ -290,9 +290,14 @@ class RestockTrip:
     """
 
     def __init__(self, option: Any, plan: Any, *, confirm_s: float = 1.5,
-                 max_rounds: int = 2) -> None:
+                 max_rounds: int = 2, resume_task: bool = False) -> None:
         self.option = option
         self.plan = plan
+        # A MID-RUN trip: the task is already active on the executor (which is
+        # suspended via hold() for the detour), so a stocked exit resumes it
+        # through TaskExecutor.resume_from_detour instead of re-loading the
+        # dashboard option's mission. False is the START-gate flow, unchanged.
+        self.resume_task = resume_task
         self.phase = DRIVING
         self.confirm_s = confirm_s
         self.max_rounds = max_rounds

@@ -1172,19 +1172,77 @@ def git_revision() -> str | None:
         return None
 
 
-def default_recording_directory(base: str | Path = "recordings") -> Path:
-    return Path(base) / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+def default_recording_directory(
+    base: str | Path = "recordings", suffix: str = ""
+) -> Path:
+    return Path(base) / (
+        datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + suffix
+    )
+
+
+# ---------------------------------------------------------------------------
+# Structured event stream
+# ---------------------------------------------------------------------------
+
+EVENT_SCHEMA_VERSION = 1
+
+#: Reserved event kinds.  The vocabulary is OPEN -- consumers must tolerate a
+#: kind they have never seen -- so this list is documentation plus a place for
+#: emit sites to agree on spelling, never a filter.
+EVENT_KINDS = (
+    "fsm_transition",
+    "handler_outcome",
+    "refusal",
+    "reset",
+    "battle_start",
+    "battle_end",
+    "mission",
+    "auto",
+    "user_mark",
+    "pin",
+    "recorder_start",
+    "recorder_stop",
+)
+
+
+@dataclass
+class _PinWindow:
+    """One in-flight ``pin()``: the frames it owes disk and when it ends."""
+
+    causes: list[str]
+    requested_t_ms: float
+    until_ms: float
+    frames: int = 0
+    first_t_ms: float | None = None
+    last_t_ms: float | None = None
 
 
 class RunRecorder:
-    """Record one live run: lossless frames plus per-tick JSONL telemetry.
+    """Record one live run: frames plus per-tick JSONL telemetry and events.
 
     Telemetry (``telemetry.jsonl``) gets one JSON object on EVERY loop tick;
     frames are throttled to ``frame_fps`` and handed to a background writer
     thread through a bounded queue so the live loop never blocks on disk
     I/O. When the queue is full the frame is dropped and counted (reported
-    in ``manifest.json``). Frames are the RAW captured frames — exactly what
-    the cog detector consumes — saved as ``rec_<monotonic_ms>.png``.
+    in ``manifest.json``).
+
+    Two frame modes, chosen by ``mode``:
+
+    ``"full"`` (what ``--record`` has always done)
+        Every throttled frame is written to disk as a lossless
+        ``rec_<monotonic_ms>.png`` -- exactly what the cog detector consumed.
+        ~600 MB/min at the defaults, so it is opt-in.
+
+    ``"flight"`` (the always-on flight recorder)
+        The writer thread JPEG-encodes each throttled frame and keeps it in a
+        bounded in-memory ring covering ``ring_seconds``; only ~1 frame per
+        ``keyframe_interval_s`` reaches disk, plus whatever :meth:`pin` asks
+        for.  Telemetry and events are written exactly as in full mode, so a
+        flight recording is a complete log with sparse video.
+
+    A third stream, ``events.jsonl``, carries structured events
+    (:meth:`emit_event` / :meth:`emit_refusal` / :meth:`pin`).  It is
+    line-buffered so a live agent can tail it, and never fsynced.
 
     Every telemetry field is optional; missing pieces are recorded as null.
     The recorder must never raise out of ``record_tick``.
@@ -1205,6 +1263,14 @@ class RunRecorder:
         queue_size: int = 32,
         frame_writer=None,
         clock=time.monotonic,
+        mode: str = "full",
+        jpeg_quality: int = 85,
+        ring_seconds: float = 15.0,
+        ring_max_bytes: int = 48 * 1024 * 1024,
+        ring_max_frames: int | None = None,
+        keyframe_interval_s: float = 1.0,
+        refusal_window_s: float = 2.0,
+        max_pinned_seconds: float | None = 180.0,
     ) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -1217,24 +1283,267 @@ class RunRecorder:
         self.panel_roi = tuple(panel_roi) if panel_roi is not None else None
         self.coordinate_frame_size = tuple(coordinate_frame_size)
         self.clock = clock
+        self.mode = "flight" if str(mode).lower() == "flight" else "full"
+        self.flight = self.mode == "flight"
+        self.jpeg_quality = int(jpeg_quality)
+        self.ring_seconds = max(float(ring_seconds), 0.0)
+        self.ring_max_bytes = max(int(ring_max_bytes), 0)
+        # Frames are bounded by SECONDS, COUNT and BYTES; whichever bites
+        # first wins.  The count is derived from the record rate (a 4096 cap
+        # keeps a silly `frame_fps` from sizing a silly deque), the byte bound
+        # is the one that actually holds memory flat when JPEGs run large.
+        self.ring_max_frames = (
+            int(ring_max_frames)
+            if ring_max_frames is not None
+            else min(int(self.ring_seconds * self.frame_fps) + 2, 4096)
+        )
+        self.keyframe_interval_s = max(float(keyframe_interval_s), 0.0)
+        self.refusal_window_s = max(float(refusal_window_s), 0.0)
+        # Pin BUDGET.  A pinned second costs ~150x a keyframe second on disk,
+        # and the emit sites that pin are watchdogs -- exactly the things that
+        # fire over and over on a bad run.  Left unbounded, one wedged hour
+        # fills the disk with the least interesting incident of the run.  None
+        # disables the bound; the budget is spent in WINDOW seconds, so an
+        # overlapping re-pin (which extends the clip rather than starting a
+        # second one) only costs the seconds it actually adds.
+        self.max_pinned_seconds = (
+            None
+            if max_pinned_seconds is None
+            else max(float(max_pinned_seconds), 0.0)
+        )
+        self.pinned_seconds = 0.0
+        self.pins_skipped = 0
+        self._pin_covered_until_ms: float | None = None
         self.frame_size: tuple[int, int] | None = None
         self.ticks = 0
+        self.frames_captured = 0
         self.frames_written = 0
         self.frames_dropped = 0
+        self.keyframes_written = 0
+        self.pinned_frames_written = 0
+        self.pins = 0
+        self._pins_posted = 0
+        self.ring_evicted = 0
+        self.ring_peak_bytes = 0
+        self.encode_errors = 0
         self.telemetry_errors = 0
+        self.events_written = 0
+        self.event_errors = 0
         self.started_wall = time.time()
         self._overhead_ms = 0.0
         self._last_frame_ms: float | None = None
+        self._last_frame_name: str | None = None
         self._closed = False
         self._frame_writer = frame_writer or self._write_png
         self._queue: queue.Queue = queue.Queue(maxsize=max(1, queue_size))
+        # Writer-thread-only state (nothing else may touch these).
+        self._ring: deque = deque()
+        self._ring_bytes = 0
+        self._persisted: set[str] = set()
+        self._last_keyframe_ms: float | None = None
+        self._pin_window: _PinWindow | None = None
+        # Loop-thread -> writer-thread mailbox for pin requests.  Deliberately
+        # NOT the frame queue: a full frame queue drops frames by design and a
+        # pin is the one thing that must not be dropped.
+        self._pin_requests: deque = deque()
         self._telemetry = open(
             self.directory / "telemetry.jsonl", "w", encoding="utf-8"
         )
+        # Line-buffered: an agent tailing events.jsonl sees each event as it
+        # happens.  No fsync -- the loop thread must never wait on the disk.
+        self._events = open(
+            self.directory / "events.jsonl", "w", encoding="utf-8", buffering=1
+        )
+        self._events_open = True
+        self._event_lock = threading.Lock()
+        self._pending_refusal: dict | None = None
         self._thread = threading.Thread(
             target=self._drain, name="run-recorder-writer", daemon=True
         )
         self._thread.start()
+        self.emit_event(
+            "recorder_start",
+            {
+                "mode": self.mode,
+                "entry_point": self.entry_point,
+                "directory": str(self.directory),
+                "frame_fps": self.frame_fps,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # events.jsonl
+    # ------------------------------------------------------------------
+
+    def emit_event(
+        self, kind: str, data: dict | None = None, t_ms: float | None = None
+    ) -> None:
+        """Append one structured event.  Never raises, never fsyncs."""
+        if not self._events_open:
+            return
+        now_ms = self.clock() * 1000.0
+        stamp = now_ms if t_ms is None else float(t_ms)
+        with self._event_lock:
+            self._expire_refusal_locked(now_ms)
+            self._write_event_locked(kind, data, stamp, self._last_frame_name)
+
+    def emit_refusal(
+        self, reader: str, reason: str, detail: dict | None = None
+    ) -> None:
+        """Record one reader refusal, coalescing bursts.
+
+        A weak glyph refuses on EVERY tick, so the honest log of "the sign
+        window abstained" is thousands of identical lines.  Consecutive
+        refusals sharing ``(reader, reason)`` within ``refusal_window_s`` fold
+        into a single ``refusal`` event carrying ``count`` and the burst's
+        first/last timestamps; the FIRST occurrence's ``detail`` is the one
+        kept, because it is the one that is not yet contaminated by whatever
+        the run did in response.  The event is written when the burst ends --
+        a differing refusal, the window expiring, or :meth:`close`.
+        """
+        if not self._events_open:
+            return
+        now_ms = self.clock() * 1000.0
+        key = (str(reader), str(reason))
+        with self._event_lock:
+            pending = self._pending_refusal
+            if pending is not None:
+                fresh = (
+                    now_ms - pending["last_t_ms"]
+                    <= self.refusal_window_s * 1000.0
+                )
+                if pending["key"] == key and fresh:
+                    pending["count"] += 1
+                    pending["last_t_ms"] = now_ms
+                    return
+                self._flush_refusal_locked()
+            self._pending_refusal = {
+                "key": key,
+                "count": 1,
+                "first_t_ms": now_ms,
+                "last_t_ms": now_ms,
+                "detail": dict(detail) if detail else None,
+                "frame": self._last_frame_name,
+            }
+
+    def _expire_refusal_locked(self, now_ms: float) -> None:
+        pending = self._pending_refusal
+        if pending is None:
+            return
+        if now_ms - pending["last_t_ms"] > self.refusal_window_s * 1000.0:
+            self._flush_refusal_locked()
+
+    def _flush_refusal_locked(self) -> None:
+        pending = self._pending_refusal
+        if pending is None:
+            return
+        self._pending_refusal = None
+        reader, reason = pending["key"]
+        self._write_event_locked(
+            "refusal",
+            {
+                "reader": reader,
+                "reason": reason,
+                "count": pending["count"],
+                "first_t_ms": pending["first_t_ms"],
+                "last_t_ms": pending["last_t_ms"],
+                "detail": pending["detail"],
+            },
+            pending["first_t_ms"],
+            pending["frame"],
+        )
+
+    def _write_event_locked(
+        self, kind: str, data: dict | None, t_ms: float, frame: str | None
+    ) -> None:
+        if not self._events_open:
+            return
+        record = {
+            "v": EVENT_SCHEMA_VERSION,
+            "t_ms": float(t_ms),
+            "wall": datetime.now(timezone.utc).isoformat(),
+            "kind": str(kind),
+            "frame": frame,
+            "data": dict(data) if data else {},
+        }
+        try:
+            self._events.write(
+                json.dumps(record, default=_json_default) + "\n"
+            )
+        except Exception:  # noqa: BLE001 - never crash the live loop
+            self.event_errors += 1
+        else:
+            self.events_written += 1
+
+    # ------------------------------------------------------------------
+    # Flight recorder: ring, keyframes, pins
+    # ------------------------------------------------------------------
+
+    def pin(self, cause: str, pre_s: float = 10.0, post_s: float = 10.0) -> None:
+        """Keep the video around this moment.
+
+        Flushes the ring's last ``pre_s`` seconds to disk and keeps every ring
+        frame for the next ``post_s``; a ``pin`` event lands when the window
+        closes.  Pins may overlap -- a re-pin inside a live window EXTENDS it
+        rather than starting a second one, so an incident that keeps firing
+        produces one continuous clip instead of interleaved fragments.
+
+        Returns immediately: the loop thread only posts the request, the
+        writer thread does the work.  A no-op outside flight mode (full mode
+        already has every frame on disk).
+
+        Bounded by ``max_pinned_seconds`` per run.  Once the budget is spent
+        every further pin still lands in ``events.jsonl`` -- as a ``pin`` event
+        carrying ``{"skipped": true, "reason": "budget"}``, so the incident is
+        still NAMED and timed -- but nothing is persisted and the ring keeps
+        rolling.  Losing the video of the tenth identical wedge is the cheap
+        half of the trade; losing the record that it happened is not.
+        """
+        if self._closed or not self.flight:
+            return
+        budget = self.max_pinned_seconds
+        if budget is not None and self.pinned_seconds >= budget:
+            self.pins_skipped += 1
+            self.emit_event(
+                "pin",
+                {"cause": str(cause), "skipped": True, "reason": "budget"},
+            )
+            return
+        now_ms = self.clock() * 1000.0
+        pre_ms = max(float(pre_s), 0.0) * 1000.0
+        post_ms = max(float(post_s), 0.0) * 1000.0
+        # Charge only the NEW span.  The writer merges an overlapping re-pin
+        # into the live window, so charging the full pre+post per call would
+        # bill a re-pinning incident several times for one continuous clip.
+        start_ms = now_ms - pre_ms
+        end_ms = now_ms + post_ms
+        covered = self._pin_covered_until_ms
+        effective_start = start_ms if covered is None else max(start_ms, covered)
+        self.pinned_seconds += max(0.0, (end_ms - effective_start) / 1000.0)
+        self._pin_covered_until_ms = (
+            end_ms if covered is None else max(covered, end_ms)
+        )
+        self._pin_requests.append((str(cause), pre_ms, post_ms, now_ms))
+        self._pins_posted += 1
+
+    def sync(self, timeout: float = 10.0) -> None:
+        """Block until the writer thread has caught up.
+
+        Diagnostics and tests only -- the live loop must never call this.
+        """
+        deadline = time.monotonic() + max(float(timeout), 0.0)
+        self._queue.join()
+        while self.pins < self._pins_posted and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self._queue.join()
+
+    @property
+    def ring_frames(self) -> int:
+        return len(self._ring)
+
+    @property
+    def ring_bytes(self) -> int:
+        return self._ring_bytes
 
     @staticmethod
     def _write_png(path: Path, frame) -> None:
@@ -1242,18 +1551,166 @@ class RunRecorder:
         # thread keeps up with the bounded queue at the default 15 fps.
         cv.imwrite(str(path), frame, [cv.IMWRITE_PNG_COMPRESSION, 1])
 
+    def _encode_jpeg(self, frame) -> bytes | None:
+        ok, buffer = cv.imencode(
+            ".jpg", frame, [cv.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
+        )
+        return bytes(buffer.tobytes()) if ok else None
+
+    def _ring_append(self, name: str, t_ms: float, blob: bytes) -> None:
+        self._ring.append((t_ms, name, blob))
+        self._ring_bytes += len(blob)
+        while self._ring:
+            oldest_t, _, oldest_blob = self._ring[0]
+            too_old = (
+                self.ring_seconds > 0.0
+                and t_ms - oldest_t > self.ring_seconds * 1000.0
+            )
+            too_many = len(self._ring) > self.ring_max_frames
+            too_big = self._ring_bytes > self.ring_max_bytes
+            if not (too_old or too_many or too_big):
+                break
+            self._ring.popleft()
+            self._ring_bytes -= len(oldest_blob)
+            self.ring_evicted += 1
+        self.ring_peak_bytes = max(self.ring_peak_bytes, self._ring_bytes)
+
+    def _persist(self, name: str, blob: bytes) -> bool:
+        """Write one encoded frame; False when it is already on disk."""
+        if name in self._persisted:
+            return False
+        try:
+            (self.directory / name).write_bytes(blob)
+        except Exception:  # noqa: BLE001 - a bad write must not kill the writer
+            self.frames_dropped += 1
+            return False
+        self._persisted.add(name)
+        self.frames_written += 1
+        return True
+
+    def _pin_take(self, window: _PinWindow, name: str, t_ms: float,
+                  blob: bytes) -> None:
+        if self._persist(name, blob):
+            self.pinned_frames_written += 1
+        window.frames += 1
+        window.first_t_ms = (
+            t_ms if window.first_t_ms is None else min(window.first_t_ms, t_ms)
+        )
+        window.last_t_ms = (
+            t_ms if window.last_t_ms is None else max(window.last_t_ms, t_ms)
+        )
+
+    def _start_pin(self, cause: str, pre_ms: float, post_ms: float,
+                   t_ms: float) -> None:
+        window = self._pin_window
+        if window is None:
+            window = _PinWindow(
+                causes=[cause], requested_t_ms=t_ms, until_ms=t_ms + post_ms
+            )
+            self._pin_window = window
+        else:
+            window.causes.append(cause)
+            window.until_ms = max(window.until_ms, t_ms + post_ms)
+        cutoff = t_ms - pre_ms
+        for frame_t, name, blob in list(self._ring):
+            if frame_t >= cutoff:
+                self._pin_take(window, name, frame_t, blob)
+        # LAST: `sync()` waits on this counter, so it may only rise once the
+        # request is fully serviced.
+        self.pins += 1
+
+    def _finish_pin(self) -> None:
+        window = self._pin_window
+        if window is None:
+            return
+        self._pin_window = None
+        first = (
+            window.requested_t_ms
+            if window.first_t_ms is None
+            else window.first_t_ms
+        )
+        last = (
+            window.requested_t_ms
+            if window.last_t_ms is None
+            else window.last_t_ms
+        )
+        with self._event_lock:
+            self._write_event_locked(
+                "pin",
+                {
+                    "cause": window.causes[0],
+                    "causes": list(window.causes),
+                    "first_t_ms": first,
+                    "last_t_ms": last,
+                    "frames": window.frames,
+                },
+                window.requested_t_ms,
+                self._last_frame_name,
+            )
+
+    def _drain_pin_requests(self) -> None:
+        while self._pin_requests:
+            try:
+                cause, pre_ms, post_ms, t_ms = self._pin_requests.popleft()
+            except IndexError:  # pragma: no cover - single consumer
+                return
+            self._start_pin(cause, pre_ms, post_ms, t_ms)
+
+    def _flight_frame(self, name: str, t_ms: float, frame) -> None:
+        try:
+            blob = self._encode_jpeg(frame)
+        except Exception:  # noqa: BLE001 - a bad frame must not kill the writer
+            blob = None
+        if blob is None:
+            self.encode_errors += 1
+            self.frames_dropped += 1
+            return
+        self._ring_append(name, t_ms, blob)
+        due = (
+            self._last_keyframe_ms is None
+            or t_ms - self._last_keyframe_ms
+            >= self.keyframe_interval_s * 1000.0 - 0.5
+        )
+        if due:
+            self._last_keyframe_ms = t_ms
+            if self._persist(name, blob):
+                self.keyframes_written += 1
+        window = self._pin_window
+        if window is not None and t_ms <= window.until_ms:
+            self._pin_take(window, name, t_ms, blob)
+
     def _drain(self) -> None:
         while True:
-            item = self._queue.get()
+            try:
+                # Poll rather than block: a pin posted while frames have
+                # stopped arriving still gets serviced, and the post-window
+                # still closes on time.
+                item = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                self._drain_pin_requests()
+                window = self._pin_window
+                if window is not None and self.clock() * 1000.0 > window.until_ms:
+                    self._finish_pin()
+                continue
             if item is None:
+                self._drain_pin_requests()
+                self._finish_pin()
                 self._queue.task_done()
                 return
-            name, frame = item
+            name, t_ms, frame = item
             try:
-                self._frame_writer(self.directory / name, frame)
+                self._drain_pin_requests()
+                if self.flight:
+                    self._flight_frame(name, t_ms, frame)
+                    window = self._pin_window
+                    if window is not None and t_ms > window.until_ms:
+                        self._finish_pin()
+                else:
+                    self._frame_writer(self.directory / name, frame)
             except Exception:  # noqa: BLE001 - a bad frame must not kill the writer
                 self.frames_dropped += 1
-                self.frames_written -= 1
+                if not self.flight:
+                    self.frames_written -= 1
             finally:
                 self._queue.task_done()
 
@@ -1285,6 +1742,11 @@ class RunRecorder:
             return
         started = time.perf_counter()
         now_ms = self.clock() * 1000.0
+        # Unlocked read on the hot path: a stale None only costs the burst one
+        # more tick before it is written, and there is nothing else to lose.
+        if self._pending_refusal is not None:
+            with self._event_lock:
+                self._expire_refusal_locked(now_ms)
 
         frame_name = None
         frame_dropped = False
@@ -1296,24 +1758,39 @@ class RunRecorder:
                 or now_ms - self._last_frame_ms >= 1000.0 / self.frame_fps - 0.5
             )
             if due:
-                name = f"rec_{round(now_ms)}.png"
+                suffix = "jpg" if self.flight else "png"
+                name = f"rec_{round(now_ms)}.{suffix}"
                 try:
                     # Copy: capture backends may reuse the frame buffer
                     # before the writer thread gets to it.
-                    self._queue.put_nowait((name, frame.copy()))
+                    self._queue.put_nowait((name, now_ms, frame.copy()))
                 except queue.Full:
                     self.frames_dropped += 1
                     frame_dropped = True
                 else:
                     frame_name = name
-                    self.frames_written += 1
+                    self.frames_captured += 1
+                    if not self.flight:
+                        # Flight mode counts DISK writes on the writer thread;
+                        # full mode has always counted the hand-off, and the
+                        # writer decrements on a failed write.
+                        self.frames_written += 1
                     self._last_frame_ms = now_ms
+                    self._last_frame_name = name
 
         detections, threats, avoidance_summary = avoidance_records(avoidance)
         record = {
             "t_ms": now_ms,
             "wall_time": time.time(),
             "frame": frame_name,
+            # Additive: "disk" (the file is there), "ring" (flight mode -- the
+            # frame is only on disk if it was a keyframe or got pinned), null
+            # (no frame this tick).
+            "frame_mode": (
+                None
+                if frame_name is None
+                else ("ring" if self.flight else "disk")
+            ),
             "frame_dropped": frame_dropped,
             "status": status,
             "mission_state": mission_state,
@@ -1380,6 +1857,26 @@ class RunRecorder:
             "telemetry_errors": self.telemetry_errors,
             "mean_overhead_ms": round(self.mean_overhead_ms, 3),
             "git_rev": git_revision(),
+            # ---- additive keys (absent in pre-flight-recorder manifests) ----
+            "mode": self.mode,
+            "event_schema": EVENT_SCHEMA_VERSION,
+            "events_written": self.events_written,
+            "event_errors": self.event_errors,
+            "frames_captured": self.frames_captured,
+            "keyframes_written": self.keyframes_written,
+            "pinned_frames_written": self.pinned_frames_written,
+            "pins": self.pins,
+            "pins_skipped": self.pins_skipped,
+            "pinned_seconds": round(self.pinned_seconds, 3),
+            "max_pinned_seconds": self.max_pinned_seconds,
+            "encode_errors": self.encode_errors,
+            "ring_evicted": self.ring_evicted,
+            "ring_peak_bytes": self.ring_peak_bytes,
+            "ring_seconds": self.ring_seconds,
+            "ring_max_frames": self.ring_max_frames,
+            "ring_max_bytes": self.ring_max_bytes,
+            "keyframe_interval_s": self.keyframe_interval_s,
+            "jpeg_quality": self.jpeg_quality,
         }
 
     def close(self) -> None:
@@ -1387,8 +1884,28 @@ class RunRecorder:
         if self._closed:
             return
         self._closed = True
+        # Sentinel FIRST: the writer finalizes any live pin (which emits its
+        # `pin` event) while the event stream is still open.
         self._queue.put(None)
         self._thread.join(timeout=60.0)
+        with self._event_lock:
+            self._flush_refusal_locked()
+            self._write_event_locked(
+                "recorder_stop",
+                {
+                    "mode": self.mode,
+                    "ticks": self.ticks,
+                    "frames_written": self.frames_written,
+                    "frames_dropped": self.frames_dropped,
+                },
+                self.clock() * 1000.0,
+                self._last_frame_name,
+            )
+            self._events_open = False
+            try:
+                self._events.flush()
+            finally:
+                self._events.close()
         try:
             self._telemetry.flush()
         finally:
@@ -1398,12 +1915,80 @@ class RunRecorder:
             json.dumps(manifest, indent=2, default=_json_default),
             encoding="utf-8",
         )
-        print(
-            f"Recording saved to {self.directory}: {self.ticks} ticks, "
-            f"{self.frames_written} frames written, "
-            f"{self.frames_dropped} dropped; "
-            f"recording overhead {self.mean_overhead_ms:.2f} ms/tick."
-        )
+        if _active_recorder() is self:
+            set_active_recorder(None)
+        if self.flight:
+            print(
+                f"Flight recording saved to {self.directory}: "
+                f"{self.ticks} ticks, {self.events_written} events, "
+                f"{self.frames_written} frames on disk "
+                f"({self.keyframes_written} keyframes, "
+                f"{self.pinned_frames_written} pinned, {self.pins} pins"
+                + (
+                    f", {self.pins_skipped} over budget"
+                    if self.pins_skipped
+                    else ""
+                )
+                + "), "
+                f"{self.frames_dropped} dropped; "
+                f"recording overhead {self.mean_overhead_ms:.2f} ms/tick."
+            )
+        else:
+            print(
+                f"Recording saved to {self.directory}: {self.ticks} ticks, "
+                f"{self.frames_written} frames written, "
+                f"{self.frames_dropped} dropped; "
+                f"recording overhead {self.mean_overhead_ms:.2f} ms/tick."
+            )
+
+
+# ---------------------------------------------------------------------------
+# The active recorder
+#
+# Emit sites (readers, FSM handlers, watchdogs) are scattered all over the
+# codebase and none of them is handed the recorder.  Rather than thread it
+# through every constructor, the live loop publishes the one recorder it built
+# and everything else reaches it through these module functions -- all of which
+# are no-ops when nothing is recording, so an emit site costs an attribute
+# lookup on an unrecorded run.
+# ---------------------------------------------------------------------------
+
+_RECORDER: RunRecorder | None = None
+
+
+def set_active_recorder(recorder: "RunRecorder | None") -> None:
+    global _RECORDER
+    _RECORDER = recorder
+
+
+def _active_recorder() -> "RunRecorder | None":
+    return _RECORDER
+
+
+def active_recorder() -> "RunRecorder | None":
+    """The recorder the current run published, or None."""
+    return _RECORDER
+
+
+def emit_event(kind: str, data: dict | None = None, t_ms: float | None = None) -> None:
+    """Emit on the active recorder; a no-op when nothing is recording."""
+    recorder = _RECORDER
+    if recorder is not None:
+        recorder.emit_event(kind, data, t_ms)
+
+
+def emit_refusal(reader: str, reason: str, detail: dict | None = None) -> None:
+    """Record a reader refusal on the active recorder (coalesced)."""
+    recorder = _RECORDER
+    if recorder is not None:
+        recorder.emit_refusal(reader, reason, detail)
+
+
+def pin_moment(cause: str, pre_s: float = 10.0, post_s: float = 10.0) -> None:
+    """Ask the active flight recorder to keep the video around now."""
+    recorder = _RECORDER
+    if recorder is not None:
+        recorder.pin(cause, pre_s=pre_s, post_s=post_s)
 
 
 def add_record_arguments(parser) -> None:
@@ -1439,6 +2024,31 @@ def add_record_arguments(parser) -> None:
     )
 
 
+def add_flight_record_arguments(parser) -> None:
+    """Attach the always-on flight-recorder flags.
+
+    Separate from :func:`add_record_arguments` because flight mode is ON BY
+    DEFAULT wherever these are attached, and only navigate_mission wants that.
+    """
+    parser.add_argument(
+        "--flight-record",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DIR",
+        help=(
+            "flight-recorder directory (default: "
+            "recordings/<UTC timestamp>-flight/). Flight recording is ON by "
+            "default; --record supersedes it with full lossless frames"
+        ),
+    )
+    parser.add_argument(
+        "--no-flight-record",
+        action="store_true",
+        help="disable the always-on flight recorder entirely",
+    )
+
+
 def export_annotated_after_run(args, recorder: "RunRecorder | None") -> None:
     """Run replay_recording --export-annotated on a finished recording.
 
@@ -1449,6 +2059,11 @@ def export_annotated_after_run(args, recorder: "RunRecorder | None") -> None:
         return
     if recorder is None:
         print("--annotate ignored: nothing was recorded (use --record).")
+        return
+    if recorder.flight:
+        # A flight recording holds only keyframes and pinned frames; the
+        # annotator expects a frame per telemetry tick.
+        print("--annotate ignored: flight recording, not a full --record run.")
         return
     import subprocess
 
@@ -1478,13 +2093,32 @@ def build_recorder(
     graph_snapshots: dict[str, dict] | None = None,
     mission: str | None = None,
     panel_roi: tuple[int, int, int, int] | None = None,
+    allow_flight: bool = False,
 ) -> RunRecorder | None:
-    """Construct a RunRecorder from parsed args, or None without --record."""
-    if getattr(args, "record", None) is None:
+    """Construct a RunRecorder from parsed args.
+
+    ``--record`` (full lossless PNG) always wins; it is the deliberate, costly
+    mode and running both at once would double the capture work for no gain.
+    With ``allow_flight`` and no ``--record``, the always-on flight recorder is
+    built unless ``--no-flight-record`` says otherwise.  Returns None when
+    nothing should be recorded.
+    """
+    flight = False
+    if getattr(args, "record", None) is not None:
+        directory = (
+            Path(args.record) if args.record else default_recording_directory()
+        )
+    elif not allow_flight or getattr(args, "no_flight_record", False):
+        set_active_recorder(None)
         return None
-    directory = (
-        Path(args.record) if args.record else default_recording_directory()
-    )
+    else:
+        flight = True
+        value = getattr(args, "flight_record", None)
+        directory = (
+            Path(value)
+            if value
+            else default_recording_directory(suffix="-flight")
+        )
     recorder = RunRecorder(
         directory,
         entry_point=entry_point,
@@ -1493,9 +2127,20 @@ def build_recorder(
         graph_snapshots=graph_snapshots,
         mission=mission,
         panel_roi=panel_roi,
+        mode="flight" if flight else "full",
     )
-    print(
-        f"Recording to {recorder.directory} "
-        f"(frames at <= {recorder.frame_fps:g} fps, telemetry every tick)."
-    )
+    if flight:
+        print(
+            f"Flight recording to {recorder.directory} "
+            f"(telemetry + events every tick, ~{recorder.ring_seconds:g} s "
+            f"frame ring in memory, "
+            f"1 keyframe / {recorder.keyframe_interval_s:g} s to disk). "
+            "--no-flight-record disables it; --record gives full frames."
+        )
+    else:
+        print(
+            f"Recording to {recorder.directory} "
+            f"(frames at <= {recorder.frame_fps:g} fps, telemetry every tick)."
+        )
+    set_active_recorder(recorder)
     return recorder

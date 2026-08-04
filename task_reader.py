@@ -181,7 +181,9 @@ class Task:
                                        # 'Cogs'/'Skelecogs'/dept name
     item: str | None = None
     activity: str | None = None        # RECOVER_ACTIVITY: what yields the item
-                                       # ('Fishing') -- none is implemented
+                                       # ('Fishing'). Only the ones in
+                                       # vocab.SUPPORTED_ACTIVITIES are run;
+                                       # the rest set supported=False
     summary: str | None = None         # COMPLETE card task caption
     count: int | None = None           # required M
     min_level: int | None = None       # "Level K+" targets
@@ -842,13 +844,33 @@ class PaddleOcrReader:
     """
 
     name = 'ocr'
+    # TWO engines, one lock (measured 2026-08-03, all numbers on the CPU
+    # wheel with a warm engine, scored 41/41 golden lines / 9/9 kinds on
+    # every variant -- see TASK_READER.md "OCR engine speed"):
+    #   _engine      -- the full det+rec PIPELINE, kept for callers whose ROI
+    #                   holds SEVERAL lines that need finding (book_reset's
+    #                   location box). Detection is PP-OCRv5_mobile_det: the
+    #                   server det model the constructor used to default to
+    #                   was 4-9x slower per predict (picker parse 31.1s ->
+    #                   3.6s) for identical golden scores.
+    #   _rec_engine  -- recognition ALONE, what raw_text uses: the card
+    #                   parser's own line finder already located every strip,
+    #                   so running paddle's detection over a known single
+    #                   line re-did that work at ~10x the cost (picker parse
+    #                   3.6s -> 1.4s, a book page 1.4s -> 0.4s).
     _engine = None
-    # Guards the build AND every predict. The build is guarded because the
-    # startup warm-up thread (navigate_mission) races the INIT worker's first
-    # read; predicts are serialized because book_reset's location fallback now
-    # shares this engine and PaddleOCR makes no thread-safety promise. The
-    # callers never legitimately overlap (the book is one physical resource),
-    # so the lock costs nothing in the common case.
+    _rec_engine = None
+    # A rec predictor that ever THREW demotes raw_text to the pipeline path
+    # permanently (a broken/absent TextRecognition must not retry per line).
+    _rec_broken = False
+    DET_MODEL = 'PP-OCRv5_mobile_det'
+    REC_MODEL = 'en_PP-OCRv5_mobile_rec'
+    # Guards both builds AND every predict. The builds are guarded because
+    # the startup warm-up thread (navigate_mission) races the INIT worker's
+    # first read; predicts are serialized because book_reset's location
+    # fallback shares the pipeline and PaddleOCR makes no thread-safety
+    # promise. The callers never legitimately overlap (the book is one
+    # physical resource), so the lock costs nothing in the common case.
     _engine_lock = threading.RLock()
 
     @staticmethod
@@ -886,7 +908,12 @@ class PaddleOcrReader:
                         use_textline_orientation=False,
                         use_doc_orientation_classify=False,
                         use_doc_unwarping=False,
-                        lang='en',
+                        # Explicit model names, not lang='en': naming the det
+                        # model makes the constructor ignore lang, so the rec
+                        # model must be named too (this is the same pair
+                        # lang='en' used to resolve, bar the mobile det swap).
+                        text_detection_model_name=cls.DET_MODEL,
+                        text_recognition_model_name=cls.REC_MODEL,
                         # oneDNN off: the CPU paddle build cannot run PP-OCRv5
                         # detection through its oneDNN kernels
                         # (NotImplementedError on
@@ -899,43 +926,102 @@ class PaddleOcrReader:
         return cls._engine
 
     @classmethod
-    def shared_predict(cls, bgr: np.ndarray):
-        """Predict on the process-wide engine, serialized (see _engine_lock).
+    def _get_rec_engine(cls):
+        if cls._rec_engine is None:
+            with cls._engine_lock:
+                if cls._rec_engine is None:
+                    cls._import_paddle_first()
+                    from paddleocr import TextRecognition
+                    cls._rec_engine = TextRecognition(model_name=cls.REC_MODEL)
+        return cls._rec_engine
 
-        Every paddle inference in the process goes through here --
-        ``raw_text`` below and ``book_reset.PaddleLocationOcr`` -- so there is
-        exactly one engine to build, and the startup warm-up covers them all.
+    @classmethod
+    def shared_predict(cls, bgr: np.ndarray):
+        """Full det+rec on the process-wide PIPELINE, serialized.
+
+        For ROIs that hold several lines needing FINDING -- book_reset's
+        location box is the one live caller. Single pre-cropped line strips
+        go through ``shared_rec`` instead: detection there re-finds a line
+        the card parser already found, at ~10x the cost.
         """
         engine = cls._get_engine()
         with cls._engine_lock:
             return engine.predict(bgr)
 
     @classmethod
-    def warm_up(cls) -> bool:
-        """Build the shared engine NOW and pay its first-inference lazy init.
+    def shared_rec(cls, bgr: np.ndarray):
+        """Recognition ALONE on the shared rec model, serialized."""
+        engine = cls._get_rec_engine()
+        with cls._engine_lock:
+            return engine.predict(bgr)
 
-        The build costs many seconds and, left lazy, is paid inside the FIRST
-        book trip that OCRs anything -- with the Shticker book open over the
-        F1 panel, i.e. a blind, parked window mid-run. navigate_mission calls
-        this from a background daemon thread at startup instead, so every
-        book read runs at steady-state speed. Returns False (recording
-        ``unavailable_reason``) rather than raising when paddle is missing or
-        broken; safe to race against any reader thanks to _engine_lock.
+    @classmethod
+    def warm_up(cls) -> bool:
+        """Build both shared engines NOW and pay their first-inference init.
+
+        The builds cost many seconds and, left lazy, were paid inside the
+        FIRST book trip that OCRed anything -- with the Shticker book open
+        over the F1 panel, i.e. a blind, parked window mid-run.
+        navigate_mission calls this from a background daemon thread at
+        startup instead, so every book read runs at steady-state speed.
+        Returns False (recording ``unavailable_reason``) only when the
+        PIPELINE cannot come up; a rec-only failure just demotes raw_text to
+        the pipeline path, exactly as it would at read time. Safe to race
+        against any reader thanks to _engine_lock.
         """
         if not cls.available():
             return False
+        # Dummy predicts flush the one-off kernel/graph setup the
+        # constructors defer; content is irrelevant.
+        blank = np.full((48, 160, 3), 128, dtype=np.uint8)
         try:
-            # A dummy predict flushes the one-off kernel/graph setup the
-            # constructor defers; content is irrelevant.
-            blank = np.full((48, 160, 3), 128, dtype=np.uint8)
             cls.shared_predict(blank)
-            return True
         except Exception as exc:
             cls.unavailable_reason = f"{type(exc).__name__}: {exc}"
             return False
+        try:
+            cls.shared_rec(blank)
+        except Exception:
+            cls._rec_broken = True
+        return True
 
     def raw_text(self, strip: np.ndarray) -> tuple[str, float]:
-        """OCR one gray line strip -> (text, mean rec confidence)."""
+        """OCR one gray line strip -> (text, rec confidence).
+
+        Recognition only, no detection: the strip IS one found line, so the
+        pipeline's det stage re-located it at ~10x the cost (measured
+        2026-08-03; identical 41/41 golden lines both ways). The pipeline
+        path below survives as the fallback for a rec predictor that cannot
+        be built or ever threw.
+        """
+        if not PaddleOcrReader._rec_broken:
+            try:
+                return self._raw_text_rec(strip)
+            except Exception:
+                PaddleOcrReader._rec_broken = True
+        return self._raw_text_pipeline(strip)
+
+    def _raw_text_rec(self, strip: np.ndarray) -> tuple[str, float]:
+        target_h = 48
+        s = target_h / max(1, strip.shape[0])
+        img = cv.resize(strip, (max(8, round(strip.shape[1] * s)), target_h),
+                        interpolation=cv.INTER_LANCZOS4)
+        # A slimmer border than the pipeline path's: rec normalizes the whole
+        # image as one line and needs no room for detection boxes.
+        img = cv.copyMakeBorder(img, 4, 4, 8, 8, cv.BORDER_CONSTANT,
+                                value=int(np.median(img)))
+        bgr = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
+        results = self.shared_rec(bgr)
+        if not results:
+            return '', 0.0
+        res = results[0]
+        text = (res.get('rec_text') or '').strip()
+        score = float(res.get('rec_score') or 0.0)
+        if not text:
+            return '', 0.0
+        return text, score
+
+    def _raw_text_pipeline(self, strip: np.ndarray) -> tuple[str, float]:
         target_h = 48
         s = target_h / max(1, strip.shape[0])
         img = cv.resize(strip, (max(8, round(strip.shape[1] * s)), target_h),
@@ -1418,12 +1504,27 @@ def parse_card(card_bgr: np.ndarray, reader=None,
             fc['progress'] = got.confidence
 
     # ---- location block: read plain lines bottom-up ----
+    # With a real OCR primary, only an 'ocr+snap' reading may CLAIM a line as
+    # a location. A 'render'-sourced answer here means the primary READ
+    # different text that snapped onto no location -- and the rendered
+    # fallback cannot say "not in vocabulary", it returns the nearest entry
+    # whatever the line says (FM-24's lesson, resurfaced 2026-08-03 through
+    # this scan: "Toonfown Post Office" -- paddle's read of the Post Office
+    # card's building line, 50.0 against every location at cutoff 72 -- was
+    # answered 'Toontown Central' at 0.62 by the fallback's rendered
+    # "Toontown" prefix, the scan ate the line as a third location, and the
+    # VISIT resolved to "no building name to match" with the Post Office
+    # sitting in the loopylane graph). Render-only installs keep the old
+    # behaviour: there every reading is 'render' and the degradation is
+    # already warned about loudly.
+    ocr_primary = isinstance(getattr(reader, 'primary', None), PaddleOcrReader)
     loc_cands = _location_candidates()
     location_readings: list[tuple[TextLine, LineReading]] = []
     leftover: list[TextLine] = []
     for line in sorted(plain, key=lambda l: -l.y0):
         got = reader.read_line(line, LineContext('location', loc_cands))
-        if got.confidence >= LOC_ACCEPT and not leftover:
+        corroborated = got.source == 'ocr+snap' or not ocr_primary
+        if got.confidence >= LOC_ACCEPT and corroborated and not leftover:
             line.role = 'location'
             location_readings.append((line, got))
         else:
@@ -1511,7 +1612,6 @@ def parse_card(card_bgr: np.ndarray, reader=None,
         # nothing, which leaves a GENERIC hunt and sends the toon to farm a
         # street for an item no cog carries.
         task.kind = 'RECOVER_ACTIVITY'
-        task.supported = False
         caps = sorted(captions, key=lambda l: l.x0)
         if caps:
             got = read_open(caps[0], 'item', 'item')
@@ -1523,6 +1623,13 @@ def parse_card(card_bgr: np.ndarray, reader=None,
                 caps[1], LineContext('activity', vocab.ACTIVITIES)))
             task.activity = got.text or None
             fc['activity'] = got.confidence
+        # WHICH activity decides whether the card is runnable, so this has to
+        # come after the read rather than before it. Fishing the bot can do
+        # (`fishing_session.py`); every other "by:" word stays refused, which
+        # is what reading the label bought in the first place -- unrecognised,
+        # a "by:" card is a cog recover whose source snapped onto nothing, i.e.
+        # a GENERIC hunt for an item no cog carries (FM-28).
+        task.supported = task.activity in vocab.SUPPORTED_ACTIVITIES
     elif kind in ('VISIT', 'DELIVER'):
         # Same card, one icon apart: a DELIVER card carries the ITEM on the
         # left and the NPC on the right, a VISIT card only the NPC. Both are

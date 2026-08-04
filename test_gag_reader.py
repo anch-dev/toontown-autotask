@@ -543,5 +543,98 @@ class FreshlyUnlockedLevelTests(unittest.TestCase):
         self.assertEqual(result.warnings, [])
 
 
+class NearTieAbstainsTests(unittest.TestCase):
+    """``gag_page_level3_no_gags.png`` -- levels 1-3 unlocked, every count 0.
+
+    FM-50 (2026-08-03, user report): THROW level 3 read **6** while SQUIRT
+    level 3 -- the identical on-screen zero one row down -- read 0.  The two
+    badge windows sit one row-pitch apart, so their sub-pixel phase differs
+    and the anti-aliased skirt crosses the saturation mask differently; at
+    ~6x8 px the rendered "0", "6" and "9" are the same ring give or take a
+    pixel, and the IoU argmax flipped on that phase alone: 6:0.650 over
+    9:0.643 over 0:0.634 in one cell, 0:0.594 over 9:0.584 in the other.
+    One wrong, one lucky, both coin flips -- and the wrong 6 is not "low",
+    so a toon with 0/25 gags passed the START gate silently.
+
+    The fix is `MIN_DIGIT_MARGIN`: a win by hundredths is rasterisation
+    phase, not evidence, so BOTH level-3 cells now abstain -- which lands the
+    tracks in ``unread_tracks``, the loud FM-35 degradation preflight warns
+    about, where the wrong count was silent everywhere.  Measured over all 28
+    known glyphs on the six captures: every correct read wins by >= 0.042,
+    these two by 0.007 and 0.010.
+    """
+
+    CAPTURE = _REF_DIR / "gag_page_level3_no_gags.png"
+
+    def setUp(self):
+        if not self.CAPTURE.is_file():
+            self.skipTest(f"missing reference capture: {self.CAPTURE}")
+        self.frame = _load(self.CAPTURE)
+        self.stock = gag_reader.read_gag_stock_from_frame(self.frame)
+
+    def test_levels_one_to_three_are_unlocked(self):
+        for track in (THROW, SQUIRT):
+            with self.subTest(track=track):
+                self.assertEqual(self.stock.unlocked[track], (1, 2, 3))
+
+    def test_levels_one_and_two_read_zero(self):
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            for level in (1, 2):
+                value, score = gag_reader.read_cell_count(
+                    self.frame, row, level)
+                with self.subTest(track=track, level=level):
+                    self.assertEqual(value, 0)
+                    self.assertGreaterEqual(
+                        score, gag_reader.MIN_DIGIT_CONFIDENCE)
+
+    def test_the_level_three_coin_flips_abstain(self):
+        """The regression: THROW L3 must never read 6 again.
+
+        Both cells abstain rather than one reading right by luck -- the
+        SQUIRT zero won its argmax by 0.010, the same coin flip landing
+        heads, and a rule that only killed the wrong one would be fitting
+        the noise.
+        """
+        for track in (THROW, SQUIRT):
+            row = gag_reader.TRACK_ROWS.index(track)
+            value, _score = gag_reader.read_cell_count(self.frame, row, 3)
+            with self.subTest(track=track):
+                self.assertIsNone(value)
+
+    def test_the_abstention_is_loud_not_silent(self):
+        """The deciding cells are unread, so preflight WARNS (FM-35)."""
+        self.assertEqual(self.stock.unread_tracks, [THROW, SQUIRT])
+        self.assertEqual(self.stock.describe(), "T3:? S3:?")
+        import preflight
+
+        option = type("O", (), {"runnable": True, "destination": None})()
+        laff = type("L", (), {"current": 26, "maximum": 26})()
+        result = preflight.evaluate(option=option, laff=laff, gags=self.stock)
+        self.assertTrue(
+            any("did not read" in w for w in result.warnings), result.warnings
+        )
+
+    def test_every_other_golden_still_reads(self):
+        """The margin floor must cost nothing on the known-correct corpus.
+
+        Worst correct winning margin measured 0.042 (the schticker capture's
+        SQUIRT L3 "5" over "8"); the floor is 0.025.  If a template or mask
+        change compresses that gap, this is the test that says so before a
+        live toon does.
+        """
+        for capture, (throw, squirt, _total) in GOLDENS.items():
+            if not capture.is_file():
+                continue
+            frame = _load(capture)
+            for track, truth in ((THROW, throw), (SQUIRT, squirt)):
+                row = gag_reader.TRACK_ROWS.index(track)
+                for level, want in truth.items():
+                    value, _ = gag_reader.read_cell_count(frame, row, level)
+                    with self.subTest(capture=capture.name, track=track,
+                                      level=level):
+                        self.assertEqual(value, want)
+
+
 if __name__ == "__main__":
     unittest.main()

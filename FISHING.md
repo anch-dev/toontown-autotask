@@ -1,0 +1,318 @@
+# FISHING.md — the fishing task, end to end
+
+*Landed offline 2026-08-03. Nothing in here has been run live; the last
+section says what only a live session can settle.*
+
+A ToonTask can ask for an item that no cog carries: **"Recover 4 Goldfish
+by: Fishing"**. The card is headed RECOVER and laid out exactly like a cog
+recover, which is why `task_reader` reads the `by:` label at all — an
+unrecognised one makes it a cog recover whose source snapped onto nothing,
+i.e. a generic hunt that farms a street for an item no cog drops (FM-28).
+Until now that reading bought a **refusal**. It now buys a route.
+
+The trip is a loop with two stops:
+
+```
+  playground graph
+       │
+       ├── walk to `fishing_dock*`  ──►  FISHING   cast, dismiss catch cards,
+       │        (stand on it)                      exit when the bucket is full
+       │                                           or the jellybeans run out
+       ├── walk to `fisherman`      ──►  SELLING   click Sell All (empties the
+       │                                           bucket AND refills the beans)
+       └── open the book            ──►  VERIFY    still listed? → back to the dock
+                                                   gone?         → ack
+```
+
+Nothing about that shape is new. It is the indoor half of a building visit
+(CLAUDE.md "Indoors") one storey down: a pure state machine that emits actions,
+a caller that performs them, missions built on demand for the walks in between,
+and the book as the only thing allowed to say a countless hunt is over.
+
+---
+
+## The pieces
+
+| File | What it owns |
+|---|---|
+| `fishing_vision.py` | reading the dock: the Cast button, fish shadows, `N/20`, the jar, the catch card, the sell panel, the exit X. **Not this document's** — see its own docstring. |
+| `fishing_aim.py` | `drag_for_target(cast_center, target) -> (press, release)`. Also not this document's. |
+| `fishing_session.py` | **pure.** `FishingSession` (the dock) + `SellStop` (the fisherman). Injected clock, duck-typed readings, actions out. Stdlib only at import. |
+| `fishing_actions.py` | the mouse. `FishingActions.cast_drag` / `click_point` / `park_pointer`, and `FishingUiSession` (throttled read + action relay) for the live loop. |
+| `task_reader.py` | a `by: Fishing` card is now `supported=True`. Every other activity still refuses. |
+| `task_resolver.py` | `RECOVER_ACTIVITY` + Fishing → a `DOCK` destination (`dock_node`, `fisherman_node`). |
+| `task_missions.py` | the legs: `build_task_mission` (DOCK), `build_dock_mission`, `build_fisherman_mission`. |
+| `task_executor.py` | the `FISHING` and `SELLING` phases, and the loop back to the dock. |
+| `navigate_mission.py` | builds the vision/actions lazily and performs the relayed actions (it owns the mouse). `--fishing-live`. |
+
+### State and action tables
+
+`FishingSession` (the dock):
+
+| Phase | Leaves it when | Action raised |
+|---|---|---|
+| `WAIT_UI` | `ui_present` **and** a Cast button is located | — (`ESCALATE` at `ui_timeout_s`, 15 s) |
+| `FISHING` | the bucket fills, the jar empties, `request_stop()`, or the UI stays away for `ui_absent_grace_s` (2.5 s) | `CAST`, `CLICK`(catch card), `CLICK`(exit X) |
+| `EXITING` | `ui_present` stays **False** for `exit_confirm_s` (0.8 s) | `CLICK`(exit X), retried under `max_exit_clicks` |
+| `FINISHED` | — | `DONE`, or `WAIT` forever if it gave up |
+
+UI **absence is debounced**, and asymmetrically: the Cast disc renders GREEN
+while the mouse holds it (measured on `arrow0-2.png` — `detect_cast_button`
+refuses the green state on purpose, the whole scene is green), so a frame
+caught on the tail of the bot's own drag, or while the lure is in flight (a
+state no offline capture shows), reads `ui_present=False`. While `FISHING`
+that is a surprise and gets the long look (`ui_absent_grace_s`) before the
+session walks a part-filled bucket off to the fisherman over it; while
+`EXITING` absence is exactly what the X-click ordered and only needs to
+outlive a single odd frame (`exit_confirm_s`). A present frame in between
+resets the streak entirely.
+
+`SellStop` (the fisherman): `ARRIVING` → `SELLING` → `SOLD`, raising
+`CLICK`(Sell All) and then `DONE` once the panel has been **absent** for
+`settle_s`.
+
+Actions are `WAIT` / `FISH_CAST` / `FISH_CLICK` / `DONE` / `ESCALATE`. The two
+mouse ones are namespaced `FISH_*` on purpose: `navigate_mission.main` routes a
+relayed action to the fishing session or the NPC session with a membership test
+against `fishing_session.UI_ACTIONS`, so the vocabularies must not collide.
+
+Side data rides on the machine (`press_point` / `release_point` / `click_point`
+/ `click_label`) rather than in the return value, exactly as `indoor_visit`
+carries `click_point` — which is what keeps the action a plain string and the
+`ExecutorTick` relay the shape it already was.
+
+---
+
+## The rules, and which existing lesson each one is
+
+**One click per APPEARANCE of a UI, not one per tick.** The catch card stays up
+for several ticks after its blue check is clicked; clicking again dismisses the
+*next* card, unseen. Armed again only by the card leaving — with one escape:
+a card still up `retry_after_s` (2 s) after the click is a click that MISSED,
+and without that escape the hard cap is unreachable and a missed click parks
+the bot on a dock forever. `npc_interaction`'s rule plus the hang it does not
+have to worry about.
+
+**`reading=None` means "I did not look", never "nothing there".** The scan is
+throttled (`FishingUiSession`, 0.3 s), so most ticks carry no reading. A `None`
+tick touches *nothing*: no clock is read against it, no state moves, and above
+all it is not evidence that the fishing UI has gone away — which is the reading
+that ends a bucket. Same rule, same reason, as `npc_interaction`.
+
+**Exit conditions are checked BETWEEN casts, never mid-card.** The catch card is
+handled first and its branch returns, so the bucket count the exit test reads is
+never one the game is halfway through incrementing. Three things end a bucket:
+`n >= m`, the jar cannot afford a cast (`CAST_COST` = 1), or `request_stop()`.
+
+**An unreadable counter keeps its LAST KNOWN value — and the beans get a
+fallback.** `bucket`/`jar` come back `None` when the digits did not parse, and
+reading that as zero would exit on the first blurry frame (`laff_reader` and
+`gag_reader` publish abstentions for the same reason). But *keeping* a jar
+count forever funds infinite casts, so every cast also decrements a local
+counter: effective beans = `last read − casts since that read`. Conservative
+deliberately — stopping one cast early costs a cast; never stopping costs the
+session.
+
+**No bite in ~10 s is a re-cast, not a recovery.** Dragging the Cast button
+while a line is out reels in *and* re-casts in one gesture, so the same action
+covers both, and it re-aims at whatever is in the water now.
+
+**An empty pond still gets a cast.** Fish wander in, and a line already out is
+what catches the one that swims past. The default target is
+`DEFAULT_LOB_PIXELS` (245) straight up-screen from the Cast button — measured
+off `reference_ui/fishing/ui.png` (800x600), where the button sits at (400, 445)
+and open water spans roughly y 60..380. Anchoring on the button rather than a
+frame fraction is what makes it independent of the capture size.
+
+**The pointer is parked after every click AND every drag release** (FM-46,
+`PARK_POINT_FRAC` bottom-left). The stake is higher here than on a dialogue
+arrow: the pointer released on the Cast button sits *on the Cast button*, which
+is the one landmark every reading needs and the anchor every later cast is
+aimed from.
+
+**Every give-up says why, once.** A UI that never appears, an exit click that
+never takes, a dock that offers no Cast button for 30 s, a sell panel that never
+opens — each raises `ESCALATE` with a sentence, and the executor answers with
+`MissionRunner.request_reset`, the same book return-to-playground reset the
+indoor pipeline escalates into (`max_resets`). A give-up **latches**: it is
+raised exactly once and every later tick is a plain `WAIT`, so it can never
+decay into the `DONE` that would walk the toon off to sell an empty bucket.
+
+**A cast costs one jellybean.** Measured, not assumed: `ui.png` reads jar 50 /
+bucket 0-20 and `arrow1.png` one cast later reads 49 / 1-20.
+
+---
+
+## Where the pond lives: the graph convention
+
+All graph data, so graphing a pond enables fishing there with no code change —
+the same property interiors have. Two labelled nodes in a **playground** graph:
+
+| Label | Type | Why |
+|---|---|---|
+| `fishing_dock` (anything starting `fishing`) | `waypoint` | The board to stand on. The fishing UI appears by itself once the toon is on it. Several boards is normal — number them (`fishing_dock2`, …) and the first by label is taken; any board fishes the same pond, so all that matters is that it is the **same** board every run. |
+| `fisherman` | `waypoint` | Where the toon stands to open the sell panel. |
+
+The prefix is the bare word `fishing` rather than a spelling of "dock" because a
+label is a human's typing: the shipped TTC pond is graphed **`fishing-pod-1`**,
+and a hyphen should not cost a graph migration. `fisherman` is not swept up by
+it — it starts "fisher".
+
+Both are `waypoint`, not `door`: nothing teleports, and `GraphPlanner` strips
+doors before checking a graph has a routable backbone.
+
+**Arrival is `task_missions.STAND_ARRIVAL_RADIUS` (2.5 units), not the street
+default of 7.0.** Both are "stand exactly HERE" targets — the UI only appears
+with the toon on the boards, the panel only opens with it up against the NPC —
+so 7.0 would park the toon near both and get neither. Unmeasured against the
+real nodes; it borrows the interior number, which is calibrated for exactly this
+shape of target.
+
+A playground missing either label **refuses by name**:
+
+```
+ttc has no node labelled 'fishing_dock' (the casting spot; anything starting
+'fishing') or 'fisherman' (who buys the bucket) - graph the pond in Graph
+Studio to enable fishing
+```
+
+That is the honest failure. Guessing a node near the water walks the toon into
+the pond and never casts.
+
+**Which playground**: the toon's own if it has both nodes, else Toontown
+Central. A fishing card names no place — every playground has a pond and the
+game does not care which one the fish come out of — so the only real question is
+which pond is graphed.
+
+---
+
+## The loop, and what bounds it
+
+A fishing plan is `count_known=False`, the same flag a RECOVER cog hunt carries
+and for the same reason: what drops is random, so the bot's own count is not
+evidence and only the ToonTasks page may end the task. The card *does* print
+"N of M", and if the book's progress bar reads, `VERIFY` uses it exactly as a
+cog hunt does; if it does not, `ProgressReading.pending` answers the coarser
+question (a finished task is not ticked, it is **replaced** by its turn-in card,
+so the card being gone is the completion).
+
+One deliberate change fell out of this: **a "not done yet" reading no longer
+spends a verify round for a countless hunt.** It is the expected answer on every
+lap rather than a disagreement — the bot's own tally never claimed otherwise, it
+came to *ask* — and spending a round on it parks a perfectly healthy fishing run
+six buckets in. RECOVER cog hunts are unaffected in practice (their cards print
+no bar, so they already went down the free `pending` path).
+
+What bounds the loop instead is `max_fishing_rounds` (12 buckets), exactly the
+shape `preflight.RestockTrip.max_rounds` exists for. Past it the run parks with
+the count in the reason, because a pond that never yields the item is something
+a human has to look at — the wrong pond, the wrong fish, a mis-parsed card — not
+something more laps will fix. A lap already spent **survives a reset**, or the
+budget is not a bound.
+
+---
+
+## Testing it without the game
+
+**Offline.** `test_fishing_session.py` drives both machines off scripted
+readings (29 tests, no cv2); `test_fishing_pipeline.py` covers the wiring —
+resolver against a synthetic `graphs.json` in a temp file, the legs, the
+executor's two phases, and the click layer through injected mouse functions
+(33 tests).
+
+```powershell
+.\venv\Scripts\python.exe -m unittest test_fishing_session test_fishing_pipeline
+```
+
+**Injecting a task.** `inject_fishing_task.json` mirrors the real card in
+`reference_ui/tasks_book/toontasks_1_recover_by_fishing.png`:
+
+```powershell
+.\venv\Scripts\python.exe navigate_mission.py --idle --inject-task inject_fishing_task.json
+```
+
+Then the two-stage confirm from DASHBOARD.md: the injected task joins the
+picker as a `json` option, INIT surveys, START drives. `--no-fishing-live` logs
+every gesture instead of making it, which is how to watch the aim and the drag
+geometry without spending a jellybean.
+
+Note the injection file is consumed on ack (renamed `.consumed`), so re-running
+means dropping it back.
+
+---
+
+## What only a live run can settle
+
+1. **The drag.** The single biggest unknown. `cast_drag` walks the pointer out
+   in 8 steps over 0.4 s with 80 ms holds either side, because a client that
+   samples the pointer once a frame can read a teleporting `mouseDown`/`mouseUp`
+   pair as a click in place — no arrow renders and no lure flies. Whether TTR
+   needs that much, less, or a different shape entirely (a pause *before* the
+   press?) is unmeasured. Watch for the arrow graphic in
+   `reference_ui/fishing/arrow0-2.png` actually appearing.
+2. **Where the lure lands relative to the drag — `DRAG_GAIN`, and the first
+   live session already moved it once.** The aim shipped at a gain of 1.0,
+   meaning "the pointer sits where the gold power arrow's centroid is", and
+   every live cast came back on the right *bearing* and about **half way**.
+   Measuring the arrow properly says why: projected onto its own drag axis it
+   starts at the Cast button and its centroid sits at 0.47–0.55 of its span,
+   so the arrow is drawn *button → pointer* and the pointer is at the far end,
+   1.69–1.98× out. Refitting on that tip is worse (RMS 14.2 px against the
+   centroid's 3.87 — it is a foreshortened 3D arrowhead, not a ruler), so the
+   centroid keeps the fit and the length is one explicit number, now **1.9**.
+
+   That is the centre of the evidence, not a measurement of the game, so it is
+   still the knob to turn: **`--fishing-drag-gain G`** sets it with no code
+   edit. Landing short wants a bigger G, overshooting a smaller one. If far
+   casts stay short at a G that suits mid-pond, the map is not linear in the
+   length and wants a second calibration pair taken at a long pull —
+   everything measured sits at ~50 px of centroid (~90 px of real gesture) and
+   a far cast now asks for ~150 px.
+
+   `python fishing_aim.py` re-derives and prints the whole table, gain
+   included. Note also that `fishing_session._default_aim` calls
+   `drag_for_target` with two arguments, so `frame_size` takes the 800x600
+   default; `plan_cast` re-derives the frame from the Cast button when the
+   button could not be inside the frame it was handed, because otherwise a
+   client at another resolution puts the button below the bottom bound and
+   *every drag clamps to length zero*.
+2b. **Is releasing the drag over the bottom chrome harmless?** It has to be
+   allowed: at the corrected gain a cast at the upper pond ends its drag at
+   y 550–590, and the old bound of 0.88 (y 528) would have capped every fish
+   above mid-pond at a landing of y ~229 — *short along the right bearing*,
+   which is exactly what a gain that is too small looks like, so the fix would
+   have appeared not to work. `RELEASE_BOUNDS_FRAC` is now the window edge
+   (0.98) and the release lands over the bucket plaque by design. Standard
+   drag semantics deliver it to the Cast disc that captured the press; that is
+   reasoning, not a measurement on this game. `plan_cast().clamped` reports
+   any shortening rather than performing it silently — the far bank (y < 66)
+   is genuinely past the window's reach and costs ~6 px, under half a fish.
+3. **Does the sell panel open on proximity or on a click?** `SellStop` assumes
+   proximity — the toon walks up and the panel appears, as every Toontown NPC
+   does — which is what the tight arrival radius is for. If it needs a click,
+   `SellStop._step` is the one place that changes, and its
+   `appear_timeout_s` give-up is what will say so out loud rather than hanging.
+4. **Is the Shticker book reachable while the fishing UI is up?** The UI pins
+   the toon in place; if it also hides the book icon, `corner_serves_book` will
+   wait *indefinitely* by design (FM-43), so an escalation raised on the dock
+   would stall rather than reset. The `EXITING` phase is supposed to make that
+   moot — the bot clicks the X before anything else needs the book — but a
+   watchdog firing mid-bucket does not go through it.
+5. **`STAND_ARRIVAL_RADIUS` = 2.5.** Borrowed, not measured. Too loose and the
+   fishing UI never appears (`WAIT_UI` escalates and says so); too tight and the
+   leg never arrives.
+6. **`DEFAULT_LOB_PIXELS` = 245** is calibrated on the 800x600 reference at one
+   camera angle. A different angle moves the water.
+7. **The catch-card blue check vs the red X beside it.** The card carries both
+   (`caught.png`); the vision layer returns the check's point and the session
+   trusts it. Clicking the wrong one throws the fish back — silently, and the
+   bucket count is the only thing that would ever say so.
+8. **Whether the bucket counter and the jar read while the water is moving.**
+   Both abstain safely, but a jar that abstains *permanently* falls back to the
+   cast counter, which will end a bucket early rather than late.
+
+`request_stop()` is implemented and tested but not wired: the executor only
+learns the trip is over from the book, which it reads after selling. It exists
+because the dock has exactly one clean way off it, and a caller that learns
+mid-bucket must be able to take it rather than abandon a UI that pins the toon
+in place.

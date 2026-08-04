@@ -1,0 +1,17 @@
+{
+    "tasks": [
+        {
+            "kind": "RECOVER_ACTIVITY",
+            "activity": "Fishing",
+            "item": "Goldfish",
+            "count": 4,
+            "progress": [0, 4],
+            "location": {
+                "playground": "Toontown Central"
+            },
+            "slot": 1,
+            "supported": true,
+            "confidence": 1.0
+        }
+    ]
+}

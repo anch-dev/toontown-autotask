@@ -45,6 +45,18 @@ References, both captured live at 800x600:
   ``Defeat 3 Cashbots ToontownCentral`` with no progress and hunted every cog on
   the street.
 
+* ``reference_ui/tasks_book/toontasks_1_visit_post_office.png`` (2026-08-03) --
+  a VISIT to Postmaster Pete at the Toontown Post Office on Loopy Lane, and the
+  card that exposed the rendered fallback poisoning the LOCATION scan: paddle
+  reads the building line as "Toonfown Post Office" (the font's 't' passes for
+  'f'), which snaps onto no location (50.0 against every candidate, cutoff 72)
+  -- so the composite consulted RenderedLineReader, whose rendered "Toontown"
+  prefix matched the strip at 0.62, the scan ate the line as a location
+  reading "Toontown Central", and the resolver reported "VISIT task has no
+  building name to match" for a door sitting in the loopylane graph.  The scan
+  now requires an ``ocr+snap`` source before a line may be claimed as a
+  location (FM-24's asymmetry: the fallback cannot say "not in vocabulary").
+
 Why this reader exists: pressing End was verified live to do NOTHING in TTR
 (the overlay `detect_slot_markers` targets is a Realms feature), and that
 marker hunt keys on a red circled digit which is the item-QUANTITY badge --
@@ -66,6 +78,7 @@ COMPLETE_BUILDING_REFERENCE = _BOOK_DIR / "toontasks_1_complete_at_building.png"
 DELIVER_REFERENCE = _BOOK_DIR / "toontasks_1_deliver.png"
 TWO_CARD_REFERENCE = _BOOK_DIR / "toontasks_2_wanted_and_recover.png"
 FISHING_REFERENCE = _BOOK_DIR / "toontasks_1_recover_by_fishing.png"
+POST_OFFICE_REFERENCE = _BOOK_DIR / "toontasks_1_visit_post_office.png"
 # The same page at two fills of the same bar -- the first captures of a
 # progress bar part way along.  See PartlyFilledProgressBarTests.
 PART_FILLED_REFERENCES = (
@@ -168,6 +181,53 @@ class ReadTaskPageTests(unittest.TestCase):
             ["VISIT", "Honey Haha", "The Laughin' Place", "Silly Street",
              "Toontown Central"],
         )
+
+
+@unittest.skipUnless(POST_OFFICE_REFERENCE.exists(),
+                     "Post Office VISIT page capture missing")
+class PostOfficeVisitTests(unittest.TestCase):
+    """A misread building line must stay OUT of the location block.
+
+    Paddle reads this card's building line as "Toonfown Post Office" -- true
+    text with one wrong glyph, snapping onto no location -- and the rendered
+    fallback then offered 'Toontown Central' at 0.62.  Before the scan
+    demanded an ``ocr+snap`` source, that answer swallowed the line, the card
+    parsed with ``building=None``, and the resolver refused a VISIT whose door
+    is in the loopylane graph.  The building claim's OWN snap (cutoff 85
+    against graph-harvested names) reads the same text at 95.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import task_reader as tr
+
+        try:
+            cls.slots = tr.read_task_page(_load(POST_OFFICE_REFERENCE))
+        except Exception as exc:                # no OCR backend installed
+            raise unittest.SkipTest(f"task OCR unavailable: {exc!r}")
+        if cls.slots and cls.slots[0].task is not None \
+                and 'building' in cls.slots[0].task.raw_fields:
+            # The scan fix is only testable when the primary is real OCR.
+            raise unittest.SkipTest("rendered-only reader: building is a guess")
+
+    def test_kind_and_npc(self):
+        task = self.slots[0].task
+        self.assertEqual(task.kind, "VISIT")
+        self.assertEqual(task.npc, "Postmaster Pete")
+
+    def test_building_is_claimed_not_eaten_by_the_location_scan(self):
+        task = self.slots[0].task
+        self.assertEqual(task.location.building, "Toontown Post Office")
+        self.assertEqual(task.location.street, "Loopy Lane")
+        self.assertEqual(task.location.playground, "Toontown Central")
+
+    def test_resolves_to_the_loopylane_door(self):
+        import task_resolver
+
+        dest = task_resolver.resolve(self.slots[0].task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.street, "loopylane")
+        self.assertEqual(dest.building, "Toontown Post Office")
 
 
 @unittest.skipUnless(SECOND_VISIT_REFERENCE.exists(),
@@ -717,13 +777,19 @@ class PartlyFilledProgressBarTests(unittest.TestCase):
 
 @unittest.skipUnless(FISHING_REFERENCE.exists(), "fishing page capture missing")
 class RecoverByActivityTests(unittest.TestCase):
-    """"Recover 4 Goldfish by: Fishing" -- read in order to REFUSE it.
+    """"Recover 4 Goldfish by: Fishing" -- read in order to route it CORRECTLY.
 
-    Fishing is not implemented anywhere in the bot, and that is precisely why
-    the card has to be recognised: it is headed RECOVER and laid out exactly
-    like a cog recover, so an unrecognised "by:" makes it a cog recover whose
-    source did not snap -- which is a GENERIC hunt, and sends the toon to farm
-    a street for an item no cog carries.
+    The card is headed RECOVER and laid out exactly like a cog recover, so an
+    unrecognised "by:" makes it a cog recover whose source did not snap --
+    which is a GENERIC hunt, and sends the toon to farm a street for an item
+    no cog carries.  That is what reading the label buys, and it bought a
+    refusal until fishing was implemented (2026-08-03, `fishing_session.py`).
+
+    It still buys a refusal for every OTHER activity -- see
+    ``test_an_unrecognised_activity_is_still_refused`` below, and the resolver
+    half in `test_fishing_pipeline.py`.  The two lists are deliberately
+    separate (``task_vocab.ACTIVITIES`` vs ``SUPPORTED_ACTIVITIES``): a word
+    the reader knows is not a task the bot can do.
     """
 
     @classmethod
@@ -741,8 +807,28 @@ class RecoverByActivityTests(unittest.TestCase):
     def test_kind_is_its_own(self):
         self.assertEqual(self.task.kind, "RECOVER_ACTIVITY")
 
-    def test_it_is_marked_unsupported(self):
-        self.assertFalse(self.task.supported)
+    def test_a_fishing_card_is_marked_SUPPORTED(self):
+        """It was ``supported=False`` until the bot could fish (2026-08-03)."""
+        self.assertTrue(self.task.supported)
+
+    def test_an_unrecognised_activity_is_still_refused(self):
+        """The point of the label survives the one activity that now runs.
+
+        Same card, same layout, a different word after "by:" -- and it must
+        still be refused rather than fall through to the generic cog hunt.
+        """
+        import copy
+
+        import task_reader as tr
+        import task_resolver
+
+        other = copy.deepcopy(self.task)
+        other.activity = "Gardening"
+        other.supported = other.activity in tr.vocab.SUPPORTED_ACTIVITIES
+        self.assertFalse(other.supported)
+        dest = task_resolver.resolve(other)
+        self.assertFalse(dest.resolvable)
+        self.assertIn("gardening", dest.reason)
 
     def test_the_activity_is_named(self):
         self.assertEqual(self.task.activity, "Fishing")
@@ -754,13 +840,23 @@ class RecoverByActivityTests(unittest.TestCase):
     def test_the_progress_bar_still_reads(self):
         self.assertEqual(self.task.progress, (0, 4))
 
-    def test_it_resolves_to_a_refusal_that_says_why(self):
+    def test_it_resolves_to_a_dock_or_says_which_label_is_missing(self):
+        """Against the LIVE graphs.json, so this tracks the real pond.
+
+        Whichever way it goes it must be actionable: a resolved dock names its
+        two nodes, and a refusal names the label a human has to go and graph.
+        Asserting only one of those would break the day the pond is graphed.
+        """
         import task_resolver
 
         dest = task_resolver.resolve(self.task)
-        self.assertFalse(dest.resolvable)
-        self.assertEqual(dest.target_kind, task_resolver.NONE)
-        self.assertIn("fishing", dest.reason)
+        self.assertEqual(dest.target_kind, task_resolver.DOCK)
+        if dest.resolvable:
+            self.assertIsNotNone(dest.dock_node)
+            self.assertIsNotNone(dest.fisherman_node)
+        else:
+            self.assertIn("no node labelled", dest.reason)
+            self.assertIn("Graph Studio", dest.reason)
 
     def test_it_round_trips_through_the_injection_schema(self):
         import scripted_tasks
@@ -769,7 +865,7 @@ class RecoverByActivityTests(unittest.TestCase):
             scripted_tasks.task_to_json(self.task))
         self.assertEqual(back.kind, "RECOVER_ACTIVITY")
         self.assertEqual(back.activity, "Fishing")
-        self.assertFalse(back.supported)
+        self.assertTrue(back.supported)
 
 
 class TasksPagePredicateTests(unittest.TestCase):

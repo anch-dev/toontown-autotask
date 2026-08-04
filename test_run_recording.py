@@ -37,7 +37,9 @@ from replay_recording import (
     threat_episodes,
     wobble_metrics,
 )
+import street_runtime
 from street_runtime import (
+    EVENT_SCHEMA_VERSION,
     CoordinateFix,
     RunRecorder,
     avoidance_records,
@@ -103,6 +105,23 @@ def make_avoidance(threats=(), heading_bias=0.0, blocked=False) -> AvoidanceStat
     )
 
 
+def read_events(directory: Path) -> list:
+    path = Path(directory) / "events.jsonl"
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def photo_frame(width: int = 160, height: int = 120) -> np.ndarray:
+    """A frame JPEG cannot squash to nothing (so ring-byte bounds bite)."""
+    rng = np.random.default_rng(7)
+    return rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+
+
 class FakeClock:
     def __init__(self, start: float = 100.0) -> None:
         self.now = start
@@ -138,6 +157,9 @@ class RunRecorderTests(unittest.TestCase):
         return json.loads(
             (self.directory / "manifest.json").read_text(encoding="utf-8")
         )
+
+    def read_events(self) -> list:
+        return read_events(self.directory)
 
     def test_writes_frames_and_telemetry(self) -> None:
         clock = FakeClock()
@@ -298,6 +320,658 @@ class RunRecorderTests(unittest.TestCase):
         recorder.close()
         self.assertEqual(len(self.read_telemetry()), 1)
         self.assertEqual(self.read_manifest()["ticks"], 1)
+
+    def test_full_mode_is_unchanged_by_the_flight_recorder(self) -> None:
+        """--record still writes a lossless PNG per throttled tick."""
+        clock = FakeClock()
+        recorder = self.recorder(clock=clock)
+        self.assertFalse(recorder.flight)
+        frame = photo_frame(40, 30)
+        for _ in range(3):
+            recorder.record_tick(frame=frame, status="DRIVING")
+            clock.advance(0.1)
+        recorder.pin("ignored in full mode")  # no-op, every frame is on disk
+        recorder.close()
+
+        self.assertEqual(len(list(self.directory.glob("rec_*.png"))), 3)
+        self.assertEqual(list(self.directory.glob("rec_*.jpg")), [])
+        manifest = self.read_manifest()
+        self.assertEqual(manifest["mode"], "full")
+        self.assertEqual(manifest["frames_written"], 3)
+        self.assertEqual(manifest["pins"], 0)
+        self.assertEqual(manifest["keyframes_written"], 0)
+        for entry in self.read_telemetry():
+            self.assertTrue(entry["frame"].endswith(".png"))
+            self.assertEqual(entry["frame_mode"], "disk")
+            self.assertTrue((self.directory / entry["frame"]).exists())
+        # Events exist in full mode too.
+        kinds = [event["kind"] for event in self.read_events()]
+        self.assertEqual(kinds, ["recorder_start", "recorder_stop"])
+
+
+class EventStreamTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.directory = Path(self._tmp.name) / "rec"
+        self.addCleanup(self._tmp.cleanup)
+        self.clock = FakeClock()
+
+    def recorder(self, **kwargs) -> RunRecorder:
+        defaults = dict(
+            entry_point="test",
+            argv=["test.py"],
+            frame_fps=1000.0,
+            graphs=[],
+            clock=self.clock,
+        )
+        defaults.update(kwargs)
+        recorder = RunRecorder(self.directory, **defaults)
+        self.addCleanup(recorder.close)
+        return recorder
+
+    def events(self) -> list:
+        return read_events(self.directory)
+
+    def test_event_schema_and_frame_reference(self) -> None:
+        recorder = self.recorder()
+        recorder.record_tick(frame=photo_frame(20, 20))
+        frame_name = self.read_frame_name()
+        recorder.emit_event("fsm_transition", {"from": "DRIVING", "to": "BATTLE"})
+        recorder.close()
+
+        events = self.events()
+        transition = [e for e in events if e["kind"] == "fsm_transition"]
+        self.assertEqual(len(transition), 1)
+        event = transition[0]
+        self.assertEqual(event["v"], EVENT_SCHEMA_VERSION)
+        self.assertEqual(set(event), {"v", "t_ms", "wall", "kind", "frame", "data"})
+        self.assertEqual(event["data"], {"from": "DRIVING", "to": "BATTLE"})
+        self.assertEqual(event["frame"], frame_name)
+        # Same monotonic clock as telemetry.
+        self.assertEqual(event["t_ms"], self.clock.now * 1000.0)
+        self.assertIn("T", event["wall"])  # iso8601
+
+    def read_frame_name(self) -> str:
+        entries = [
+            json.loads(line)
+            for line in (self.directory / "telemetry.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        return entries[-1]["frame"]
+
+    def test_start_and_stop_events_bracket_the_run(self) -> None:
+        recorder = self.recorder()
+        recorder.close()
+        events = self.events()
+        self.assertEqual(events[0]["kind"], "recorder_start")
+        self.assertEqual(events[0]["data"]["mode"], "full")
+        self.assertEqual(events[-1]["kind"], "recorder_stop")
+        self.assertIsNone(events[0]["frame"])
+
+    def test_events_are_line_buffered_and_readable_live(self) -> None:
+        recorder = self.recorder()
+        recorder.emit_event("user_mark", {"note": "here"})
+        # No close(): a tailing agent must see the line immediately.
+        kinds = [event["kind"] for event in self.events()]
+        self.assertEqual(kinds, ["recorder_start", "user_mark"])
+
+    def test_explicit_t_ms_is_honoured(self) -> None:
+        recorder = self.recorder()
+        recorder.emit_event("reset", {"cause": "stall"}, t_ms=1234.0)
+        recorder.close()
+        reset = [e for e in self.events() if e["kind"] == "reset"][0]
+        self.assertEqual(reset["t_ms"], 1234.0)
+
+    def test_unknown_kinds_and_empty_data_are_allowed(self) -> None:
+        recorder = self.recorder()
+        recorder.emit_event("something_nobody_has_defined_yet")
+        recorder.close()
+        event = [
+            e
+            for e in self.events()
+            if e["kind"] == "something_nobody_has_defined_yet"
+        ][0]
+        self.assertEqual(event["data"], {})
+
+    def test_refusal_burst_coalesces_into_one_event(self) -> None:
+        recorder = self.recorder()
+        for index in range(50):
+            recorder.emit_refusal(
+                "coordinate_detector",
+                "sign unclassifiable",
+                {"row": "x", "attempt": index},
+            )
+            self.clock.advance(0.03)
+        recorder.close()
+
+        refusals = [e for e in self.events() if e["kind"] == "refusal"]
+        self.assertEqual(len(refusals), 1)
+        data = refusals[0]["data"]
+        self.assertEqual(data["count"], 50)
+        self.assertEqual(data["reader"], "coordinate_detector")
+        self.assertEqual(data["reason"], "sign unclassifiable")
+        # The FIRST occurrence's detail is the one kept.
+        self.assertEqual(data["detail"], {"row": "x", "attempt": 0})
+        self.assertLess(data["first_t_ms"], data["last_t_ms"])
+        self.assertEqual(refusals[0]["t_ms"], data["first_t_ms"])
+
+    def test_differing_refusal_flushes_the_pending_burst(self) -> None:
+        recorder = self.recorder()
+        for _ in range(3):
+            recorder.emit_refusal("laff_reader", "confidence floor")
+            self.clock.advance(0.05)
+        recorder.emit_refusal("laff_reader", "margin floor")
+        recorder.emit_refusal("gag_reader", "confidence floor")
+        recorder.close()
+
+        refusals = [e["data"] for e in self.events() if e["kind"] == "refusal"]
+        self.assertEqual(
+            [(d["reader"], d["reason"], d["count"]) for d in refusals],
+            [
+                ("laff_reader", "confidence floor", 3),
+                ("laff_reader", "margin floor", 1),
+                ("gag_reader", "confidence floor", 1),
+            ],
+        )
+
+    def test_window_expiry_flushes_on_a_later_call(self) -> None:
+        recorder = self.recorder(refusal_window_s=2.0)
+        recorder.emit_refusal("coordinate_detector", "weak glyph")
+        recorder.emit_refusal("coordinate_detector", "weak glyph")
+        self.clock.advance(5.0)  # burst is over
+        # A plain tick is enough to notice the window expired.
+        recorder.record_tick(status="DRIVING")
+        self.assertEqual(
+            [
+                e["data"]["count"]
+                for e in self.events()
+                if e["kind"] == "refusal"
+            ],
+            [2],
+        )
+        # A refusal after the gap starts a NEW burst rather than extending.
+        recorder.emit_refusal("coordinate_detector", "weak glyph")
+        recorder.close()
+        self.assertEqual(
+            [
+                e["data"]["count"]
+                for e in self.events()
+                if e["kind"] == "refusal"
+            ],
+            [2, 1],
+        )
+
+    def test_close_flushes_the_pending_refusal(self) -> None:
+        recorder = self.recorder()
+        recorder.emit_refusal("book_reset", "location disagreement")
+        self.assertEqual(
+            [e for e in self.events() if e["kind"] == "refusal"], []
+        )
+        recorder.close()
+        refusals = [e for e in self.events() if e["kind"] == "refusal"]
+        self.assertEqual(len(refusals), 1)
+        self.assertEqual(refusals[0]["data"]["count"], 1)
+        # ... and it lands BEFORE recorder_stop.
+        kinds = [e["kind"] for e in self.events()]
+        self.assertLess(kinds.index("refusal"), kinds.index("recorder_stop"))
+
+    def test_events_after_close_are_ignored(self) -> None:
+        recorder = self.recorder()
+        recorder.close()
+        recorder.emit_event("auto", {"decision": "START"})
+        recorder.emit_refusal("x", "y")
+        self.assertEqual(
+            [e["kind"] for e in self.events()],
+            ["recorder_start", "recorder_stop"],
+        )
+
+    def test_manifest_counts_events(self) -> None:
+        recorder = self.recorder()
+        recorder.emit_event("mission", {"name": "loopylane"})
+        recorder.close()
+        manifest = json.loads(
+            (self.directory / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["event_schema"], EVENT_SCHEMA_VERSION)
+        self.assertEqual(manifest["event_errors"], 0)
+        # start + mission + stop (stop is written before the manifest).
+        self.assertEqual(manifest["events_written"], 3)
+
+
+class FlightRecorderTests(unittest.TestCase):
+    """The always-on mode: ring in memory, keyframes + pins on disk."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.directory = Path(self._tmp.name) / "flight"
+        self.addCleanup(self._tmp.cleanup)
+        self.clock = FakeClock()
+
+    def recorder(self, **kwargs) -> RunRecorder:
+        defaults = dict(
+            entry_point="test",
+            argv=["test.py"],
+            frame_fps=1000.0,  # the tests drive the clock themselves
+            graphs=[],
+            clock=self.clock,
+            mode="flight",
+            keyframe_interval_s=1.0,
+            ring_seconds=15.0,
+        )
+        defaults.update(kwargs)
+        recorder = RunRecorder(self.directory, **defaults)
+        self.addCleanup(recorder.close)
+        return recorder
+
+    def drive(self, recorder, ticks: int, step: float = 0.1) -> list:
+        """Record `ticks` frames `step` seconds apart; return the names."""
+        frame = photo_frame()
+        names = []
+        for _ in range(ticks):
+            recorder.record_tick(frame=frame, status="DRIVING")
+            names.append(recorder._last_frame_name)
+            self.clock.advance(step)
+        recorder.sync()
+        return names
+
+    def jpgs(self) -> list:
+        return sorted(path.name for path in self.directory.glob("rec_*.jpg"))
+
+    def manifest(self) -> dict:
+        return json.loads(
+            (self.directory / "manifest.json").read_text(encoding="utf-8")
+        )
+
+    def events(self) -> list:
+        return read_events(self.directory)
+
+    # -- ring -----------------------------------------------------------
+
+    def test_ring_is_bounded_by_frame_count(self) -> None:
+        recorder = self.recorder(ring_max_frames=5, keyframe_interval_s=1e9)
+        self.drive(recorder, 20)
+        self.assertEqual(recorder.ring_frames, 5)
+        self.assertEqual(recorder.ring_evicted, 15)
+        recorder.close()
+        self.assertEqual(self.manifest()["ring_evicted"], 15)
+
+    def test_ring_is_bounded_by_bytes(self) -> None:
+        recorder = self.recorder(
+            ring_max_frames=10_000, ring_max_bytes=20_000,
+            keyframe_interval_s=1e9,
+        )
+        self.drive(recorder, 30)
+        self.assertLessEqual(recorder.ring_bytes, 20_000)
+        self.assertGreater(recorder.ring_bytes, 0)
+        self.assertLess(recorder.ring_frames, 30)
+        self.assertGreater(recorder.ring_evicted, 0)
+        self.assertLessEqual(recorder.ring_peak_bytes, 20_000 + 20_000)
+
+    def test_ring_is_bounded_by_seconds(self) -> None:
+        recorder = self.recorder(
+            ring_seconds=1.0, ring_max_frames=10_000, keyframe_interval_s=1e9
+        )
+        self.drive(recorder, 30, step=0.1)  # 3 s of frames
+        self.assertLessEqual(recorder.ring_frames, 11)
+        self.assertGreaterEqual(recorder.ring_frames, 10)
+
+    def test_ring_frames_do_not_reach_disk_on_their_own(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        names = self.drive(recorder, 10)
+        recorder.close()
+        # The very first frame is always a keyframe -- a recording with no
+        # picture in it at all is worse than one 60 KB file. Nothing else
+        # lands without a keyframe interval or a pin.
+        self.assertEqual(self.jpgs(), [names[0]])
+        self.assertEqual(list(self.directory.glob("rec_*.png")), [])
+        self.assertEqual(recorder.frames_captured, 10)
+        self.assertEqual(recorder.frames_written, 1)
+
+    # -- keyframes ------------------------------------------------------
+
+    def test_keyframe_cadence_is_one_per_interval(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1.0)
+        self.drive(recorder, 21, step=0.1)  # 0.0 .. 2.0 s
+        recorder.close()
+        self.assertEqual(len(self.jpgs()), 3)  # t = 0.0, 1.0, 2.0
+        manifest = self.manifest()
+        self.assertEqual(manifest["keyframes_written"], 3)
+        self.assertEqual(manifest["frames_captured"], 21)
+        self.assertEqual(manifest["frames_written"], 3)
+        self.assertEqual(manifest["mode"], "flight")
+
+    def test_telemetry_names_every_ring_frame_as_ring_mode(self) -> None:
+        recorder = self.recorder()
+        self.drive(recorder, 5)
+        recorder.close()
+        entries = load_telemetry(self.directory)
+        self.assertEqual(len(entries), 5)
+        for entry in entries:
+            self.assertTrue(entry["frame"].endswith(".jpg"))
+            self.assertEqual(entry["frame_mode"], "ring")
+        on_disk = set(self.jpgs())
+        self.assertTrue(on_disk.issubset({e["frame"] for e in entries}))
+
+    # -- pins -----------------------------------------------------------
+
+    def test_pin_flushes_the_pre_window_and_keeps_the_post_window(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        names = self.drive(recorder, 20, step=0.1)  # t = 0.0 .. 1.9 s
+        pin_t = self.clock.now * 1000.0
+        recorder.pin("cog standoff", pre_s=0.5, post_s=0.5)
+        recorder.sync()
+        # pre-window: frames at t >= pin_t - 500 ms, i.e. the last 5 (1.5-1.9),
+        # beside the unconditional first keyframe.
+        pre = sorted(self.jpgs())
+        self.assertEqual(pre, sorted({names[0]} | set(names[-5:])))
+
+        after = self.drive(recorder, 5, step=0.1)  # t = 2.0 .. 2.4 s
+        recorder.close()
+
+        kept = set(self.jpgs())
+        self.assertEqual(kept, {names[0]} | set(names[-5:]) | set(after))
+        for name in kept:
+            self.assertTrue((self.directory / name).exists())
+            self.assertGreater((self.directory / name).stat().st_size, 0)
+
+        pins = [e for e in self.events() if e["kind"] == "pin"]
+        self.assertEqual(len(pins), 1)
+        data = pins[0]["data"]
+        self.assertEqual(data["cause"], "cog standoff")
+        self.assertEqual(data["frames"], 10)
+        self.assertAlmostEqual(data["first_t_ms"], pin_t - 500.0, places=3)
+        self.assertAlmostEqual(data["last_t_ms"], pin_t + 400.0, places=3)
+        self.assertEqual(pins[0]["t_ms"], pin_t)
+        self.assertEqual(self.manifest()["pins"], 1)
+        self.assertEqual(self.manifest()["pinned_frames_written"], 10)
+
+    def test_pin_event_lands_when_the_window_closes(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        self.drive(recorder, 5)
+        recorder.pin("stall", pre_s=0.2, post_s=0.3)
+        recorder.sync()
+        self.assertEqual([e for e in self.events() if e["kind"] == "pin"], [])
+        self.drive(recorder, 8, step=0.1)  # drives past the post window
+        self.assertEqual(
+            len([e for e in self.events() if e["kind"] == "pin"]), 1
+        )
+
+    def test_repin_inside_an_active_window_extends_it(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        self.drive(recorder, 5, step=0.1)
+        recorder.pin("first", pre_s=0.0, post_s=0.3)
+        recorder.sync()
+        self.drive(recorder, 2, step=0.1)  # inside the window
+        recorder.pin("second", pre_s=0.0, post_s=0.5)
+        recorder.sync()
+        self.drive(recorder, 10, step=0.1)  # past the extended window
+        recorder.close()
+
+        pins = [e for e in self.events() if e["kind"] == "pin"]
+        self.assertEqual(len(pins), 1)  # ONE clip, not two
+        self.assertEqual(pins[0]["data"]["cause"], "first")
+        self.assertEqual(pins[0]["data"]["causes"], ["first", "second"])
+        self.assertEqual(self.manifest()["pins"], 2)  # both requests counted
+        # The extension is real: frames past the first window's end were kept.
+        span = pins[0]["data"]["last_t_ms"] - pins[0]["data"]["first_t_ms"]
+        self.assertGreater(span, 300.0)
+
+    def test_pin_at_close_still_emits(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        self.drive(recorder, 5)
+        recorder.pin("crash", pre_s=1.0, post_s=30.0)
+        recorder.close()
+        pins = [e for e in self.events() if e["kind"] == "pin"]
+        self.assertEqual(len(pins), 1)
+        self.assertEqual(pins[0]["data"]["frames"], 5)
+
+    # -- pin budget -----------------------------------------------------
+
+    def test_pins_are_free_until_the_budget_is_spent(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9, max_pinned_seconds=5.0)
+        self.drive(recorder, 5, step=0.1)
+        recorder.pin("first", pre_s=1.0, post_s=1.0)
+        recorder.sync()
+        self.assertAlmostEqual(recorder.pinned_seconds, 2.0, places=3)
+        self.assertEqual(recorder.pins_skipped, 0)
+        self.assertEqual(recorder.pins, 1)
+
+    def test_an_overlapping_repin_only_spends_what_it_adds(self) -> None:
+        # The writer MERGES a re-pin into the live window, so billing the full
+        # pre+post twice would charge two clips for one.
+        recorder = self.recorder(keyframe_interval_s=1e9, max_pinned_seconds=99.0)
+        self.drive(recorder, 5, step=0.1)
+        recorder.pin("first", pre_s=1.0, post_s=1.0)     # spends 2.0 s
+        self.clock.advance(0.5)
+        recorder.pin("again", pre_s=1.0, post_s=1.0)     # adds only 0.5 s
+        recorder.sync()
+        self.assertAlmostEqual(recorder.pinned_seconds, 2.5, places=3)
+
+    def test_a_pin_over_budget_is_named_but_not_persisted(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9, max_pinned_seconds=1.0)
+        names = self.drive(recorder, 10, step=0.1)
+        recorder.pin("real incident", pre_s=0.5, post_s=0.5)
+        recorder.sync()
+        kept = set(self.jpgs())
+        skipped_at = self.clock.now * 1000.0
+        recorder.pin("the tenth identical wedge", pre_s=0.5, post_s=0.5)
+        recorder.sync()
+
+        self.assertEqual(recorder.pins_skipped, 1)
+        self.assertEqual(recorder.pins, 1)          # only the first serviced
+        # Nothing new on disk, and the ring keeps rolling.
+        self.assertEqual(set(self.jpgs()), kept)
+        self.assertTrue(kept.issubset(set(names) | {names[0]}))
+
+        skipped = [
+            e for e in self.events()
+            if e["kind"] == "pin" and e["data"].get("skipped")
+        ]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["data"]["reason"], "budget")
+        self.assertEqual(
+            skipped[0]["data"]["cause"], "the tenth identical wedge"
+        )
+        self.assertGreaterEqual(skipped[0]["t_ms"], skipped_at)
+
+    def test_the_budget_lands_in_the_manifest(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9, max_pinned_seconds=1.0)
+        self.drive(recorder, 5, step=0.1)
+        recorder.pin("one", pre_s=0.5, post_s=0.5)
+        recorder.pin("two", pre_s=0.5, post_s=0.5)
+        recorder.pin("three", pre_s=0.5, post_s=0.5)
+        recorder.close()
+        manifest = self.manifest()
+        self.assertEqual(manifest["max_pinned_seconds"], 1.0)
+        self.assertEqual(manifest["pins_skipped"], 2)
+        self.assertEqual(manifest["pins"], 1)
+        self.assertGreater(manifest["pinned_seconds"], 0.0)
+
+    def test_the_budget_can_be_disabled(self) -> None:
+        recorder = self.recorder(
+            keyframe_interval_s=1e9, max_pinned_seconds=None
+        )
+        self.drive(recorder, 5, step=0.1)
+        for i in range(20):
+            recorder.pin(f"pin {i}", pre_s=1.0, post_s=1.0)
+            self.clock.advance(2.0)
+        recorder.sync()
+        self.assertEqual(recorder.pins_skipped, 0)
+        self.assertIsNone(recorder.max_pinned_seconds)
+
+    def test_the_default_budget_is_generous_but_finite(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=1e9)
+        self.assertEqual(recorder.max_pinned_seconds, 180.0)
+
+    def test_keyframe_and_pin_never_write_the_same_file_twice(self) -> None:
+        recorder = self.recorder(keyframe_interval_s=0.2)
+        self.drive(recorder, 10, step=0.1)
+        recorder.pin("overlap", pre_s=5.0, post_s=0.0)
+        recorder.sync()
+        recorder.close()
+        manifest = self.manifest()
+        # 10 distinct names on disk at most; the counters do not double-count
+        # the write even though both paths claimed the same frames.
+        self.assertEqual(len(self.jpgs()), manifest["frames_written"])
+        self.assertEqual(
+            manifest["frames_written"],
+            manifest["keyframes_written"] + manifest["pinned_frames_written"],
+        )
+
+    # -- drops ----------------------------------------------------------
+
+    def test_full_queue_drops_frames_without_blocking(self) -> None:
+        release = threading.Event()
+        recorder = self.recorder(queue_size=1)
+        original = recorder._encode_jpeg
+
+        def slow(frame):  # simulated stalled encoder/disk
+            release.wait(timeout=10.0)
+            return original(frame)
+
+        recorder._encode_jpeg = slow
+        frame = photo_frame()
+        recorder.record_tick(frame=frame)
+        time.sleep(0.15)  # writer dequeues frame 1 and blocks inside it
+        for _ in range(4):
+            self.clock.advance(0.1)
+            recorder.record_tick(frame=frame)
+        release.set()
+        recorder.close()
+
+        manifest = self.manifest()
+        self.assertEqual(
+            manifest["frames_captured"] + manifest["frames_dropped"], 5
+        )
+        self.assertEqual(manifest["frames_dropped"], 3)
+        entries = load_telemetry(self.directory)
+        self.assertEqual(len(entries), 5)  # telemetry is never dropped
+        self.assertEqual(len([e for e in entries if e["frame_dropped"]]), 3)
+
+    def test_bad_frames_are_counted_not_fatal(self) -> None:
+        recorder = self.recorder()
+
+        def broken(frame):
+            raise RuntimeError("encoder exploded")
+
+        recorder._encode_jpeg = broken
+        self.drive(recorder, 3)
+        recorder.close()
+        manifest = self.manifest()
+        self.assertEqual(manifest["encode_errors"], 3)
+        self.assertEqual(manifest["frames_dropped"], 3)
+        self.assertEqual(manifest["ticks"], 3)
+
+    def test_ring_memory_at_the_shipped_defaults(self) -> None:
+        """The 15 s ring holds its byte bound even on worst-case frames.
+
+        A real 800x600 game frame measures ~76 KB at quality 85 (mean over
+        the reference_ui captures), so the 227-frame ring costs ~17 MB. Random
+        NOISE is the worst thing a JPEG encoder can be handed -- ~360 KB a
+        frame -- and it is the reason the byte bound exists beside the count:
+        it is what keeps the ring flat when the content is unlike anything
+        measured.
+        """
+        recorder = self.recorder(
+            frame_fps=15.0, ring_seconds=15.0, keyframe_interval_s=1e9,
+            ring_max_bytes=4 * 1024 * 1024,
+        )
+        self.assertEqual(recorder.ring_max_frames, 227)  # 15 s * 15 fps + 2
+        import inspect
+
+        defaults = inspect.signature(RunRecorder.__init__).parameters
+        self.assertEqual(defaults["ring_max_bytes"].default, 48 * 1024 * 1024)
+        self.assertEqual(defaults["ring_seconds"].default, 15.0)
+        self.assertEqual(defaults["jpeg_quality"].default, 85)
+        self.assertEqual(defaults["keyframe_interval_s"].default, 1.0)
+        frame = photo_frame(800, 600)
+        for _ in range(30):
+            recorder.record_tick(frame=frame)
+            self.clock.advance(1.0 / 15.0)
+        recorder.sync()
+        self.assertLessEqual(recorder.ring_bytes, 4 * 1024 * 1024)
+        self.assertLessEqual(recorder.ring_frames, 227)
+        self.assertGreater(recorder.ring_evicted, 0)  # bytes bit before count
+        recorder.close()
+
+
+class FlightRecorderWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(street_runtime.set_active_recorder, None)
+
+    def args(self, **overrides) -> argparse.Namespace:
+        values = dict(
+            record=None,
+            record_fps=15.0,
+            flight_record=None,
+            no_flight_record=False,
+        )
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def build(self, args) -> RunRecorder | None:
+        recorder = build_recorder(args, entry_point="navigate_mission",
+                                  graphs=["ttc"], allow_flight=True)
+        if recorder is not None:
+            self.addCleanup(recorder.close)
+        return recorder
+
+    def test_flight_is_on_by_default_when_allowed(self) -> None:
+        recorder = self.build(self.args(flight_record=str(self.tmp / "f")))
+        self.assertIsNotNone(recorder)
+        self.assertTrue(recorder.flight)
+        self.assertEqual(recorder.mode, "flight")
+        self.assertEqual(recorder.directory, self.tmp / "f")
+
+    def test_default_directory_is_timestamped_with_a_flight_suffix(self) -> None:
+        directory = street_runtime.default_recording_directory(
+            base=self.tmp, suffix="-flight"
+        )
+        self.assertTrue(directory.name.endswith("-flight"))
+        self.assertEqual(directory.parent, self.tmp)
+
+    def test_no_flight_record_disables_it(self) -> None:
+        self.assertIsNone(self.build(self.args(no_flight_record=True)))
+
+    def test_record_supersedes_flight(self) -> None:
+        recorder = self.build(
+            self.args(record=str(self.tmp / "full"),
+                      flight_record=str(self.tmp / "f"))
+        )
+        self.assertFalse(recorder.flight)
+        self.assertEqual(recorder.directory, self.tmp / "full")
+
+    def test_flight_is_off_for_entry_points_that_did_not_opt_in(self) -> None:
+        args = self.args()
+        self.assertIsNone(
+            build_recorder(args, entry_point="navigate_street", graphs=[])
+        )
+
+    def test_build_recorder_publishes_the_active_recorder(self) -> None:
+        self.assertIsNone(street_runtime.active_recorder())
+        recorder = self.build(self.args(flight_record=str(self.tmp / "f")))
+        self.assertIs(street_runtime.active_recorder(), recorder)
+        # The module-level helpers reach it without being handed the object.
+        street_runtime.emit_event("auto", {"decision": "START"})
+        street_runtime.emit_refusal("laff_reader", "confidence floor")
+        street_runtime.pin_moment("test", pre_s=0.0, post_s=0.0)
+        recorder.close()
+        self.assertIsNone(street_runtime.active_recorder())
+        kinds = [e["kind"] for e in read_events(recorder.directory)]
+        self.assertIn("auto", kinds)
+        self.assertIn("refusal", kinds)
+        self.assertIn("pin", kinds)
+
+    def test_module_helpers_are_no_ops_without_a_recorder(self) -> None:
+        street_runtime.set_active_recorder(None)
+        street_runtime.emit_event("auto", {})
+        street_runtime.emit_refusal("x", "y")
+        street_runtime.pin_moment("z")
 
 
 class RecorderSerializerTests(unittest.TestCase):

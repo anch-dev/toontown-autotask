@@ -357,6 +357,13 @@ class BookResetResult:
     book_opened: bool
     location: Optional[LocationReading] = None
     detail: str = ""
+    # The reset finished WITHOUT teleporting because the map page proved the
+    # toon is already standing in the playground (no Back-to-Playground button
+    # AND the location read says "Playground").  Only ever True for a machine
+    # armed with ``allow_in_place`` -- the caller vouched that the toon was
+    # relocated by the game itself (a battle RUN, a return leg), so closing the
+    # book IS the reset.  Additive so old callers keep reading old results.
+    in_place: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1376,6 +1383,20 @@ class BookResetMachine:
     (``_went_home``); a second pass with the button still missing clicks it
     anyway, so a detector that is wrong somewhere unforeseen degrades to the
     old behaviour rather than to a refusal.
+
+    **Unless the caller vouched the toon was already relocated**
+    (``allow_in_place``): a battle RUN drops the toon in the playground the
+    reset is trying to reach, so the Go Home -> estate -> Back to Playground
+    round trip spends the better part of a minute teleporting the toon to
+    where it is standing.  With the flag armed AND the location read
+    positively naming the playground hub (``LocationReading.in_playground`` --
+    the missing button alone is not proof, a misdetected button must degrade
+    to the old detour), READ goes to CLOSE instead: shut the book and finish
+    successfully in place (``BookResetResult.in_place``).  The flag is opt-in
+    per reset and granted only for causes where the game itself moved the toon
+    (see :class:`BookResetHandler.IN_PLACE_CONTEXTS`), because an in-place
+    reset changes nothing physical: granted to a WEDGED toon it would
+    "complete" without freeing it and loop the stall watchdog forever.
     """
 
     BUSY = "BUSY"
@@ -1384,9 +1405,12 @@ class BookResetMachine:
     OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
     GO_HOME, HOME_LOAD = "go-home", "home-load"
     SETTINGS = "settings-x"
+    CLOSE = "close-book"
 
-    def __init__(self, actions: "BookResetActions", *, time_fn=None) -> None:
+    def __init__(self, actions: "BookResetActions", *, time_fn=None,
+                 allow_in_place: bool = False) -> None:
         self.a = actions
+        self.allow_in_place = allow_in_place
         self._time_fn = time_fn or actions.time_fn
         self._stage = self.OPEN
         self._attempts = 0
@@ -1556,12 +1580,47 @@ class BookResetMachine:
             self._saw_back_button = \
                 detect_book_state(frame).has_back_to_playground
             if not self._saw_back_button and not self._went_home:
-                self.a.log("no Back to Playground button (already in a "
-                           "playground): going Home first")
-                self._stage = self.GO_HOME
+                loc = self.location
+                if (self.allow_in_place and loc is not None
+                        and loc.resolved and loc.in_playground):
+                    # The caller vouched the game already relocated the toon
+                    # (a battle RUN, a return leg) and the map page agrees on
+                    # BOTH channels -- no button to go "back" with, and a
+                    # location read that positively names the playground hub.
+                    # Teleporting would move the toon to where it is standing;
+                    # closing the book IS the reset.
+                    self.a.log(f"map page reads {loc.where}: already in the "
+                               "playground - closing the book in place")
+                    self._stage = self.CLOSE
+                else:
+                    self.a.log("no Back to Playground button (already in a "
+                               "playground): going Home first")
+                    self._stage = self.GO_HOME
             else:
                 self._stage = self.BACK
             self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.CLOSE:
+            # In-place finish: the toon is already in the playground, so the
+            # only work left is taking the book off the screen (an open book
+            # covers the F1 panel, and the runner parks on this DONE expecting
+            # to see coordinates again).  A book that will not close is a
+            # failure, not a shrug: finishing "successfully" with the panel
+            # covered strands the resume blind, while the escalation path
+            # re-runs a reset that still knows how to Go Home.
+            step = self._click_until_step(
+                BOOK_TOGGLE_FRAC, "close book",
+                lambda f: not detect_book_state(f).is_open, now)
+            if step == "failed":
+                return self._finish(BookResetResult(
+                    False, False, True, self.location,
+                    "already in the playground but the book would not close"))
+            if step == "next":
+                return self._finish(BookResetResult(
+                    True, False, True, self.location,
+                    "already in the playground - no teleport needed",
+                    in_place=True))
             return self.BUSY
 
         if self._stage == self.GO_HOME:
@@ -1652,7 +1711,25 @@ class BookResetHandler(BaseStateHandler):
     NOTE: this class does NOT register itself.  Wiring it as the RESET handler
     in ``navigate_mission.main`` is a later agent's job (see INTEGRATION.md
     section 7 -- book-reset vs watchdogs coordination).
+
+    ``reset_context_fn`` (optional) answers "WHY is this reset running" --
+    ``MissionRunner.reset_context``, stamped at every entry into RESET or
+    RETURNING.  It gates the machine's in-place completion: a toon the game
+    itself just relocated (a battle RUN lands in the playground; a RETURNING
+    leg that is already standing in its destination) may finish a reset by
+    closing the book, while every other cause (a wedge, lost coordinates, an
+    off-graph pose) NEEDS the physical teleport -- an in-place "completion"
+    there changes nothing and loops the watchdog that fired it.
     """
+
+    # reset_context values for which the toon is known to have been moved by
+    # the game already, so a reset that finds it standing in a playground may
+    # complete in place.  "escalated:BATTLE" is the ran-away escalation (RUN
+    # drops the toon in the playground); "returning" is the teleport-to-
+    # playground leg, where already-being-there is the leg succeeding; and
+    # "escalated:RETURNING" is the RESET retry of that same leg.
+    IN_PLACE_CONTEXTS = ("escalated:BATTLE", "returning",
+                         "escalated:RETURNING")
 
     def __init__(
         self,
@@ -1662,9 +1739,12 @@ class BookResetHandler(BaseStateHandler):
         graph_path=None,
         playground_graphs: Optional[dict] = None,
         available_graphs=None,
+        reset_context_fn=None,
     ) -> None:
         self.actions = actions
         self.log = log
+        self.reset_context_fn = reset_context_fn
+        self._allow_in_place = False
         # Where the return lands, resolved so the runner can localize against
         # the playground graph instead of the stale street graph (FM-10):
         #  * ``playground_graphs`` maps the read "You are in:" playground name
@@ -1688,6 +1768,20 @@ class BookResetHandler(BaseStateHandler):
         self._machine = None
         self.last_result = None
         self._battle_hold = False
+        # Decided at ENTRY, not per step: the context describes why THIS reset
+        # started and must not drift if some later anomaly restamps it while
+        # the machine is mid-flight.
+        context = ""
+        if self.reset_context_fn is not None:
+            try:
+                context = self.reset_context_fn() or ""
+            except Exception:                 # pragma: no cover - defensive
+                context = ""
+        self._allow_in_place = context in self.IN_PLACE_CONTEXTS
+        if self._allow_in_place:
+            self.log(f"reset: cause {context!r} - the toon was relocated by "
+                     "the game, so an already-in-playground read may finish "
+                     "in place")
 
     def _available_graph_names(self) -> Optional[set]:
         """The set of graphs.json keys, or None if it cannot be determined.
@@ -1750,7 +1844,9 @@ class BookResetHandler(BaseStateHandler):
         self._battle_hold = False
         try:
             if self._machine is None:
-                self._machine = BookResetMachine(self.actions)
+                self._machine = BookResetMachine(
+                    self.actions, allow_in_place=self._allow_in_place
+                )
             status = self._machine.advance()
         except Exception as exc:                  # pragma: no cover - safety
             self._done = True
@@ -1767,7 +1863,7 @@ class BookResetHandler(BaseStateHandler):
         if loc and loc.playground:
             where = f" (was in {loc.playground}"
             where += f" / {loc.street})" if loc.street else ")"
-        if result.teleport_initiated:
+        if result.teleport_initiated or getattr(result, "in_place", False):
             graph, why = self._resolve_playground_graph(loc)
             if graph is None:
                 self.log(f"reset: parking in IDLE, no graph swap ({why})")
@@ -1780,8 +1876,13 @@ class BookResetHandler(BaseStateHandler):
             # so the dashboard's AREA row stays as specific after a reset as it
             # is after INIT.
             reset_area = loc.where if loc else None
+            done_note = (
+                f"already in playground{where} - no teleport needed"
+                if getattr(result, "in_place", False)
+                else f"returned to playground{where}"
+            )
             return HandlerResult.done(
-                f"returned to playground{where}",
+                done_note,
                 reset_graph=graph,
                 reset_area=reset_area,
             )

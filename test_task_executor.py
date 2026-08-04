@@ -322,6 +322,71 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(ex.plan.kind, "COG")
 
 
+class MidRunRestockTests(unittest.TestCase):
+    """The mid-run gag-shop detour (2026-08-03).
+
+    A hunt that spends its last attack gags detours to the shop MID-TASK: the
+    loop holds the ACTIVE executor (which must go inert -- the mission being
+    driven is the shop's, not the task's) and resumes it afterwards via
+    resume_from_detour, same task, fresh plan, tally preserved.
+    """
+
+    def _hunting(self, count=3):
+        runner = FakeRunner()
+        cog = object()
+        runner.current_task = cog
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([cog])
+        ex = _make(runner, provider, resolve_map={cog: _cog_dest(count=count)})
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        return runner, ex
+
+    def test_hold_suspends_an_active_executor(self):
+        runner, ex = self._hunting()
+        _win(ex)                              # one defeat banked pre-detour
+        self.assertEqual(ex.defeats, 1)
+        ex.hold("gag-shop detour (mid-run)")
+        # The shop trip's mission reaches DONE at the shop door: the executor
+        # must NOT read that as the task arriving (a COG plan acks on DONE,
+        # a VISIT would begin its INSIDE phase at the gag shop).
+        tick = ex.post_update(FakeDirective("DONE"), _SNAP, (0.0, 0.0))
+        self.assertFalse(tick.handled)
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.defeats, 1)
+        # A battle fought on the way to the shop is not the hunt's either.
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+
+    def test_resume_from_detour_replans_and_keeps_the_tally(self):
+        runner, ex = self._hunting()
+        _win(ex)
+        self.assertEqual(ex.defeats, 1)
+        loaded_before = len(ex._loaded)
+        ex.hold("gag-shop detour (mid-run)")
+        runner.state = "DONE"                 # the trip's exit mission ended
+        self.assertTrue(ex.resume_from_detour((0.0, 0.0)))
+        self.assertFalse(ex.held)
+        self.assertTrue(ex.active)
+        self.assertEqual(ex.defeats, 1)                       # tally kept
+        self.assertEqual(len(ex._loaded), loaded_before + 1)  # fresh mission
+        # on_load re-armed the runner BEFORE any post_update could read the
+        # trip's stale terminal DONE as the task's own arrival.
+        self.assertEqual(runner.state, "ACQUIRING")
+        tick = ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertFalse(tick.handled)
+        self.assertTrue(ex.active)
+
+    def test_resume_without_an_active_task_is_a_noop(self):
+        runner = FakeRunner()
+        provider = StaticTaskProvider([])
+        ex = _make(runner, provider, resolve_map={})
+        ex.hold("gag-shop detour")
+        self.assertFalse(ex.resume_from_detour((0.0, 0.0)))
+        self.assertFalse(ex.held)
+        self.assertFalse(ex.active)
+
+
 class FinishedTaskStaysFinishedTests(unittest.TestCase):
     """A task the executor is done with must not restart itself (FM-22).
 

@@ -171,6 +171,34 @@ Three properties are load-bearing:
   slower than a click settling, and the estate needs a moment after the blackout
   clears before the book is usable.
 
+### In-place completion: when the game already moved the toon (FM-48, 2026-08-03)
+
+The round trip is the whole point for a *wedged* toon — but a toon that just
+**ran away from a battle** was teleported to the playground by the game itself,
+and the detour then spends ~a minute teleporting it to where it stands (the
+live "Go Home → Back to Playground spam"). The machine therefore takes
+`allow_in_place`: when armed, a READ that finds **no button AND a location
+read positively naming the playground hub** (`LocationReading.in_playground`
+— both channels must agree; an unresolved or street-naming read still
+detours, because a wrong button detector must cost a round trip, not strand a
+closed book as a "completed" reset) goes to the CLOSE stage instead: shut the
+book, finish successfully with `BookResetResult.in_place`, no teleport. The
+handler treats `in_place` like a landed teleport for localization
+(`reset_graph` off the read), which is what produces the playground graph
+transition a RUN never did.
+
+Who arms it: `MissionRunner.reset_context` stamps WHY at every RESET/RETURNING
+entry ("anomaly:&lt;kind&gt;", "escalated:&lt;state&gt;",
+"requested:&lt;reason&gt;", "returning"); the handler's `reset_context_fn`
+compares it against `IN_PLACE_CONTEXTS` — the battle escalation
+("escalated:BATTLE"), the RETURNING leg ("returning") and its RESET retry.
+Wedge/coords-lost/localization causes are deliberately excluded: an in-place
+completion changes nothing physical, so granted to a wedged toon it would
+"complete" without freeing it and loop the stall watchdog forever. A book that
+will not CLOSE fails the reset rather than finishing blind — the runner parks
+expecting the F1 panel back, and the escalation path re-runs a reset that
+still knows how to Go Home.
+
 ### Tick-based `BookResetMachine` (the structural core)
 
 `BookResetMachine.advance()` does **one unit of work per call** — one click OR

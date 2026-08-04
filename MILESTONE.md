@@ -2021,6 +2021,109 @@ memory). **Wants a live multi-page conversation** to confirm end-to-end;
 watch for the `NPC: pulled my own pointer off the balloon` console line on
 the first visit after a task-panel Choose.
 
+## The run-away reset stopped touring the estate + gags restock mid-run (2026-08-03, offline, from a user report)
+
+**FM-48.** Running away from a street battle teleports the toon to the
+playground, but `CurrentArea` still named the street and the escalation's
+reset found no Back-to-Playground button — so every fled fight detoured
+Go Home → estate → Back to Playground, teleporting the toon to where it was
+already standing (the notes' "go home -> back to playground spam").
+`MissionRunner.reset_context` now stamps why each RESET/RETURNING runs, and
+for causes where the game itself moved the toon (the battle escalation, the
+RETURNING leg) the book machine may finish IN PLACE: no button + a location
+read positively naming the playground hub → close the book, report
+`in_place`, localize off the read — which is also the missing graph
+transition. Wedge/coords-lost resets still take the round trip on purpose
+(an in-place completion moves nothing and would loop the stall watchdog).
+
+**FM-49.** The gag sufficiency rule ran only at START, so a hunt that spent
+both attack tracks kept hunting — fights it could not win, fled through the
+reset chain until `max_resets`. The same rule now runs on plain driving ticks
+against the stock each battle folds in: `TaskExecutor.hold` suspends an
+ACTIVE executor (post_update inert while held), the ordinary `RestockTrip`
+drives the shop (no dashboard option — `load_shop_mission` never touches
+`runner.current_task`), and `resume_from_detour` re-plans the same task with
+the tally preserved. Fires on post-reset resumes too, which is what makes the
+gagless flee-loop converge: fled fight → in-place reset → resume in the
+playground → shop → hunt on, stocked.
+
+Both offline: FAILURE_MODES.md FM-48/FM-49, tests in `test_book_reset`,
+`test_mission_integration.ResetContextStampTests`,
+`test_task_executor.MidRunRestockTests`. **Wants a live read**: watch for
+`already in the playground - closing the book in place` after a fled fight
+(and that the dashboard graph flips to the playground without the estate
+detour), and `gag shop: attack gags spent mid-run` once a long hunt drains
+the bag — the trip should walk in, buy, walk out and resume the hunt with the
+defeat count intact.
+
+## A zero read as a confident 6 — the badge argmax got a margin (2026-08-03, from a user report)
+
+**FM-50.** `gag_page_level3_no_gags.png` (levels 1-3 unlocked, 0/25 gags)
+read `THROW 3:6` while SQUIRT's *identical* on-screen zero one row down read
+0 — and a deciding cell reading 6 is not "low", so an empty toon passed the
+START gate silently. The user's question ("aren't the 0s identical?") was
+the diagnosis: the two badge windows sit one row-pitch apart, their
+sub-pixel phase antialiases the same glyph into different masks, and at
+~6x8 px the rendered 0/6/9 are the same ring — the IoU argmax sat within
+hundredths (6 won one cell by 0.007, 0 won the other by 0.010) with no
+margin test. `gag_reader.MIN_DIGIT_MARGIN` (0.025) now abstains near-ties —
+measured: every correct read across all 28 known glyphs wins by ≥ 0.042 —
+so both coin-flip cells land in the loud `unread_tracks` warning instead of
+one silent wrong number. All 26 previously-correct reads unchanged;
+`test_gag_reader.NearTieAbstainsTests` guards the gap. Still open: actually
+*reading* the cell wants grey-aligned matching (laff_reader's) and a real
+6/9 badge capture, which none shows yet.
+
+## Fishing landed offline — wants a live read (2026-08-03, offline)
+
+The last kind of card the bot read only in order to refuse it now routes.
+"Recover 4 Goldfish **by:** Fishing" resolves to a `DOCK` destination, drives
+to a graphed board in the playground, fishes a bucket, walks to the fisherman,
+clicks *Sell All*, and lets the ToonTasks page decide whether to go round
+again — `count_known=False`, the same rule a RECOVER cog hunt runs under,
+because what drops is random.
+
+No new FSM state, for the reason the indoor half needed none: it is the same
+shape one storey down. `fishing_session.py` is pure (`FishingSession` at the
+dock, `SellStop` at the NPC — injected clock, duck-typed readings, actions
+out), `fishing_actions.py` owns the mouse, and the loop performs what the
+executor's two new phases relay. The pond is graph data: a `fishing*` node and
+a `fisherman` node in a playground graph, refused **by name** when either is
+missing. FISHING.md and GRAPH_SCHEMA.md "Fishing" have the design; the TTC
+pond is already graphed (`fishing-pod-1`, `fisherman`), which is why the
+resolver matches the bare word `fishing` rather than a spelling of "dock".
+
+One rule changed underneath it: a book that reads "not done yet" no longer
+spends a verify round for a **countless** hunt. It is the expected answer on
+every lap rather than a disagreement — the bot came to ask, its own tally
+never claimed otherwise — and spending a round parked a healthy fishing run
+six buckets in. `max_fishing_rounds` (12) bounds the loop instead, and a lap
+survives a reset or the budget is not a bound.
+
+**Wants a live read**, and the list is longer than usual because a cast is the
+only DRAG in the bot and nobody has made one:
+
+- **The drag gesture itself.** `cast_drag` walks the pointer out in 8 steps
+  over 0.4 s with 80 ms holds either side, on the theory that a client
+  sampling the pointer once a frame reads a teleporting down/up pair as a
+  click in place. Watch for the arrow graphic (`reference_ui/fishing/arrow*.png`)
+  actually rendering. `--no-fishing-live` logs every gesture without making
+  it, which is the way to watch the aim first; it is a flag of its own so
+  NPC clicking stays on.
+- **Does the fisherman's panel open on proximity or on a click?** `SellStop`
+  assumes proximity, which is what the 2.5-unit arrival radius is for; its
+  `appear_timeout_s` give-up says so out loud rather than hanging if not.
+- **Is the Shticker book reachable while the fishing UI is up?** If the icon
+  is hidden there, `corner_serves_book` waits indefinitely by design (FM-43),
+  so a watchdog reset fired mid-bucket would stall. The `EXITING` phase is
+  meant to make that moot; a watchdog does not go through it.
+- **`STAND_ARRIVAL_RADIUS` 2.5 and `DEFAULT_LOB_PIXELS` 245** are borrowed and
+  screenshot-calibrated respectively, not measured against the real pond.
+- **The catch card's blue check vs the red X beside it** — clicking the wrong
+  one throws the fish back, and only the bucket count would ever say so.
+
+Offline: `test_fishing_session.py` (30) + `test_fishing_pipeline.py` (33).
+
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 
 The navigator must survive real streets before anything above it matters.
@@ -2404,3 +2507,38 @@ find-and-defeat tasks.
       own log -> finished. A stand-down prints its reason and leaves the
       buttons live, so a session that ends parked is diagnosable from the panel
       message alone.
+
+## M8 - Closing the agentic debugging loop (2026-08-04, offline)
+
+The development loop's bottleneck was never the fix - it was evidence
+(recording is opt-in at ~600 MB/min, so incidents happened unrecorded) and
+narrative (the causal story lived in console prints, not in telemetry).
+Three pieces landed together, all offline, full suite green:
+
+- [x] **events.jsonl** - structured, line-buffered (tailable) event stream
+      beside telemetry: fsm_transition / handler_outcome / reset /
+      battle_start / battle_end / mission / executor / auto / refusal
+      (burst-coalesced) / pin / user_mark, same t_ms clock as telemetry.
+      Emit points wired at the runner and loop seams only - pure modules
+      stay pure; the unobservable refusals (per-row coordinate abstentions,
+      LowLaffDetector reads, combat_vision mid-fight abstentions, ...) are
+      listed in RECORDING.md as future work.
+- [x] **Flight recorder, ON BY DEFAULT for navigate_mission** - telemetry +
+      events always; frames JPEG-ring-buffered (~15 s) with 1 fps keyframes
+      (~270 MB/hour vs full mode's 550-700 MB/MINUTE) and pin() flushing
+      +/-10 s of full-rate frames on every anomaly, recovery entry, battle
+      start, mission failure and park. Pin budget 180 s/run so a wedged hour
+      cannot fill the disk. --no-flight-record opts out; --record supersedes.
+- [x] **watch_incident.py** (WATCHING.md) - the consumer: --list prints a
+      numbered incident timeline (from events, or synthesized from telemetry
+      on old recordings); --incident N renders <=3 annotated filmstrip
+      sheets + summary.md, sized so an AI agent understands an incident in
+      ~3 file reads. Verified end-to-end on a synthetic flight run and on
+      real recording 20260802-223651.
+- [ ] **Live validation**: a real --auto session with flight recording on.
+      Watch: recording overhead in the perf line, pin count and disk use,
+      and whether the pinned windows actually contain the interesting
+      seconds (the pre_s=10 default is a guess).
+- [ ] replay_recording.py --view/--rerun cannot consume flight recordings
+      (they assume a frame per tick); watch_incident is the reader for
+      those. Extend --rerun to keyframe+pin windows if tuning ever needs it.

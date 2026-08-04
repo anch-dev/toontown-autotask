@@ -19,9 +19,12 @@ Resolution rules
   (e.g. a Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.
 * **RECOVER** -- resolves exactly like DEFEAT_COG (the item drops from
   defeating those cogs).
-* **RECOVER_ACTIVITY** -- "by: Fishing" and friends: no cog drops it, so there
-  is no street to farm and no mission to run.  NONE with a reason.  Reading the
-  kind at all is what buys that: an unrecognised "by:" card is a RECOVER with an
+* **RECOVER_ACTIVITY** -- "by: Fishing" and friends.  No cog drops the item, so
+  there is no street to farm; the destination is a **DOCK** in a playground and
+  the mission is the fishing loop (:mod:`fishing_session`, FISHING.md).  Only
+  activities the bot can actually do resolve -- ``vocab.SUPPORTED_ACTIVITIES``
+  -- and every other "by:" card is still NONE with a reason.  Reading the kind
+  at all is what buys that: an unrecognised "by:" card is a RECOVER with an
   unreadable source, which resolves to a *generic* hunt and farms a street for
   an item no cog carries.
 * **COMPLETE** -- a finished task, which still has to be handed in.  The card's
@@ -56,8 +59,30 @@ SPAWNS_JSON = BASE_DIR / "street_cog_spawns.json"
 # ---- target kinds ---------------------------------------------------------
 DOOR = "DOOR"
 COG = "COG"
+DOCK = "DOCK"          # a fishing dock + the fisherman who buys the bucket
 TUNNEL = "TUNNEL"      # reserved for playground/tunnel targets (unused today)
 NONE = "NONE"
+
+# ---- fishing --------------------------------------------------------------
+# The two nodes a playground graph needs before a fishing task can run.  Both
+# are ordinary labelled nodes, so graphing a pond enables fishing there with no
+# code change -- the same "it is all graph data" property interiors have.
+#
+# The dock is matched on a PREFIX, for two reasons.  A pond has several boards
+# to stand on, so they are numbered (`fishing_dock`, `fishing_dock2`, ...) and
+# the first by label is taken -- any board fishes the same pond, so all that
+# matters is that it is the SAME board every run.  And a label is a human's
+# typing: the shipped TTC pond was graphed `fishing-pod-1`, so the prefix is
+# the bare word rather than a spelling of "dock", which costs nothing and
+# saves a graph migration for a hyphen.  ``fisherman`` does not collide -- it
+# starts "fisher", not "fishing".
+FISHING_DOCK_PREFIX = "fishing"
+FISHING_DOCK_LABEL = "fishing_dock"     # the canonical spelling, for messages
+FISHERMAN_LABEL = "fisherman"
+# Where to fish when the toon's own playground has no graphed pond.  Every
+# playground has one, so this is a "which graph do we have" fallback rather
+# than a game fact.
+DEFAULT_FISHING_PLAYGROUND = "ttc"
 
 # ---- fixed public cog -> department table (32 suits) ----------------------
 COG_DEPARTMENTS: dict[str, str] = {
@@ -156,13 +181,18 @@ class CogSpec:
 class ResolvedDestination:
     """Where the runner should go for a task, and what to do there."""
     resolvable: bool
-    target_kind: str = NONE            # DOOR | COG | TUNNEL | NONE
+    target_kind: str = NONE            # DOOR | COG | DOCK | TUNNEL | NONE
     playground: str | None = None
     street: str | None = None          # graphs.json graph key (e.g. 'loopylane')
     street_name: str | None = None     # human street name ('Loopy Lane')
     door_node: Any | None = None       # graph node id for a DOOR target
     building: str | None = None        # matched door building name
     cog_spec: CogSpec | None = None
+    # DOCK: the board to stand on and the NPC who buys the bucket. Additive,
+    # defaulted, so every existing consumer is unaffected.
+    dock_node: Any | None = None
+    fisherman_node: Any | None = None
+    activity: str | None = None        # what the card said to do ('Fishing')
     reason: str = ""
 
     def describe(self) -> str:
@@ -174,6 +204,13 @@ class ResolvedDestination:
         if self.target_kind == COG:
             spec = self.cog_spec.describe() if self.cog_spec else "cogs"
             return f"{where}: defeat {spec}"
+        if self.target_kind == DOCK and self.dock_node is not None:
+            # Guarded on the node, not on ``resolvable``: an unresolved DOCK
+            # has nothing to describe but its reason, and hiding that behind
+            # "fishing at the dock (node None)" is how a graphing job the user
+            # has to do goes unreported on the dashboard.
+            what = (self.activity or "fish").lower()
+            return f"{where}: {what} at the dock (node {self.dock_node})"
         if self.target_kind == TUNNEL:
             return f"{where}: take the tunnel"
         # NONE / unresolvable
@@ -429,6 +466,167 @@ def _resolve_cog(task: "Task", graphs_path: Path,
         reason=note or f"farm {spec.describe()} on {street}")
 
 
+def _fishing_nodes(
+    graphs_path: Path, key: str
+) -> tuple[Any | None, Any | None, list[str]]:
+    """``(dock, fisherman, problems)`` in one playground graph; None for absent.
+
+    Read off ordinary node LABELS, which is what makes a pond graph data rather
+    than a table in this file: label a board ``fishing_dock`` (anything
+    starting ``fishing``) and the spot the fisherman stands at ``fisherman``,
+    and that playground fishes with no code change here -- the same property
+    `interior_problems` gives interiors.
+
+    Several boards is the normal case -- a pond has a whole jetty -- so the
+    dock label is a prefix and the FIRST by label wins.  Any board fishes the
+    same pond, so there is nothing to choose between them; taking the first
+    sorted one only matters because it must be the same board every run.
+
+    A labelled node typed as an ENTRANCE (``door``/``tunnel``) is a problem,
+    not a match -- the exact mistake the shipped TTC pond was first graphed
+    with, and it fails far from here: ``GraphPlanner`` strips door nodes from
+    the routing backbone, so a fisherman whose only corridor runs through a
+    door-typed dock is unreachable ("every path crosses ... a non-target
+    entrance"), and `door_avoidance` vetoes the walk up to the board itself.
+    Refusing HERE with the retype instruction is what turns an afternoon of
+    "the bot just doesn't drive" into a one-line Graph Studio fix -- the same
+    reason `interior_problems` names a half-graphed interior (and the same
+    lesson as indoor1, which was labelled but still typed ``door``).
+    """
+    from graph_io import load_graph
+
+    try:
+        graph = load_graph(Path(graphs_path), key)
+    except (OSError, ValueError):
+        return None, None, []
+    docks: list[tuple[str, Any]] = []
+    fisherman: Any | None = None
+    problems: list[str] = []
+    for node, data in graph.nodes(data=True):
+        label = data.get("label")
+        if not label:
+            continue
+        is_dock = label.startswith(FISHING_DOCK_PREFIX)
+        if not is_dock and label != FISHERMAN_LABEL:
+            continue
+        node_type = data.get("type")
+        if node_type in ("door", "tunnel"):
+            problems.append(
+                f"{label!r} is typed {node_type!r} -- retype it a plain "
+                f"waypoint in Graph Studio (GRAPH_SCHEMA.md: entrances are "
+                f"stripped from the routing backbone and door-vetoed)"
+            )
+            continue
+        if is_dock:
+            docks.append((label, node))
+        else:
+            fisherman = node
+    docks.sort(key=lambda pair: pair[0])
+    return (docks[0][1] if docks else None), fisherman, problems
+
+
+def _resolve_activity(
+    task: "Task", graphs_path: Path, current_graph: str | None = None
+) -> ResolvedDestination:
+    """"Recover 4 Goldfish by: Fishing" -> a dock and a fisherman.
+
+    Only activities the bot can actually do get this far
+    (``vocab.SUPPORTED_ACTIVITIES``); everything else keeps the old refusal,
+    which is the whole reason the "by:" label is read at all -- unrecognised,
+    the card is a cog recover whose source snapped onto nothing, i.e. a GENERIC
+    hunt for an item no cog carries (FM-28).
+
+    **Which playground**: the toon's own if it has both labelled nodes, else
+    Toontown Central.  A fishing task names no place -- every playground has a
+    pond and the game does not care which one the fish come out of -- so the
+    only question is which pond is graphed, and the cheapest correct answer is
+    "the one the toon is standing in".  ``current_graph`` is the toon's
+    ``CurrentArea.graph_key``; a street resolves to its own playground, and an
+    unknown area falls through to the default.
+
+    **A playground with no such nodes refuses, naming the missing label.**  That
+    is the honest failure until the pond is graphed: the alternative -- guessing
+    a node near the water -- walks the toon into the pond and never casts.
+    """
+    what = (task.activity or "that activity")
+    if what not in vocab.SUPPORTED_ACTIVITIES:
+        return _unresolvable(NONE, f"recovering by {what.lower()} is not supported")
+
+    available = _available_graphs(graphs_path)
+    # The toon's own playground first (a street counts as its playground), then
+    # the default, then whatever else is graphed -- so a run never fails for
+    # want of a pond that exists somewhere.
+    home = _playground_graph_of(current_graph, graphs_path)
+    order: list[str] = []
+    for key in (home, DEFAULT_FISHING_PLAYGROUND):
+        if key and key in available and key not in order:
+            order.append(key)
+    for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & available):
+        if key not in order:
+            order.append(key)
+    if not order:
+        return _unresolvable(
+            NONE, f"no graphed playground to {what.lower()} in")
+
+    problems: list[str] = []
+    for key in order:
+        dock, fisherman, node_problems = _fishing_nodes(graphs_path, key)
+        name = PLAYGROUND_GRAPH_NAMES.get(key, key)
+        if dock is not None and fisherman is not None:
+            return ResolvedDestination(
+                resolvable=True, target_kind=DOCK, playground=name,
+                street=key, street_name=name,
+                dock_node=dock, fisherman_node=fisherman,
+                activity=what,
+                reason=f"{what.lower()} at {name}'s pond "
+                       f"(dock node {dock}, fisherman node {fisherman})")
+        if node_problems:
+            # A labelled-but-entrance-typed node is the more actionable story
+            # than "no node labelled": the label IS there, the type is wrong.
+            problems.append(f"{key}: " + "; ".join(node_problems))
+            continue
+        missing = []
+        if dock is None:
+            missing.append(
+                f"{FISHING_DOCK_LABEL!r} (the casting spot; anything starting "
+                f"{FISHING_DOCK_PREFIX!r})"
+            )
+        if fisherman is None:
+            missing.append(f"{FISHERMAN_LABEL!r} (who buys the bucket)")
+        problems.append(f"{key} has no node labelled " + " or ".join(missing))
+    return ResolvedDestination(
+        resolvable=False, target_kind=DOCK,
+        playground=PLAYGROUND_GRAPH_NAMES.get(order[0], order[0]),
+        street=order[0], street_name=PLAYGROUND_GRAPH_NAMES.get(order[0]),
+        activity=what,
+        reason="; ".join(problems)
+               + " - graph the pond in Graph Studio to enable fishing")
+
+
+def _playground_graph_of(
+    graph: str | None, graphs_path: Path
+) -> str | None:
+    """The playground graph key ``graph`` belongs to (itself, if it IS one).
+
+    Local rather than imported from `task_missions`, which imports THIS module:
+    the dependency only runs one way, and the question is one lookup deep.
+    """
+    if not graph:
+        return None
+    if graph in PLAYGROUND_GRAPH_NAMES:
+        return graph
+    try:
+        graphs = json.loads(Path(graphs_path).read_text())
+    except (OSError, ValueError):
+        return None
+    for key in PLAYGROUND_GRAPH_NAMES:
+        entry = graphs.get(key) or {}
+        for node in entry.get("nodes", ()):
+            if node.get("type") == "tunnel" and node.get("label") == graph:
+                return key
+    return None
+
+
 def _playground(street: str | None) -> str | None:
     return _STREET_TO_PLAYGROUND.get(street) if street else None
 
@@ -446,8 +644,17 @@ def _street_name(key: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
-            spawns_path: Path | str = SPAWNS_JSON) -> ResolvedDestination:
-    """Resolve one Task into a :class:`ResolvedDestination`."""
+            spawns_path: Path | str = SPAWNS_JSON, *,
+            current_graph: str | None = None) -> ResolvedDestination:
+    """Resolve one Task into a :class:`ResolvedDestination`.
+
+    ``current_graph`` (a graphs.json key -- ``CurrentArea.graph_key``) is only
+    consulted by the kinds that have a CHOICE of destination, which today is
+    fishing: every playground has a pond, so the toon's own is the shortest
+    trip.  Keyword-only and defaulted, so the two-positional call every existing
+    caller makes -- including `TaskExecutor.resolve_fn` and its fakes -- is
+    unchanged.
+    """
     graphs_path = Path(graphs_path)
     spawns_path = Path(spawns_path)
     kind = task.kind
@@ -456,12 +663,7 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     if kind in ("DEFEAT_COG", "WANTED", "RECOVER"):
         return _resolve_cog(task, graphs_path, spawns_path)
     if kind == "RECOVER_ACTIVITY":
-        # "Recover 4 Goldfish by: Fishing" -- no cog drops it, so there is no
-        # street to farm. Refusing is the whole point of reading it: without
-        # the kind it looked like a cog recover with an unreadable source,
-        # which resolves to a GENERIC hunt and farms a street for nothing.
-        what = (task.activity or "that activity").lower()
-        return _unresolvable(NONE, f"recovering by {what} is not supported")
+        return _resolve_activity(task, graphs_path, current_graph)
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":

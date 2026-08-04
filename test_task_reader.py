@@ -744,21 +744,30 @@ class TestEngineWarmup(unittest.TestCase):
     def test_warm_up_without_paddle_returns_false_and_builds_nothing(self):
         with mock.patch.object(tr.PaddleOcrReader, 'available',
                                return_value=False), \
-             mock.patch.object(tr.PaddleOcrReader, '_engine', None):
+             mock.patch.object(tr.PaddleOcrReader, '_engine', None), \
+             mock.patch.object(tr.PaddleOcrReader, '_rec_engine', None):
             self.assertFalse(tr.PaddleOcrReader.warm_up())
             self.assertIsNone(tr.PaddleOcrReader._engine)
+            self.assertIsNone(tr.PaddleOcrReader._rec_engine)
 
-    def test_warm_up_builds_engine_and_runs_one_predict(self):
-        fake = mock.Mock()
-        fake.predict.return_value = []
+    def test_warm_up_builds_both_engines_one_predict_each(self):
+        fake_pipe = mock.Mock()
+        fake_pipe.predict.return_value = []
+        fake_rec = mock.Mock()
+        fake_rec.predict.return_value = []
         with mock.patch.object(tr.PaddleOcrReader, 'available',
                                return_value=True), \
              mock.patch.object(tr.PaddleOcrReader, '_get_engine',
-                               return_value=fake):
+                               return_value=fake_pipe), \
+             mock.patch.object(tr.PaddleOcrReader, '_get_rec_engine',
+                               return_value=fake_rec), \
+             mock.patch.object(tr.PaddleOcrReader, '_rec_broken', False):
             self.assertTrue(tr.PaddleOcrReader.warm_up())
-        self.assertEqual(fake.predict.call_count, 1)
+            self.assertFalse(tr.PaddleOcrReader._rec_broken)
+        self.assertEqual(fake_pipe.predict.call_count, 1)
+        self.assertEqual(fake_rec.predict.call_count, 1)
 
-    def test_warm_up_failure_records_reason_not_raises(self):
+    def test_warm_up_pipeline_failure_records_reason_not_raises(self):
         fake = mock.Mock()
         fake.predict.side_effect = RuntimeError('kernel init died')
         with mock.patch.object(tr.PaddleOcrReader, 'available',
@@ -769,6 +778,54 @@ class TestEngineWarmup(unittest.TestCase):
             self.assertFalse(tr.PaddleOcrReader.warm_up())
             self.assertIn('kernel init died',
                           tr.PaddleOcrReader.unavailable_reason)
+
+    def test_warm_up_rec_failure_alone_demotes_not_fails(self):
+        """A broken rec predictor must not report OCR as unavailable -- the
+        pipeline path still reads every strip, just slower."""
+        fake_pipe = mock.Mock()
+        fake_pipe.predict.return_value = []
+        fake_rec = mock.Mock()
+        fake_rec.predict.side_effect = RuntimeError('no rec model')
+        with mock.patch.object(tr.PaddleOcrReader, 'available',
+                               return_value=True), \
+             mock.patch.object(tr.PaddleOcrReader, '_get_engine',
+                               return_value=fake_pipe), \
+             mock.patch.object(tr.PaddleOcrReader, '_get_rec_engine',
+                               return_value=fake_rec), \
+             mock.patch.object(tr.PaddleOcrReader, '_rec_broken', False):
+            self.assertTrue(tr.PaddleOcrReader.warm_up())
+            self.assertTrue(tr.PaddleOcrReader._rec_broken)
+
+    def test_raw_text_uses_rec_only_result(self):
+        strip = np.full((12, 80), 200, np.uint8)
+        with mock.patch.object(
+                tr.PaddleOcrReader, 'shared_rec',
+                return_value=[{'rec_text': ' 6 Bloodsuckers ',
+                               'rec_score': 0.97}]) as rec, \
+             mock.patch.object(tr.PaddleOcrReader, 'shared_predict') as pipe, \
+             mock.patch.object(tr.PaddleOcrReader, '_rec_broken', False):
+            text, conf = tr.PaddleOcrReader().raw_text(strip)
+        self.assertEqual(text, '6 Bloodsuckers')
+        self.assertAlmostEqual(conf, 0.97)
+        self.assertEqual(rec.call_count, 1)
+        pipe.assert_not_called()
+
+    def test_raw_text_falls_back_to_pipeline_when_rec_throws(self):
+        strip = np.full((12, 80), 200, np.uint8)
+        pipeline_results = [{'rec_texts': ['Anywhere'],
+                             'rec_scores': [0.9], 'rec_boxes': None}]
+        with mock.patch.object(tr.PaddleOcrReader, 'shared_rec',
+                               side_effect=RuntimeError('rec died')), \
+             mock.patch.object(tr.PaddleOcrReader, 'shared_predict',
+                               return_value=pipeline_results), \
+             mock.patch.object(tr.PaddleOcrReader, '_rec_broken', False):
+            text, conf = tr.PaddleOcrReader().raw_text(strip)
+            self.assertTrue(tr.PaddleOcrReader._rec_broken)
+            # A demoted reader must not retry rec on the next strip.
+            text2, _ = tr.PaddleOcrReader().raw_text(strip)
+        self.assertEqual(text, 'Anywhere')
+        self.assertAlmostEqual(conf, 0.9)
+        self.assertEqual(text2, 'Anywhere')
 
     def test_shared_predict_serializes_on_the_engine_lock(self):
         """A reader mid-predict must block warm_up's dummy predict (and vice

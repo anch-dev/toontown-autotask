@@ -149,6 +149,22 @@ DIGIT_MAX_SAT = 110
 DIGIT_MIN_VAL = 150
 MIN_DIGIT_CONFIDENCE = 0.46
 
+# A near-tie is no opinion (FM-50, 2026-08-03) -- laff_reader's MIN_MARGIN and
+# indoor_visit.match_interior's runner-up rule, applied here.  At badge size a
+# digit is a ~6x8 ring and the rendered "0", "6" and "9" differ by a pixel or
+# two, so the IoU argmax can flip on rasterisation phase alone: the two
+# IDENTICAL on-screen zeros of gag_page_level3_no_gags.png sit in badge
+# windows one row-pitch apart, whose sub-pixel phase gave them different
+# anti-aliased skirts, and one scored 6:0.650 over 9:0.643 over 0:0.634 (a
+# CONFIDENT wrong 6 -- which is not "low", so a 0/25 toon passed the START
+# gate) while the other scored 0:0.594 over 9:0.584 (right, by luck).
+# Measured over all 28 known glyphs on the six captures: every CORRECT read
+# wins by >= 0.042, the wrong "6" by 0.007 and the lucky "0" by 0.010 -- a
+# 4x gap.  0.025 sits mid-gap.  An abstained deciding cell is the loud
+# degradation FM-35 built (`GagStock.unread_tracks`, preflight warns), where
+# a wrong count is silent everywhere.
+MIN_DIGIT_MARGIN = 0.025
+
 # A glyph is at least this many pixels (the smallest real one, a "1", is 10-11)
 # and a badge carries at most this many of them.
 MIN_GLYPH_PIXELS = 4
@@ -318,17 +334,38 @@ def read_cell_count(
     for glyph in glyphs:
         gh, gw = glyph.shape
         bar = gw <= NARROW_GLYPH_ASPECT * gh
-        # A bare vertical bar is a "1" and cannot be anything else on this page,
-        # so the aspect rule decides and the template only corroborates. Asking
-        # IoU to DISCRIMINATE it is what stranded a toon at "S2:?": two
-        # identical level-2 "1"s scored 0.51 and 0.44 against a 0.46 floor,
-        # which is the matcher having no opinion, not the digit being unclear.
-        char, score = atlas.match_digit(glyph, "1" if bar else None)
-        floor = MIN_BAR_CONFIDENCE if bar else MIN_DIGIT_CONFIDENCE
-        if char is None or score < floor:
+        if bar:
+            # A bare vertical bar is a "1" and cannot be anything else on this
+            # page, so the aspect rule decides and the template only
+            # corroborates. Asking IoU to DISCRIMINATE it is what stranded a
+            # toon at "S2:?": two identical level-2 "1"s scored 0.51 and 0.44
+            # against a 0.46 floor, which is the matcher having no opinion,
+            # not the digit being unclear.  No margin test either -- the
+            # alphabet was narrowed to one before the matcher was asked.
+            char, score = atlas.match_digit(glyph, "1")
+            margin = None
+            floor = MIN_BAR_CONFIDENCE
+        else:
+            char, score = atlas.match_digit(glyph)
+            # The runner-up, for the margin rule (FM-50): score every other
+            # candidate rather than growing _Atlas a second return value --
+            # ten IoUs over an 8x6 mask cost nothing.
+            runner_up = max(
+                (atlas.match_digit(glyph, ch)[1]
+                 for ch in "0123456789" if ch != char),
+                default=0.0,
+            )
+            margin = float(score) - float(runner_up)
+            floor = MIN_DIGIT_CONFIDENCE
+        if char is None or score < floor or (
+            margin is not None and margin < MIN_DIGIT_MARGIN
+        ):
             # The confidence of a multi-digit read is its WEAKEST digit -- "10"
             # read as a confident 1 and a coin-flip 0 is not a confident 10 --
             # but each glyph is judged against the floor for ITS matcher.
+            # A near-tie abstains the same way (FM-50): at this size "0", "6"
+            # and "9" are the same ring give or take a pixel, and an argmax
+            # that wins by hundredths is rasterisation phase, not evidence.
             return None, min(worst, float(score or 0.0))
         digits.append(char)
         worst = min(worst, float(score))

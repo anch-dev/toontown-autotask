@@ -93,13 +93,17 @@ from street_runtime import (
     EmergencyStop,
     KeyController,
     Perception,
+    add_flight_record_arguments,
     add_record_arguments,
     bias_and_guard,
     build_recorder,
     build_steering_context,
     door_guard_record,
+    emit_event,
+    emit_refusal,
     export_annotated_after_run,
     keep_window_on_top,
+    pin_moment,
     parse_f1_settle,
     resolve_target_node,
     tap_key,
@@ -217,6 +221,49 @@ def is_battle_frame(frame: np.ndarray) -> bool:
     if frame is None or frame.size == 0:
         return False
     return find_panel(frame) is not None
+
+
+def _gags_spent(report, summary=None) -> int | None:
+    """What the last fight COST, for the ``battle_end`` event.
+
+    ``BattleReport`` does not carry the number today (the bag it publishes is
+    a stock, not a bill), so the count comes off the battle summary's
+    ``spent_gags`` -- the same list ``battle_report`` decrements the grid by.
+    Asked of the report FIRST so the day it grows the field this needs no
+    edit, and everything is ``getattr``: both objects are duck-typed through
+    a handler that may be a stub or absent.
+    """
+    value = getattr(report, "gags_spent", None)
+    if value is None:
+        spent = getattr(summary, "spent_gags", None)
+        if spent is not None:
+            value = len(spent)
+    return int(value) if value is not None else None
+
+
+def coordinate_refusal_reason(fix) -> str | None:
+    """Which way the F1 panel abstained this tick, or None if it reported.
+
+    The string is a COALESCING KEY (``street_runtime.emit_refusal`` folds a
+    burst sharing ``(reader, reason)`` into one event), so it must name a
+    KIND of refusal and never carry a count, a row name or a confidence --
+    those belong in ``detail``, which is kept from the burst's first
+    occurrence only.
+
+    Module level rather than a closure in ``main()`` so it can be tested: the
+    four cases are the difference between "the OCR is missing ticks" and "the
+    bot noticed", which is the whole reason the refusal is logged.
+    """
+    if fix.real_ready:
+        return None
+    if fix.teleported:
+        # The pose WAS offered and was refused as physically impossible.
+        return "pose refused as a teleport"
+    if fix.dead_reckoned:
+        return "bridged by dead reckoning"
+    if not fix.raw:
+        return "no rows parsed"
+    return "incomplete rows"
 
 
 def adjacent_waypoint(graph: nx.Graph, entrance_label: str):
@@ -1212,6 +1259,14 @@ class MissionRunner:
             tentative=True,
         )
         self._last_anomaly: AnomalyEvent | None = None
+        # Why the CURRENT (or most recent) RESET/RETURNING is running, stamped
+        # at every entry into either state: "anomaly:<kind>",
+        # "escalated:<state>", "requested:<reason>" or "returning". The
+        # registered book-reset handler reads it (reset_context_fn) to decide
+        # whether an already-in-playground read may finish the reset in place
+        # -- only causes where the game itself relocated the toon qualify
+        # (see book_reset.BookResetHandler.IN_PLACE_CONTEXTS).
+        self.reset_context: str = ""
         self._handler_command: ControlCommand | None = None
         self._handler_hold_forward = False
         self._handler_detail = ""
@@ -1237,26 +1292,98 @@ class MissionRunner:
             f"({self.leg.description})"
         )
 
-    def _enter(self, state: str, now: float) -> None:
+    def _enter(
+        self,
+        state: str,
+        now: float,
+        *,
+        anomaly: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        previous = self.state
         self.state = state
         self.state_entered = now
         if state == self.DRIVING:
             self._best_distance = None
             self._last_progress = now
+        self._emit_transition(previous, state, anomaly=anomaly, reason=reason)
+
+    # ---- observability ------------------------------------------------------
+    #
+    # The flight recorder's `events.jsonl` is the second channel telemetry
+    # cannot provide: a tick stream says what the bot saw, an event stream says
+    # what HAPPENED.  Every emit below is edge-triggered (a real state change, a
+    # handler outcome, an anomaly) and every one of them is a no-op costing a
+    # module attribute lookup when nothing is recording, which is what lets them
+    # sit on the FSM's hot path.  Nothing here may change a decision.
+
+    def _emit_transition(
+        self,
+        previous: str,
+        new: str,
+        *,
+        anomaly: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """One FSM edge -> one ``fsm_transition`` event (plus battle entry).
+
+        A re-entry into the state the runner is already in is NOT an edge and
+        is dropped here rather than at each call site: ``_advance`` re-enters
+        DRIVING on every ordinary leg arrival, and that is a ``mission``
+        leg_advance event, not a transition.
+        """
+        if previous == new:
+            return
+        emit_event(
+            "fsm_transition",
+            {
+                "from": previous,
+                "to": new,
+                "anomaly": anomaly,
+                "reason": reason,
+            },
+        )
+        if new == self.BATTLE:
+            # A fight is worth the video whichever door it came in through --
+            # the confirmed-signal preempt or a BATTLE_ENTERED detector -- and
+            # this is the one place both of them pass.
+            emit_event("battle_start", {"state_from": previous})
+            pin_moment(f"battle entered from {previous}")
 
     def _fail(self, reason: str, now: float) -> None:
         self.failure = reason
-        self._enter(self.FAILED, now)
+        emit_event(
+            "mission",
+            {"event": "failed", "leg": self.leg_index, "detail": reason},
+        )
+        pin_moment(f"mission failed: {reason}")
+        self._enter(self.FAILED, now, reason=reason)
 
     def _advance(self, now: float, *, via_transition: bool) -> None:
         next_index = self.leg_index + 1
         if next_index >= len(self.mission.legs):
             if self.mission.cycle_from is None:
-                self._enter(self.DONE, now)
+                emit_event(
+                    "mission",
+                    {
+                        "event": "done",
+                        "leg": self.leg_index,
+                        "detail": self.leg.description,
+                    },
+                )
+                self._enter(self.DONE, now, reason="final leg reached")
                 return
             next_index = self.mission.cycle_from
         previous_graph = self.leg.graph_name
         self.leg_index = next_index
+        emit_event(
+            "mission",
+            {
+                "event": "leg_advance",
+                "leg": next_index,
+                "detail": self.leg.description,
+            },
+        )
         self._pending.add("replan")
         if self.leg.graph_name != previous_graph:
             self._pending.add("graph")
@@ -1271,9 +1398,9 @@ class MissionRunner:
                 source=CurrentArea.SOURCE_TRANSITION,
                 now=now,
             )
-            self._enter(self.TRANSITION, now)
+            self._enter(self.TRANSITION, now, reason="leg advance (zone change)")
         else:
-            self._enter(self.DRIVING, now)
+            self._enter(self.DRIVING, now, reason="leg advance")
 
     def _note_progress(self, observation: Observation) -> None:
         if observation.distance_to_target is None:
@@ -1375,7 +1502,7 @@ class MissionRunner:
             # Battle entry preempts the wiggle-state handlers so neither
             # the reacquire nor the stuck timeout can fire on this tick.
             release_keys = True
-            self._enter(self.BATTLE, now)
+            self._enter(self.BATTLE, now, reason="battle signal confirmed")
             self._enter_handler(self.BATTLE, snapshot)
         elif self.state == self.BATTLE:
             release_keys = self._battle_tick(observation, snapshot, now)
@@ -1394,7 +1521,12 @@ class MissionRunner:
             # no coordinate lock and no route: waiting for either would spend
             # exactly the seconds this is here to save.
             release_keys = True
-            self._enter(self.RETURNING, now)
+            self.reset_context = "returning"
+            self._enter(
+                self.RETURNING,
+                now,
+                reason=f"teleport leg to {self.leg.teleport_to}",
+            )
             self._enter_handler(self.RETURNING, snapshot)
         elif self.state in (self.ACQUIRING, self.TRANSITION):
             if observation.coordinates_ready:
@@ -1409,7 +1541,7 @@ class MissionRunner:
                 if snapshot is not None and self._reconcile_leg_with_area(now):
                     release_keys = True
                 else:
-                    self._enter(self.DRIVING, now)
+                    self._enter(self.DRIVING, now, reason="coordinate lock")
             elif now - self.state_entered >= self.reacquire_timeout:
                 release_keys = True
                 self._fail(
@@ -1451,7 +1583,9 @@ class MissionRunner:
                     )
             elif observation.arrived:
                 if self.leg.drive_through:
-                    self._enter(self.ENTERING_TUNNEL, now)
+                    self._enter(
+                        self.ENTERING_TUNNEL, now, reason="arrived at the mouth"
+                    )
                 else:
                     self._advance(now, via_transition=False)
             elif not observation.coordinates_ready:
@@ -1502,7 +1636,9 @@ class MissionRunner:
                 # DRIVING <-> ENTERING_TUNNEL.
                 release_keys = True
                 self._pending.add("replan")
-                self._enter(self.DRIVING, now)
+                self._enter(
+                    self.DRIVING, now, reason="escaped the entrance, replanning"
+                )
             elif now - self.state_entered >= self.stuck_timeout:
                 release_keys = True
                 self._fail(
@@ -1541,6 +1677,7 @@ class MissionRunner:
         self._controls_enabled = True
         if self.state == self.IDLE:
             self.state = self.ACQUIRING
+            self._emit_transition(self.IDLE, self.ACQUIRING, reason="start()")
             self.state_entered = None
             self._last_progress = None
             self._coords_lost_since = None
@@ -1566,7 +1703,8 @@ class MissionRunner:
         if self.state in (self.DONE, self.FAILED):
             return
         self._controls_enabled = False
-        self.state = self.IDLE
+        previous, self.state = self.state, self.IDLE
+        self._emit_transition(previous, self.IDLE, reason="stop()")
         self.state_entered = None
 
     def load_mission(self, mission: Mission) -> None:
@@ -1583,7 +1721,10 @@ class MissionRunner:
         self.leg_index = 0
         self.failure = None
         self._controls_enabled = True
-        self.state = self.ACQUIRING
+        previous, self.state = self.state, self.ACQUIRING
+        self._emit_transition(
+            previous, self.ACQUIRING, reason="load_mission()"
+        )
         self.state_entered = None
         self._best_distance = None
         self._last_progress = None
@@ -1609,7 +1750,8 @@ class MissionRunner:
         a later ``load_mission`` (a re-START, the next task) reuse the runner.
         """
         self._controls_enabled = False
-        self.state = self.IDLE
+        previous, self.state = self.state, self.IDLE
+        self._emit_transition(previous, self.IDLE, reason="park()")
         self.state_entered = None
         self._battle_ticks = 0
         # Clearing the failure is load-bearing, not tidiness: the live loop
@@ -1648,7 +1790,13 @@ class MissionRunner:
         self.failure = None
         self._controls_enabled = True
         self._battle_ticks = 0
-        self._enter(self.RESET, self._last_now)
+        self.reset_context = f"requested:{reason or 'no reason given'}"
+        pin_moment(f"reset requested: {reason or 'no reason given'}")
+        self._enter(
+            self.RESET,
+            self._last_now,
+            reason=f"requested: {reason or 'no reason given'}",
+        )
         self._enter_handler(self.RESET, snapshot)
 
     # ---- anomaly detectors --------------------------------------------------
@@ -1680,11 +1828,14 @@ class MissionRunner:
         # Say WHY out loud. A watchdog diverting a run to RESET was previously
         # silent on the console: the toon just walked home mid-street with no
         # trace of which detector fired or what it saw.
-        print(
-            f"ANOMALY {event.kind.value} -> {target}: "
-            f"{event.detail or 'no detail'}"
-        )
-        self._enter(target, now)
+        detail = event.detail or "no detail"
+        print(f"ANOMALY {event.kind.value} -> {target}: {detail}")
+        if target == self.RESET:
+            self.reset_context = f"anomaly:{event.kind.value}"
+        # An anomaly firing IS the incident: pin the video before the state
+        # even changes, so the ~10 s that EXPLAIN it are still in the ring.
+        pin_moment(f"anomaly {event.kind.name}: {detail}")
+        self._enter(target, now, anomaly=event.kind.name, reason=detail)
         if target in self.HANDLER_STATES:
             self._enter_handler(target, snapshot)
 
@@ -1770,9 +1921,24 @@ class MissionRunner:
             return self._handler_state_tick(observation, snapshot, now)
         if not observation.battle and observation.coordinates_ready:
             self._pending.add("replan")
-            self._enter(self.ACQUIRING, now)
+            # The inline fallback has no handler and so publishes no
+            # handler_outcome; the fight still ENDED, and an event stream that
+            # showed a battle_start with no battle_end would read as a hang.
+            emit_event(
+                "battle_end",
+                {
+                    "outcome": "signal cleared",
+                    "levels": None,
+                    "gags_spent": None,
+                },
+            )
+            self._enter(self.ACQUIRING, now, reason="battle signal cleared")
             return False
         if now - self.state_entered >= self.battle_timeout:
+            emit_event(
+                "battle_end",
+                {"outcome": "timeout", "levels": None, "gags_spent": None},
+            )
             self._fail(
                 f"battle did not end within {self.battle_timeout:.0f}s "
                 f"on {self._describe_leg()}",
@@ -1803,6 +1969,60 @@ class MissionRunner:
             result = handler.step(snapshot)
         return self._apply_handler_result(state, result, now, snapshot)
 
+    def _emit_handler_outcome(
+        self, state: str, result: HandlerResult
+    ) -> None:
+        """Publish a recovery's terminal verdict (DONE / ESCALATE) as events.
+
+        Emitted from the RUNNER, where the result is consumed, rather than
+        from inside each recovery module -- the modules are pure and testable
+        with no cv2 and no game, and every one of them would need the same
+        four lines.  The book-reset outcome rides along here for the same
+        reason: this is the one place RESET/RETURNING land.
+
+        Anything read off the handler goes through ``getattr``: a handler may
+        be a stub, a test fake, or absent entirely, and the fields it publishes
+        beside its HandlerResult are additive by contract (INTEGRATION.md).
+        """
+        handler = self._active_handler(state)
+        done = result.status == HandlerResult.DONE
+        data = {
+            "handler": type(handler).__name__ if handler is not None else None,
+            "state": state,
+            "outcome": result.status,
+            "reason": result.detail or None,
+        }
+        if done:
+            data["reset_graph"] = bool(result.reset_graph)
+        emit_event("handler_outcome", data)
+        if state in (self.RESET, self.RETURNING):
+            # The book reset is the bot's universal answer to "I don't know
+            # where I am", so WHY it ran and WHERE it thought the toon was are
+            # the two questions every post-mortem opens with.
+            book = getattr(handler, "last_result", None)
+            location = result.reset_area or getattr(
+                getattr(book, "location", None), "where", None
+            )
+            if not done:
+                outcome = "failed"
+            elif getattr(book, "in_place", False):
+                # FM-48: the game had already relocated the toon, so closing
+                # the book WAS the reset. Materially different from a teleport
+                # and the event stream must not blur them.
+                outcome = "in_place"
+            else:
+                outcome = "done"
+            emit_event(
+                "reset",
+                {
+                    "context": self.reset_context or None,
+                    "result": outcome,
+                    "location": location,
+                },
+            )
+        if not done:
+            pin_moment(f"{state} escalated: {result.detail or 'no detail'}")
+
     def _apply_handler_result(
         self,
         state: str,
@@ -1810,6 +2030,11 @@ class MissionRunner:
         now: float,
         snapshot: TickSnapshot | None,
     ) -> bool:
+        if result.status in (HandlerResult.DONE, HandlerResult.ESCALATE):
+            # EDGES ONLY. A recovery reports BUSY on most of its ticks and
+            # publishing those would drown the stream in exactly the ticks
+            # where nothing happened.
+            self._emit_handler_outcome(state, result)
         if result.status == HandlerResult.DONE:
             self._exit_handler(state, snapshot)
             if state == self.RESET:
@@ -1835,7 +2060,9 @@ class MissionRunner:
                     now=now,
                 )
                 self._localize_to_playground(result.reset_graph, now)
-                self._enter(self.IDLE, now)
+                self._enter(
+                    self.IDLE, now, reason="reset complete, parking in IDLE"
+                )
             elif state == self.RETURNING:
                 # The shortcut landed: the toon is in the playground the leg
                 # was walking to. That is exactly what arriving through the
@@ -1886,7 +2113,12 @@ class MissionRunner:
                     )
                 self._pending.add("replan")
                 self._pending.add("reset")
-                self._enter(self.ACQUIRING, now)
+                self._enter(
+                    self.ACQUIRING,
+                    now,
+                    reason=f"{state} recovered: "
+                    f"{result.detail or 'no detail'}",
+                )
                 # FM-12 rebase (defense-in-depth). The PRIMARY cause is GONE:
                 # the battle/book-reset handlers no longer run a whole fight
                 # inside one tick -- they are tick-based state machines
@@ -1917,7 +2149,13 @@ class MissionRunner:
                 # again and, if it works, leaves the toon in the very playground
                 # the shortcut wanted -- parked in IDLE, where the executor
                 # re-plans the task from the playground.
-                self._enter(self.RESET, now)
+                self.reset_context = f"escalated:{state}"
+                self._enter(
+                    self.RESET,
+                    now,
+                    reason=f"escalated from {state}: "
+                    f"{result.detail or 'no detail'}",
+                )
                 self._enter_handler(self.RESET, snapshot)
             return True
         # BUSY: stay in the state; carry the handler's steering for _directive.
@@ -2085,7 +2323,11 @@ class MissionRunner:
             f"mission has no leg on that graph -- inject/START a new task."
         )
         self._controls_enabled = False
-        self._enter(self.IDLE, now)
+        self._enter(
+            self.IDLE,
+            now,
+            reason=f"mission has no leg on {area_key}",
+        )
         return True
 
     def status(self) -> BotStatus:
@@ -2767,6 +3009,32 @@ def build_parser() -> argparse.ArgumentParser:
         "existed. The global --dry-run overrides this to no-clicks",
     )
     parser.add_argument(
+        "--fishing-drag-gain",
+        type=float,
+        default=None,
+        metavar="G",
+        help="how much longer the cast DRAG is than the power arrow the aim "
+        "was calibrated on (default 1.9). This is the one number in the "
+        "fishing aim that no offline capture can settle -- the mouse pointer "
+        "is not in a screen grab -- so it is set from watching the lure: "
+        "landing consistently SHORT of the fish wants a bigger gain, "
+        "overshooting wants a smaller one. It shipped at 1.0 and every cast "
+        "landed half way; see fishing_aim.py's docstring for the measurement",
+    )
+    parser.add_argument(
+        "--fishing-live",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="actually work the fishing UI -- the cast DRAG, the catch cards, "
+        "the exit X, the fisherman's Sell All (default: on). A flag of its own "
+        "rather than a share of --npc-live because a cast is the only DRAG in "
+        "the bot and nobody has run one live: `--no-fishing-live` logs every "
+        "gesture it would make, which is how to watch the aim and the drag "
+        "geometry without spending a jellybean, while leaving the NPC clicking "
+        "a fishing trip does NOT need switched on. The global --dry-run still "
+        "overrides this to no-clicks",
+    )
+    parser.add_argument(
         "--ocr-warmup",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2887,6 +3155,7 @@ def build_parser() -> argparse.ArgumentParser:
         "parks in IDLE and executes on START)",
     )
     add_record_arguments(parser)
+    add_flight_record_arguments(parser)
     return parser
 
 
@@ -3072,7 +3341,15 @@ def main() -> None:
             dry_run=args.dry_run,
         )
         handlers[MissionRunner.RESET] = BookResetHandler(
-            reset_actions, graph_path=args.graph
+            reset_actions, graph_path=args.graph,
+            # Why the reset is running (stamped at every RESET/RETURNING
+            # entry). Gates the in-place completion: a ran-away battle drops
+            # the toon in the playground, so the reset that follows it needs
+            # no Go Home round trip -- while a wedge/coords-lost reset still
+            # gets the physical teleport. `runner` is bound below; this
+            # closure only runs from its own tick (same late-binding pattern
+            # as the laff recovery's heals_here).
+            reset_context_fn=lambda: getattr(runner, "reset_context", ""),
         )
         # ...and the low-laff answer that is NOT a reset. A book teleport does
         # not heal a toon -- standing in a playground does -- so LOW_LAFF lands
@@ -3188,6 +3465,11 @@ def main() -> None:
         },
         mission=mission.name,
         panel_roi=perception.reader.roi,
+        # Flight recording is ON unless --record asked for full frames or
+        # --no-flight-record turned it off.  `build_recorder` also publishes
+        # the result via `street_runtime.set_active_recorder`, which is how
+        # emit sites elsewhere reach it without being handed the object.
+        allow_flight=True,
     )
 
     if auto_enabled:
@@ -3297,6 +3579,10 @@ def main() -> None:
     task_progress = None
     selected_option = None
     restock_trip = None
+    # The mid-run restock trigger found the shop unroutable (or the mission
+    # would not build): don't retry every tick. Re-armed whenever a battle
+    # folds fresh stock in -- the only way the bag's state advances.
+    midrun_restock_denied = False
     # The last START gate verdict (preflight.PreflightResult), kept because a
     # bool cannot say WHY a start was refused and --auto answers "the toon is
     # still healing" differently from every other refusal.
@@ -3677,6 +3963,9 @@ def main() -> None:
         nonlocal init_report
         window.set_busy(False)
         if error is not None or report is None:
+            emit_refusal(
+                "bot_init", "survey failed", {"error": str(error or "no report")}
+            )
             window.set_message(error or "init failed", DASH_WARN)
             # Auto is WAITING on this read; without the failure it would sit on
             # its survey timeout instead of backing off and trying again.
@@ -3704,6 +3993,12 @@ def main() -> None:
                 report.area_graph, report.area_where, source="init"
             )
             sync_dashboard_graph()
+        else:
+            # The book's "You are in:" box REFUSES rather than guessing (a
+            # wrong playground teleports a later reset the wrong way), so a
+            # survey that read tasks but named nowhere is a refusal, not a
+            # crash -- and it is why the run may be unlocalized.
+            emit_refusal("book_reset", "location unresolved")
         if not report.options:
             window.set_message("no tasks found - inject one or visit Toon HQ",
                                DASH_WARN)
@@ -3945,6 +4240,107 @@ def main() -> None:
         printed_leg = -1
         print(f"Executor loaded mission {new_mission.name}: "
               f"{len(new_mission.legs)} legs.")
+
+    def load_shop_mission(shop_plan) -> bool:
+        """Drive to the gag shop's door WITHOUT touching the task bookkeeping.
+
+        The mid-run twin of ``load_option_mission(option, gag_shop=...)``:
+        that path re-stamps ``runner.current_task`` from the option, which the
+        mid-run detour must not do -- the task is still live on the (held)
+        executor and the runner's slot is what the dashboard and a later
+        re-START read. Routes from CurrentArea exactly as every mission does.
+        """
+        import task_missions
+        import task_resolver
+
+        destination = task_resolver.ResolvedDestination(
+            resolvable=True,
+            target_kind=task_resolver.DOOR,
+            street=shop_plan.graph_key,
+            street_name=area_display_name(shop_plan.graph_key),
+            door_node=shop_plan.door_node,
+            building=shop_plan.building,
+        )
+        try:
+            plan = task_missions.build_task_mission(
+                destination, current_graph=runner.current_area.graph_key
+            )
+            apply_mission(plan.mission)
+        except Exception as exc:
+            print(f"gag shop: could not route to the shop - {exc!r}")
+            return False
+        # load_mission re-enters ACQUIRING itself; start() covers the parked
+        # (IDLE) case and is a no-op otherwise.
+        runner.start()
+        return True
+
+    def maybe_start_midrun_restock(state: str) -> bool:
+        """Mid-run START gate: a fight just spent the last attack gags -> shop.
+
+        The preflight gate only runs at START, so a hunt that emptied the bag
+        three fights in used to keep hunting -- every next fight unwinnable,
+        fled, reset, resumed, still gagless (the live "never goes to the gag
+        shop mid-run" report, 2026-08-03). This applies the SAME sufficiency
+        rule to the stock each battle folds back in, and answers it with the
+        same detour START would have planned: suspend the executor
+        (hold + the post_update gate), drive to the shop, work the counter,
+        and resume the task via resume_from_detour with the tally preserved.
+
+        Fires only on a plain driving tick of an actively hunting executor --
+        never during VERIFY/INSIDE, a recovery, a return leg (the toon's only
+        business is leaving the street), or while another trip exists.
+        ``midrun_restock_denied`` stops an unroutable shop from being retried
+        every tick; it re-arms whenever a battle folds fresh stock in.
+
+        Returns True when a trip was started -- the caller must ``continue``
+        the tick: a mission swap invalidates everything the already-computed
+        directive says about legs and targets.
+        """
+        nonlocal restock_trip, midrun_restock_denied
+        if restock_trip is not None or midrun_restock_denied:
+            return False
+        if args.no_gag_check or executor is None:
+            return False
+        if not (executor.active and not executor.held
+                and executor.phase == executor.RUN):
+            return False
+        if state not in (MissionRunner.ACQUIRING, MissionRunner.DRIVING):
+            return False
+        if getattr(runner.leg, "teleport_to", None) is not None:
+            return False
+        gags = getattr(init_report, "gags", None)
+        if gags is None or getattr(gags, "sufficient", True):
+            return False
+        import task_missions
+
+        plan = preflight_mod.plan_gag_shop(
+            task_missions._playground_of(runner.current_area.graph_key),
+            args.graph,
+        )
+        summary = getattr(gags, "describe", lambda: "unknown")()
+        if not plan.available:
+            midrun_restock_denied = True
+            print(f"gag shop: gags are spent mid-run ({summary}) but no shop "
+                  f"can be routed - {plan.reason}")
+            if window is not None:
+                window.set_message(
+                    f"gags spent ({summary}) and no shop to route to",
+                    DASH_DANGER,
+                )
+            return False
+        executor.hold("gag-shop detour (mid-run)")
+        if not load_shop_mission(plan):
+            executor.release()
+            midrun_restock_denied = True
+            return False
+        restock_trip = preflight_mod.RestockTrip(None, plan, resume_task=True)
+        print(f"gag shop: attack gags spent mid-run ({summary}) - "
+              "restocking before the next fight")
+        if window is not None:
+            window.set_message(
+                f"gags spent ({summary}) - restocking first", DASH_WARN
+            )
+        return True
 
     def sync_dashboard_graph() -> None:
         """Point the dashboard at the graph for the ground-truth CurrentArea.
@@ -4371,6 +4767,57 @@ def main() -> None:
               "read the balloons, cards and counter and log what it would "
               "click. Walk the toon out yourself to end a visit.")
 
+    # ---- the fishing UI, on a dock --------------------------------------
+    # Built LAZILY, and for two independent reasons. `fishing_vision` imports
+    # cv2 and walks the pond, which costs nothing to defer and is only ever
+    # wanted by a fishing task; and an install that does not have the module at
+    # all must still run every other kind of task rather than failing at
+    # import. So the first fishing tick builds it, a failure is reported once,
+    # and the executor's FISHING phase sees the same "no reader wired" it would
+    # see from --no-fishing-live's absence of one.
+    import fishing_session as fishing_session_mod
+
+    fishing_built: dict = {}
+
+    def fishing_ui():
+        if "session" not in fishing_built:
+            try:
+                import fishing_actions
+                import fishing_vision
+            except Exception as exc:
+                print(f"!! fishing is unavailable ({exc!r}) -- a fishing task "
+                      "will escalate rather than stand on the dock")
+                fishing_built["session"] = None
+            else:
+                dry = args.dry_run or not args.fishing_live
+                if args.fishing_drag_gain is not None:
+                    import fishing_aim
+                    gain = fishing_aim.set_drag_gain(args.fishing_drag_gain)
+                    print(f"fishing: drag gain {gain} "
+                          f"(default {fishing_aim.DEFAULT_DRAG_GAIN})")
+                fishing_built["session"] = fishing_actions.FishingUiSession(
+                    fishing_actions.FishingActions(
+                        offset=(capture.offset_x, capture.offset_y),
+                        dry_run=dry,
+                    ),
+                    vision=fishing_vision,
+                )
+                if dry and not args.dry_run:
+                    print("!! Fishing gestures are DRY-RUN "
+                          "(--no-fishing-live): every cast, catch card and "
+                          "Sell All is logged, not made.")
+        return fishing_built["session"]
+
+    def read_fishing():
+        """The loop's throttled look at the fishing UI, for the executor.
+
+        Takes no argument and reads the frame the tick already captured: the
+        executor asks only while parked on the dock or at the fisherman, so
+        there is nothing else this could reasonably mean.
+        """
+        session = fishing_ui()
+        return None if session is None else session.read(perceived.frame)
+
     # ALWAYS built, not just for --inject-task. The executor is what turns a
     # terminal runner state into "park in IDLE and say why"; without it DONE and
     # FAILED break the live loop and the process exits -- so a task started from
@@ -4400,7 +4847,72 @@ def main() -> None:
         # Only ever called while parked at an NPC, and rate limited inside the
         # session: the balloon scan walks every white blob in the frame.
         read_ui=lambda expect: npc_ui.read(perceived.frame, expect),
+        # The pond and the fisherman's counter. Same contract as read_ui: only
+        # ever called while parked, rate limited inside the session, and None
+        # means "I did not look" rather than "nothing there".
+        read_fishing=read_fishing,
     )
+
+    # ---- event-stream observation state (see RECORDING.md "Emit sites") ----
+    # task_executor / auto_pilot are deliberately PURE -- stdlib-only decision
+    # modules that test with no cv2 and no game -- so nothing in them may reach
+    # for the recorder. Their edges are OBSERVED here instead, against a
+    # remembered previous value so the hot path never formats a string for a
+    # tick on which nothing changed.
+    executor_phase_seen: object = object()
+    executor_failure_seen: object = object()
+    coord_refusal_seen: str | None = None
+
+    def note_executor_phase() -> None:
+        """Publish the executor's phase / park edges."""
+        nonlocal executor_phase_seen, executor_failure_seen
+        phase = (executor.phase, executor.phase_text)
+        if phase != executor_phase_seen:
+            executor_phase_seen = phase
+            emit_event(
+                "executor",
+                {
+                    "phase": executor.phase or "IDLE",
+                    "task": summarize_task(executor.task),
+                    "detail": executor.phase_text,
+                },
+            )
+        reason = executor.failure_reason
+        if reason != executor_failure_seen:
+            executor_failure_seen = reason
+            if reason is not None:
+                # A parked executor is the run GIVING UP on a task with the
+                # toon standing somewhere it chose -- the single most valuable
+                # 20 s of video an unattended overnight run produces.
+                emit_event(
+                    "executor",
+                    {
+                        "phase": "PARKED",
+                        "task": summarize_task(executor.task),
+                        "detail": reason,
+                    },
+                )
+                pin_moment(f"executor parked: {reason}")
+
+    def note_coordinate_refusal(fix) -> None:
+        """The F1 panel abstained: say WHICH way, once per burst.
+
+        Called on every tick the screen reports no pose, which is why the
+        reason is a branch rather than a format string and the (allocating)
+        detail is built only when the reason CHANGES -- which is exactly the
+        first call of a coalesced burst, and so exactly the occurrence
+        ``emit_refusal`` keeps.
+        """
+        nonlocal coord_refusal_seen
+        reason = coordinate_refusal_reason(fix)
+        if reason is None:
+            coord_refusal_seen = None
+            return
+        detail = None
+        if reason != coord_refusal_seen:
+            coord_refusal_seen = reason
+            detail = {"rows": sorted(fix.raw), "status": fix.status}
+        emit_refusal("coordinate_detector", reason, detail)
 
     def auto_tick(last_failure):
         """--auto: press INIT / select / START when nobody is there to.
@@ -4437,6 +4949,12 @@ def main() -> None:
         )
         if not decision:
             return last_failure
+        # One event per DECISION, which is already an edge: auto_pilot returns
+        # None on every tick it decides nothing (which is nearly all of them).
+        emit_event(
+            "auto",
+            {"decision": decision.action, "reason": decision.reason or None},
+        )
         if decision.action == auto_pilot.SURVEY:
             print("auto: surveying the toon")
             start_init_survey()
@@ -4491,13 +5009,25 @@ def main() -> None:
             drive.begin_tick()
             perceived = perception.read()
             now = time.monotonic()
+            note_coordinate_refusal(perceived.fix)
             if runner.state == MissionRunner.IDLE:
                 # Parked: nobody else is reading the dial (the watchdog polls in
                 # DRIVING only), and the next START is gated on laff -- so
                 # without this a toon that parked at 4 laff and has been healing
                 # for five minutes still reads 4. Throttled to 1 Hz inside
                 # LaffWatch, and only on ticks where the loop is doing nothing.
-                idle_laff.read(perceived.frame, now)
+                #
+                # ``read`` returns None both for "throttled" and for "the dial
+                # refused", and only the second is worth an event -- so the
+                # watch's own attempt stamp separates them. Read through
+                # getattr rather than by adding a field to laff_recovery: this
+                # is observation, and the module is not ours to change for it.
+                laff_attempt = getattr(idle_laff, "_attempted_at", None)
+                if (
+                    idle_laff.read(perceived.frame, now) is None
+                    and getattr(idle_laff, "_attempted_at", None) != laff_attempt
+                ):
+                    emit_refusal("laff_reader", "dial unreadable")
             current_position = (
                 perceived.fix.position if perceived.fix.ready else drive.position
             )
@@ -4620,8 +5150,30 @@ def main() -> None:
             resolved = getattr(battle_obj, "battles_resolved", 0)
             if resolved != battles_seen:
                 battles_seen = resolved
+                # Fresh stock incoming (or at least a fresh chance to read
+                # it): let the mid-run restock trigger have another look.
+                midrun_restock_denied = False
                 battle_rep = getattr(battle_obj, "last_battle_report", None)
                 battle_stock = getattr(battle_rep, "gags", None)
+                # The once-per-fight edge is the honest place to close the
+                # battle_start the FSM opened: BATTLE the STATE can be left for
+                # reasons that are not a resolved fight, and the report is what
+                # actually knows how it went.
+                emit_event(
+                    "battle_end",
+                    {
+                        "outcome": getattr(battle_rep, "outcome", None)
+                        or "unknown",
+                        "levels": (
+                            list(getattr(battle_rep, "levels_read", ()) or ())
+                            or None
+                        ),
+                        "gags_spent": _gags_spent(
+                            battle_rep,
+                            getattr(battle_obj, "last_battle_summary", None),
+                        ),
+                    },
+                )
                 if (
                     battle_stock is not None
                     and getattr(battle_rep, "gag_confidence", 0.0)
@@ -4809,6 +5361,23 @@ def main() -> None:
                     print(f"gag shop: {err}")
                 if error is not None:
                     print(f"gag shop: gag re-read failed ({error})")
+                    emit_refusal(
+                        "gag_reader", "page read failed", {"error": str(error)}
+                    )
+                elif stock is None:
+                    emit_refusal("gag_reader", "no stock parsed")
+                else:
+                    # A track that read NOTHING is UNKNOWN, not zero, and one
+                    # silent track suspends the whole sufficiency check -- so
+                    # the abstention is the interesting half of a successful
+                    # read (FM-35).
+                    unread = getattr(stock, "unread_tracks", None)
+                    if unread:
+                        emit_refusal(
+                            "gag_reader",
+                            "tracks unread",
+                            {"tracks": list(unread)},
+                        )
                 if stock is not None and init_report is not None:
                     # The panel's Gags row (and the next START's preflight) read
                     # the INIT survey; leaving it stale means a restocked toon
@@ -4819,12 +5388,21 @@ def main() -> None:
             if reread is not None and restock_trip is not None:
                 if restock_trip.restocked(stock):
                     option = restock_trip.option
+                    resume_task = restock_trip.resume_task
                     summary = restock_trip.gag_summary
                     restock_trip = None
                     print(f"gag shop: stocked ({summary}) - resuming the task")
                     if window is not None:
                         window.set_message("restocked - resuming the task")
-                    load_option_mission(option)
+                    if resume_task:
+                        # Mid-run trip: the task never left the (suspended)
+                        # executor -- re-plan it from right here with the
+                        # tally preserved, instead of re-loading the
+                        # dashboard option.
+                        if executor is not None:
+                            executor.resume_from_detour(current_position)
+                    else:
+                        load_option_mission(option)
                     continue
                 if restock_trip.exhausted:
                     # Shopping harder will not fix this. The usual cause is a
@@ -4852,9 +5430,14 @@ def main() -> None:
                 if restock_trip.phase == preflight_mod.DRIVING:
                     # A graphed shop drives itself back in (restocked() put the
                     # trip back on the road); an ungraphed one stays parked at
-                    # the door waiting for the user, as it always did.
-                    load_option_mission(restock_trip.option,
-                                        gag_shop=restock_trip.plan)
+                    # the door waiting for the user, as it always did. The
+                    # mid-run trip has no dashboard option to route through --
+                    # its executor stays held either way.
+                    if restock_trip.resume_task:
+                        load_shop_mission(restock_trip.plan)
+                    else:
+                        load_option_mission(restock_trip.option,
+                                            gag_shop=restock_trip.plan)
                     continue
             # Executor observes the runner's outcome and, in the visit-exit
             # phase, owns steering for the tick (ex_tick.handled).
@@ -4865,6 +5448,17 @@ def main() -> None:
                 ex_tick = executor.post_update(directive, snapshot, current_position)
                 task_phase = executor.phase_text
                 executor_handled = ex_tick.handled
+                note_executor_phase()
+            # The START gate's sufficiency rule, applied MID-RUN to the stock
+            # each battle folds back in (and to a task resumed after a reset):
+            # a hunt that spends its last attack gags detours to the shop now
+            # instead of fleeing every fight it can no longer win. AFTER
+            # post_update, so the fight that emptied the bag still banks its
+            # defeat first; a started trip swaps the mission, so the rest of
+            # this tick (steering, leg prints) must not run against the stale
+            # directive.
+            if maybe_start_midrun_restock(directive.state):
+                continue
             if directive.release_keys and not executor_handled:
                 controller.stop()
             if directive.reset_coordinates:
@@ -4927,10 +5521,26 @@ def main() -> None:
                     print(f"camera: {tap_name} x{tap_times} "
                           f"({sent} sent)")
                 if ex_tick.ui_action is not None:
-                    # The NPC's own screen. Same reasoning as the camera tap:
-                    # this fires while the controls are deliberately off, so it
-                    # cannot go through the controller.
-                    line = npc_ui.perform(ex_tick.ui_action, ex_tick.ui_point)
+                    # An NPC's screen, or a fishing dock's. Same reasoning as
+                    # the camera tap either way: this fires while the controls
+                    # are deliberately off, so it cannot go through the
+                    # controller. Which relay is decided by the action's own
+                    # vocabulary -- `fishing_session` names its two FISH_*,
+                    # precisely so this stays a membership test.
+                    if ex_tick.ui_action in fishing_session_mod.UI_ACTIONS:
+                        session = fishing_ui()
+                        line = (
+                            "fishing: no reader/clicker is available"
+                            if session is None else
+                            session.perform(
+                                ex_tick.ui_action, ex_tick.ui_point,
+                                ex_tick.ui_point2, ex_tick.ui_label,
+                            )
+                        )
+                    else:
+                        line = npc_ui.perform(
+                            ex_tick.ui_action, ex_tick.ui_point
+                        )
                     print(line)
                     if window is not None:
                         window.set_message(line)

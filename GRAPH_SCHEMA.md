@@ -105,6 +105,45 @@ graphing a new one. `test_graph_io.ShippedInteriorTests` pins which interiors
 are still half-graphed (today: `indoor1`, which has a second door nobody has
 labelled `npc`).
 
+## Fishing: the pond in a playground graph
+
+A fishing task ("Recover 4 Goldfish **by:** Fishing") is routed entirely off
+graph data, so graphing a pond enables fishing in that playground with no code
+change — the same property interiors have. Two labelled nodes in the
+**playground** graph, and that is the whole convention:
+
+| Label | Type | Why |
+|-------|------|-----|
+| `fishing_dock` — or anything starting `fishing` | `waypoint` | The board the toon stands on; the fishing UI appears by itself once it is there. Several boards is normal (a pond has a whole jetty), so number them — `fishing_dock2`, … — and the FIRST by label is taken. Any board fishes the same pond, so all that matters is that it is the **same** board every run. |
+| `fisherman` | `waypoint` | Where the toon stands to open the sell panel. |
+
+Both `waypoint`, never `door`: nothing teleports at either, and `GraphPlanner`
+strips doors before checking a graph has a routable backbone (the mistake that
+made `indoor1` un-drivable). This is **enforced**: a labelled dock or
+fisherman typed `door`/`tunnel` makes the resolver refuse the pond with a
+reason naming the retype, because the mistake otherwise surfaces two layers
+away — the shipped TTC pond was first graphed exactly this way, the card
+resolved, and the failure appeared only as `GraphPlanner` pruning the dock
+from the planning graph (which made the fisherman, whose only corridor runs
+through it, unreachable) while `door_avoidance` stood ready to veto the walk
+onto the board.
+
+The dock match is a prefix on the bare word `fishing` rather than on a spelling
+of "dock", because a label is a human's typing — the shipped TTC pond is
+graphed **`fishing-pod-1`** — and a hyphen should not cost a graph migration.
+`fisherman` is not swept up by it; it starts "fisher".
+
+**Arrival is the LEG's, not the node's**, exactly as it is for an interior:
+`task_missions.STAND_ARRIVAL_RADIUS` (2.5 units) against the street default of
+7.0, because both are "stand exactly HERE" targets — the fishing UI only
+appears with the toon on the boards and the sell panel only opens with it up
+against the NPC, so 7.0 parks the toon near both and gets neither.
+
+A playground missing either label is refused **by name**
+(`task_resolver._resolve_activity`), naming the label to graph and pointing at
+Graph Studio — the honest failure, because guessing a node near the water walks
+the toon into the pond and never casts. FISHING.md has the rest.
+
 ## Building graphs
 
 The primary tool is **Graph Studio** (`graph_studio.py`), the browser-based

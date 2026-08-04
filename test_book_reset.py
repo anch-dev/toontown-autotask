@@ -308,6 +308,39 @@ class TestLocationParsing(unittest.TestCase):
         self.assertIsNone(reading.playground)
 
 
+class TestLocationOcrSharesTaskReaderEngine(unittest.TestCase):
+    """The location fallback must ride task_reader's engine, not build a
+    second identical one -- each build costs many seconds (paid inside an
+    open-book blind window when lazy) plus its own model memory, and the
+    startup warm-up only covers the shared engine."""
+
+    def test_read_lines_routes_through_shared_predict(self):
+        import task_reader as tr
+
+        fake_results = [{
+            "rec_texts": ["Punchline Place", "You are in: Toontown Central"],
+            "rec_scores": [0.9, 0.9],
+            "rec_boxes": np.array([[0, 50, 10, 60], [0, 10, 10, 20]]),
+        }]
+        roi = np.full((40, 200, 3), 200, np.uint8)
+        with mock.patch.object(tr.PaddleOcrReader, "shared_predict",
+                               return_value=fake_results) as shared:
+            lines = br.PaddleLocationOcr().read_lines(roi)
+        self.assertEqual(shared.call_count, 1)
+        # Rows come back sorted by y: the "You are in:" line first.
+        self.assertEqual(lines, ["You are in: Toontown Central",
+                                 "Punchline Place"])
+
+    def test_get_engine_delegates_to_task_reader(self):
+        import task_reader as tr
+
+        sentinel = object()
+        with mock.patch.object(tr.PaddleOcrReader, "_get_engine",
+                               return_value=sentinel), \
+             mock.patch.object(br.PaddleLocationOcr, "_engine", None):
+            self.assertIs(br.PaddleLocationOcr._get_engine(), sentinel)
+
+
 @unittest.skipUnless(br.PaddleLocationOcr.available(),
                      "PaddleOCR not available in this process")
 class TestLocationOcrGolden(unittest.TestCase):
@@ -632,6 +665,62 @@ class TestBookResetHandler(unittest.TestCase):
         self.assertEqual(result.status, HandlerResult.DONE)
         self.assertIsNone(result.reset_graph)
 
+    # -- reset_context gating of the in-place completion (2026-08-03) -------
+
+    def _playground_handler(self, context):
+        """Handler over a fake game standing IN the playground."""
+        game = FakeGame(in_playground=True)
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Playground"]),
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        handler = br.BookResetHandler(
+            acts, log=lambda *a: None, available_graphs={"ttc"},
+            reset_context_fn=lambda: context)
+        return handler, game
+
+    def test_battle_escalation_context_finishes_in_place(self):
+        # A fled battle's RUN already teleported the toon to the playground:
+        # the reset that follows must localize (reset_graph) WITHOUT the
+        # Go Home -> estate -> Back to Playground round trip.
+        handler, game = self._playground_handler("escalated:BATTLE")
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=60)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_graph, "ttc")
+        self.assertFalse(game.went_home)
+        self.assertTrue(handler.last_result.in_place)
+
+    def test_wedge_context_still_takes_the_teleport(self):
+        # A stall-chain escalation NEEDS the physical teleport (an in-place
+        # completion would leave the toon wedged and loop the watchdog).
+        handler, game = self._playground_handler("escalated:RECOVER STUCK")
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertTrue(game.went_home)
+        self.assertFalse(handler.last_result.in_place)
+
+    def test_no_context_fn_means_the_old_behaviour(self):
+        # Handlers built without reset_context_fn (every existing caller and
+        # test) keep the Go Home detour unconditionally.
+        game = FakeGame(in_playground=True)
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Playground"]),
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        handler = br.BookResetHandler(
+            acts, log=lambda *a: None, available_graphs={"ttc"})
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertTrue(game.went_home)
+
 
 # --------------------------------------------------------------------------
 # Tick-based reset machine + explicit MAP-tab click stage (Part B1 / FM-13)
@@ -756,6 +845,79 @@ class TestBookResetMachine(unittest.TestCase):
             if (abs(sx - frac[0] * 800) < tol and abs(sy - frac[1] * 600) < tol):
                 return name
         return "?"
+
+    # -- in-place completion (the post-battle-RUN reset, 2026-08-03) --------
+
+    _PLAYGROUND_LINES = ["You are in: Toontown Central", "Playground"]
+
+    def test_in_place_when_armed_and_the_read_names_the_playground(self):
+        # The post-RUN reset: a fled battle already dropped the toon in the
+        # playground, so a machine armed with allow_in_place closes the book
+        # instead of round-tripping Go Home -> estate -> Back to Playground.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(
+            self._actions(game, ocr=FakeOcr(self._PLAYGROUND_LINES),
+                          home_settle=0.0),
+            allow_in_place=True)
+        result = self._drive(machine)
+        self.assertTrue(result.success)
+        self.assertTrue(result.in_place)
+        self.assertFalse(result.teleport_initiated)
+        self.assertFalse(game.went_home)
+        self.assertEqual(game.state, "closed", "the book must end closed")
+        self.assertEqual(result.location.playground, "Toontown Central")
+
+    def test_in_place_needs_the_flag_not_just_the_read(self):
+        # A DEFAULT machine keeps the Go Home detour even when the read says
+        # playground: an in-place "reset" moves nothing physical, and the
+        # wedge/coords-lost causes need the teleport.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(
+            self._actions(game, ocr=FakeOcr(self._PLAYGROUND_LINES),
+                          home_settle=0.0))
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertFalse(result.in_place)
+        self.assertTrue(game.went_home)
+
+    def test_in_place_needs_a_positive_playground_read(self):
+        # allow_in_place + an unresolved read = the old detour. The missing
+        # button alone is not proof of a playground -- a misdetected button
+        # must degrade to the round trip, not to a closed book and no reset.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(
+            self._actions(game, ocr=FakeOcr(["!!!"]), home_settle=0.0),
+            allow_in_place=True)
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertFalse(result.in_place)
+        self.assertTrue(game.went_home)
+
+    def test_in_place_refused_when_the_read_names_a_street(self):
+        # Button missing but the location line reads a STREET: the two
+        # channels contradict each other, so take the detour rather than
+        # guess which one lied.
+        game = FakeGame(in_playground=True)
+        machine = br.BookResetMachine(
+            self._actions(game, ocr=FakeOcr(["You are in: Toontown Central",
+                                             "Punchline Place"]),
+                          home_settle=0.0),
+            allow_in_place=True)
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertFalse(result.in_place)
+        self.assertTrue(game.went_home)
+
+    def test_in_place_never_fires_on_a_street(self):
+        # On a street the Back-to-Playground button exists, so an armed
+        # machine still takes the ordinary one-click teleport.
+        game = FakeGame()
+        machine = br.BookResetMachine(self._actions(game),
+                                      allow_in_place=True)
+        result = self._drive(machine)
+        self.assertTrue(result.teleport_initiated)
+        self.assertFalse(result.in_place)
+        self.assertFalse(game.went_home)
 
     def test_advance_does_one_stage_per_call(self):
         # A single advance() never runs the whole flow: it returns BUSY for the

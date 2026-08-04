@@ -8,8 +8,14 @@ plus possible avoidance-tuning issues.
 
 ## Recording a loop
 
-Add `--record` to either navigator. Everything else about the run is
-unchanged; without the flag the recorder does not exist.
+Add `--record` to either navigator for the **full** mode: every throttled
+frame written to disk as lossless PNG. Everything else about the run is
+unchanged.
+
+`navigate_mission.py` also runs the lightweight **flight recorder** by
+default (telemetry + events at full rate, ~1 frame/s on disk, the last 15 s
+of video in memory ready to be pinned) — see "Flight recorder" below.
+`navigate_street.py` records nothing without `--record`.
 
 ```powershell
 # Street shuttle (single leg):
@@ -37,6 +43,7 @@ recordings/20260722-183000/
   manifest.json     entry point, argv, graphs/mission, frame size, panel ROI,
                     record fps, wall times, tick/frame/drop counts, git rev
   telemetry.jsonl   one JSON object per loop tick (see below)
+  events.jsonl      one JSON object per structured event (see "Events")
   rec_<ms>.png      raw captured frames (exactly what the cog detector sees),
                     lossless PNG, named by monotonic milliseconds
   rerun.jsonl       written later by replay_recording.py --rerun
@@ -71,6 +78,252 @@ At the defaults (800x600 game window, 15 fps, fast lossless PNG) each frame
 is roughly 0.6–0.8 MB, so budget **~550–700 MB per minute** of recording.
 Telemetry is negligible (~0.5 MB/min). Use `--record-fps 5` for long runs
 where per-tick telemetry matters more than dense video.
+
+That cost is why `--record` is opt-in — and why incidents happen unrecorded.
+The **flight recorder** below is the always-on answer.
+
+## `events.jsonl`: the structured event stream
+
+Telemetry answers "what did the bot see and do on tick N". It cannot answer
+"when did something go wrong", because a tick stream has no notion of
+*something happening*. `events.jsonl` is that second channel: one JSON object
+per event, written by both recording modes, on the **same monotonic clock** as
+telemetry's `t_ms` so the two join directly.
+
+```json
+{"v": 1, "t_ms": 101500.0, "wall": "2026-08-04T11:02:31.884231+00:00",
+ "kind": "fsm_transition", "frame": "rec_101500.jpg",
+ "data": {"from": "DRIVING", "to": "BATTLE"}}
+```
+
+- `v` — event schema version (`street_runtime.EVENT_SCHEMA_VERSION`).
+- `t_ms` — monotonic ms, the same clock and origin as `telemetry.jsonl`'s
+  `t_ms`. Join on it, or on `frame`.
+- `wall` — ISO-8601 UTC, for lining a run up against a screen video.
+- `kind` — see below. The vocabulary is **OPEN**: a consumer that meets a kind
+  it has never heard of must carry on, not fail.
+- `frame` — the name of the nearest saved frame (the most recent one the
+  recorder issued), or null before any frame was captured. In flight mode that
+  name is only on disk if the frame was a keyframe or got pinned.
+- `data` — free-form per-kind payload, `{}` when there is nothing to say.
+
+**Reserved kinds** (`street_runtime.EVENT_KINDS`): `fsm_transition`,
+`handler_outcome`, `refusal`, `reset`, `battle_start`, `battle_end`,
+`mission`, `auto`, `user_mark`, `pin`, plus `recorder_start` /
+`recorder_stop`, which the recorder emits for itself and which bracket every
+run. The list is a spelling agreement between emit sites, never a filter.
+
+### Emit sites and their data shapes
+
+Every emit is **edge-triggered**: it compares against a remembered previous
+value and only formats a string once the edge has fired, because all of this
+sits on a loop that has ~33 ms to spend. Two rules decide *where* a site
+lives. `navigate_mission.py` owns them all, and the FSM ones are inside
+`MissionRunner` (the runner is where a transition IS); the ones about
+`task_executor`, `auto_pilot` and the readers are in the live loop, because
+those modules are **pure** — stdlib-only decision layers that test with no cv2
+and no game — and importing `street_runtime` into one to emit from it would
+cost exactly that. So their edges are *observed* from the loop instead.
+
+| kind | `data` | emitted at |
+|---|---|---|
+| `fsm_transition` | `{"from": str, "to": str, "anomaly": <AnomalyKind name>\|null, "reason": str\|null}` | `MissionRunner._emit_transition`, from `_enter` and from the four direct assignments (`start`/`stop`/`park`/`load_mission`). A re-entry into the same state is not an edge and is dropped. |
+| `handler_outcome` | `{"handler": str\|null, "state": str, "outcome": "DONE"\|"ESCALATE", "reset_graph": bool (DONE only), "reason": str\|null}` | `MissionRunner._emit_handler_outcome`, off `_apply_handler_result`. **Never on a BUSY tick** — a recovery is BUSY on nearly all of them. |
+| `reset` | `{"context": <reset_context>\|null, "result": "done"\|"in_place"\|"failed", "location": str\|null}` | the same place, for `RESET` and `RETURNING`. `in_place` is FM-48's "the game had already moved the toon, so closing the book WAS the reset", read off the handler's `last_result` through `getattr`. |
+| `battle_start` | `{"state_from": str}` | BATTLE entry (both doors: the confirmed-signal preempt and a `BATTLE_ENTERED` detector pass through `_emit_transition`). |
+| `battle_end` | `{"outcome": str, "levels": list\|null, "gags_spent": int\|null}` | the loop's `battles_resolved` edge, from `BattleReport`. The inline no-handler fallback closes its own fight (`"signal cleared"` / `"timeout"`) so a start is never left hanging. |
+| `mission` | `{"event": "leg_advance"\|"done"\|"failed", "leg": int, "detail": str\|null}` | `_advance` and `_fail`. |
+| `executor` | `{"phase": str, "task": str\|null, "detail": str\|null}` | the loop's `note_executor_phase`, on a `(phase, phase_text)` change. A park lands as `phase: "PARKED"` with the give-up reason. |
+| `auto` | `{"decision": str, "reason": str\|null}` | the loop's `auto_tick`, once per `AutoDecision` (which is already an edge — `auto_pilot` returns None on the ticks it decides nothing). |
+| `refusal` | see below | reader call sites in the loop. |
+
+`gags_spent` is asked of the `BattleReport` first and falls back to the battle
+summary's `spent_gags`: the report publishes a *stock*, not a bill, so nothing
+carries the number today and `_gags_spent` is where it lands the day one does.
+
+The file is **line-buffered and never fsynced**: each event is on disk the
+moment it is written, so an agent can `tail -f` it live, and the loop thread
+never waits on the disk for one.
+
+```powershell
+Get-Content recordings\20260804-110230-flight\events.jsonl -Wait -Tail 20
+```
+
+### Emitting
+
+```python
+import street_runtime
+
+street_runtime.emit_event("fsm_transition", {"from": "DRIVING", "to": "BATTLE"})
+street_runtime.emit_refusal("laff_reader", "confidence floor", {"score": 0.26})
+street_runtime.pin_moment("laff dropped below floor", pre_s=10.0, post_s=10.0)
+```
+
+Those three module functions go to whatever recorder the live loop published
+(`build_recorder` calls `set_active_recorder`); with nothing recording they are
+no-ops costing one attribute lookup, which is what lets an emit site sit
+anywhere without being handed a recorder. `RunRecorder.emit_event` /
+`.emit_refusal` / `.pin` are the same API on the object.
+
+### Refusals are coalesced
+
+A refusal is the bot's most valuable event *and* its noisiest: a weak glyph
+abstains on every tick, so an honest log of "the sign window refused" is
+thousands of identical lines. `emit_refusal` therefore folds consecutive
+refusals sharing `(reader, reason)` within ~2 s into ONE event:
+
+```json
+{"v": 1, "t_ms": 101500.0, "wall": "...", "kind": "refusal",
+ "frame": "rec_101500.jpg",
+ "data": {"reader": "coordinate_detector", "reason": "sign unclassifiable",
+          "count": 50, "first_t_ms": 101500.0, "last_t_ms": 102970.0,
+          "detail": {"row": "x"}}}
+```
+
+- `count` is the burst length; `first_t_ms` / `last_t_ms` are its span, and the
+  event's own `t_ms` is the burst's START.
+- `detail` is the **FIRST** occurrence's — it is the one not yet contaminated
+  by whatever the run did in response.
+- The event is written when the burst ends: a differing refusal, the window
+  expiring (noticed on the next call or the next tick), or `close()`. So a
+  refusal event can appear in the file after events with a later `t_ms`; sort
+  by `t_ms` if order matters.
+
+**`reason` is the coalescing key, so it names a KIND, never an instance.** No
+counts, no confidences, no row names — those go in `detail`, which is only
+kept from the burst's first occurrence anyway. Wired today, all from
+`navigate_mission.main`:
+
+| reader | reasons | detail |
+|---|---|---|
+| `coordinate_detector` | `pose refused as a teleport` / `bridged by dead reckoning` / `no rows parsed` / `incomplete rows` (`coordinate_refusal_reason`, module level so it is testable) | `{"rows": [...], "status": ...}`, built only on the edge |
+| `laff_reader` | `dial unreadable` | — |
+| `gag_reader` | `page read failed` / `no stock parsed` / `tracks unread` | the error, or the silent track names |
+| `bot_init` | `survey failed` | the error |
+| `book_reset` | `location unresolved` | — |
+
+**Not observable from the loop today** (future work — each needs the reader or
+detector to publish its abstention, which is a change to a module the loop
+does not own): the per-ROW placeholder abstentions inside `coordinate_detector`
+(FM-42's sign classification — the loop sees only the assembled fix, so
+"incomplete rows" is as fine-grained as it gets), `LowLaffDetector`'s dial
+reads (polled *inside* `runner.update`, never handed back), the
+`nametag_classifier` abstentions behind `cog_identity_log`, `indoor_ui`'s
+balloon/panel non-identifications and `npc_interaction`'s "I did not look"
+ticks, `combat_vision`'s plate and badge abstentions during a fight,
+`indoor_visit.match_interior`'s ambiguous-spawn retries, and
+`book_reset`'s template-vs-OCR disagreement (only the final None reaches a
+call site).
+
+## Flight recorder: always-on, ~1 frame/s on disk
+
+`navigate_mission.py` records **by default** into
+`recordings/<UTC yyyymmdd-hhmmss>-flight/`. Telemetry and events are written
+exactly as in full mode; only the frames are cheap.
+
+```powershell
+.\venv\Scripts\python.exe navigate_mission.py                     # flight, default dir
+.\venv\Scripts\python.exe navigate_mission.py --flight-record runs\tonight
+.\venv\Scripts\python.exe navigate_mission.py --no-flight-record  # off
+.\venv\Scripts\python.exe navigate_mission.py --record            # full mode instead
+```
+
+`--record` **supersedes** flight mode — they never run together. Only
+navigate_mission opts in; `navigate_street.py` is unchanged and records
+nothing without `--record`.
+
+How the frames are handled, all on the existing background writer thread so
+the live loop still never waits on disk or on encoding:
+
+- **Ring** — every throttled frame is JPEG-encoded (quality 85, ~5 ms at
+  800x600) into a bounded in-memory ring, and that is usually where it dies.
+  Bounded three ways, whichever bites first: `ring_seconds` 15, a frame count
+  derived from the record fps (`15 s x 15 fps + 2` = 227), and
+  `ring_max_bytes` 48 MB. A real 800x600 game frame measures **~76 KB** at
+  quality 85 (mean over the `reference_ui/` captures; max 86 KB), so the full
+  ring costs **~17–20 MB**. The byte bound is what holds that flat when the
+  content is unlike anything measured — random noise encodes at ~360 KB a
+  frame, which would be 82 MB over 227 frames.
+- **Keyframes** — ~1 frame per second is also written to disk continuously
+  (`keyframe_interval_s` 1.0), so there is always low-rate context between
+  incidents. ~76 KB/s ≈ **4.5 MB/min, ~270 MB/hour** — two orders of magnitude
+  under full mode. The very first frame is always a keyframe.
+- **Pins** — `pin(cause, pre_s=10.0, post_s=10.0)` flushes the ring's last
+  `pre_s` seconds to disk and keeps persisting every ring frame for the next
+  `post_s`, i.e. ~20 s of dense video around a moment that mattered (~150 MB/
+  minute of pinned window at 15 fps, so pin incidents, not routine).
+  `pin()` returns immediately — the loop thread only posts the request, the
+  writer thread does the work. Pins may overlap: a re-pin inside a live window
+  **extends** it rather than starting a second clip, so an incident that keeps
+  firing produces one continuous stretch. When the window closes, a `pin`
+  event lands:
+
+  ```json
+  {"kind": "pin", "t_ms": 102000.0,
+   "data": {"cause": "cog standoff", "causes": ["cog standoff", "still stuck"],
+            "first_t_ms": 101500.0, "last_t_ms": 102400.0, "frames": 10}}
+  ```
+
+  `cause` is the first cause, `causes` every cause folded into the window,
+  `frames` the number of distinct frames the window claimed. A pin still live
+  at `close()` is finalized and emitted there.
+
+**What pins, and what deliberately does not.** A pinned second costs ~150x a
+keyframe second on disk, so a pin marks an INCIDENT: every anomaly firing (the
+pin goes out *before* the state changes, so the ~10 s that explain it are still
+in the ring), every entry into a recovery state, `battle_start`, a handler
+ESCALATE (which is how unstick and localization give up), a mission `failed`,
+and the executor parking with a give-up reason. Routine transitions —
+ACQUIRING → DRIVING, a leg advance, a completed reset parking in IDLE — pin
+nothing at all, and a `request_reset` the runner ignores (a handler was already
+running) pins nothing either, because an ignored request is not an incident.
+
+**Pin budget.** `max_pinned_seconds` (default **180 s**, `None` disables it)
+bounds the whole run, because the emit sites that pin are watchdogs — exactly
+the things that fire over and over on a bad night — and unbounded they would
+fill the disk with the least interesting incident of the run. Past the budget
+`pin()` still emits its event, so the incident is still NAMED and timed:
+
+```json
+{"kind": "pin", "data": {"cause": "executor parked: ...",
+                         "skipped": true, "reason": "budget"}}
+```
+
+...but nothing is persisted and the ring keeps rolling. The budget is spent in
+**window seconds**, so an overlapping re-pin (which extends the live clip
+rather than starting a second one) is billed only for the seconds it adds.
+`manifest.json` carries `pins_skipped`, `pinned_seconds` and
+`max_pinned_seconds` alongside `pins`.
+
+Pinned and keyframe files are both `rec_<ms>.jpg` and are not distinguished by
+name; telemetry and events reference names, and the `pin` event's time window
+says which frames belong to which incident.
+
+### What changes in the schemas (all ADDITIVE)
+
+Old recordings keep replaying — nothing was removed or repurposed.
+
+- `telemetry.jsonl` gains **`frame_mode`**: `"disk"` (full mode — the file is
+  there), `"ring"` (flight mode — the frame is only on disk if it was a
+  keyframe or got pinned), or null when no frame was captured that tick. The
+  `frame` name is issued for every captured frame in both modes.
+- `manifest.json` gains `mode` (`"full"` / `"flight"`), `event_schema`,
+  `events_written`, `event_errors`, `frames_captured` (frames handed to the
+  writer, as against `frames_written` = frames on disk), `keyframes_written`,
+  `pinned_frames_written`, `pins`, `encode_errors`, `ring_evicted`,
+  `ring_peak_bytes`, `ring_seconds`, `ring_max_frames`, `ring_max_bytes`,
+  `keyframe_interval_s`, `jpeg_quality`, `pins_skipped`, `pinned_seconds`,
+  `max_pinned_seconds`.
+
+The old invariants all still hold: a full queue **drops** frames rather than
+blocking the loop, drop counts land in `manifest.json` (and per-tick as
+`frame_dropped`), telemetry is never dropped, and raw saved frames are never
+modified after writing.
+
+`replay_recording.py --view` / `--export-annotated` / `--rerun` expect a frame
+per telemetry tick, so they are still full-mode tools; `--annotate` says so and
+declines on a flight recording. The analyzer's telemetry-only metrics work on
+either.
 
 ## Diagnosing offline
 
@@ -177,8 +430,20 @@ prints a clear message and exits instead of crashing.
 ## Tests
 
 ```powershell
-.\venv\Scripts\python.exe -m unittest test_run_recording
+.\venv\Scripts\python.exe -m unittest test_run_recording test_event_emission
 ```
 
-Recorder, serializers, and all analyzer metrics are covered with synthetic
-ticks — no game, capture, or CUDA involved.
+`test_event_emission.py` covers the other half: what the live run PUBLISHES.
+It drives the MissionRunner FSM and the loop's observation helpers against a
+fake recorder and asserts the emitted shapes (they are a contract with the
+offline consumers), that handler outcomes are edges and never BUSY ticks, that
+pins fire on incidents and not on routine transitions, that refusal reasons
+carry no instance values, and that a whole run with no active recorder emits
+nothing at all.
+
+Recorder, event stream, flight recorder, pin budget, serializers, and all
+analyzer metrics are covered with synthetic ticks and frames — no game, capture, or
+CUDA involved. `RunRecorder.sync()` exists for those tests (and for
+diagnostics): it blocks until the writer thread has caught up, which is what
+makes ring/keyframe/pin assertions deterministic. **The live loop must never
+call it.**

@@ -368,6 +368,61 @@ def going_home_mission() -> Mission:
     )
 
 
+class ResetContextStampTests(unittest.TestCase):
+    """``reset_context`` names WHY a RESET/RETURNING is running.
+
+    The book-reset handler reads it (reset_context_fn) to decide whether an
+    already-in-playground read may finish the reset in place: only causes
+    where the game itself relocated the toon qualify -- a battle RUN, a
+    return leg -- while a wedge or lost coordinates still get the physical
+    teleport (book_reset.BookResetHandler.IN_PLACE_CONTEXTS).
+    """
+
+    def test_anomaly_reset_stamps_anomaly_context(self) -> None:
+        detector = OneShotDetector(AnomalyKind.COORDS_LOST)
+        runner = MissionRunner(loopylane_loop(), detectors=[detector])
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertEqual(
+            runner.reset_context, f"anomaly:{AnomalyKind.COORDS_LOST.value}"
+        )
+
+    def test_battle_escalation_stamps_escalated_battle(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.escalate("2 cogs, ran away")]
+        )
+        runner = MissionRunner(
+            loopylane_loop(), handlers={MissionRunner.BATTLE: handler}
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0), snap(1.0))
+        runner.update(obs(2.6, battle=True), snap(2.6, battle=True))
+        runner.update(obs(2.7, battle=True), snap(2.7, battle=True))
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+        runner.update(
+            obs(2.8, battle=True), snap(2.8, state="BATTLE", battle=True)
+        )
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertEqual(runner.reset_context, "escalated:BATTLE")
+
+    def test_request_reset_stamps_requested(self) -> None:
+        runner = MissionRunner(loopylane_loop())
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.request_reset("indoor recovery", snap(1.0))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertEqual(runner.reset_context, "requested:indoor recovery")
+
+    def test_returning_stamps_returning(self) -> None:
+        handler = ScriptedHandler([HandlerResult.busy()])
+        runner = MissionRunner(
+            going_home_mission(), handlers={MissionRunner.RESET: handler}
+        )
+        runner.update(obs(0.0), snap(0.0, state="ACQUIRING"))
+        self.assertEqual(runner.state, MissionRunner.RETURNING)
+        self.assertEqual(runner.reset_context, "returning")
+
+
 class TeleportLegTests(unittest.TestCase):
     """A leg whose whole job is "get back to the playground" is one click."""
 

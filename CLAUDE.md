@@ -17,7 +17,12 @@ No memory reading or injection, ever.
   paddle at all.
 - Tests: **no pytest installed** — use unittest:
   `.\venv\Scripts\python.exe -m unittest discover -p "test_*.py"`
-  (~647 tests; 2 skip without GPU/model files).
+  (~2 265 tests; a handful skip without GPU/model files. Four failures are
+  KNOWN-BROKEN inherited state, not regressions: `test_corridor_steering`
+  imports `corridor_geometry`, which only exists on the `corridor-field`
+  branch; `test_navigation_visualizer` imports `FRAME_TOON_ANCHOR`, removed
+  from the visualizer; and two `test_navigate_street` graph assertions
+  predate graph edits in `graphs.json`).
 - Live runs need the game + GPU and are done by the user. Claude verifies
   offline via recordings: `replay_recording.py <dir> [--rerun|--view|--export-annotated]`.
 - `recordings/`, `debug_frames/`, `eval_out/` are local-only — never commit.
@@ -289,6 +294,19 @@ Perception → planning → keys, one tick at a time:
   re-read happens at the estate, which names no playground, while the first one
   names where the toon was — which is where the book returns it and what the
   runner localizes against.
+  **Unless the game itself just relocated the toon** (FM-48, 2026-08-03): a
+  battle RUN drops the toon in the very playground the reset is trying to
+  reach, so the old detour teleported it to where it stood, per fled fight.
+  `MissionRunner.reset_context` now stamps WHY at every RESET/RETURNING entry
+  and the handler (`reset_context_fn` → `IN_PLACE_CONTEXTS`: the battle
+  escalation, the RETURNING leg and its RESET retry) arms the machine
+  `allow_in_place`: a missing button PLUS a location read positively naming
+  the playground hub (`LocationReading.in_playground` — both channels must
+  agree; either alone still detours) closes the book and finishes in place
+  (`BookResetResult.in_place`), still localizing off the read — which is the
+  graph transition the RUN never produced. Wedge/coords-lost causes are
+  deliberately NOT whitelisted: an in-place completion changes nothing
+  physical and would loop the watchdog that fired it.
   **The corner is clicked only once the book icon POSITIVELY matches there**
   (FM-43, 2026-08-01; tightened to the positive rule 2026-08-02): whenever the
   game will not serve the book — a battle FORMING around the toon, the reward
@@ -670,6 +688,21 @@ Perception → planning → keys, one tick at a time:
   `_complete_after_reset`, so that reset ACKS the visit from the playground
   rather than driving back to an empty building. Evidence of a conversation
   clears the give-up clock; the user's walk-out still beats everything.
+  **A reset out of a building owes the street the camera back** (2026-08-03):
+  the teleport leaves without the door crossing that fires `CAMERA_OUT`, so
+  every reset-driven teardown of the visit lifts `IndoorVisit.camera_owed`
+  onto the executor and the reset's IDLE landing pays it — Tab ×3, completing
+  the 8-cycle — BEFORE `_after_reset` resumes, and only once the teleport
+  blackout has cleared plus the same settle the entry uses
+  (`_camera_restore_tap`), because `book_reset` reports DONE the moment the
+  blackout BEGINS and a press dropped into a load screen leaves the camera an
+  odd number of steps round the cycle. The same change made a watchdog RESET
+  reaching the INSIDE phase tear the visit down on its FIRST tick
+  (`_abandon_visit_for_reset`) instead of feeding the machine through it: the
+  teleport blackout is indistinguishable from the door crossing to the exit
+  watcher, so a live visit would confirm a walk-out that never happened and
+  ACK a task the toon never finished. A visit torn down while still ENTERING
+  owes nothing — the Tab ×5 never went out.
   Two seams the FSM does not cover on its own, and **FM-32 was one bug from
   each, reported as two unrelated symptoms** (the first live run of the whole
   thing). Both trace to the same fact: the door leg is the visit mission's LAST
@@ -863,6 +896,60 @@ Perception → planning → keys, one tick at a time:
   screen to expect (`expectation_for`: COMPLETE → panel first then dialogue,
   VISIT/DELIVER → dialogue only, a shop trip → the counter), and as everywhere
   else that is a detector-ordering hint that never decides.
+- **Fishing** (2026-08-03, FISHING.md): a `by: Fishing` card used to be read
+  purely in order to REFUSE it, and now routes. It is the indoor half of a
+  visit one storey down and needed no new FSM state either: a `DOCK`
+  destination (`task_resolver`), a leg that ends STANDING on the dock, and two
+  executor phases — FISHING (`fishing_session.FishingSession` parked with the
+  controls off) and SELLING (`SellStop` at the fisherman) — with the walks
+  between them built on demand (`task_missions.build_dock_mission` /
+  `build_fisherman_mission`). `fishing_vision.py` reads, `fishing_actions.py`
+  clicks, `fishing_session.py` decides and touches neither, and the loop
+  performs the relayed action because it owns the mouse: the same three-way
+  split as `indoor_ui` / `indoor_ui_actions` / `npc_interaction`, so the
+  session tests against a list of scripted readings.
+  **A cast is a DRAG, and it is the only one in the bot** — mouse down on the
+  Cast button, pull the *opposite* way, release — so `cast_drag` walks the
+  pointer out in 8 steps over 0.4 s with holds either side, because a client
+  that samples the pointer once a frame reads a teleporting down/up pair as a
+  click in place. It is the feature's biggest live unknown, and
+  `--fishing-live` exists as its own flag (not a share of `--npc-live`)
+  precisely so a first session can log every gesture without giving up NPC
+  clicking. The pointer is parked bottom-left after every click AND every
+  release, FM-46 with a bigger stake: the hand left on the Cast button covers
+  the one landmark every reading needs and every later cast is aimed from.
+  Four rules carry the session and each is an existing lesson re-applied.
+  **One click per APPEARANCE** (the catch card stays up for ticks after its
+  blue check lands, and a second click dismisses the NEXT card unseen) — with
+  one escape `npc_interaction` never needed, because a card still up 2 s later
+  is a click that MISSED and without a clock re-arm the hard cap is
+  unreachable and a missed click parks the bot on the dock forever.
+  **`reading=None` is "I did not look"**, so a throttled tick moves no state
+  and, above all, is not the fishing UI going away — the one reading that ends
+  a bucket. **The exit is checked BETWEEN casts, never mid-card**: the catch
+  branch returns first, so the bucket count the exit test reads is never one
+  the game is halfway through incrementing (`n >= m`, a jar that cannot afford
+  `CAST_COST` 1 — measured, jar 50 on `ui.png` and 49 one cast later on
+  `arrow1.png` — or `request_stop`). And **an unreadable counter keeps its last
+  known value while the BEANS get a fallback**: abstaining is every reader's
+  contract here, but a jar that never reads again would fund infinite casts, so
+  each cast also decrements a local counter and effective beans are
+  `last read - casts since`. Conservative on purpose — stopping one cast early
+  costs a cast, never stopping costs the session. Every give-up ESCALATEs with
+  a sentence into the same book reset the indoor pipeline uses, and **latches**,
+  so it can never decay into the DONE that walks off to sell an empty bucket.
+  The pond is **graph data** (GRAPH_SCHEMA.md "Fishing"): a playground node
+  labelled `fishing*` (the shipped TTC one is `fishing-pod-1`, which is why the
+  prefix is the bare word rather than a spelling of "dock") and one labelled
+  `fisherman`, both `waypoint`, both approached at `STAND_ARRIVAL_RADIUS` 2.5
+  because the UI only appears with the toon ON the boards. A playground missing
+  either refuses **naming the label**, which is the honest failure until it is
+  graphed. The loop is closed by the BOOK, `count_known=False` exactly as a
+  RECOVER hunt: still listed → back to the dock, gone → ack. One rule changed
+  for it — a "not done yet" reading no longer spends a verify round for a
+  countless hunt, because it is the expected answer every lap rather than a
+  disagreement and six laps is not a bug; `max_fishing_rounds` (12) bounds the
+  loop instead, and a lap survives a reset or the budget is not a bound.
 - **START gate + restock**: `gag_stock.py` (the sufficiency rule: both attack
   tracks at or below 1 — **at a level that is per-track and depends on the
   toon**, `stock_level_for` = highest unlocked capped at `fight_level` 3, fixed
@@ -961,7 +1048,21 @@ Perception → planning → keys, one tick at a time:
   discrimination. All five captures now read **20 of 20** counts, none wrong and
   none abstained. The sticky note's "Total gags N / M" is still NOT a way round
   any of this: same 6-7 px glyphs, dark on yellow, read wrong at 0.12-0.22 on
-  every threshold tried)
+  every threshold tried.
+  **And the argmax now needs a MARGIN** (FM-50, 2026-08-03): at badge size the
+  rendered "0", "6" and "9" are the same ring give or take a pixel, and the
+  two badge windows sit one row-pitch apart, so their sub-pixel phase gives
+  the SAME on-screen zero different anti-aliased masks — one scored
+  6:0.650/9:0.643/0:0.634 (a confident wrong 6, which is not "low", so a 0/25
+  toon passed the START gate) while its twin scored 0:0.594/9:0.584 (right by
+  a 0.010 coin flip). `MIN_DIGIT_MARGIN` 0.025 abstains a win by less —
+  measured over all 28 known glyphs on six captures, every correct read wins
+  by ≥ 0.042 and the two coin flips by 0.007/0.010 — landing the cell in the
+  loud `unread_tracks` path instead of a silent wrong number. The "1"-bar
+  path is exempt (the aspect rule narrowed the alphabet to one first).
+  Reading such a cell rather than abstaining needs `laff_reader`'s
+  grey-aligned matching plus a capture of a real 6/9 badge, which none shows
+  yet — FM-50 "still open")
   + `gag_reader.py` (book → GAG tab) +
   `preflight.py` (`evaluate` → GO / GAG_SHOP / HEAL / REFUSE — HEAL is a
   refusal that TIME fixes and callers must not treat as a failed attempt,
@@ -979,6 +1080,27 @@ Perception → planning → keys, one tick at a time:
   walks the toon back in) instead of waiting for the user to, and a `failure`
   aborts the detour only while driving TO the shop — an indoor route that dies
   hands over to the user rather than sending a still-unstocked toon at the task.
+  **The gate now also runs MID-RUN** (FM-49, 2026-08-03): the stock each battle
+  folds back in used to have no consumer until the next START, so a hunt that
+  emptied both attack tracks kept hunting — every next fight fled/timed out
+  through the reset chain until `max_resets` failed the task. The loop's
+  `maybe_start_midrun_restock` applies the same sufficiency rule on plain
+  driving ticks (executor active in RUN phase, ACQUIRING/DRIVING, no return
+  leg, no trip already, `--no-gag-check` honoured) and answers it with the
+  same detour: `TaskExecutor.hold` now suspends an ACTIVE executor too
+  (`post_update` goes inert while held — the shop mission's DONE must not read
+  as the task arriving), the trip is `RestockTrip(resume_task=True)` (no
+  dashboard option; the mission comes from `load_shop_mission`, which never
+  touches `runner.current_task`), and a stocked exit resumes via
+  `TaskExecutor.resume_from_detour` — same task, fresh plan from where the
+  toon stands, tally preserved (`_after_reset`'s "resume" pending, applied
+  immediately). Trigger ordering is load-bearing: AFTER `post_update` (the
+  fight that emptied the bag banks its defeat first) and a started trip ends
+  the tick (the mission swap invalidates the computed directive). It also
+  fires on a task resumed after a reset, which is what makes the gagless
+  flee-loop converge: fled fight → in-place reset (FM-48) → resume in the
+  playground → shop → hunt on. An unroutable shop denies once per battle
+  (`midrun_restock_denied`), not once per tick.
 - **Unattended: `--auto`** (2026-07-29) — `auto_pilot.py`, pure state over an
   injected clock, decides one of SURVEY / REFRESH / START / PARK per tick and
   the live loop performs each with **the closure the matching dashboard button
@@ -1026,7 +1148,9 @@ Perception → planning → keys, one tick at a time:
 Docs index: MILESTONE.md (**the goal tracker — keep it updated**),
 INTEGRATION.md (FSM contracts + file ownership), FAILURE_MODES.md,
 RECORDING.md, COMBAT.md, TASK_READER.md, BOOK_RESET.md, DASHBOARD.md,
-GRAPH_STUDIO.md, GRAPH_SCHEMA.md, NAMETAG_YOLO.md, COORDINATE_DETECTOR.md.
+GRAPH_STUDIO.md, GRAPH_SCHEMA.md, NAMETAG_YOLO.md, COORDINATE_DETECTOR.md,
+FISHING.md, WATCHING.md (`watch_incident.py` — incident timeline + filmstrip
+sheets an AI agent can read off any recording).
 
 ## Load-bearing conventions
 

@@ -45,6 +45,16 @@ Full 800x600 frames with red slot digits are read in panel mode
    - `PaddleOcrReader` — **PRIMARY**. True OCR per line, then fuzzy
      snapping onto the closed vocabulary for closed fields only. Lazy
      import: everything else works without PaddleOCR installed.
+     The engines are **process-wide singletons** (serialized on
+     `_engine_lock`) that `book_reset.PaddleLocationOcr` rides too — it
+     used to build a second, identically-configured pipeline. The build +
+     first predict measured **11.2 s** (2026-08-03), which lazy loading
+     paid inside the first book trip that OCRed anything, with the book
+     open over the F1 panel; `navigate_mission` now pre-builds via
+     `PaddleOcrReader.warm_up()` on a background thread at startup
+     (`--no-ocr-warmup` restores first-use). See "OCR engine speed" below
+     for the det/rec split that took a warm card parse from ~10 s to
+     under half a second.
    - `RenderedLineReader` — optional secondary (dormant): candidates
      rendered in `fonts/impress-bt.ttf` (the game's GUI font — verified:
      0.94 TM score vs 0.32 for the nametag font) + per-digit templates.
@@ -101,11 +111,18 @@ portrait is *for*, so it identifies the kind outright (`LABEL_KINDS`).
 A pale-green poster is `COMPLETE` whatever it says, and wins over the label.
 
 `RECOVER_ACTIVITY` is headed **RECOVER** and laid out exactly like a cog
-recover (`KIND_HEADING`), so the label is the *only* thing that separates them —
-and none of the activities is implemented. Reading the kind is what makes the
-resolver refuse it: an unrecognised `by:` card is a cog recover whose source
-snapped onto nothing, which is a *generic* hunt, and sends the toon to farm a
-street for an item no cog carries.
+recover (`KIND_HEADING`), so the label is the *only* thing that separates them.
+Reading the kind is what routes it: an unrecognised `by:` card is a cog recover
+whose source snapped onto nothing, which is a *generic* hunt, and sends the toon
+to farm a street for an item no cog carries.
+
+**Which activity decides whether the card is runnable**, so `supported` is set
+*after* the activity is read, not before. `vocab.SUPPORTED_ACTIVITIES` is the
+short list of activities the bot can actually do — today just `Fishing`
+(2026-08-03, FISHING.md) — and it is deliberately separate from
+`vocab.ACTIVITIES`, the words the reader RECOGNISES: a word the reader knows is
+not a task the bot can do, and a new activity must be implemented before it is
+accepted rather than merely spelled.
 
 The `HeaderClassifier` is therefore asked the **narrowest question the rest of
 the card leaves open**: one word to corroborate when the label already settled
@@ -199,6 +216,32 @@ Its 3 misses are open-vocab tiny captions at native 800x600
 ("Legal Eagle" for "Legal Eagles" — canonical cog identical either way).
 Rendered matching materially loses (19/41) and stays a dormant secondary.
 ~100-135 ms per card with OCR on this machine.
+
+## OCR engine speed (2026-08-03)
+
+All numbers on the CPU paddle wheel, warm engines, this machine. Three
+configurations were bake-off'd on the 9 goldens plus the HQ picker
+(`fail_task_picker_failed_to_read.png`, 3 WANTED cards force-parsed) and
+the `tasks_book/` pages — **every variant scored 41/41 golden lines and
+9/9 kinds**, so the swap cost nothing measurable in accuracy:
+
+| configuration                 | goldens total | picker (3 cards) | 2-card book page |
+|-------------------------------|--------------:|-----------------:|-----------------:|
+| server det + mobile rec (old) | 87.9 s        | 31.1 s           | 19.1 s           |
+| mobile det + mobile rec       | 13.2 s        | 3.6 s            | 2.9 s            |
+| **rec only (no detection)**   | **3.5 s**     | **1.4 s**        | **0.5 s**        |
+
+What shipped: `raw_text` runs **recognition alone**
+(`en_PP-OCRv5_mobile_rec` via `paddleocr.TextRecognition`) — the card
+parser's own line finder already located every strip, so the pipeline's
+detection stage was re-finding a known single line at ~10x the cost. The
+full det+rec **pipeline** is kept (det swapped to `PP-OCRv5_mobile_det`,
+4-9x faster than the server det it defaulted to) for the one caller whose
+ROI genuinely holds several lines to find: `book_reset`'s location box
+(forced-OCR location golden: 6.1 s → 1.6 s, same answer). A rec predictor
+that cannot build or ever throws demotes `raw_text` to the pipeline path
+permanently (`_rec_broken`); both engines are singletons behind
+`_engine_lock` and both are pre-built by `warm_up()`.
 
 ## Hard-won environment note
 

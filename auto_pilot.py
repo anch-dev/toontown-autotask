@@ -21,9 +21,11 @@ Four things it can decide, and they are all it can say:
 ``START``    run ``decision.option``: the first RUNNABLE option on the list.
              First, not best -- the ask is "do my tasks" and the book hands
              them over in slot order.  Runnable rather than literally first
-             because one unresolvable card (a fishing task, say) would
-             otherwise stall the loop forever on the one thing the bot cannot
-             do, and skipping it leaves it on the list for the user.
+             because one unresolvable card (an ungraphed destination, a "by:"
+             activity nobody has implemented -- fishing was that example until
+             2026-08-03) would otherwise stall the loop forever on the one
+             thing the bot cannot do, and skipping it leaves it on the list
+             for the user.
 ``PARK``     stand down and say why.  It never ends the run: the toon is left
              where it is with the dashboard alive and the buttons live, exactly
              like every other give-up route in the bot.

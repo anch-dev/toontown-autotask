@@ -132,10 +132,18 @@ HEADERS = ['WANTED', 'RECOVER', 'DEFEAT', 'VISIT', 'COMPLETE', 'DELIVER']
 # What a RECOVER card names after "by:" -- an ACTIVITY, not a suit.  The card
 # is headed RECOVER like any other, so this list is the only thing that
 # distinguishes "recover 4 Goldfish by: Fishing" from a cog hunt.  Closed and
-# tiny; grows as captures turn up.  None of these is implemented, and the
-# vocabulary exists precisely so the bot REFUSES the task instead of reading
-# the activity as a cog and hunting the street for it.
+# tiny; grows as captures turn up.  Reading the activity is what lets the bot
+# REFUSE the ones it cannot do instead of taking the word for a cog name and
+# hunting the street for it.
 ACTIVITIES = ['Fishing']
+
+# ...and the ones it CAN do.  Fishing landed 2026-08-03 (`fishing_session.py`,
+# FISHING.md): stand on the dock, cast at the shadows, sell the bucket to the
+# fisherman, let the book decide when the item finally dropped.  Everything
+# else in ACTIVITIES is still `supported=False`, which is the whole point of
+# keeping the two lists apart -- a new activity word must be implemented before
+# it is accepted, not merely recognised.
+SUPPORTED_ACTIVITIES = ['Fishing']
 
 # Verbs the progress bar uses: "3 of 6 defeated".
 PROGRESS_VERBS = ['defeated', 'recovered', 'completed', 'rescued', 'visited']
