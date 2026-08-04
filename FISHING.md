@@ -1,7 +1,19 @@
 # FISHING.md — the fishing task, end to end
 
-*Landed offline 2026-08-03. Nothing in here has been run live; the last
-section says what only a live session can settle.*
+*Landed offline 2026-08-03. **First live session 2026-08-04** — it fished, and
+the last section records which of its unknowns that settled and which it did
+not.*
+
+**Live, 2026-08-04** (`recordings/20260804-185951-flight`): the bot drove to
+the TTC pond, cast **50** times, caught **17 fish**, dismissed every catch
+card, ran the jellybean jar to 0, took the exit X on its own and walked to the
+fisherman. Two bugs came out of it, neither in the session machine: **FM-51**
+(a taller F1 panel on the dock overflowed the dashboard's coordinate preview
+and killed the process three ticks into the first cast) and **FM-52** (the
+fisherman's sell panel opens on PROXIMITY, mid-leg, and covers the coordinate
+readout — so the leg walking to it could never arrive and the trip deadlocked
+one click short of selling). Both are fixed; FAILURE_MODES.md has the
+measurements.
 
 A ToonTask can ask for an item that no cog carries: **"Recover 4 Goldfish
 by: Fishing"**. The card is headed RECOVER and laid out exactly like a cog
@@ -239,9 +251,71 @@ geometry without spending a jellybean.
 Note the injection file is consumed on ack (renamed `.consumed`), so re-running
 means dropping it back.
 
+**AN INJECTED TASK CANNOT TEST COMPLETION, AND IT FAILS TOWARDS "DONE"**
+(user, 2026-08-04). Completion for a countless hunt comes from reading the
+task's own card in the ToonTasks page, and an injected task is on no page, so
+it auto-acks by **two** separate routes:
+
+* `TaskExecutor._begin_verify` — `ProgressVerifier.can_verify` refuses a task
+  the book does not carry, and "nothing to verify against means nothing to
+  wait for", so the trip acks WITHOUT entering VERIFY at all. **This is the
+  one live runs actually take**: measured 2026-08-04, the ack lands 16 ms
+  after the sell click with no book opened.
+* `navigate_mission.task_on_page` → `pending is False` — had it reached VERIFY,
+  a card absent from a page holding *other* cards reads as "not ticked but
+  REPLACED by its turn-in card", i.e. finished.
+
+So a fishing trip under injection sells its first bucket and reports the task
+complete having caught whatever it caught. The console now WARNS on both
+routes ("acked UNVERIFIED"), because the failure is otherwise silent and it
+points the wrong way: a run that reports the loop closing is the one nobody
+re-checks.
+
+So injection validates the walk to the dock, the bucket and the sale, and
+**nothing at or past VERIFY**. For that the toon needs a genuine fishing
+ToonTask picked up in game, run with no `--inject-task`.
+
+The tell is in the INIT log, and it is worth knowing by sight — an injected
+option prints
+
+```
+raw_lines=[] raw_fields=set() field_confidence={} confidence=1.0
+```
+
+against real cards carrying populated `raw_lines` at confidences like 0.597
+and 0.960. **An injected task is a task nothing read**, and `confidence=1.0`
+is the signature of an assertion, not a reading. Worth checking the `slot`
+too: the shipped file claims `slot=1`, which a real card usually occupies.
+
 ---
 
 ## What only a live run can settle
+
+**Settled by the first live session, 2026-08-04** (numbers below refer to the
+list that follows):
+
+- **1, the drag — IT WORKS.** 50 casts, 50 arrows, no gesture read as a click
+  in place. The 8-step / 0.4 s walk with holds either side is not disproved as
+  *necessary*, but it is proved sufficient, and nothing here needs changing.
+- **2, the aim.** 17 of 50 casts caught a fish (34%). Hit rate falls with pull
+  length — 46% under 100 px, 33% at 100-120, 29% at 120-140 — which is the
+  shape a `DRAG_GAIN` slightly too small would make, but 35 measured casts is
+  too thin to retune on and the bands overlap. Left alone; `--fishing-drag-gain`
+  is still the knob and a longer session is what should move it.
+- **3, the sell panel opens on PROXIMITY** — no click needed to open it, as
+  `SellStop` assumed. What the assumption missed is that proximity means it
+  opens *before* the leg arrives, and that it covers the F1 readout: **FM-52**.
+  The tight arrival radius was the right instinct for the wrong reason.
+- **7, the catch card's blue check is the right click.** Every card was
+  dismissed by the point the vision layer returned and the bucket counted up
+  behind it — a red-X misclick would have shown as fish caught and no bucket.
+- **8, the bucket and jar both read while the water moves.** Bucket tracked
+  0 → 17 without a wrong number, and the jar-empty exit fired on its own
+  (`only 0 jellybean(s) left - a cast costs 1`) rather than on the cast
+  counter's fallback.
+
+Still open: **4** (the book on the dock — the run reset from the *fisherman*,
+not mid-bucket, so the question is untouched), **5**, **6**, and the aim.
 
 1. **The drag.** The single biggest unknown. `cast_drag` walks the pointer out
    in 8 steps over 0.4 s with 80 ms holds either side, because a client that
@@ -310,6 +384,18 @@ means dropping it back.
 8. **Whether the bucket counter and the jar read while the water is moving.**
    Both abstain safely, but a jar that abstains *permanently* falls back to the
    cast counter, which will end a bucket early rather than late.
+9. **Settled 2026-08-04 the hard way, and it is now the standing warning about
+   `ui_present`.** The Cast disc has a THIRD rendering state — pale, drawn
+   while the toon is mid-swing — and since `ui_present` is that one widget, a
+   fade outliving the 2.5s absence grace ended two buckets in one run and
+   walked the toon off a dock it was still pinned to (FM-56). It is fixed at
+   the vision layer, but the shape of it is not: **the session's whole grip on
+   "am I still on the dock" is one small landmark's colour**, and the dock is
+   a place where modals, cards and animations keep landing on top of small
+   landmarks — the same sentence describes FM-52, FM-53 and FM-56. The
+   independent witnesses that would make it a vote (the bucket plaque, the
+   jar) abstain on recorded frames, so wiring them in cannot be verified
+   offline; it wants a live session logging both.
 
 `request_stop()` is implemented and tested but not wired: the executor only
 learns the trip is over from the book, which it reads after selling. It exists

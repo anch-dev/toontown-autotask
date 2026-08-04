@@ -117,6 +117,45 @@ class CastButtonTests(unittest.TestCase):
                 self.assertIsNone(
                     fv.detect_cast_button(_load(FISHING / f"{name}.png")))
 
+    def test_the_pale_cast_animation_disc_is_still_the_disc(self) -> None:
+        """FM-56: mid-cast the disc is DESATURATED, not gone.
+
+        Two live captures from different sessions.  `ui_present` is this one
+        widget, so calling the pale state absent ended a bucket and walked the
+        toon off a dock it was still pinned to.
+        """
+        for name in ("cast_pale", "cast_pale2"):
+            with self.subTest(name):
+                frame = _load(FISHING / f"{name}.png")
+                found = fv.detect_cast_button(frame)
+                self.assertIsNotNone(found)
+                self.assertLessEqual(abs(found[0] - CAST_CENTER[0]),
+                                     CAST_TOLERANCE)
+                self.assertLessEqual(abs(found[1] - CAST_CENTER[1]),
+                                     CAST_TOLERANCE)
+                self.assertTrue(fv.read_fishing(frame).ui_present)
+
+    def test_the_pale_disc_is_the_state_the_old_floor_refused(self) -> None:
+        """The fixtures earn their keep only if they are genuinely PALE.
+
+        Without this a later 'tidy-up' could raise CAST_MIN_SAT back over the
+        pale band and the test above would still pass on some other red thing.
+        Asserts the disc's own red pixels sit under the old floor of 140 and
+        over the new one -- the measured 82-114 band.
+        """
+        for name in ("cast_pale", "cast_pale2"):
+            with self.subTest(name):
+                frame = _load(FISHING / f"{name}.png")
+                hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+                cx, cy = CAST_CENTER
+                box = hsv[cy - 14:cy + 15, cx - 14:cx + 15].reshape(-1, 3)
+                red = box[(box[:, 0] <= fv.CAST_HUE_LOW)
+                          | (box[:, 0] >= fv.CAST_HUE_HIGH)]
+                self.assertGreater(len(red), 200)
+                self.assertLess(float(np.median(red[:, 1])), 140.0)
+                self.assertGreaterEqual(float(np.median(red[:, 1])),
+                                        fv.CAST_MIN_SAT)
+
     def test_the_catch_card_does_not_hide_the_disc(self) -> None:
         reading = fv.read_fishing(_load(FISHING / "caught.png"))
         self.assertTrue(reading.ui_present)
@@ -129,6 +168,35 @@ class CastButtonTests(unittest.TestCase):
         for path in NEGATIVES:
             with self.subTest(path.name):
                 self.assertIsNone(fv.detect_cast_button(_load(path)))
+
+    def test_a_dialogues_own_red_button_is_not_the_cast_disc(self) -> None:
+        """FM-56: what pays for admitting the pale disc.
+
+        Both cream dialogues that can cover the dock draw a red close button
+        of the disc's size and roundness, and no saturation floor separates
+        them from a pale disc -- the notice's appears at 115 and the sell
+        panel's at 110, both ABOVE the 90 the pale disc needs.  Position is
+        the discriminator: these sit inside the dialogue that drew them.
+        """
+        for name in ("bucket_full", "fisherman_dialogue"):
+            with self.subTest(name):
+                frame = _load(FISHING / f"{name}.png")
+                self.assertIsNone(fv.detect_cast_button(frame))
+                self.assertFalse(fv.read_fishing(frame).ui_present)
+
+    def test_the_veto_ignores_specks_rather_than_the_disc(self) -> None:
+        """Only DIALOGUE-sized panels may veto.
+
+        The panel mask finds dozens of 1-2 px specks on a plain dock frame;
+        one of them landing on the disc must not cost the reading, which is
+        what CAST_PANEL_MIN_AREA_FRAC is for.  The catch-card capture is the
+        live proof: a real 194x248 panel is up and the disc still reads.
+        """
+        frame = _load(FISHING / "caught.png")
+        self.assertIsNotNone(fv.detect_cast_button(frame))
+        specks = [p for p in fv._panels(frame)
+                  if p[2] * p[3] < fv.CAST_PANEL_MIN_AREA_FRAC * 800 * 600]
+        self.assertGreater(len(specks), 5)
 
 
 @needs_refs
@@ -294,6 +362,47 @@ class PanelTests(unittest.TestCase):
                                          CLICK_TOLERANCE)
                     self.assertLessEqual(abs(found[1] - truth["sell"][1]),
                                          CLICK_TOLERANCE)
+
+    # -- FM-53: the game's "your fish bucket is full" modal ----------------
+
+    def test_the_bucket_full_notice_is_found_only_on_its_own_capture(self):
+        for name in GROUND_TRUTH:
+            with self.subTest(name):
+                frame = _load(FISHING / f"{name}.png")
+                self.assertIsNone(fv.detect_bucket_full(frame))
+        found = fv.detect_bucket_full(_load(FISHING / "bucket_full.png"))
+        self.assertIsNotNone(found)
+        self.assertLessEqual(abs(found[0] - 399), CLICK_TOLERANCE)
+        self.assertLessEqual(abs(found[1] - 385), CLICK_TOLERANCE)
+
+    def test_the_notice_is_not_a_catch_card_and_not_a_sell_panel(self):
+        """The three cream cards must never be read as one another."""
+        frame = _load(FISHING / "bucket_full.png")
+        self.assertIsNone(fv.detect_catch_card(frame))
+        self.assertIsNone(fv.detect_sell_dialogue(frame))
+        self.assertIsNone(fv.detect_cast_button(frame))
+        self.assertFalse(fv.read_fishing(frame).ui_present)
+        self.assertIsNotNone(fv.read_fishing(frame).bucket_full)
+
+    def test_the_green_ring_keeps_its_measured_margin(self):
+        """The one gate that separates the modal from a cream building wall.
+
+        Measured 0.508-0.528 over 446 live frames against 0.073-0.418 for the
+        negatives that clear every other gate; the threshold sits mid-gap.
+        This fails if a mask change closes that margin (FM-53's first cut, at
+        the shared 0.06, fired on 2015 of 74 465 recorded frames).
+        """
+        frame = _load(FISHING / "bucket_full.png")
+        ring = fv._green_ring_fraction(frame, (249, 222, 303, 204))
+        self.assertGreater(ring, fv.NOTICE_MIN_GREEN_RING + 0.04)
+        self.assertGreater(fv.NOTICE_MIN_GREEN_RING, 0.418)
+
+    def test_the_notice_needs_its_red_button_not_just_a_cream_slab(self):
+        """No Exit button, no notice -- miss-safe, like `detect_book_icon`."""
+        frame = _load(FISHING / "bucket_full.png").copy()
+        # Paint over the Exit button; the card itself is untouched.
+        frame[370:400, 385:415] = (255, 250, 235)
+        self.assertIsNone(fv.detect_bucket_full(frame))
 
     def test_the_sell_panels_own_fish_card_is_not_a_catch_card(self) -> None:
         """It carries the same border and the same tick; the panel wins."""

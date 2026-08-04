@@ -141,6 +141,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import math
+
 import battle_report
 from building_exit import BuildingExitWatcher
 import fishing_session
@@ -260,6 +262,36 @@ class ExecutorTick:
     ui_label: str = ""
 
 
+def _xy(position: Any) -> Optional[tuple]:
+    """``(x, y)`` out of whatever the loop calls a position, or None.
+
+    This module handles positions OPAQUELY on purpose -- it never needs to know
+    what one is, which is what lets it test with no graphs and no game. The one
+    exception is FM-57's "did something move the toon off the dock", which is a
+    distance and nothing else, so the unpacking is tolerant and failure is None
+    (the caller then simply does not make that claim).
+    """
+    if position is None:
+        return None
+    if isinstance(position, (tuple, list)) and len(position) >= 2:
+        try:
+            return (float(position[0]), float(position[1]))
+        except (TypeError, ValueError):
+            return None
+    x, y = getattr(position, "x", None), getattr(position, "y", None)
+    try:
+        return None if x is None or y is None else (float(x), float(y))
+    except (TypeError, ValueError):
+        return None
+
+
+def _moved(a: Optional[tuple], b: Optional[tuple]) -> Optional[float]:
+    """Distance between two ``_xy`` results, or None if either is unknown."""
+    if a is None or b is None:
+        return None
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
 def _forward_command() -> ControlCommand:
     return ControlCommand(
         forward=True, left=False, right=False, arrived=False,
@@ -281,6 +313,15 @@ class TaskExecutor:
     # loop only while a mission this phase asked for is really being driven.
     FISHING = "FISHING"
     SELLING = "SELLING"
+
+    # How far the toon may be from where the dock leg left it before "the UI
+    # never appeared" stops meaning "standing on the spot already" and starts
+    # meaning "something pushed me off it" (FM-57).  The controls are off for
+    # the whole phase, so this is movement the toon did not choose.  1.5 sits
+    # above the arrival radius the leg drives to (`STAND_ARRIVAL_RADIUS` 1.25)
+    # and well under the 2.9 units measured live when another player's
+    # collision ejected the toon off the pod.
+    DOCK_DISPLACED_UNITS = 1.5
 
     def __init__(
         self,
@@ -416,6 +457,10 @@ class TaskExecutor:
         self._sell: Optional[fishing_session.SellStop] = None
         self._at_fisherman = False
         self.fishing_rounds = 0
+        # One walk-off-and-back-on per lap, to re-trigger the dock (FM-54).
+        self._dock_reentry_tried = False
+        # Where the dock leg left the toon, for FM-57's displacement test.
+        self._dock_arrival_pos = None
 
     # ------------------------------------------------------------------
     # Pre-update: activation + deferred mission swaps (must precede update)
@@ -424,6 +469,23 @@ class TaskExecutor:
     @property
     def held(self) -> bool:
         return self._held_reason is not None
+
+    @property
+    def hides_coordinate_panel(self) -> bool:
+        """Is a UI the bot is deliberately parked at covering the F1 readout?
+
+        The loop folds this into its ``panel_blocked`` term, which rebases every
+        clock that punishes a missing coordinate lock -- the same treatment the
+        three book readers get, and for the identical reason: the coordinates
+        are unreadable BY DESIGN and failing the mission for them blames the bot
+        for a panel it is standing in front of on purpose (FM-22, FM-52).
+
+        True only at the fisherman, because that is the one place the runner is
+        still in a DRIVING state while a full-screen panel is up: the dock's
+        fishing UI leaves the F1 bubble alone, and every indoor UI is worked
+        from a mission that has already reached its terminal DONE.
+        """
+        return self.phase == self.SELLING and self._at_fisherman
 
     def hold(self, reason: str) -> None:
         """Stay dormant: another mission owns the runner right now.
@@ -556,6 +618,8 @@ class TaskExecutor:
         self._sell = None
         self._at_fisherman = False
         self.fishing_rounds = 0
+        self._dock_reentry_tried = False
+        self._dock_arrival_pos = None
         self.resets = 0
         self.failure_reason = None
         self._prev_state = None
@@ -960,6 +1024,18 @@ class TaskExecutor:
         path always has a verifier.
         """
         if self.verifier is None or not self.verifier.can_verify(self.task):
+            # SAY SO. This is the shortcut the docstring describes and it is
+            # the commonest way a test run reports a completion it never
+            # earned: under --inject-task the fishing trip sells its first
+            # bucket and acks, having caught whatever it caught, and the
+            # console reads exactly like a task that finished properly. The
+            # sibling warning on the "card is off the page" branch never fires
+            # for these, because `can_verify` short-circuits above it.
+            self.log(
+                "executor: WARNING -- nothing can verify this task against "
+                "the book, so it is being acked UNVERIFIED (injected task?). "
+                "The completion means only that the trip ran."
+            )
             self._complete_task(position)
             return ExecutorTick(handled=True, release_keys=True)
         self.phase = self.VERIFY
@@ -1036,6 +1112,26 @@ class TaskExecutor:
             # it is REPLACED by its turn-in card, so its absence is a real
             # completion signal (and the only one a RECOVER has).
             if reading.pending is False:
+                # A task the book NEVER LISTED cannot be completed by its card
+                # going away (user, 2026-08-04).  `task_on_page` answers False
+                # for "no matching card, but other cards are there", which is
+                # the completion signal for a real card and is also, exactly,
+                # what an --inject-task task looks like on its FIRST verify --
+                # so an injected countless hunt acks having caught nothing, and
+                # reports the loop closing, which is the one outcome nobody
+                # re-checks.  `raw_lines` is the discriminator: it is populated
+                # for anything parsed off a poster and empty for anything
+                # asserted from JSON.  Only a warning, because injection is a
+                # deliberate testing path and silently refusing to ack would
+                # strand it; what matters is that the console never claims a
+                # completion this quietly.
+                if not getattr(self.task, "raw_lines", None):
+                    self.log(
+                        "executor: WARNING -- acking on an ABSENT card for a "
+                        "task the book never listed (no raw_lines: injected?). "
+                        "This proves nothing about the task; a real completion "
+                        "needs a card that was read off the page first."
+                    )
                 self.log("executor: the task is off the book's page -- complete")
                 self._complete_task(position)
             elif reading.pending is True and not self._count_is_evidence():
@@ -1579,6 +1675,17 @@ class TaskExecutor:
         self._fishing = fishing_session.FishingSession()
         self._sell = None
         self._at_fisherman = False
+        # A new lap gets a fresh unblock budget: the previous one is what
+        # emptied the bucket, so a dock that still will not fish is new news.
+        self._dock_reentry_tried = False
+        # WHERE THE LEG PUT THE TOON, kept so a dock that will not fish can say
+        # WHICH of the two reasons it is (FM-57). The controls are off from
+        # here, so the toon cannot move itself; if it is somewhere else by the
+        # time the UI times out, something moved it -- and the something is
+        # another player standing on the one graphed pod, whose collision
+        # ejects ours off the spot. No graph is needed for that, only the two
+        # positions, which is why the test lives here and not in the session.
+        self._dock_arrival_pos = _xy(position)
         self.phase_text = self._fishing.describe()
         self.log(
             f"executor: on the dock -- fishing (lap {self.fishing_rounds}"
@@ -1633,6 +1740,48 @@ class TaskExecutor:
 
         if action == fishing_session.ESCALATE:
             why = session.reason or "the dock cannot be fished"
+            # A dock that never served a UI AT ALL is not a broken dock: it
+            # is almost always a toon already standing on it.  The fishing UI
+            # fires on WALKING ON, so a trip that ended without moving -- the
+            # red X, a crash, a watchdog reset -- leaves the toon parked on the
+            # boards with no way to ask for it again.  The fix is to step off
+            # and walk back; a RESET is the one thing that cannot fix it, since
+            # it returns the toon to the same spot it is already standing on
+            # (live 2026-08-04, three identical laps, FM-54).
+            #
+            # The sell trip IS that walk, and it is reused rather than given a
+            # phase of its own because it does both jobs at once: it leaves the
+            # dock, it empties a bucket that may also be full (the other thing
+            # that stops a dock fishing), and `_back_to_the_dock` walks the
+            # toon back on afterwards, which is the re-entry. Once per lap, so
+            # the recovery cannot become its own loop.
+            if session.never_fished and not self._dock_reentry_tried:
+                # WHICH of the two reasons is it?  The remedy above only fits
+                # one of them, and asserting the wrong one is FM-57: the toon
+                # arrived on the spot (0.694 units off the node), was ejected
+                # 2.2 units in a single 16 ms tick by ANOTHER PLAYER standing
+                # on the one graphed pod, and sat there for the whole timeout
+                # -- while the give-up said "the toon may be standing on the
+                # dock already", the opposite of what had happened. Stepping
+                # off and walking back on cannot free a spot somebody else is
+                # occupying, so the lap sold an empty bucket and went round.
+                # The controls are OFF for this whole phase, so any movement
+                # since arrival is something the game did to the toon.
+                drift = _moved(self._dock_arrival_pos, _xy(position))
+                if drift is not None and drift >= self.DOCK_DISPLACED_UNITS:
+                    self.log(
+                        f"executor: the dock will not fish and the toon is "
+                        f"{drift:.1f} units from where the leg left it -- it "
+                        f"was pushed off the spot (another toon on the pod?), "
+                        f"which stepping off and back on cannot fix"
+                    )
+                else:
+                    self.log(
+                        "executor: the dock will not fish -- stepping off it "
+                        "and walking back on (selling the bucket on the way)"
+                    )
+                self._dock_reentry_tried = True
+                return self._begin_selling("the dock would not serve a UI")
             if self._return_to_playground(f"fishing stuck ({why})", snapshot):
                 self._fishing = None
                 self.phase = self.RUN
@@ -1728,12 +1877,26 @@ class TaskExecutor:
                 self._sell = None
                 self._at_fisherman = False
             return self._step_run(directive, snapshot, position)
+        # ONE read per tick, and it is taken BEFORE the arrival test because
+        # the panel is now part of that test (FM-52).
+        reading = self._fishing_reading()
         if state == _FAILED and not self._at_fisherman:
             failure = getattr(directive, "failure", None) or "the route failed"
             self._abandon_sell()
             self.log(f"executor: could not walk to the fisherman ({failure})")
         elif not self._at_fisherman:
-            if state != _DONE:
+            # THE PANEL IS THE ARRIVAL. The fisherman's sell panel opens on
+            # PROXIMITY -- measured live 2026-08-04, ~2 s of walking before
+            # the leg's 2.5-unit radius -- and it covers the F1 coordinate
+            # readout: over the recorded walk the coordinates were readable on
+            # 1 of 283 panel frames against 30 of 55 without it. So waiting for
+            # the mission's own DONE waits on a pose the panel is hiding, the
+            # leg can never arrive, and the COORDS_LOST watchdog escalates into
+            # a book reset the same panel also blocks (FM-52). `building_exit`
+            # carries this lesson already, in the same words: never make the
+            # coordinate lock the test for something the screen answers
+            # outright, because waiting for one deadlocks.
+            if state != _DONE and getattr(reading, "sell_dialogue", None) is None:
                 return ExecutorTick(handled=False)      # the loop is driving
             self._at_fisherman = True
             self.log("executor: at the fisherman -- selling the bucket")
@@ -1742,7 +1905,7 @@ class TaskExecutor:
         now = getattr(snapshot, "now", None)
         if sell is None or now is None:
             return self._parked()
-        action = sell.update(now, self._fishing_reading())
+        action = sell.update(now, reading)
         self.phase_text = sell.describe()
         if sell.phase_changed:
             self.log(f"executor: fisherman -- {sell.describe()}")

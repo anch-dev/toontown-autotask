@@ -1,4 +1,5 @@
 import numpy as np
+import win32api
 import win32gui
 import dxcam
 import time
@@ -56,14 +57,42 @@ class DXCamCapture:
         driving does not.
         """
         try:
-            if win32gui.IsIconic(self.hwnd):
-                import win32con
+            import win32con
 
+            if win32gui.IsIconic(self.hwnd):
                 win32gui.ShowWindow(self.hwnd, win32con.SW_RESTORE)
-            win32gui.SetForegroundWindow(self.hwnd)
+            if win32gui.GetForegroundWindow() == self.hwnd:
+                return True
+            try:
+                win32gui.SetForegroundWindow(self.hwnd)
+            except Exception:
+                pass
+            if win32gui.GetForegroundWindow() == self.hwnd:
+                return True
+            # A BARE SetForegroundWindow LOSES, and losing costs the whole run
+            # (live 2026-08-04). Windows only grants the foreground to a
+            # process that already owns it or has just synthesised input, so a
+            # bot launched from a background shell -- or one whose own
+            # dashboard window took focus on creation -- gets a silent refusal
+            # and every arrow key after it lands somewhere else: the toon
+            # stands still, the leg reports "no progress for 20s", and the run
+            # resets in a loop having never moved. The documented workaround is
+            # a stray ALT press, which makes this thread the last input source
+            # and re-opens the foreground grant. ALT alone is inert in
+            # Toontown, and this only fires when the bot is about to drive.
+            for _ in range(3):
+                win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+                win32api.keybd_event(
+                    win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+                try:
+                    win32gui.SetForegroundWindow(self.hwnd)
+                except Exception:
+                    continue
+                if win32gui.GetForegroundWindow() == self.hwnd:
+                    return True
         except Exception:
-            # Windows refuses foreground changes from a background process in
-            # some states; the caller only ever treats this as best-effort.
+            # Still best-effort: every caller treats False as "say so and try
+            # again next tick" rather than as an error.
             return False
         return win32gui.GetForegroundWindow() == self.hwnd
 

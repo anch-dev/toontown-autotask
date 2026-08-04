@@ -117,11 +117,19 @@ INTERIOR_ARRIVAL_RADIUS = 2.5
 # fisherman beside it are "stand exactly HERE" targets rather than street
 # waypoints: the fishing UI only appears with the toon on the boards, and the
 # fisherman's sell panel only opens with the toon up against him, so the street
-# default of 7.0 would park the toon near both and get neither. Not measured
-# against the real nodes -- nobody has graphed a pond yet -- so it borrows the
-# interior number, which is calibrated for exactly this shape of target; the
-# live read is what settles it (FISHING.md).
-STAND_ARRIVAL_RADIUS = 2.5
+# default of 7.0 would park the toon near both and get neither.
+#
+# NOW MEASURED (2026-08-04, FM-54), and the borrowed 2.5 was too loose in a way
+# that distance alone does not show. An arrival radius is a DISC, and only part
+# of this one is boards: over two live runs the toon fished from exactly
+# (-77.52, 46.98) for 948 and 7761 consecutive ticks, while the run that never
+# fished sat 1.10 units the OTHER side of the node -- closer to it, and on
+# grass. So `ttc:16` was re-graphed onto the fished-from spot, and the radius
+# tightened to hold the disc inside the boards: the good pose is now 0.0 from
+# the node and the grass pose 2.25, so this separates them with room either
+# way. A dock the toon cannot reach (another toon standing on it) now fails to
+# ARRIVE, honestly, instead of arriving somewhere that will not fish.
+STAND_ARRIVAL_RADIUS = 1.25
 
 
 def _load_graphs(graphs_path: Path | str) -> dict[str, Any]:

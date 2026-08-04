@@ -60,6 +60,7 @@ from mission_contracts import (
     StateHandler,
     TickSnapshot,
     summarize_task,
+    sprint_tap,
     wiggle_pulse,
     wiggle_sweep,
 )
@@ -158,6 +159,30 @@ WIGGLE_OFF_S = 0.8
 # direction flips every WIGGLE_TURN_PERIOD_S/2 seconds off observation.now, so
 # it is fully deterministic with no extra state (FM-3, Part B2).
 WIGGLE_TURN_PERIOD_S = 3.0
+# The wiggle's first seconds are spent on a SPRINT DOUBLE-TAP instead of the
+# pulse, because there is one cause of lost coordinates the pulse provably
+# cannot cure: FM-16's shifted camera, where a battle the toon was joining ends
+# before it gets in and the game leaves the camera in its zoomed-out sprinting
+# pose. The F1 bubble then renders 0.6x and ~90 px low, entirely outside the
+# calibrated ROI, and stays there — driving normally does not fix it, so the
+# run goes blind until the reset chain gives up (live 2026-08-04,
+# recordings/20260804-180412-flight: 1 of 489 frames parsed three rows).
+# Sprinting is the only known cure and it works in one gesture. Straight ahead:
+# the sweep is suppressed while sprinting, because a turn between the taps is
+# not a double-tap. Free when the camera is fine — it is forward motion, which
+# is what the wiggle was going to do anyway.
+#
+# The window is TWO gestures and no more. It costs the FM-3 pulse its first
+# seconds, and FM-3's cure is specifically the left/right SWEEP ("what un-sticks
+# the oversized F1 bubble", Part B2) — which a sprint must not do, since a turn
+# between the taps is not a double-tap. Zone entries are constant and FM-16 is
+# rare, so the specific cure gets two tries at the same budget
+# ``localization_recovery`` gives itself, then hands back to the general one.
+SPRINT_WINDOW_S = 4.0
+SPRINT_PERIOD_S = 2.0
+SPRINT_TAP_S = 0.08
+SPRINT_GAP_S = 0.12
+SPRINT_HOLD_S = 0.6
 # Battle: walking into a cog starts a battle that hides the coordinate
 # panel; without a battle concept the runner wiggles into the cog's face
 # until a timeout (recording 20260722-034922). The red gag panel is the
@@ -1215,6 +1240,7 @@ class MissionRunner:
         wiggle_on: float = WIGGLE_ON_S,
         wiggle_off: float = WIGGLE_OFF_S,
         wiggle_turn_period: float = WIGGLE_TURN_PERIOD_S,
+        sprint_window: float = SPRINT_WINDOW_S,
         battle_timeout: float = BATTLE_TIMEOUT_S,
         battle_confirm_ticks: int = BATTLE_CONFIRM_TICKS,
         coord_loss_timeout: float = DRIVING_COORD_LOSS_TIMEOUT_S,
@@ -1233,6 +1259,7 @@ class MissionRunner:
         self.wiggle_on = wiggle_on
         self.wiggle_off = wiggle_off
         self.wiggle_turn_period = wiggle_turn_period
+        self.sprint_window = sprint_window
         self.battle_timeout = battle_timeout
         self.battle_confirm_ticks = battle_confirm_ticks
         self.coord_loss_timeout = coord_loss_timeout
@@ -1267,6 +1294,24 @@ class MissionRunner:
         # -- only causes where the game itself relocated the toon qualify
         # (see book_reset.BookResetHandler.IN_PLACE_CONTEXTS).
         self.reset_context: str = ""
+        # Where a DEFERRING recovery hands the tick back to (HandlerResult.
+        # DEFER): the driving state the run was in when the anomaly fired,
+        # plus its clock baselines. Captured only when a recovery is entered
+        # from a NON-handler state, so an escalation chain
+        # (RECOVER_STUCK -> RESET) still unwinds to the original DRIVING tick
+        # rather than to the handler that already gave up. None means "no
+        # origin recorded": a DEFER is then treated as BUSY, which is what
+        # keeps RETURNING -- a planned mission step, not a recovery -- on its
+        # existing hold.
+        self._defer_origin: tuple[str, float | None, float | None,
+                                  float | None] | None = None
+        # An open deferral EPISODE: the anomaly kind currently bouncing off an
+        # unavailable recovery, and when it started. Its only job is to keep
+        # the churn quiet -- one console line and one pinned moment per
+        # episode, not one per re-fire.
+        self._defer_kind: str | None = None
+        self._defer_since: float | None = None
+        self._defer_logged_at: float = 0.0
         self._handler_command: ControlCommand | None = None
         self._handler_hold_forward = False
         self._handler_detail = ""
@@ -1502,6 +1547,15 @@ class MissionRunner:
             # Battle entry preempts the wiggle-state handlers so neither
             # the reacquire nor the stuck timeout can fire on this tick.
             release_keys = True
+            # A confirmed fight resolves any open deferral episode: the blind
+            # window ended in the state the run was waiting to be able to see.
+            # _battle_ticks is counted above this dispatch and is not cleared
+            # by _trigger_anomaly, so a battle that confirmed WHILE a recovery
+            # was bouncing off the hidden book icon is entered on the first
+            # tick back in DRIVING -- no ticks lost to re-confirmation.
+            self._defer_origin = None
+            self._defer_kind = None
+            self._defer_since = None
             self._enter(self.BATTLE, now, reason="battle signal confirmed")
             self._enter_handler(self.BATTLE, snapshot)
         elif self.state == self.BATTLE:
@@ -1825,19 +1879,60 @@ class MissionRunner:
     ) -> None:
         self._last_anomaly = event
         target = event.target_state
-        # Say WHY out loud. A watchdog diverting a run to RESET was previously
-        # silent on the console: the toon just walked home mid-street with no
-        # trace of which detector fired or what it saw.
         detail = event.detail or "no detail"
-        print(f"ANOMALY {event.kind.value} -> {target}: {detail}")
+        # Is this the same anomaly bouncing off a recovery that cannot start
+        # (HandlerResult.DEFER)? Then it is one ongoing episode, not a stream
+        # of incidents: say so once, and once every 30s after that. Without
+        # this a blind window turns a 15s stall watchdog into a console full
+        # of identical ANOMALY lines and a pinned moment for each.
+        repeat = (
+            self._defer_since is not None
+            and self._defer_kind == event.kind.value
+        )
+        if repeat:
+            if now - self._defer_logged_at >= 30.0:
+                self._defer_logged_at = now
+                waited = now - (self._defer_since or now)
+                print(f"ANOMALY {event.kind.value} -> {target}: still "
+                      f"deferred after {waited:.0f}s ({detail})")
+        else:
+            # Say WHY out loud. A watchdog diverting a run to RESET was
+            # previously silent on the console: the toon just walked home
+            # mid-street with no trace of which detector fired or what it saw.
+            print(f"ANOMALY {event.kind.value} -> {target}: {detail}")
+            # An anomaly firing IS the incident: pin the video before the
+            # state even changes, so the ~10 s that EXPLAIN it are still in
+            # the ring.
+            pin_moment(f"anomaly {event.kind.name}: {detail}")
         if target == self.RESET:
             self.reset_context = f"anomaly:{event.kind.value}"
-        # An anomaly firing IS the incident: pin the video before the state
-        # even changes, so the ~10 s that EXPLAIN it are still in the ring.
-        pin_moment(f"anomaly {event.kind.name}: {detail}")
+        if target in self.HANDLER_STATES:
+            # Remember where to hand the tick back to if the recovery turns
+            # out to be unable to start. Captured BEFORE _enter, which
+            # restamps state_entered (and _last_progress on DRIVING): a defer
+            # that let those move would re-earn the stall window every lap and
+            # the watchdog it came from could never fire again.
+            self._remember_defer_origin(event.kind.value)
         self._enter(target, now, anomaly=event.kind.name, reason=detail)
         if target in self.HANDLER_STATES:
             self._enter_handler(target, snapshot)
+
+    def _remember_defer_origin(self, kind: str | None) -> None:
+        """Snapshot the pre-recovery state so a DEFER can restore it exactly.
+
+        Only from a NON-handler state: an escalation chain
+        (RECOVER_STUCK -> RESET) must unwind to the DRIVING tick the episode
+        started on, not to the handler that already escalated out of itself.
+        """
+        if self.state in self.HANDLER_STATES:
+            return
+        self._defer_origin = (
+            self.state,
+            self.state_entered,
+            self._last_progress,
+            self._best_distance,
+        )
+        self._defer_kind = kind
 
     # ---- handler-delegated states (BATTLE / RECOVER_DOOR / RESET) -----------
 
@@ -2030,6 +2125,13 @@ class MissionRunner:
         now: float,
         snapshot: TickSnapshot | None,
     ) -> bool:
+        if result.status == HandlerResult.DEFER:
+            return self._defer_handler(state, result, now, snapshot)
+        # Any other outcome means the recovery really ran, so the deferral
+        # episode (if one was open) is over: the next anomaly of that kind is
+        # a fresh incident and gets its console line and its pin back.
+        self._defer_kind = None
+        self._defer_since = None
         if result.status in (HandlerResult.DONE, HandlerResult.ESCALATE):
             # EDGES ONLY. A recovery reports BUSY on most of its ticks and
             # publishing those would drown the stream in exactly the ticks
@@ -2170,6 +2272,57 @@ class MissionRunner:
             # A handler produces the OFF phase by not setting the flag, so it
             # never has to reason about release_keys itself.
             return False
+        return result.release_keys
+
+    def _defer_handler(
+        self,
+        state: str,
+        result: HandlerResult,
+        now: float,
+        snapshot: TickSnapshot | None,
+    ) -> bool:
+        """Hand the tick back: the recovery could not start and changed nothing.
+
+        Restores the state the run was in when the anomaly fired, WITHOUT
+        restamping its clocks -- ``_enter`` would set ``state_entered`` and, on
+        DRIVING, ``_last_progress``, which would re-earn the stall window on
+        every lap and make the watchdog that fired unable to ever fire again.
+
+        Emits no ``handler_outcome`` and no ``reset``: nothing happened, and a
+        budget spent on a recovery that never ran is how this degrades into a
+        slower version of the bug it fixes.
+        """
+        detail = result.detail or "no detail"
+        if self._defer_origin is None:
+            # Nowhere to hand it back to (RETURNING, or a handler entered by a
+            # direct caller). Hold, which is the pre-DEFER behaviour.
+            if now - self._defer_logged_at >= 30.0:
+                self._defer_logged_at = now
+                print(f"{state}: {detail} (no deferral origin -- holding)")
+            return True
+        origin, entered, progress, best = self._defer_origin
+        self._exit_handler(state, snapshot)
+        self._handler_command = None
+        self._handler_hold_forward = False
+        self._handler_detail = ""
+        self._handler_wiggle_forward = False
+        self._handler_wiggle_turn = 0
+        self._handler_jump = False
+        if self._defer_since is None:
+            self._defer_since = now
+            self._defer_logged_at = now
+            print(f"{state} deferred: {detail} -- returning to {origin} "
+                  "until the recovery can run")
+        emit_event(
+            "handler_defer",
+            {"state": state, "to": origin, "reason": result.detail or None},
+        )
+        self._emit_transition(state, origin, reason=f"deferred: {detail}")
+        self.state = origin
+        self.state_entered = entered
+        self._last_progress = progress
+        self._best_distance = best
+        self._defer_origin = None
         return result.release_keys
 
     def _localize_to_playground(self, graph_name: str | None, now: float) -> None:
@@ -2381,6 +2534,39 @@ class MissionRunner:
             ),
         )
 
+    def _wiggle_elapsed(self, observation: Observation) -> float | None:
+        """Seconds since the forward recovery became due, or None if it is not.
+
+        Split out of :meth:`_wiggle_forward` so the sprint window and the pulse
+        measure from the SAME reference: the two share one ladder and a second
+        copy of "which clock is this off" is how they would drift apart.
+        """
+        if self.state not in (self.ACQUIRING, self.DRIVING, self.TRANSITION):
+            return None
+        if observation.coordinates_ready or observation.black_screen:
+            return None
+        if observation.battle:
+            # A battle is starting (signal not yet confirmed): do not
+            # pulse forward into the cog's face while it confirms.
+            return None
+        if self._coords_lost_since is None or self.state_entered is None:
+            return None
+        reference = max(self._coords_lost_since, self.state_entered)
+        return observation.now - reference - self.wiggle_after
+
+    def _sprinting(self, observation: Observation) -> bool:
+        """Is the recovery still spending its first seconds on the sprint?
+
+        FM-16's shifted camera is the one lost-coordinates cause the FM-3 pulse
+        cannot cure, and a sprint cures it in one gesture — so the cheap
+        specific answer is tried before the general one, exactly as
+        ``localization_recovery`` tests "an OCR misread" before "off graph".
+        """
+        if self.sprint_window <= 0:
+            return False
+        elapsed = self._wiggle_elapsed(observation)
+        return elapsed is not None and 0.0 <= elapsed < self.sprint_window
+
     def _wiggle_forward(self, observation: Observation) -> bool:
         """Pulse forward to settle the post-zone-entry camera (FM-3).
 
@@ -2388,20 +2574,24 @@ class MissionRunner:
         blackout) in ACQUIRING, DRIVING, or TRANSITION, starting
         ``wiggle_after`` seconds after the loss (or after entering the
         state, whichever is later), in an on/off duty cycle.
+
+        The first ``sprint_window`` seconds of that are a sprint double-tap
+        instead (FM-16); the pulse's own cycle then starts fresh, so the wiggle
+        is delayed by the sprint rather than skipped by it.
         """
-        if self.state not in (self.ACQUIRING, self.DRIVING, self.TRANSITION):
+        elapsed = self._wiggle_elapsed(observation)
+        if elapsed is None:
             return False
-        if observation.coordinates_ready or observation.black_screen:
-            return False
-        if observation.battle:
-            # A battle is starting (signal not yet confirmed): do not
-            # pulse forward into the cog's face while it confirms.
-            return False
-        if self._coords_lost_since is None or self.state_entered is None:
-            return False
-        reference = max(self._coords_lost_since, self.state_entered)
+        if self._sprinting(observation):
+            return sprint_tap(
+                elapsed,
+                tap=SPRINT_TAP_S,
+                gap=SPRINT_GAP_S,
+                hold=SPRINT_HOLD_S,
+                period=SPRINT_PERIOD_S,
+            )
         return wiggle_pulse(
-            observation.now - reference - self.wiggle_after,
+            elapsed - max(self.sprint_window, 0.0),
             on=self.wiggle_on,
             off=self.wiggle_off,
         )
@@ -2428,9 +2618,15 @@ class MissionRunner:
             # only ever fires in ACQUIRING/DRIVING/TRANSITION -- does not apply.
             wiggle = True
             wiggle_turn = self._handler_wiggle_turn
+            sprinting = False
         else:
             wiggle = not release_keys and self._wiggle_forward(observation)
-            wiggle_turn = self._wiggle_turn(observation) if wiggle else 0
+            # A turn between the taps is not a double-tap, so the sweep is
+            # suppressed for the sprint window and only the pulse sweeps.
+            sprinting = wiggle and self._sprinting(observation)
+            wiggle_turn = (
+                0 if sprinting else (self._wiggle_turn(observation) if wiggle else 0)
+            )
         # A handler driving this tick (command, a forward hold or a wiggle)
         # suppresses the loop's coordinate-loss key release so its steering
         # survives.
@@ -2441,7 +2637,9 @@ class MissionRunner:
             or self._handler_jump
         )
         status = self.STATUS[self.state]
-        if wiggle:
+        if sprinting:
+            status += " | SPRINT DOUBLE-TAP"
+        elif wiggle:
             status += " | WIGGLING FORWARD"
         if self._handler_detail:
             status += f" | {self._handler_detail}"
@@ -2892,6 +3090,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-f1-refresh",
         action="store_true",
         help="disable automatic F1 coordinate-panel refresh",
+    )
+    parser.add_argument(
+        "--no-sprint-recovery",
+        action="store_true",
+        help="do not open the coordinate-loss recovery with a sprint "
+        "double-tap (FM-16's shifted camera; default: sprint first)",
+    )
+    parser.add_argument(
+        "--no-coord-relocate",
+        action="store_true",
+        help="never look outside the calibrated coordinate ROI, even when "
+        "nothing has parsed for a while (FM-51; default: search)",
     )
     parser.add_argument(
         "--dead-reckoning",
@@ -3431,6 +3641,7 @@ def main() -> None:
         task_provider=task_provider,
         detectors=detectors,
         handlers=handlers,
+        sprint_window=0.0 if args.no_sprint_recovery else SPRINT_WINDOW_S,
     )
     # =================== END INTEGRATION SEAM ===========================
     # World-space keep-out around every non-target shop door (recording
@@ -3449,6 +3660,7 @@ def main() -> None:
         capture,
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
+        relocate_panel=not args.no_coord_relocate,
         dead_reckoning=(
             None
             if args.dead_reckoning <= 0
@@ -3749,9 +3961,18 @@ def main() -> None:
         building = data.get("building")
         return f"{building} (node {node_id})" if building else f"node {node_id}"
 
+    # The last fishing reading TAKEN, for telemetry. Set by `read_fishing`
+    # and cleared once recorded, so a tick that did not look records null --
+    # `reading=None` means "I did not look" throughout the fishing machinery
+    # and a recorder that repeated the previous value would turn every
+    # throttled gap into a confident claim about the pond.
+    fishing_reading = None
+
     def record_this_tick(perceived, directive, started, status) -> None:
         """Additive --record hook: snapshot the tick that just ran."""
+        nonlocal fishing_reading
         if recorder is None:
+            fishing_reading = None
             return
         recorder.record_tick(
             frame=perceived.frame,
@@ -3783,7 +4004,10 @@ def main() -> None:
                 "name": runner.current_area.name,
                 "source": runner.current_area.source,
             },
+            coordinate_result=getattr(perceived, "coordinate_result", None),
+            fishing=fishing_reading,
         )
+        fishing_reading = None
 
     # ---- task executor: build/run/ack injected tasks (task -> legs) --------
     # The executor sits above the runner: when a task is present at START it
@@ -4064,6 +4288,43 @@ def main() -> None:
         """
         nonlocal restock_trip, last_preflight
         preflight = preflight_mod
+
+        # WHERE THE TOON IS DECIDES WHETHER A ROUTE CAN BE PLANNED AT ALL --
+        # FM-55's general form, named by the user 2026-08-04.
+        #
+        # `task_missions.build_task_mission` keys its approach legs off
+        # `current_graph` (already there / walk out of the playground / walk
+        # off the wrong street first), so planning from an UNKNOWN or UNGRAPHED
+        # area routes against whatever graph the mission happens to name and
+        # the follower drives a phantom route through somewhere it has no graph
+        # for. Live that walked the toon through its own estate house into the
+        # jellybean bank, whose dialog covers the F1 panel, so COORDS_LOST
+        # escalated into a reset that -- fired from "a playground" -- detoured
+        # through Go Home and put it back at the estate. The loop closed.
+        #
+        # The bot announced the whole thing on its first line and started a
+        # mission anyway:
+        #
+        #     init: area=unknown laff=unknown gags=T3:? S3:5 tasks=4
+        #     executor: starting task FISH -- Toontown Central: fishing ...
+        #
+        # A reset is the one thing that both MOVES the toon somewhere graphed
+        # and READS where that is, so it is what an unknown area buys. This is
+        # a REFUSAL, not a wait: --auto counts it as a failed attempt, so a
+        # reset chain that cannot establish an area parks after `repeat_limit`
+        # rather than looping. `last_preflight` is cleared because the gate
+        # below never ran -- a stale verdict here would let a minutes-old
+        # `needs_laff` turn this into an unbounded wait.
+        if not runner.current_area.graphed:
+            last_preflight = None
+            where = runner.current_area.name or "unknown"
+            why = f"the toon is in no graphed area ({where})"
+            print(f"preflight REFUSE: {why} -- resetting before planning")
+            if window is not None:
+                window.set_message(f"cannot start: {why}; resetting",
+                                   DASH_WARN)
+            runner.request_reset(f"START refused: {why}")
+            return False
 
         option = window.selected_option() if window is not None else None
         # The FRESHEST laff, not INIT's. Over an unattended run of a dozen
@@ -4814,9 +5075,20 @@ def main() -> None:
         Takes no argument and reads the frame the tick already captured: the
         executor asks only while parked on the dock or at the fisherman, so
         there is nothing else this could reasonably mean.
+
+        The reading is also STASHED for telemetry. It is recorded where it was
+        taken rather than re-derived later because the recorder keeps about one
+        frame a second and the small-glyph readers (the bucket plaque, the jar)
+        do not survive the JPEG -- measured 2026-08-04, `read_bucket` returns
+        None on a recording frame and (3, 20) on a lossless capture of the same
+        UI. So a reading not written down here cannot be recovered at all.
         """
+        nonlocal fishing_reading
         session = fishing_ui()
-        return None if session is None else session.read(perceived.frame)
+        reading = None if session is None else session.read(perceived.frame)
+        if reading is not None:
+            fishing_reading = reading
+        return reading
 
     # ALWAYS built, not just for --inject-task. The executor is what turns a
     # terminal runner state into "park in IDLE and say why"; without it DONE and
@@ -5094,10 +5366,17 @@ def main() -> None:
                     # while the runner is driving -- live 2026-07-27 that cost
                     # "no coordinate lock within 15s" ten times in a row while
                     # the bot sat there holding its own book open (FM-22).
+                    # The fisherman's sell panel is the fourth thing that hides
+                    # the readout, and the only one the GAME opens rather than
+                    # the bot: it appears on proximity while the walk to the
+                    # fisherman is still a DRIVING leg, so the clocks have to
+                    # pause here too or COORDS_LOST fires at a bot parked in
+                    # front of the panel it came for (FM-52).
                     panel_blocked=(
                         progress_reader.busy
                         or gag_reread.busy
                         or init_runner.busy
+                        or executor.hides_coordinate_panel
                     ),
                     plan_failure=drive.plan_failure,
                 ),
@@ -5611,6 +5890,15 @@ def main() -> None:
         crash = traceback.format_exc().strip().splitlines()[-1]
         stop_reason = f"CRASHED: {crash}"
         crashed = True
+        # A crash is the incident most worth having video of, and it was the
+        # one path that never asked for any: the run that died on FM-51 left
+        # its fatal second covered by the 1 fps keyframe stream alone. Every
+        # OTHER give-up pins (anomaly, mission failure, reset request), so
+        # this is the gap rather than a new policy. `post_s=0` because there
+        # is no future to keep -- the loop is over -- and `close()` finalizes
+        # a live pin before it closes the event stream, so the ring's last ten
+        # seconds reach disk and the `pin` event lands with them.
+        pin_moment(f"crashed: {crash}", post_s=0.0)
     finally:
         controller.stop()
         capture.stop_stream()

@@ -16,6 +16,697 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-58: the reset waits for a book the battle is hiding, and nothing fights the battle — MITIGATED 2026-08-05
+
+**The shape.** Every recovery the bot has escalates into the book reset, and the
+book reset cannot start unless the Shticker book icon is confirmed in its corner
+(FM-43: clicking an unconfirmed corner opens Settings). So the machine held —
+`corner_serves_book` false → `BUSY`, indefinitely, by design, on the argument
+that "the game hides the icon exactly while something another detector owns is
+happening, and that other channel will resolve it".
+
+**That argument is wrong about which channels are still running.** Inside
+`RESET`:
+
+- `_poll_detectors` is called in exactly one branch, `elif self.state ==
+  self.DRIVING` — so STALLED, COORDS_LOST and **LOW_LAFF are all disarmed**;
+- `BATTLE_ENTRY_STATES = (ACQUIRING, DRIVING, TRANSITION)` excludes `RESET`, so
+  a fight **cannot be entered**;
+- `BookResetHandler.step` holds again, separately and also indefinitely, while
+  `snapshot.battle` is up.
+
+The sequence that follows is a slow death. A stall fires during a forming battle
+(the pre-battle panel is readable-but-FROZEN, so the battle detector does not
+fire and the stall watchdog wins the race — FM-43's live case). RESET is entered,
+the icon is gone, the machine holds. The gag panel comes up, `snapshot.battle`
+goes true, the handler's battle hold takes over. The combat stack never runs
+because the runner cannot enter BATTLE from RESET. The toon stands with its keys
+released, picks no gag, and the cogs work through its laff — which LOW_LAFF
+cannot see either. It is the FM-15 ending reached by a new road: the bot was not
+waiting for the book, it was waiting for the book with its eyes closed and its
+hands down.
+
+**The same shape through the battle handler.** `run_battle` escalates an
+unresolved fight (RUN not clickable, round loop timed out) into RESET while the
+battle UI is still on screen — i.e. it hands the book chain a job the book
+cannot do for exactly as long as the trigger persists, and by then
+`BattleHandler` is `_done` so nothing is fighting either.
+
+**Mitigation — `HandlerResult.DEFER`** (contract layer; INTEGRATION.md has the
+full note). *"I cannot start and I have changed nothing — give the tick back."*
+The runner restores the state the anomaly fired from and the detector is free to
+ask again. Returning to `DRIVING` is not a fallback: it is the only state that
+can observe, and because `_battle_ticks` is counted above the state dispatch and
+is not cleared by `_trigger_anomaly`, a battle already confirmed during the churn
+is entered on the very next tick with no ticks lost to re-confirmation.
+
+What makes handing back safe rather than reckless: the set of states that hide
+the book icon is very nearly the set where the game has taken the toon and
+ignores movement input (forming battle, reward screen, tunnel/door transition).
+The one case where the toon really can move is `detect_book_icon`'s own
+miss-safe false negatives (threshold 0.90; worst real icon 0.926 vs worst fake
+0.882 — it *will* miss on occlusion), and there driving on is exactly right.
+Every such miss used to become a dead run; it is now a no-op.
+
+Three rules bound it, and the reasons are in INTEGRATION.md: DEFER is legal only
+while `BookResetMachine.untouched`; the runner **restores** the origin's clocks
+instead of re-entering (or a wedged toon re-earns its stall window every lap and
+the deferral eats the watchdog it came from); and a defer emits no
+`handler_outcome` and no `reset`, so no recovery budget is spent on a recovery
+that never ran. `BattleHandler` takes the matching fix: an unresolved fight with
+the battle UI still up re-enters the fight loop, bounded by `max_attempts` (3),
+instead of escalating into a reset that can only wait for it.
+
+**Known and accepted.** A blind window that ends with the toon RELOCATED (a
+fight's RUN dropped it in the playground, a transition completed) is not
+detected on the way back: `DRIVING`'s whole vocabulary is battle / coordinate
+lock / plan failure, and only the book can answer "which area am I in". It
+converges the slow way — plan failure → RECOVER_LOCALIZATION → wiggle ×2 →
+escalate → RESET, which by then succeeds because the book is back — at the cost
+of an FM-31 Go Home detour, since `anomaly:*` is not in `IN_PLACE_CONTEXTS`. It
+recovers, so it was deliberately left alone.
+
+**Verified:** offline. `test_mission_integration.DeferredRecoveryTests` (the
+origin restore, the clocks NOT restamped, no outcome/reset event, a battle
+confirmed during the churn entered on the next tick, and the no-origin hold),
+`test_book_reset` (machine and handler defer on an unserved corner; a machine
+that HAS clicked holds instead), `test_battle_handler`. Full suite 2435 tests,
+green but for the four documented inherited failures. **Wants a live read** —
+what no offline test can settle is the real rate of icon false negatives and
+whether the churn stays as quiet on a live street as it does in the fixtures.
+
+## FM-59: a coordinate panel clipped by the FRAME EDGE row-shifts, and its ROI lock outlives the teleport — OPEN 2026-08-05
+
+*First written up with a fabricated cause ("the ROI was adopted from the
+Shticker book"). It was not, and `parsed=xyz` should have killed that on
+sight: a book page has no x/y/z rows. Corrected here from the frame.*
+
+**Seen:** 2026-08-05, `recordings/20260804-231841-flight`, in the per-tick
+`coords` telemetry added the same day. Two distinct faults, one window.
+
+**(1) A clipped panel row-shifts.** The F1 readout is a thought bubble over
+the toon's head, so it MOVES; on `rec_24220312.jpg` the toon is mid-jump and
+the bubble has ridden up until the frame edge cuts its first numeric row off.
+The tracker follows it there — correctly, the bubble really is at the top —
+and reads:
+
+```
+24220312  lines=['93.104','0.525','28.292','']        parsed=x,y,z
+24220343  lines=['93.104','0.525','28.292','01.116']  parsed=h,x,y,z
+24220375  lines=['-99.266','93.104']                  parsed=x,y
+```
+
+On the frame, `93.104` is the **y** row, `0.525)` is **z**, and `28.292` is
+the row drawn as **`H:`**. So x←y, y←z, z←H: every row read one key too high,
+and the assignment changes tick to tick. This is FM-42/FM-33's shift, arriving
+by a route those guards do not cover — they abstain a row whose GLYPH is weak
+or whose sign is unreadable, keeping it in its slot, but here the row is not
+in the image at all, so there is nothing to abstain on and the rows below
+simply slide up.
+
+It did no damage this time: `position` never moved across the whole window,
+so the reckoner's teleport refusal rejected every one of them. That is the
+net catching it, not the reader being right.
+
+**(2) The lock outlives what it was locked to.**
+
+```
+24220312  RESET      roi=(409,   0, 602, 129)  parsed=xyz
+24229937  ACQUIRING  roi=(409,   0, 602, 129)  parsed=-     <- inherited, blind
+24239906  ACQUIRING  roi=(411,  78, 537, 175)  parsed=yzh   <- relocates, works
+```
+
+The reset teleports the toon, the bubble returns to its ordinary place, and
+the ROI locked to the old one parses **nothing** for ten seconds — which is
+exactly the `no coordinate lock within 15s on leg 1/1` that failed run 4 of
+2026-08-04 and sent it round the reset chain. The same shape appears with the
+dock's tall ROI `(409, 82, 617, 263)` carrying on into DRIVING and IDLE after
+the toon has left the boards. Nothing invalidates an ROI when the world it was
+measured in goes away.
+
+Note what neither fault is: the value refusals are **zero** on these ticks.
+Nothing is being misread glyph-by-glyph — the box is in the wrong place, or
+the panel is short a row. That distinction is only visible because `lines`,
+`rows_found` and `parsed` are now recorded separately.
+
+**Not fixed. What the evidence supports, for each half:**
+
+*The shift* wants the panel's own geometry checked before its rows are keyed:
+a bubble whose box touches a frame edge is short a row BY CONSTRUCTION, and
+should either be refused outright or keyed from the bottom (the `H:` row is
+labelled and the closing `)` marks z, so the assignment is recoverable from
+the bottom up in a way it is not from the top down). `indoor_ui` already
+refuses a dialogue balloon that touches a frame edge, for the same reason and
+with the measurement to back it.
+
+*The stale lock* wants **invalidating on a world change** — a zone transition,
+a teleport, a completed reset — rather than waiting for `RELOCATE_AFTER` (10)
+misses plus a search per second to notice. Raising `ADOPT_MIN_ROWS` from 3 to
+4 is NOT the fix: it would reject the legitimate dock relocation, where `h` is
+the row that fails, which is the very thing a correct ROI is needed to fix.
+
+Measured cost of the stale lock, sliced by state over that run — ACQUIRING is
+the column that matters, because it is the bot trying to get a lock in order
+to start driving, and the dock's 19 434 parked ticks (where nothing reads the
+pose at all) drown it out of any run-wide average:
+
+| state | ticks | x | y | z | h |
+| --- | --- | --- | --- | --- | --- |
+| DONE (parked on the dock) | 19 434 | 97.5% | 98.5% | 97.2% | 10.4% |
+| DRIVING | 1 363 | 82.5% | 88.9% | 83.6% | 65.4% |
+| **ACQUIRING** | **487** | **65.1%** | **72.9%** | **43.7%** | **4.9%** |
+
+## FM-57: the pond has several pods and the graph knows one — a player standing on it stops the whole task — PARTLY MITIGATED 2026-08-04
+
+*This is the answer to the standing question "occupied dock: does it fail
+honestly as never-arrived, and does the stall/unstick chain converge?"
+**No, and no.***
+
+**Seen:** 2026-08-04, `recordings/20260804-215059-flight`. The bot drove to the
+dock, waited out its 15s and gave up with
+
+```
+executor: fishing -- stuck on the dock - the fishing UI never appeared in 15s
+  - the toon may be standing on the dock already, which is what suppresses it
+```
+
+which is the opposite of what had happened. `rec_18832406.jpg` shows the toon
+standing on the GRASS beside the pond with **two other players on the pods** —
+one of them on ours. The telemetry is exact (node 16 is at `-77.52, 46.98`;
+run 1 fished from precisely `-77.520, 46.980`):
+
+```
+18825718   x=-77.062 y=46.459   dist=0.694   <- arrived ON the spot
+18825734   x=-75.149 y=45.324   dist=2.892   <- 2.2 units in ONE 16 ms tick
+18825750+  x=-75.149 y=45.324   dist=2.892   <- frozen there for 15 s
+```
+
+2.2 units in 16 ms is ~137 units/s against a measured walk speed of 20.5, and
+the controls are OFF for the whole FISHING phase. The toon did not move: it was
+**ejected by another player's collision** the instant it reached the spot.
+
+**Why every downstream symptom then looks like something else.** The leg
+legitimately reported *arrived* (it really did touch 0.694, inside
+`STAND_ARRIVAL_RADIUS` 1.25) — so this is NOT the honest never-arrived failure
+one might expect. The UI never came, FM-54's remedy fired on a diagnosis that
+did not apply, the lap walked off to sell an **empty bucket**, that leg failed
+`no route to the fisherman`, and the run spent all three resets and parked on
+`no progress for 20s on leg 1/1 (ttc -> the fishing dock)` — later laps could
+not even reach the pod, because walking into another toon's collision is not
+progress. Four different messages, one cause, and none of them names it.
+
+**The real shape of it.** TTC's pond has SEVERAL fishing pods —
+`rec_18832406.jpg` shows at least three — and `graphs.json` has exactly one,
+`fishing-pod-1` (node 16). A single graphed pod makes the task depend on one
+public square metre being free. Later in the same session the toon was seen
+standing on a different pod at `-90.230, 42.520`, **13.5 units** from node 16:
+the alternatives are real, reachable and ungraphed.
+
+**Mitigated, not fixed.** What landed is the DIAGNOSIS, because acting on the
+wrong cause is what turned one blocked pod into a parked run: the executor now
+records where the dock leg left the toon (`_dock_arrival_pos`) and, since the
+controls are off for the entire phase, reads any movement since as something
+the game did — at or over `DOCK_DISPLACED_UNITS` (1.5, above the 1.25 arrival
+radius and under the measured 2.9) it says so instead of blaming the toon for
+standing on a dock it was shoved off. No graph is needed for that, only the two
+positions, which is why the test is in the executor and not the session. An
+unreadable position makes NO claim either way.
+
+**Still open, and it is the actual fix.** Graph the other pods and let the trip
+pick a free one (or wait for one). Waiting is the convergent answer that costs
+nothing — the toon is parked anyway and players move on within minutes —
+whereas the reset chain spends the run's whole budget on a condition no reset
+can change, which is FM-34's lesson at a different UI. Neither is landed here:
+choosing between them wants the pods' coordinates, which is a graphing session.
+
+Regression: `test_fishing_pipeline` — a displaced toon is reported as pushed,
+a toon that never moved still reads as FM-54, and an unreadable position
+claims nothing.
+
+## FM-56: the Cast disc has a PALE third state — the bot walks off a dock it is still sitting on — MITIGATED 2026-08-04
+
+**Seen:** 2026-08-04, `recordings/20260804-210127-flight`, **twice in one
+run** — bucket 2/20 (exit `t_ms 15977125`) and bucket ~10/20 (exit
+`t_ms 16312140`). Both times the console said
+
+```
+executor: fishing -- off the dock - the fishing UI closed
+executor: off the dock (the fishing UI closed) -- walking to the fisherman
+```
+
+and both times the UI was plainly still up. `rec_15977218.jpg` is the tick
+the bot declared it closed: Cast button, jar 36, bucket 2/20, exit X, round
+timer 39, coordinates readable. Each exit then cascaded — the toon cannot
+walk while the fishing UI pins it to the boards, an in-flight cast landed a
+catch card nobody was left to dismiss, the card covered the F1 panel's
+numeric rows, and the leg went blind: STALLED → 6 unstick rounds →
+RECOVER DOOR → PLAN_FAILED → `gave up after 3 resets back to the playground`.
+The task failed having caught 10 fish.
+
+**Cause.** `ui_present` is `detect_cast_button` alone, and the module
+documented the disc as having two states: saturated red, or GREEN while the
+mouse is held. It has a **third**. While the cast animation plays — rod swung
+back, lure in the air — the client draws the disc **desaturated**: same
+place, same size, same red hue, but its red-hue pixels measure sat **82-114
+(median 96)** against **176-255 (median 255)** on a settled one. The floor
+was `CAST_MIN_SAT = 140`, so the pale disc read as no disc at all.
+
+Normally that costs nothing — the fade is a single frame, and
+`DEFAULT_UI_ABSENT_GRACE_S` is 2.5s precisely so one odd frame cannot end a
+bucket. Measured over the six recorded dock sessions the pale state occurs
+**10 times**, nine of them lasting one frame. The tenth **latched**: five
+consecutive frames, **4.11s**, all at sat 96-97. That is the one that fired,
+and there is nothing rare about the input — it is what an ordinary cast
+looks like.
+
+Note what this is NOT, both checked before the fix: no catch card follows any
+fade (the "modal backdrop dim" theory is dead — the timelines show cards
+appearing unrelated to fades), and the fades are not the documented green
+state (hue 1 vs hue 49).
+
+**Fix, in two parts, because the first alone does not work.** `CAST_MIN_SAT`
+140 → **80**, under the measured 82. But saturation alone cannot separate the
+pale disc from the cream dialogues' own red close buttons: swept over the
+reference captures, the "bucket is full" notice offers one at (399, 383) from
+threshold **115** down and the sell panel one at (489, 473) from **110** down,
+both above the **90** the pale disc needs — there is no window, and shipping
+the threshold alone broke three golden tests. **Position is the
+discriminator**: on all seven captures that draw the disc it lies inside NO
+panel (the catch card hangs at y 26-274, the disc sits at 440), and both
+false positives lie inside the dialogue that drew them. So
+`detect_cast_button` now takes `_panels`' output — passed through by
+`read_fishing`, which has already paid for it — and vetoes a candidate inside
+any panel of at least `CAST_PANEL_MIN_AREA_FRAC` (0.02 of frame). The size
+floor matters: the panel mask finds dozens of 1-2 px specks on a plain dock
+frame and one landing on the disc would silently cost the reading, while the
+three dialogues that can cover a dock measure 48 100, 61 800 and 261 600 px.
+
+**Priced, not assumed, and it came out cheaper than the old rule.** Over the
+**71 105** frames recorded before fishing existed (2026-07-31..08-02:
+streets, battles, interiors, the book, playgrounds — the toon was never on a
+dock, so every hit is a false positive):
+
+| detector | false positives | rate |
+| --- | --- | --- |
+| sat 140, no veto (the old rule) | 3 555 | 5.00% |
+| sat 80, no veto | 4 537 | 6.38% |
+| **sat 80 + dialogue veto (shipped)** | **3 543** | **4.98%** |
+
+The loosened floor alone costs ~1 000 frames — all tunnel transitions, whose
+red street-name text falls in the search band — and the veto takes back
+slightly more than that, so the shipped detector is strictly better than the
+one it replaces on the negatives while being the only one that sees a pale
+disc. (The threshold curve is flat from 110 down to 60, which is why 80 was
+free to choose for margin under the measured 82.) Re-measured over the six
+recorded dock sessions the pale absence runs go **10 → 0** while the green
+mid-drag runs are untouched.
+
+**One measurement trap worth recording**, because it nearly produced a fix
+built on nothing: `exit_point` looked like an ideal independent witness — it
+returned (751, 567) on every faded frame. It fires on **71 105 of 71 105**
+non-fishing frames, because it is `_point(frame, EXIT_POINT_FRAC)`, a
+constant: "where to click", not "is it there". Sweeping it over the negatives
+is the only reason that did not ship. Related: the recorded JPEGs are lossier
+than what the bot sees — `read_bucket` returns None on a recording frame and
+(3, 20) on a lossless capture of the same UI — so offline measurement
+understates the counter readers.
+
+Regression: `test_fishing_vision` — two live pale captures from different
+sessions (`reference_ui/fishing/cast_pale.png`, `cast_pale2.png`) detect at
+the measured centre and read `ui_present`; a guard asserting those fixtures
+really are pale (median red sat under the old 140, at or over the new floor),
+so a later tidy-up cannot raise the floor back over the band and still pass;
+both dialogue buttons stay refused; and the catch-card capture proves the
+veto ignores specks rather than the disc.
+
+**Still open.** `ui_present` remains ONE widget's colour, and the 2.5s grace
+is what stands between a rendering state nobody has enumerated and the end of
+a bucket. The independent witnesses that would make it a vote — the bucket
+plaque and the jellybean jar, which are read every tick anyway — abstain on
+recorded frames, so wiring them in cannot be verified offline against the
+recordings; it wants a live session logging both.
+
+## FM-55: the bot does not know it is at home — a failed Go Home detour drives a phantom route into the jellybean bank — MITIGATED 2026-08-04
+
+*Root cause named by the user, 2026-08-04: **the bot should never be unaware
+that it's at home.** It explains a cluster of anomalies that had been read all
+evening as unrelated noise.*
+
+**Seen:** 2026-08-04, `recordings/20260804-202331-flight`, and in weaker form
+in every run before it. The symptom set was
+`PLAN_FAILED: position 105.1 units off ttc (max 45.0)`,
+`WRONG_INTERIOR: black-screen transition while driving a non-tunnel leg`,
+door recovery finding no door out, a 65 s coordinate blackout, and
+`book reset failed: clicked Back to Playground; blackout not confirmed`.
+Each looks like its own bug. `rec_13660109.jpg` shows what they all are: the
+toon is **inside its estate house, at the jellybean bank**, with the bank's
+deposit dialog open over the screen (jar 50 → bank 1155, Cancel / OK).
+
+**Cause.** A reset that fires with the toon already in a playground has no
+*Back to Playground* button to click, so it detours through **Go Home** to the
+estate, where the button exists again (FM-31). That teleport is the detour
+working. But **every failure path after the Go Home click leaves the toon at
+the estate and reports a plain failure** — `estate never finished loading`,
+`could not reach map page after Go Home`, `clicked Back to Playground;
+blackout not confirmed` — and nothing tells the runner where the toon now is.
+`CurrentArea` still names the playground it started in.
+
+From there it is deterministic. RESET → FAILED → park → `--auto` starts the
+task again → the planner routes against a playground graph the toon is not
+standing in → the follower drives a phantom route through a house it has no
+graph for → the toon walks into the jellybean bank → **the bank's dialog
+covers the F1 panel** → COORDS_LOST → reset → and the loop closes, because
+that reset is again fired from "a playground" and again detours through Go
+Home. The tick machine already tracked `_went_home`; it simply never published
+it.
+
+**Fix, in two parts.** `BookResetResult.at_estate` — set at the single
+`BookResetMachine._finish` seam (five ways out of the estate stages, and any
+one of them forgetting would be the whole bug back) whenever the toon went
+home and the teleport out was not confirmed; a confirmed teleport clears it,
+because the toon left. And the handler ACTS on it rather than escalating: the
+estate is the one place the ordinary reset is guaranteed to work — Back to
+Playground is drawn there, which is the entire reason the detour exists — so
+it re-runs the reset **from the estate**, bounded by `MAX_ESTATE_RETRIES` (2),
+and only then escalates with a message that says the toon is at home and in no
+graphed area. Escalating immediately is what handed a lost toon back to the
+mission layer, and the mission layer is exactly the thing that cannot cope.
+
+Regression: `test_book_reset` — the retry, its bound and its wording, an
+ordinary failure still escalating at once (`at_estate` is the discriminator),
+and a confirmed teleport out **not** setting the flag.
+
+**Still open, and the live run says so directly.** `at_estate` is *bookkeeping
+about a teleport the bot performed*, not *detection of where the toon is*. The
+run taken straight after this fix (`20260804-203438-flight`) started with the
+toon already at the estate, so no Go Home was ever clicked, `_went_home` stayed
+False, and the reset escalated exactly as before. The console said the quiet
+part out loud on its first line:
+
+```
+init: area=unknown laff=unknown gags=T3:? S3:5 tasks=4
+executor: starting task FISH -- Toontown Central: fishing at the dock (node 16)
+```
+
+**The bot announced that it did not know where it was, and started a mission
+anyway.** That is the general form of the user's rule and the complete fix:
+an unknown `CurrentArea` should refuse to plan and reset first, rather than
+routing against whatever graph it last believed in. Two supporting pieces
+would make it a positive read rather than an absence: the estate names itself
+in the book's location box (`"...'s Estate"`, in no vocabulary today — adding
+it makes `area=estate` a *reading* instead of a blank), and the estate map
+page is the one that draws Back to Playground without a Go Home first.
+
+## FM-54: a toon already standing on the dock never gets a fishing UI — and a reset returns it there — MITIGATED 2026-08-04
+
+**Seen:** 2026-08-04, `recordings/20260804-194709-flight`, the run taken after
+the FM-52 and FM-53 fixes. The bot drove to the pond and got **no fishing UI
+at all**: `the fishing UI never appeared in 15s` → book reset → back to the
+dock → the same 15 s → reset, three identical laps. The pixels
+(`rec_11408062.jpg`) show the toon standing squarely on the boards at
+(-75.640, 48.809), so "is the toon on the dock?" — the question the old
+give-up asked — was answered yes and got the bot nowhere.
+
+**Cause — MEASURED, and it is not what the give-up said.** The dock node
+`ttc:16` is at (-77.345, 48.711) and the leg arrives anywhere within
+`task_missions.STAND_ARRIVAL_RADIUS` (2.5). That is a **disc, and only part of
+it is the boards**:
+
+| | distance from the node | offset from it | ticks |
+|---|---|---|---|
+| fished (`191657`) | 1.74 | (-0.18, **-1.73**) | 948 |
+| fished (`185951`) | 1.74 | (-0.18, **-1.73**) | 7761 |
+| never fished (`194709`) | 0.98-1.71 | (**+1.10**, +0.13) | 99 |
+
+Both successful runs settle on the *identical* spot, **(-77.52, 46.98)**, and
+hold it for thousands of ticks — that is the board. The failed run sat at
+(-76.25, 48.84), about **1.9 units away on the other side of the node**, which
+is grass. So the toon was **CLOSER to the node than when it fishes**: distance
+is not the discriminator, DIRECTION is, and "arrived" and "standing on the
+dock" are two different claims.
+
+Why it settled there is on the frames: **another toon (`Rodney Fizzleboom`)
+was standing on the board with a rod out** for the whole 15 s window
+(`rec_11408062.jpg`, `rec_11415968.jpg`). Toons collide, so ours could not
+reach the spot, stopped short of it inside the arrival disc, and the leg
+called that arrival.
+
+**The user's mechanism, and it compounds this:** the fishing UI is triggered
+by **walking on to** the dock, not by standing on it. Leaving the UI by its
+red X does not move the toon, so a trip cut short — the red X, a crash, a
+watchdog reset, a stopped run — parks it on the boards with no UI and no way
+to ask for one. FM-52 and FM-53 both leave the toon exactly there.
+
+Either way the reset is the wrong answer, and that is what makes it a loop
+rather than a stumble: it teleports the toon to the playground and walks it
+back into the same disc, against the same occupant. Nothing in the chain
+gets it onto the board.
+
+**Fix.** `FishingSession` now distinguishes the two ways a bucket can fail:
+`never_fished` (the dock never served a UI at all) against a bucket that went
+wrong halfway. The executor answers `never_fished` by **stepping off the dock
+and walking back on** — reusing the sell trip, which is that walk and does
+both jobs at once: it leaves the boards, it empties a bucket that may also be
+full (the other thing that stops a dock fishing — FM-53's modal says so in as
+many words), and `_back_to_the_dock` walks the toon back on afterwards, which
+IS the re-entry. Once per lap, so the recovery cannot become its own loop, and
+`max_fishing_rounds` still bounds the whole thing. A give-up *after* fishing
+started is unchanged and still escalates straight to the reset.
+
+**The aiming fix, agreed with the user 2026-08-04.** The re-entry above is a
+recovery, not a cure — it walks the toon back into the same disc. So the disc
+itself was moved onto the boards: `ttc:16` re-graphed
+(-77.345, 48.711) → **(-77.52, 46.98)**, the pose the toon actually fishes
+from, and `task_missions.STAND_ARRIVAL_RADIUS` 2.5 → **1.25**. Against the
+measured poses that separates them with room either way — the fished-from pose
+is now **0.00** from the node and the grass pose **2.25** — and it changes the
+failure's SHAPE: a dock the toon cannot reach now fails to *arrive*, honestly,
+instead of arriving somewhere that will not fish. The constant is used by
+nothing but the dock and fisherman legs, so interiors are untouched.
+
+**Still open:** none of this is verified live yet, and the occupied-dock case
+now needs watching in its new form — a blocked toon pushes at the boards until
+the stall watchdog fires, which is the existing unstick/reset machinery rather
+than anything fishing-specific. Whether that converges, or wants a deliberate
+wait-and-retry, is the next live question. The graph convention already allows
+numbered boards (`fishing_dock2`, …) as the other answer; only one is graphed
+today.
+
+## FM-53: "your fish bucket is full" — the game's own modal walks the toon off the dock blind — MITIGATED 2026-08-04
+
+*FM-52's shape at the other end of the trip, and the reason the FM-52 fix
+looked like it had not worked. It had; this is a second, independent blinder.*
+
+**Seen:** 2026-08-04, `recordings/20260804-191657-flight`, the run taken
+immediately after the FM-52 fix landed. The bucket reached 20/20 and the same
+cascade came back — COORDS_LOST on the walk to the fisherman, reset, park,
+retry, **identical failure a second time**. The measurement is what separated
+it from FM-52: `detect_sell_dialogue` fires on **0 of 376** frames in that
+window, so whatever blinded the bot this time, it was not the sell panel.
+
+`watch/around-9645000ms/sheet_0.jpg` names it. On the cast that fills the
+bucket the game throws up its own modal on the dock:
+
+> *Your fish bucket is full. Go sell your fish to the Pet Shop Clerk and come
+> back.*  **[Exit]**
+
+**Cause.** Three facts, and each is needed. The modal **hides the Cast disc**,
+so `detect_cast_button` returns None and the reading says `ui_present=False`.
+`FishingSession` treats persistent absence as the UI closing — which is
+correct when it means the toon is off the dock, and here means a card is on
+top of it — so it finished the bucket with *"the fishing UI closed"* and
+handed over to the walk. And the modal **covers the F1 coordinate readout**
+(it lands at (249, 222) 303x204; the dock's panel ROI is (408, 195, 579, 363),
+squarely behind it), so that walk was blind exactly as FM-52's was, with the
+same reset loop behind it. **Nothing dismisses it on its own** — the run
+reached the fisherman twice with the modal still up.
+
+**Fix.** `fishing_vision.detect_bucket_full` — the same cream-slab census the
+other two panel readers use, gated on the green ring, on being LANDSCAPE
+(303/204 = 1.49; the catch card is 0.78, and it is already excluded from
+`detect_catch_card` by that aspect and by hanging below `CARD_MAX_TOP_FRAC`)
+and on being far smaller than the sell panel (w 0.379 of frame against 0.745).
+Size is not what identifies it, though: **a located red Exit button is**, and
+no button means no notice — miss-safe, as `detect_book_icon` is, because a
+missed match costs a wait and a wrong one clicks something unknown on a dock
+the toon is pinned to. Reference capture `reference_ui/fishing/bucket_full.png`
+(the frame the diagnosis came from). Then `FishingSession._step_notice` clicks
+Exit, ahead of the phase dispatch, with the catch card's one-click-per-
+appearance rule and its missed-click escape — and, above all, **a notice frame
+resets the absence streak instead of feeding it**: the modal being up is
+positive evidence the toon is still on the boards. An Exit that will not take
+ESCALATEs and latches, because the one thing the session must never do is
+leave the dock underneath this thing.
+
+**Measurement, and it moved the detector.** Calibrated on one capture, so the
+honest number is the false-positive rate on frames where the modal is
+certainly absent — every recording on disk, 74 465 frames over 23 runs
+(streets, playgrounds, interiors, battles, the Shticker book, the gag shop,
+the sell panel, every catch card). The first cut, sharing the modules'
+`PANEL_MIN_GREEN_RING` of 0.06, fired on **2015 of them (2.7%)**: a cream
+Toontown building wall clips to a landscape slab of about the right size (the
+Post Office at (439, 392) 361x196, ring 0.083) and any red nametag arrow below
+it passes for an Exit button. Size and shape are simply not rare in this game.
+
+**Three gates, each measured, each added because the sweep found what the last
+one let through:**
+
+1. **The green ring**, at its own threshold rather than the shared 0.06. The
+   modal rings **0.508-0.528 on all 446 frames it is up for** — a band that
+   tight because the game draws it at one fixed size — against **0.073-0.418**
+   for the 107 negatives that cleared every other gate. Threshold mid-gap at
+   `NOTICE_MIN_GREEN_RING` 0.46; the other two panels live far below it (catch
+   card 0.384, sell panel 0.152). This killed the building walls.
+2. **No blue tick anywhere in the card.** The game reuses this widget for its
+   yes/no dialogs — the Party Planner's *"Would you like to plan a new party
+   right now?"* rings 0.474 and passed. The difference is the BUTTONS: a
+   notice has exactly one and it is red, a question has a blue tick beside the
+   red cross, and clicking a question's cross answers "no" to something nobody
+   asked the bot about.
+3. **A world behind it.** `recordings/20260801-171020` spent 854 frames on
+   *"The server appears to be temporarily unavailable, still trying…"* — the
+   same card, the same border, a single red **Cancel**. No geometry can tell
+   it from the fishing notice; only the words differ. What separates them is
+   that a fishing notice is a message *about the pond* and is drawn over it,
+   while a connect/disconnect dialog is drawn over a client that is not in the
+   world at all: mean value outside the card is **150.9-152.7** live against a
+   flat **40.2** there. `NOTICE_MIN_WORLD_VALUE` 90, and it states a rule worth
+   having anyway — never click a button on a screen with no game behind it.
+
+**Final sweep: 446 hits over 78 579 recorded frames, and all 446 are in the
+run where the modal genuinely was up.** Regression:
+`test_fishing_session.BucketFullNoticeTests` — the click, the absence streak NOT
+advancing under it (the bug itself), one-click-per-appearance with the retry
+escape, the latching escalation, and a skipped look still not being a notice.
+
+**Still open:** one capture. Whether the modal is drawn at the same size for a
+longer message, and whether the game re-shows it if the bot casts again after
+dismissing it, are both unmeasured — the second is not reachable in practice
+because the bucket-full exit fires between casts, before another cast is due.
+
+## FM-52: the sell panel blinds the walk that is going to it — the fishing trip deadlocks at the fisherman — MITIGATED 2026-08-04
+
+*The first live fishing bucket got all the way to the fisherman and could not
+sell it. The panel the bot came for is what stopped it.*
+
+**Seen:** 2026-08-04, `recordings/20260804-185951-flight`, first live fishing
+run. 50 casts, 17 fish, the jar ran dry, the session took the exit X and the
+executor walked to the fisherman. Then:
+
+```
+414.6s  executor  SELLING: walking to the fisherman
+426.9s  refusal   coordinate_detector x784: no rows parsed (over 27.3s) [COORDINATES LOST]
+436.9s  fsm       DRIVING->RESET (COORDS_LOST): coordinate lock lost for 10s
+455.0s  handler   BookResetHandler/RESET->ESCALATE: book reset failed: could not reach map page
+455.0s  executor  PARKED: reset failed
+```
+
+`watch/incident-118/sheet_0.jpg` last cell is the answer: the fisherman's
+panel is open — *"You have 17 fish in your bucket worth a total of 175
+jellybeans"*, Cancel / **Sell All** — and it fills the middle of the screen,
+over the F1 readout. The bot never clicked it.
+
+**Cause.** Two facts that are individually fine and together deadlock.
+(1) The sell panel opens on **PROXIMITY** — FISHING.md guessed right about the
+mechanism and missed the consequence: it appears ~2 s of walking BEFORE the
+leg's 2.5-unit arrival radius, i.e. **mid-leg**. (2) It covers the coordinate
+panel. So the pose the leg needs to finish is hidden by the panel that means
+the leg is finished, and `_step_selling` set `_at_fisherman` from the
+mission's `_DONE` and nothing else — it handed the tick back to the loop and
+never looked at the screen. The leg cannot arrive, ever. The COORDS_LOST
+watchdog then escalates into a book reset, which the same panel also blocks
+("could not reach map page"), and the run parks.
+
+This is `building_exit`'s lesson arriving from a new direction, and that
+docstring already says it in as many words: *never look at the coordinate lock
+here — waiting for one deadlocks.*
+
+**Measurement** (`fishing_vision.detect_sell_dialogue` over the 338 recorded
+frames of the walk, joined to telemetry):
+
+| | frames | coordinates readable | mission states |
+|---|---|---|---|
+| panel **up** | 283 | **1 (0.4%)** | DRIVING, RESET — never DONE |
+| panel **down** | 55 | 30 (55%) | — |
+
+The panel appears at +12.6 s and the coordinates die at +13.4 s and stay dead
+until the reset teleport removes the panel at +40.8 s. It comes out false if
+the coordinates had failed without the panel (the pond, the camera) or if the
+panel had only appeared after the leg was already DONE.
+
+**Fix, in two halves — the second is not optional.**
+*(a) `task_executor._step_selling`:* the panel **is** the arrival. One reading
+per tick, taken before the arrival test, and `sell_dialogue` sets
+`_at_fisherman` exactly as the mission's DONE does. The leg stays an extra way
+in, not a replaced one, and `reading=None` is still "I did not look".
+*(b) `navigate_mission`'s `panel_blocked` term:* `TaskExecutor.
+hides_coordinate_panel` joins the three book readers, so every clock that
+punishes a missing lock is rebased while the bot is parked at the panel.
+Without it the executor stops driving and COORDS_LOST fires 10 s later anyway
+— at a bot doing precisely the right thing. It is the fourth entry in that
+list and the first the GAME opens rather than the bot; FM-22 is the same
+lesson through `init_runner`.
+
+Regression: `test_fishing_pipeline` — arrival by panel mid-leg (claimed tick,
+keys released, Sell All relayed), arrival by leg still working, a skipped look
+not counting as arrival, and `hides_coordinate_panel` true at the fisherman
+and false on the dock.
+
+## FM-51: the dashboard kills the run — a taller F1 panel overflows the coordinate preview — MITIGATED 2026-08-04
+
+*The first live fishing run died three ticks into its first cast, and nothing
+in the fishing pipeline was wrong. The **view** raised.*
+
+**Seen:** 2026-08-04, `recordings/20260804-185503-flight`, the first live
+flight-recorded run. The toon drove to the TTC pond, arrived, and the executor
+printed `on the dock -- waiting for the fishing UI`. 0.9 s later:
+
+```
+coords: panel ROI moved (411, 78, 537, 175) -> (408, 191, 579, 360)
+CRASHED: ValueError: could not broadcast input array from shape (338,342,3)
+                     into shape (281,342,3)
+  navigation_visualizer.py:1161 in _draw_coordinate_debug
+```
+
+Not a fishing bug and not an OCR bug: the relocation is **correct**. The F1
+readout is a thought bubble over the toon's head, so its ROI is whatever the
+detector locked onto and is not a constant — the dock camera brings the toon
+close and the bubble grows with it, 126x97 while driving to **171x169** on the
+boards. `watch_incident --incident 24` shows exactly that, a legible bubble
+half the height of the frame (`watch/incident-024/sheet_0.jpg`, last cell).
+
+**Cause.** `_draw_coordinate_debug` scaled the crop a hardcoded 2x and capped
+only its **width**: `preview_size = (min(360, w * 2), h * 2)`. Two of those
+previews are stacked (crop over threshold mask) above five text rows on a
+720 px canvas, which affords 250 px each. A 169 px ROI wants 338. numpy sized
+the destination slice at the 281 rows that remained and refused the
+assignment — and `render_tick` is on the loop thread, so a *debug overlay*
+took the whole run down.
+
+**Measurement** (`coord_relocate` events across every recording on disk, plus
+the configured ROI in `filters.json` — three distinct ROIs ever): the two dock
+ROIs overflow the height budget (342x338 and 342x336 previews against 250) and
+the driving ROI does not. **Overflowing on height: 2. On width: 0.** The cap
+that existed was on the axis that has never once been the problem.
+
+**Fix (`navigation_visualizer._preview_size` + `_blit`):** the scale now fits
+the vertical budget as well as the width, aspect preserved (a preview squashed
+in one axis lies about the glyph shapes it exists to show), and it still
+resolves to exactly 2x for every ordinary panel — 126x97 doubles to 252x194,
+inside both bounds — so the familiar render is byte-identical. Both blits then
+**clip** rather than raise: a view is a view, and no geometry the game invents
+next may take a live run down with it. Regression:
+`test_visualizer_preview.py` (9 tests — the live 171x169 geometry, the
+unchanged 126x97 one, aspect, and clipping at each edge).
+
+**Verified live:** the restarted run (`20260804-185951-flight`) relocated to
+the same ROI (408, 195, 579, 363), did not crash, and cast.
+
+**Still open:** the crash produced **no pin** — the flight recorder's exit
+summary reads `0 pinned, 0 pins`, so the fatal moment was covered only by the
+1 fps keyframe stream. A crash is the incident most worth having dense frames
+for, and it is the one path that does not ask for them.
+
 ## FM-50: an on-screen 0 reads as a confident 6 — the badge argmax has no margin — MITIGATED 2026-08-03
 
 *FM-35's outcome (an empty bag passes the START gate) through the opposite
@@ -2351,7 +3042,7 @@ ACQUIRING's leg/area reconciliation follow it (INTEGRATION.md §2).
 paragraph above says, and it wants a live session to confirm the run leaves the
 toon on the same street. The seam is no longer the blocker; the policy call is.
 
-## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — GAME BUG, recovery known
+## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — MITIGATED 2026-08-04
 
 **Symptom (user, 2026-07-27):** the toon is queued to join a battle already in
 progress and **the battle ends before it can enter**. The game leaves the camera
@@ -2384,6 +3075,115 @@ before the wiggle escalates further. Cheap, safe when the camera is fine, and it
 is the only known cure for this state. Wants a live capture of a shifted-camera
 frame first — nothing in `reference_ui/` or the recordings shows one, so the
 ROI displacement is currently only described, not measured.
+
+---
+
+### Reproduced, measured and fixed — live 2026-08-04
+
+**The capture the entry was waiting for.** `recordings/20260804-180412-flight`
+is 489 frames of a run driven entirely in the shifted state, and the toon's
+own game session had hit the joined-battle glitch beforehand. The displacement
+is no longer "described": the coordinate bubble's white paper measures
+
+| camera | commonest bubble box (x, y, w, h) | frames |
+| --- | --- | --- |
+| normal (`recordings/20260804-180248-flight`) | **(408, 58, 186, 182)** | 28 of 68 |
+| shifted (`recordings/20260804-180412-flight`) | **(404, 151, 116, 122)** | 257 of 489 |
+
+(`measure_panel_roi.py --boxes`; the boxes carry the locator's 2 px pad, so the
+paper itself is 182x178 and 112x118.) — 0.62x the size and 93 px lower. The
+calibrated ROI is `(411, 78)-(537, 175)`, so the shifted bubble's paper begins
+below the ROI's bottom edge and its four numeric rows (y≈148..200) fall
+entirely outside it.
+
+**What it costs the run.** Counted over the whole recording with the shipped
+detector (`measure_panel_roi.py`, which is this diagnostic kept):
+
+```
+20260804-180412-flight: 489 frames, 64 with no bubble
+  calibrated ROI:    17 rows,    1 frames with >=3
+  located    ROI:   243 rows,    4 frames with >=3
+```
+
+Fourteen times the rows from the *same detector on the same pixels*, pointed at
+the bubble instead of at the calibration. The bot's own console said
+`no rows parsed` 590 times in one burst; every mission failed at
+`no coordinate lock within 15s`; the RESET that followed reported
+`already in a playground and Go Home did not teleport`, `--auto` re-picked the
+same task, and the run looped there until it was killed. Two consecutive runs
+died this way without ever reaching the task.
+
+(The `>=3` column is low because the flight recorder writes **JPEG-85** and
+these glyphs are ~9 px tall: re-encoding an uncompressed live frame at q85 took
+the same panel from `-130.000 / 57.000 / 0.526 / 234.000` — four rows — to two
+rows and one *wrong* digit (`0.626`). The recording understates the panel; the
+live path does not see JPEG. Worth knowing before diagnosing a shifted-camera
+recording by `--rerun`.)
+
+**The cure, measured.** One sprint double-tap — `keyDown/keyUp` forward, ~90 ms
+gap, then forward held ~0.55 s — moved the bubble from `(406, 153, 112, 118)`
+straight back to `(410, 60, 182, 178)`, its calibrated geometry, and the
+shipped ROI went from **0 rows to 4** on the very next frame. Nothing else
+tried touched it: the full 8-step Tab camera cycle produced boxes of
+112-142 px and two modes with no bubble at all, mouse-wheel zoom did nothing
+across 7 notches, releasing every held key did nothing, and the game window was
+exactly 800x600 throughout.
+
+**What landed.**
+
+1. **The sprint opens the coordinate-loss ladder** —
+   `mission_contracts.sprint_tap` is a third motor primitive beside
+   `wiggle_pulse` / `wiggle_sweep`, a level function of the clock so the runner
+   holds no state: down `SPRINT_TAP_S` (0.08), up `SPRINT_GAP_S` (0.12), down
+   `SPRINT_HOLD_S` (0.6), per `SPRINT_PERIOD_S` (2.0). At 30 Hz that is 3 ticks
+   down / 4 up / 18 down — a real double-tap, which no single pulse can be.
+   `MissionRunner._wiggle_forward` spends its first `SPRINT_WINDOW_S` (4.0 s,
+   **two gestures**) there and then hands over to the FM-3 pulse, whose own
+   cycle starts fresh. The sweep is suppressed while sprinting — a turn between
+   the taps is not a double-tap — which is precisely why the window is two
+   gestures and not more: FM-3's cure *is* the sweep, zone entries are constant
+   and this is rare, so the specific cure gets the same two tries
+   `localization_recovery` gives itself and no more. Status reads
+   `SPRINT DOUBLE-TAP`; `--no-sprint-recovery` restores the old ladder exactly.
+2. **The reader stops assuming the panel is where it was calibrated** —
+   `coordinate_detector.find_panel_candidates` shortlists white blobs and
+   `street_runtime.CoordinateReader` offers each to the same detector once
+   `RELOCATE_AFTER` (10) consecutive ticks have parsed **nothing at all**, at
+   most once per `RELOCATE_EVERY_S`. A candidate is adopted only if it parses
+   `ADOPT_MIN_ROWS` (3) coordinate rows — the reader is its own classifier, the
+   trick `indoor_ui.detect_dialogue` already uses in reverse to *reject* this
+   bubble, so no new calibration enters the bot. The calibrated ROI is always
+   among the candidates, so a camera that recovers puts the window back rather
+   than leaving it parked. **One row parsed holds the window**: a row rejected
+   for its own reasons (FM-4's weak glyph, FM-42's unclassifiable sign) is not
+   evidence the window is in the wrong place. Each move prints
+   `coords: panel ROI moved ... -> ...` and emits a `coord_relocate` event,
+   because the cause is a fact about the GAME and a silent recovery would hide
+   it. `--no-coord-relocate` turns it off.
+
+The two are deliberately both: the sprint is the cure and puts every *other*
+reader (nametags, the gag page, the indoor UI — all calibrated on the normal
+camera) back on its calibration too, while the relocation is what keeps the
+toon driving through the seconds before it lands, and covers any camera state
+a sprint does not fix.
+
+**Verified:** `test_navigate_mission.SprintRecoveryTests` (the gesture is a
+double-tap and not a pulse, it goes straight, the pulse takes over after two
+gestures, a recovered lock ends it, the battle/black-screen vetoes still hold,
+and `sprint_window=0` reproduces the old timings),
+`test_navigate_mission.CoordinateReaderRelocationTests` (fast path costs
+nothing, a streak moves the window and reads, the search is rate-limited, one
+parsed row holds the window, it comes home, it can be switched off),
+`test_coordinate_detector.PanelLocatorTests` (the calibrated ROI really does
+miss the displaced panel, the locator finds it, the trailing `Zone:` line does
+not steal a coordinate slot, nametags and a full-screen wash are not
+candidates). Live: the double-tap measurement above.
+
+**Still open.** The *trigger* is unverified end to end — the fix was measured
+against a camera already stuck, not against a joined battle ending mid-entry,
+so what has never been watched is a run entering that state and climbing out of
+it by itself. Watch for `SPRINT DOUBLE-TAP` on the dashboard followed by the
+coordinate lock returning, with no `coord_relocate` needed.
 
 ## FM-15: joining another toon's battle → coords-lost RESET → the click lands on Settings — OPEN
 

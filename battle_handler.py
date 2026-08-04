@@ -340,10 +340,17 @@ class BattleHandler(BaseStateHandler):
         time_fn: Callable[[], float] = time.monotonic,
         exit_check_fn: Optional[Callable[[], bool]] = None,
         coords_probe: Optional[Callable[[Any], bool]] = None,
+        max_attempts: int = 3,
     ) -> None:
         self._capture = capture
         self.dry_run = dry_run
         self.battle_timeout_s = battle_timeout_s
+        # How many fight attempts one BATTLE state may spend on a fight that
+        # did NOT resolve while the battle UI is still on screen, before it
+        # gives up and escalates.  See step() for why that case re-enters the
+        # fight loop at all rather than escalating on the spot.  The separate
+        # exit-unconfirmed retry is not governed by this.
+        self.max_attempts = max(1, int(max_attempts))
         self._policy = policy
         self._vision = vision            # injectable for game-free tick tests
         self._run_battle_fn = run_battle_fn
@@ -632,7 +639,29 @@ class BattleHandler(BaseStateHandler):
             )
         if outcome != "exited":
             # stalled / max-rounds / escape / unknown / dry-run-timeout: cannot
-            # confirm a clean win, so escalate rather than resume.
+            # confirm a clean win.
+            if (
+                not self.dry_run
+                and self._attempt < self.max_attempts
+                and not self._exit_confirmed()
+            ):
+                # The fight is unresolved AND the battle UI is still on screen
+                # -- RUN was not clickable, or the round loop timed out inside
+                # the fight.  Escalating here hands the RESET chain a job the
+                # book cannot do: the game will not serve the book mid-battle,
+                # so the reset can only wait for the very condition it was
+                # escalated to fix, and meanwhile NOTHING is fighting the
+                # fight (BATTLE_ENTRY_STATES excludes RESET, so the runner
+                # cannot come back to it).  The toon stood there until it went
+                # sad.  Re-enter the fight loop instead; the attempt cap is
+                # what still guarantees an exit.
+                self.log(
+                    "battle: unresolved with the battle UI still on screen "
+                    f"(attempt {self._attempt}/{self.max_attempts}) -- "
+                    "re-entering the fight loop rather than escalating"
+                )
+                self._machine = None
+                return HandlerResult.busy(release_keys=True)
             self._done = True
             self._publish_report(summary, ran_away)
             return HandlerResult.escalate(
@@ -647,6 +676,10 @@ class BattleHandler(BaseStateHandler):
         if self._attempt == 1:
             # Exit unconfirmed: re-enter the fight loop once (fresh attempt on
             # the next tick), then escalate if it still can't be confirmed.
+            # Deliberately NOT bounded by max_attempts: this path says the
+            # fight REPORTED a win the screen has not caught up with, which
+            # one fresh look settles; max_attempts governs the other path,
+            # where the fight did not resolve at all.
             self.log(
                 "battle: reported exit but battle UI is still on screen -- "
                 "re-entering the fight loop"

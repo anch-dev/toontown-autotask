@@ -370,8 +370,13 @@ class MissionRunnerTests(unittest.TestCase):
         runner.update(observation(2.0, black=True))
         directive = runner.update(observation(3.9))
         self.assertTrue(directive.suppress_coordinate_loss)
-        directive = runner.update(observation(4.1))
+        # t=4.5, not 4.1: the grace expires at 4.0 but the forward recovery is
+        # due at 3.5 and ALSO suppresses the loss while it drives, so the tick
+        # that proves the grace is gone has to be one the recovery is not
+        # holding a key on (FM-16's sprint holds forward 0.2-0.8 s per gesture).
+        directive = runner.update(observation(4.5))
         self.assertEqual(directive.state, MissionRunner.TRANSITION)
+        self.assertFalse(directive.wiggle_forward)
         self.assertFalse(directive.suppress_coordinate_loss)
 
     def test_reacquiring_after_the_transition_resumes_driving(self) -> None:
@@ -652,10 +657,16 @@ class HeadingLeadTests(unittest.TestCase):
 
 
 class WiggleRecoveryTests(unittest.TestCase):
-    """FM-3: pulse forward while coordinates stay lost so the camera settles."""
+    """FM-3: pulse forward while coordinates stay lost so the camera settles.
 
-    def driving_runner(self) -> MissionRunner:
-        runner = MissionRunner(loopylane_loop())
+    These pin the PULSE, so they switch the sprint window off: the recovery
+    ladder now opens with FM-16's double-tap and the pulse follows it, and a
+    test that means "the duty cycle is 0.4 on / 0.8 off" must not quietly
+    become a test of which gesture comes first (that is SprintRecoveryTests).
+    """
+
+    def driving_runner(self, *, sprint_window: float = 0.0) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop(), sprint_window=sprint_window)
         runner.update(observation(0.0, ready=True))
         self.assertEqual(runner.state, MissionRunner.DRIVING)
         return runner
@@ -701,7 +712,7 @@ class WiggleRecoveryTests(unittest.TestCase):
         self.assertFalse(directive.wiggle_forward)
 
     def test_transition_wiggles_after_its_own_delay(self) -> None:
-        runner = MissionRunner(loopylane_loop())
+        runner = MissionRunner(loopylane_loop(), sprint_window=0.0)
         runner.update(observation(0.0, ready=True))
         runner.update(observation(1.0, arrived=True))  # ENTERING_TUNNEL
         runner.update(observation(2.0, black=True))  # TRANSITION
@@ -744,6 +755,7 @@ class WiggleRecoveryTests(unittest.TestCase):
             runner._wiggle_turn(observation(2.2)),
         )
 
+
     def test_wiggle_turn_alternates_across_the_on_pulses(self) -> None:
         # Over a simulated timeline the direction flips sides (it is not stuck
         # steering one way): sample the cosine across successive half-periods.
@@ -761,6 +773,192 @@ class WiggleRecoveryTests(unittest.TestCase):
         self.assertTrue(on_tick.wiggle_forward)
         self.assertIn(on_tick.wiggle_turn, (-1, 1))
         self.assertEqual(on_tick.wiggle_turn, runner._wiggle_turn(observation(2.6)))
+
+
+class SprintRecoveryTests(unittest.TestCase):
+    """FM-16: open the coordinate-loss recovery with a sprint double-tap.
+
+    A battle the toon was joining that ends before it gets in leaves Toontown's
+    camera in its zoomed-out sprinting pose, which moves and rescales the F1
+    bubble clean out of the calibrated OCR ROI and keeps it there -- driving
+    normally does not fix it, only sprinting does (live 2026-08-04: one
+    double-tap took the bubble from 112x118 at y=153 back to 182x178 at y=60,
+    and the ROI from 0 rows parsed to 4).
+    """
+
+    def driving_runner(self, **kwargs) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop(), **kwargs)
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        return runner
+
+    def pattern(self, runner: MissionRunner, start: float, stop: float):
+        """Forward-key level at 30 Hz over [start, stop), as the loop sees it."""
+        ticks = int(round((stop - start) / (1.0 / 30.0)))
+        return [
+            runner.update(observation(start + index / 30.0)).wiggle_forward
+            for index in range(ticks)
+        ]
+
+    def test_the_first_gesture_is_a_double_tap_not_a_pulse(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))          # loss starts at t=1.0
+        # wiggle_after 1.5 -> due at t=2.5. tap 0.08 / gap 0.12 / hold 0.6.
+        levels = self.pattern(runner, 2.5, 3.3)
+        # Down, up, down: two presses inside one gesture is what a pulse can
+        # never produce, and it is the whole cure.
+        edges = [
+            index
+            for index in range(1, len(levels))
+            if levels[index] and not levels[index - 1]
+        ]
+        self.assertTrue(levels[0])
+        self.assertEqual(len(edges), 1, levels)
+        # The gap really is released -- at least one tick with the key up, or
+        # the game reads one long press and never sprints.
+        self.assertIn(False, levels[:6], levels)
+
+    def test_the_sprint_goes_straight(self) -> None:
+        # A turn between the taps is not a double-tap, so no sweep while
+        # sprinting -- and the sweep is back once the pulse takes over.
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        sprinting = runner.update(observation(2.5))
+        self.assertTrue(sprinting.wiggle_forward)
+        self.assertEqual(sprinting.wiggle_turn, 0)
+        self.assertIn("SPRINT DOUBLE-TAP", sprinting.status)
+        self.assertNotIn("WIGGLING FORWARD", sprinting.status)
+
+    def test_the_pulse_takes_over_after_two_gestures(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        # Window is 4.0 s from t=2.5, so the pulse owns t>=6.5 and its own
+        # cycle starts fresh there rather than mid-period.
+        pulsing = runner.update(observation(6.6))
+        self.assertTrue(pulsing.wiggle_forward)
+        self.assertIn("WIGGLING FORWARD", pulsing.status)
+        self.assertNotEqual(pulsing.wiggle_turn, 0)
+        self.assertFalse(runner.update(observation(7.2)).wiggle_forward)
+
+    def test_a_recovered_lock_ends_the_sprint(self) -> None:
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        self.assertTrue(runner.update(observation(2.5)).wiggle_forward)
+        self.assertFalse(runner.update(observation(2.8, ready=True)).wiggle_forward)
+
+    def test_no_sprint_recovery_restores_the_old_ladder(self) -> None:
+        # --no-sprint-recovery: the pulse starts at wiggle_after exactly, as it
+        # did before FM-16 -- the escape hatch has to be a real one.
+        runner = self.driving_runner(sprint_window=0.0)
+        runner.update(observation(1.0))
+        first = runner.update(observation(2.6))
+        self.assertTrue(first.wiggle_forward)
+        self.assertIn("WIGGLING FORWARD", first.status)
+        self.assertNotEqual(first.wiggle_turn, 0)
+
+    def test_battle_and_black_screen_still_veto_the_sprint(self) -> None:
+        # The sprint inherits every guard the pulse has: it must not run the
+        # toon into a forming battle or through a loading screen.
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        self.assertFalse(runner.update(observation(2.5, black=True)).wiggle_forward)
+        runner = self.driving_runner()
+        runner.update(observation(1.0))
+        self.assertFalse(runner.update(observation(2.5, battle=True)).wiggle_forward)
+
+
+class CoordinateReaderRelocationTests(unittest.TestCase):
+    """FM-16 backstop: read the panel wherever the camera has put it.
+
+    The sprint double-tap is the cure; this is what keeps the run driving
+    while the camera is still wrong (and covers any camera state a sprint
+    does not fix). The calibrated ROI stays the fast path -- one crop per
+    tick -- and only a STREAK of nothing-parsed buys a search.
+    """
+
+    def setUp(self) -> None:
+        from test_coordinate_detector import coordinate_panel, displaced_panel
+
+        self.displaced = displaced_panel()
+        self.normal = coordinate_panel(in_frame=True)[0]
+        self.now = 0.0
+
+    def reader(self, **kwargs):
+        from street_runtime import CoordinateReader
+
+        return CoordinateReader(clock=lambda: self.now, **kwargs)
+
+    def pump(self, reader, frame, ticks: int, step: float = 1.0):
+        last = None
+        for _ in range(ticks):
+            self.now += step
+            last = reader.read(frame)[1]
+        return last
+
+    def test_a_readable_panel_never_costs_a_search(self) -> None:
+        reader = self.reader()
+        result = self.pump(reader, self.normal, 30)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+
+    def test_a_streak_of_nothing_moves_the_roi_and_reads(self) -> None:
+        reader = self.reader()
+        self.pump(reader, self.displaced, reader.RELOCATE_AFTER - 1)
+        self.assertEqual(reader.relocations, 0, "moved before the streak")
+        result = self.pump(reader, self.displaced, 1)
+        self.assertEqual(reader.relocations, 1)
+        self.assertNotEqual(reader.roi, reader.default_roi)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+
+    def test_the_search_is_rate_limited(self) -> None:
+        # A frame with no panel at all must not pay for a blob scan every
+        # tick: a battle and a loading screen are both minutes of this.
+        reader = self.reader()
+        blank = np.full((600, 800, 3), 60, dtype=np.uint8)
+        searches = []
+        real_find = reader._maybe_relocate
+
+        def counted(frame):
+            searches.append(self.now)
+            return real_find(frame)
+
+        reader._maybe_relocate = counted
+        self.pump(reader, blank, 40, step=0.05)   # 2.0 s of ticks
+        self.assertEqual(reader.relocations, 0)
+        # _maybe_relocate is consulted every miss but only searches once per
+        # RELOCATE_EVERY_S, so the clock must have advanced between searches.
+        self.assertLessEqual(reader._last_search - searches[0], 2.0)
+
+    def test_one_parsed_row_holds_the_window(self) -> None:
+        # A row rejected for its own reasons -- a weak glyph (FM-4), an
+        # unclassifiable sign (FM-42) -- is not evidence the window is in the
+        # wrong place, and moving it on that would chase OCR noise.
+        reader = self.reader()
+        partial = self.normal.copy()
+        partial[78:120, 411:537] = (70, 130, 190)   # erase the x and y rows
+        result = self.pump(reader, partial, 30)
+        self.assertTrue(result.coordinates)
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+
+    def test_it_comes_home_when_the_panel_does(self) -> None:
+        # The calibrated ROI is always among the candidates, so a camera that
+        # recovers (the sprint landing) puts the window back rather than
+        # leaving it parked wherever the broken camera was.
+        reader = self.reader()
+        self.pump(reader, self.displaced, reader.RELOCATE_AFTER)
+        self.assertNotEqual(reader.roi, reader.default_roi)
+        self.pump(reader, self.normal, reader.RELOCATE_AFTER + 2)
+        self.assertEqual(reader.roi, reader.default_roi)
+        self.assertEqual(reader.relocations, 2)
+
+    def test_relocation_can_be_switched_off(self) -> None:
+        reader = self.reader(relocate=False)
+        result = self.pump(reader, self.displaced, 60)
+        self.assertEqual(result.coordinates, {})
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
 
 
 class CoordinateLossTimerTests(unittest.TestCase):
@@ -1006,7 +1204,8 @@ class BattleStateTests(unittest.TestCase):
     def test_wiggle_still_works_without_a_battle_signal(self) -> None:
         runner = self.driving_runner()
         runner.update(observation(1.0))  # loss starts, no battle anywhere
-        directive = runner.update(observation(2.6))
+        # Due at 2.5; 2.8 is inside the sprint's hold (FM-16 opens the ladder).
+        directive = runner.update(observation(2.8))
         self.assertEqual(directive.state, MissionRunner.DRIVING)
         self.assertTrue(directive.wiggle_forward)
 

@@ -452,6 +452,59 @@ def coordinate_health(ticks: list[dict]) -> dict:
 # --------------------------------------------------------------------------
 
 
+COORD_ROWS = ("x", "y", "z", "h")
+
+
+def reader_health(ticks: list[dict]) -> dict:
+    """Per-ROW parse rates for the coordinate panel, plus the fishing reader.
+
+    The question this exists to answer in one line: **is some row of the panel
+    never being read?** A row that fails on every frame of a session is a
+    reader broken at a fixed thing, and it looks nothing like a row that drops
+    out now and then -- but the run's own status ("COORDINATES DEGRADED") says
+    only that the pose was short, never which row was missing. Live
+    2026-08-04 the dock's ``z`` parsed on NO frame of two whole sessions while
+    x/y/h carried the lock, so the trip ran on a 3-of-4 margin all evening and
+    lost the lock the moment anything took the spare. Nothing said so.
+
+    ``refused`` is the other half: rows where the detector found STRUCTURE
+    (``rows_found``) but fewer values parsed. A row present-but-refused is
+    FM-42/FM-45 -- a weak glyph, a margin-starved digit -- and wants different
+    work from a row nobody saw at all.
+
+    Reads only the additive ``coords``/``fishing`` columns, so a recording made
+    before 2026-08-05 reports zero ticks rather than failing.
+    """
+    coord_ticks = [t["coords"] for t in ticks if t.get("coords")]
+    seen = [c for c in coord_ticks if c.get("rows_found")]
+    per_row = {}
+    for row in COORD_ROWS:
+        hits = sum(1 for c in coord_ticks if row in (c.get("parsed") or ()))
+        per_row[row] = {
+            "parsed": hits,
+            "rate": hits / len(coord_ticks) if coord_ticks else 0.0,
+        }
+    refused = sum(
+        max(0, (c.get("rows_found") or 0) - len(c.get("parsed") or ()))
+        for c in coord_ticks
+    )
+    fishing = [t["fishing"] for t in ticks if t.get("fishing")]
+    return {
+        "coord_ticks": len(coord_ticks),
+        "coord_ticks_with_structure": len(seen),
+        "rows": per_row,
+        "rows_refused": refused,
+        "fishing_looks": len(fishing),
+        "fishing_ui_present": sum(1 for f in fishing if f.get("ui_present")),
+        "fishing_bucket_reads": sum(
+            1 for f in fishing if f.get("bucket") is not None
+        ),
+        "fishing_jar_reads": sum(
+            1 for f in fishing if f.get("jar") is not None
+        ),
+    }
+
+
 def analyze(
     ticks: list[dict],
     manifest: dict,
@@ -549,6 +602,7 @@ def analyze(
         "wobble": wobble_metrics(ticks),
         "divergence": command_divergence(ticks),
         "coordinates": coordinate_health(ticks),
+        "readers": reader_health(ticks),
     }
 
 
@@ -671,6 +725,31 @@ def format_report(report: dict, manifest: dict) -> str:
         f"cached heading {coordinates['cached_heading_fraction'] * 100.0:.0f}% "
         f"(of {coordinates['ticks_with_fix']} ticks with a fix)"
     )
+
+    readers = report.get("readers") or {}
+    if readers.get("coord_ticks"):
+        lines.append("")
+        lines.append("READER VERDICTS (per-row, from the `coords` column)")
+        row_bits = []
+        for row in COORD_ROWS:
+            stats = readers["rows"].get(row) or {}
+            rate = stats.get("rate", 0.0)
+            # A row that NEVER parsed is the headline, not a footnote: it
+            # means the run held its lock on the others and had no spare.
+            mark = "  <-- NEVER PARSED" if stats.get("parsed", 0) == 0 else ""
+            row_bits.append(f"    {row}: {rate * 100.0:5.1f}%{mark}")
+        lines.extend(row_bits)
+        lines.append(
+            f"    rows found but value refused: {readers['rows_refused']} "
+            f"(over {readers['coord_ticks']} reader ticks)"
+        )
+    if readers.get("fishing_looks"):
+        lines.append(
+            f"  fishing: {readers['fishing_looks']} looks, "
+            f"UI up on {readers['fishing_ui_present']}, "
+            f"bucket read {readers['fishing_bucket_reads']}, "
+            f"jar read {readers['fishing_jar_reads']}"
+        )
     return "\n".join(lines)
 
 

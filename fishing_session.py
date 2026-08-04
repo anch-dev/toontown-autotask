@@ -93,6 +93,8 @@ UI_ACTIONS = (CAST, CLICK)
 # Click labels, for the console line the loop prints.
 CATCH_CARD = "catch card"
 EXIT_FISHING = "exit fishing"
+# The game's own "your fish bucket is full" modal (FM-53).
+BUCKET_FULL_NOTICE = "bucket-full notice"
 SELL_ALL = "Sell All"
 
 # ---------------------------------------------------------------------------
@@ -261,6 +263,10 @@ class FishingSession:
 
         self.casts = 0
         self.cards_clicked = 0
+        self.notices_clicked = 0
+        # Set when the dock never served a UI at all, so the caller can
+        # tell 'this dock will not fish' from 'this bucket went wrong'.
+        self.never_fished = False
         self.exit_clicks = 0
         self.catches = 0                    # cards dismissed, i.e. fish landed
 
@@ -272,6 +278,7 @@ class FishingSession:
         self._cast_at: Optional[float] = None
         self._last_click: Optional[float] = None
         self._card_armed = True             # is a card click allowed to fire?
+        self._notice_armed = True           # ...and a bucket-full Exit click?
         self._exit_since: Optional[float] = None
         self._progress_at: Optional[float] = None
         self._stop_requested = False
@@ -344,6 +351,30 @@ class FishingSession:
             return WAIT
         ui_present = bool(getattr(reading, "ui_present", False))
         self._remember(reading)
+
+        # THE GAME'S OWN "your fish bucket is full" MODAL, checked ahead of
+        # everything including the phase dispatch (FM-53, live 2026-08-04).
+        #
+        # It is the game ending the bucket before the bot does, and three
+        # things about it are load-bearing. It hides the Cast disc, so
+        # `ui_present` is False under it and the absence branch below read that
+        # as the UI closing and walked the toon off the dock -- WITH THE MODAL
+        # STILL UP. It covers the F1 coordinate readout, so that walk was
+        # blind: the leg could not arrive, COORDS_LOST escalated into a book
+        # reset the modal also blocks, and the run reset in a loop, twice
+        # identically. And nothing dismisses it on its own.
+        #
+        # So a notice frame is POSITIVE evidence the toon is still on the dock
+        # -- it resets the absence streak rather than feeding it -- and the
+        # only thing to do with it is click Exit. Checked before the phase
+        # dispatch because it can land in any of them and the answer never
+        # differs.
+        notice = getattr(reading, "bucket_full", None)
+        if notice is not None:
+            self._ui_absent_since = None
+            return self._step_notice(now, notice)
+        self._notice_armed = True
+
         if ui_present:
             self._ui_absent_since = None
         elif self._ui_absent_since is None:
@@ -354,9 +385,24 @@ class FishingSession:
                 self.phase = FISHING
                 self._progress_at = now
             elif now - self._started >= self.ui_timeout_s:
+                # NEVER FISHED AT ALL, which is a different problem from a
+                # bucket that went wrong halfway, and the caller can act on it.
+                #
+                # **The fishing UI is triggered by WALKING ON to the dock, not
+                # by standing on it** (user, 2026-08-04).  Leaving the UI by
+                # its red X does not move the toon, so it ends up on the boards
+                # with no UI and no way to get one -- and every trip cut short
+                # (a crash, a watchdog reset, a stopped run) leaves it exactly
+                # there.  What fixes it is stepping OFF the dock and walking
+                # back ON; what cannot fix it is a reset, which teleports the
+                # toon to the playground and walks it back to a dock it is
+                # already considered to be standing on.  Live 2026-08-04: three
+                # laps of timeout -> reset -> timeout, FM-54.
+                self.never_fished = True
                 return self._give_up(
                     f"the fishing UI never appeared in "
-                    f"{self.ui_timeout_s:.0f}s - is the toon on the dock?"
+                    f"{self.ui_timeout_s:.0f}s - the toon may be standing on "
+                    f"the dock already, which is what suppresses it"
                 )
             else:
                 return WAIT
@@ -467,6 +513,40 @@ class FishingSession:
         self._cast_at = None
         self.click_point = _point(point)
         self.click_label = CATCH_CARD
+        return CLICK
+
+    def _step_notice(self, now: float, point: Any) -> str:
+        """Dismiss the bucket-full modal: click Exit, once per appearance.
+
+        The catch card's rule and the catch card's escape (`_step_card`), for
+        the same two reasons -- a second click on a modal the game has already
+        taken lands on whatever is behind it, and a modal still up
+        ``retry_after_s`` later is a click that MISSED rather than one being
+        repeated.
+
+        The give-up is what makes this safe rather than merely helpful: the one
+        thing the session must never do is leave the dock with this modal up,
+        because that is the blind walk FM-53 is. So an Exit that will not take
+        ESCALATEs -- which latches, and lands in the executor's reset -- rather
+        than decaying into the DONE that walks away.
+        """
+        if not self._notice_armed and not self._stale_click(now):
+            return WAIT
+        if self.notices_clicked >= self.max_card_clicks:
+            return self._give_up(
+                f"the 'bucket is full' notice is still up after "
+                f"{self.notices_clicked} clicks - it covers the coordinate "
+                f"readout, so the toon must not walk off the dock under it"
+            )
+        if not self._cooled(now):
+            return WAIT
+        self._notice_armed = False
+        self.notices_clicked += 1
+        self._last_click = now
+        self._progress_at = now
+        self._cast_at = None
+        self.click_point = _point(point)
+        self.click_label = BUCKET_FULL_NOTICE
         return CLICK
 
     def _stop_reason_now(self) -> Optional[str]:

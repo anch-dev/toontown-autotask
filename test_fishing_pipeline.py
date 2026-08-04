@@ -471,12 +471,75 @@ class ExecutorFishingTests(GraphFixture):
         tick = ex.post_update(Directive("DRIVING"), Snap(5.0), (0.0, 0.0))
         self.assertFalse(tick.handled)      # no second follower here
 
+    # -- FM-52: the sell panel opens on proximity, mid-leg, and covers the F1
+    # readout -- so the leg it interrupts can never reach the arrival radius.
+
+    def _walk_to_the_fisherman(self, *extra):
+        runner, ex = self._start(readings=[
+            Reading(bucket=(20, 20)),
+            Reading(ui_present=False), Reading(ui_present=False),
+            *extra,
+        ])
+        ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(3.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(4.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        return runner, ex
+
+    def test_the_sell_panel_counts_as_arrival_while_the_leg_is_still_driving(self):
+        """The panel is the arrival -- waiting for DONE waits on a hidden pose."""
+        runner, ex = self._walk_to_the_fisherman(
+            Reading(sell_dialogue=(580, 473)),
+        )
+        tick = ex.post_update(Directive("DRIVING"), Snap(5.0), (0.0, 0.0))
+        self.assertTrue(ex._at_fisherman)
+        self.assertTrue(tick.handled)           # the loop must stop driving
+        self.assertTrue(tick.release_keys)
+        self.assertEqual(tick.ui_action, fs.CLICK)
+        self.assertEqual(tick.ui_point, (580, 473))
+        self.assertEqual(tick.ui_label, fs.SELL_ALL)
+
+    def test_no_panel_still_hands_the_walk_back_to_the_loop(self):
+        """The panel is an EXTRA way to arrive, not a replacement for the leg."""
+        runner, ex = self._walk_to_the_fisherman(
+            Reading(sell_dialogue=None),
+        )
+        tick = ex.post_update(Directive("DRIVING"), Snap(5.0), (0.0, 0.0))
+        self.assertFalse(ex._at_fisherman)
+        self.assertFalse(tick.handled)
+
+    def test_a_skipped_look_is_not_an_arrival(self):
+        """`reading=None` is "I did not look" here too, never "no panel"."""
+        runner, ex = self._walk_to_the_fisherman()      # script exhausted -> None
+        tick = ex.post_update(Directive("DRIVING"), Snap(5.0), (0.0, 0.0))
+        self.assertFalse(ex._at_fisherman)
+        self.assertFalse(tick.handled)
+
+    def test_the_panel_pauses_the_loops_coordinate_clocks(self):
+        """`panel_blocked` -- or COORDS_LOST fires at a bot doing it right."""
+        runner, ex = self._walk_to_the_fisherman(
+            Reading(sell_dialogue=(580, 473)),
+        )
+        self.assertFalse(ex.hides_coordinate_panel)     # still walking
+        ex.post_update(Directive("DRIVING"), Snap(5.0), (0.0, 0.0))
+        self.assertTrue(ex.hides_coordinate_panel)      # at the panel
+
+    def test_the_dock_does_not_claim_to_hide_the_panel(self):
+        """Only the fisherman: the dock's UI leaves the F1 bubble alone."""
+        runner, ex = self._start()
+        ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.FISHING)
+        self.assertFalse(ex.hides_coordinate_panel)
+
     def test_selling_clicks_sell_all_then_asks_the_book(self):
         verifier = Verifier([_pending(False)])
         runner, ex = self._start(
             readings=[
                 Reading(bucket=(20, 20)),
                 Reading(ui_present=False), Reading(ui_present=False),
+                # No panel yet while the walk is driven: this test covers
+                # arrival by the LEG. Arrival by the panel is FM-52's, below.
+                Reading(sell_dialogue=None),
                 Reading(sell_dialogue=(580, 473)),   # at the fisherman
                 Reading(sell_dialogue=None),
                 Reading(sell_dialogue=None),
@@ -521,16 +584,89 @@ class ExecutorFishingTests(GraphFixture):
         self.assertFalse(ex.active)
         self.assertIn("fished 1 bucket", ex.failure_reason)
 
-    def test_a_dock_that_never_shows_a_UI_escalates_to_the_book_reset(self):
+    # -- FM-54: a dock that will not fish is usually a bucket already full ---
+
+    def _dock_that_never_fishes(self, extra=()):
         runner, ex = self._start(readings=[
-            Reading(ui_present=False), Reading(ui_present=False),
+            Reading(ui_present=False), Reading(ui_present=False), *extra,
         ])
         ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(60.0), (0.0, 0.0))
+        return runner, ex
+
+    def test_a_dock_that_never_shows_a_UI_sells_the_bucket_first(self):
+        """A reset teleports a full bucket back to a dock that refuses it."""
+        runner, ex = self._dock_that_never_fishes()
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertEqual(ex._loaded[-1].name, "fishing-fisherman-11")
+        self.assertFalse(runner.reset_requests)
+
+    def test_a_dock_that_still_will_not_fish_after_selling_escalates(self):
+        """One trip per lap: the fix must not become its own loop."""
+        runner, ex = self._start(readings=[Reading(ui_present=False)] * 3)
+        ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        ex._dock_reentry_tried = True              # this lap already spent it
         tick = ex.post_update(Directive("DONE"), Snap(60.0), (0.0, 0.0))
         self.assertTrue(runner.reset_requests)
         self.assertIn("fishing stuck", runner.reset_requests[0])
         self.assertEqual(ex.phase, TaskExecutor.RUN)
         self.assertTrue(tick.handled)
+
+    # -- FM-57: ...or a pod somebody else is standing on ----------------------
+
+    def _dock_wait_from(self, arrive, at_timeout):
+        """Arrive at ``arrive``, time the UI out while standing at
+        ``at_timeout``.  The controls are off throughout, so any difference is
+        movement the game imposed."""
+        runner, ex = self._start(readings=[
+            Reading(ui_present=False), Reading(ui_present=False),
+        ])
+        said = []
+        ex.log = lambda msg, *a, **k: said.append(str(msg))
+        ex.post_update(Directive("DONE"), Snap(1.0), arrive)
+        ex.post_update(Directive("DONE"), Snap(60.0), at_timeout)
+        return runner, ex, said
+
+    def test_being_pushed_off_the_pod_is_not_standing_on_it_already(self):
+        """The toon cannot move itself here, so it was moved.
+
+        Live 2026-08-04: arrived 0.694 units off the node, ejected to 2.892 in
+        a single 16 ms tick by another player on the one graphed pod, and the
+        give-up blamed the toon for standing on a dock it had been shoved off.
+        """
+        _runner, ex, said = self._dock_wait_from((0.0, 0.0), (3.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertTrue(any("pushed off the spot" in m for m in said), said)
+
+    def test_a_toon_that_never_moved_still_reads_as_FM_54(self):
+        """The original diagnosis has to survive: same symptom, other cause."""
+        _runner, ex, said = self._dock_wait_from((0.0, 0.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertTrue(any("stepping off it" in m for m in said), said)
+        self.assertFalse(any("pushed off the spot" in m for m in said), said)
+
+    def test_an_unreadable_position_makes_no_claim_either_way(self):
+        """`_xy` failing must not invent a displacement."""
+        _runner, ex, said = self._dock_wait_from(None, None)
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertFalse(any("pushed off the spot" in m for m in said), said)
+
+    def test_a_bucket_that_went_wrong_halfway_still_escalates_at_once(self):
+        """`never_fished` is the discriminator -- not every give-up sells.
+
+        This one FISHES first and then goes quiet, which is a broken dock
+        rather than a full bucket, and selling would not touch it.
+        """
+        runner, ex = self._start(readings=[
+            Reading(),                          # UI up: fishing starts
+            *[Reading(cast_center=None)] * 3,   # ...then nothing to do
+        ])
+        ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(2.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(400.0), (0.0, 0.0))
+        self.assertTrue(ex._fishing is None or not ex._fishing.never_fished)
+        self.assertTrue(runner.reset_requests)
+        self.assertNotEqual(ex.phase, TaskExecutor.SELLING)
 
     def test_a_reset_mid_bucket_tears_the_trip_down(self):
         runner, ex = self._start(readings=[Reading()])

@@ -46,7 +46,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, List, Optional, Sequence
 
 import numpy as np
@@ -364,6 +364,15 @@ class BookResetResult:
     # relocated by the game itself (a battle RUN, a return leg), so closing the
     # book IS the reset.  Additive so old callers keep reading old results.
     in_place: bool = False
+    # THE TOON IS AT ITS ESTATE and the reset did not get it out again.  The
+    # Go Home detour (FM-31) teleports there on purpose, and every failure
+    # after that click leaves the toon standing in a house the bot has no graph
+    # for -- while `CurrentArea` still names the playground it started from.
+    # Live 2026-08-04: the runner drove that phantom route indoors, walked into
+    # the jellybean bank, opened its deposit dialog, lost the coordinate panel
+    # behind it and reset in a loop (FM-55).  The bot must never be unaware it
+    # is at home, so every such path says so here.
+    at_estate: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1318,18 +1327,26 @@ class BookResetActions:
                 return BookResetResult(False, False, True, location,
                                        "already in a playground and Go Home "
                                        "did not teleport")
+            # Past this point the toon IS at the estate, and every way out of
+            # here that is not a confirmed teleport leaves it there (FM-55).
+            went_home = True
             if not self.wait_for_zone_loaded():
                 return BookResetResult(False, False, True, location,
-                                       "estate never finished loading")
+                                       "estate never finished loading",
+                                       at_estate=True)
             if self.home_settle > 0 and not self.dry_run:
                 self.sleep_fn(self.home_settle)
             if not self.goto_map_page():
                 return BookResetResult(False, False, True, location,
-                                       "could not reach map page after Go Home")
+                                       "could not reach map page after Go Home",
+                                       at_estate=True)
+        else:
+            went_home = False
         teleport = self.click_back_to_playground()
         detail = ("teleport initiated" if teleport
                   else "clicked Back to Playground; blackout not confirmed")
-        return BookResetResult(teleport, teleport, True, location, detail)
+        return BookResetResult(teleport, teleport, True, location, detail,
+                               at_estate=went_home and not teleport)
 
 
 # ---------------------------------------------------------------------------
@@ -1401,6 +1418,10 @@ class BookResetMachine:
 
     BUSY = "BUSY"
     DONE = "DONE"
+    # "I cannot start and I have touched nothing" -- see advance()'s OPEN
+    # stage and HandlerResult.DEFER. Only ever returned from OPEN with the
+    # book still closed; once anything has been clicked the machine holds.
+    DEFER = "DEFER"
 
     OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
     GO_HOME, HOME_LOAD = "go-home", "home-load"
@@ -1436,6 +1457,22 @@ class BookResetMachine:
         self.teleport_initiated = False
         self.result: Optional[BookResetResult] = None
 
+    @property
+    def untouched(self) -> bool:
+        """True while the machine has changed nothing about the game.
+
+        The precondition for DEFER (HandlerResult.DEFER): still at OPEN, the
+        book never opened, and not even a corner click issued and awaiting
+        confirmation.  Once any of those is false the reset owns screen state
+        -- most sharply an OPEN book covering the F1 panel -- and handing the
+        tick back would drive the toon blind.
+        """
+        return (
+            self._stage == self.OPEN
+            and not self.book_opened
+            and self._attempts == 0
+        )
+
     # -- stage helpers -----------------------------------------------------
 
     def _reset_stage(self) -> None:
@@ -1446,6 +1483,11 @@ class BookResetMachine:
         self._settle_until = None
 
     def _finish(self, result: BookResetResult) -> str:
+        # One place, because there are five ways out of the estate stages and
+        # any of them forgetting would be the whole bug back (FM-55).  A
+        # CONFIRMED teleport out clears it: the toon left.
+        if self._went_home and not result.teleport_initiated:
+            result = replace(result, at_estate=True)
         self.result = result
         return self.DONE
 
@@ -1499,24 +1541,37 @@ class BookResetMachine:
                     return self.BUSY
                 if not book_open and not corner_serves_book(frame):
                     # The book icon is not CONFIRMED in its corner (positive
-                    # template match, closed or hover state).  Hold -- for as
-                    # long as it takes.  The game hides the icon exactly when
-                    # something else is happening (a battle forming, a tunnel
-                    # or door transition, the reward screen), and every one of
-                    # those has its own detector that will preempt or resolve
-                    # this reset; escalating here would fire at precisely the
-                    # moments patience fixes for free, and clicking would be
-                    # FM-43.  Logged on entry and every ~30 s so the hold
-                    # never reads as a hang.
+                    # template match, closed or hover state).  Clicking anyway
+                    # is FM-43, so the reset cannot start -- but it must not
+                    # WAIT here either, which is what it used to do
+                    # indefinitely.  The game hides the icon exactly while
+                    # something else owns the toon (a battle forming, a tunnel
+                    # or door transition, the reward screen), and the runner's
+                    # RESET state polls no detectors and cannot enter BATTLE:
+                    # a fight that started during that hold was never fought.
+                    # So DEFER -- nothing has been clicked, so nothing is lost
+                    # by giving the tick back to the state that can observe.
+                    # (Movement input is ignored in every one of those states,
+                    # which is what makes handing back safe; the exception is
+                    # this template's own miss-safe false negatives, where the
+                    # toon really can move and really should keep driving.)
                     if self._options_since is None:
                         self._options_since = now
+                        self._corner_log_at = now
                         why = ("Options phone in the book corner (battle "
                                "forming?)" if detect_options_icon(frame)
                                else "book icon not confirmed in its corner")
-                        self.a.log(f"{why}: holding the reset until the book "
-                                   "comes back")
-                        self._corner_log_at = now
-                    elif now - self._corner_log_at >= 30.0:
+                        self.a.log(f"{why}: the book cannot be opened yet")
+                    if self._attempts == 0 and not self.book_opened:
+                        # Nothing clicked, nothing opened: safe to hand back.
+                        return self.DEFER
+                    # The machine has already touched the game -- a corner
+                    # click awaiting confirmation, or the second OPEN pass
+                    # after the Go Home detour teleported the toon to the
+                    # estate.  There is no earlier state to hand back TO, so
+                    # this keeps the old indefinite hold, logged every ~30 s
+                    # so it never reads as a hang.
+                    if now - self._corner_log_at >= 30.0:
                         self._corner_log_at = now
                         self.a.log("still waiting for the book icon "
                                    f"({now - self._options_since:.0f}s)")
@@ -1731,6 +1786,11 @@ class BookResetHandler(BaseStateHandler):
     IN_PLACE_CONTEXTS = ("escalated:BATTLE", "returning",
                          "escalated:RETURNING")
 
+    # How many times to re-run the reset from the estate before giving up on
+    # it (FM-55).  Small: the estate is where Back to Playground is guaranteed
+    # to be drawn, so if two goes cannot leave, a third will not either.
+    MAX_ESTATE_RETRIES = 2
+
     def __init__(
         self,
         actions: BookResetActions,
@@ -1762,12 +1822,14 @@ class BookResetHandler(BaseStateHandler):
         self._machine: Optional[BookResetMachine] = None
         self.last_result: Optional[BookResetResult] = None
         self._battle_hold = False
+        self._estate_retries = 0
 
     def enter(self, snapshot: TickSnapshot) -> None:
         self._done = False
         self._machine = None
         self.last_result = None
         self._battle_hold = False
+        self._estate_retries = 0
         # Decided at ENTRY, not per step: the context describes why THIS reset
         # started and must not drift if some later anomaly restamps it while
         # the machine is mid-flight.
@@ -1825,6 +1887,14 @@ class BookResetHandler(BaseStateHandler):
             return None, f"playground graph {graph!r} is not in graphs.json"
         return graph, f"playground {location.playground!r} -> graph {graph!r}"
 
+    def _book_untouched(self) -> bool:
+        """True while this reset has changed nothing about the game.
+
+        No machine yet means no tick has run, which is the most untouched a
+        reset can be.
+        """
+        return self._machine is None or self._machine.untouched
+
     def step(self, snapshot: TickSnapshot) -> HandlerResult:
         if self._done:
             # Defensive: already ran; ask to finish.
@@ -1836,6 +1906,19 @@ class BookResetHandler(BaseStateHandler):
         # The signal clears when the fight resolves and the reset resumes
         # where it paused.
         if snapshot is not None and getattr(snapshot, "battle", False):
+            if self._book_untouched():
+                # Nothing has been clicked yet, so this reset can be given
+                # back rather than parked in front of the fight.  It MUST be:
+                # BATTLE_ENTRY_STATES excludes RESET and detectors are polled
+                # only in DRIVING, so holding here meant the runner could
+                # neither fight the battle nor watch the laff dial while the
+                # cogs worked through it.  Deferring returns to DRIVING, where
+                # the already-saturated battle counter enters BATTLE next tick.
+                if not self._battle_hold:
+                    self._battle_hold = True
+                    self.log("battle on screen before the book was opened: "
+                             "deferring the reset so the fight can be fought")
+                return HandlerResult.defer("battle on screen")
             if not self._battle_hold:
                 self._battle_hold = True
                 self.log("battle on screen: holding the book reset until "
@@ -1852,6 +1935,13 @@ class BookResetHandler(BaseStateHandler):
             self._done = True
             self.log(f"book reset raised: {exc!r}")
             return HandlerResult.escalate(f"book reset error: {exc!r}")
+        if status == BookResetMachine.DEFER:
+            # The corner will not serve the book and nothing has been clicked.
+            # Drop the machine so the next entry starts clean -- it holds no
+            # progress worth keeping, and its corner clock would otherwise
+            # carry a stale "waiting since" across unrelated episodes.
+            self._machine = None
+            return HandlerResult.defer("the book icon is not in its corner")
         if status == BookResetMachine.BUSY:
             # Reset still in progress: hold position, resume next tick.
             return HandlerResult.busy(release_keys=True)
@@ -1885,6 +1975,38 @@ class BookResetHandler(BaseStateHandler):
                 done_note,
                 reset_graph=graph,
                 reset_area=reset_area,
+            )
+        if getattr(result, "at_estate", False):
+            # THE TOON IS AT ITS ESTATE and this reset did not get it out.
+            # Escalating here is what made FM-55 a loop rather than a stumble:
+            # RESET -> FAILED -> park -> `--auto` starts the task again ->
+            # the runner plans against the playground graph it still believes
+            # it is standing in, drives a phantom route through a house it has
+            # no graph for, and walks into the jellybean bank -- whose deposit
+            # dialog then covers the F1 panel, so COORDS_LOST fires and the
+            # whole thing goes round again.
+            #
+            # But the estate is also the ONE place the ordinary reset is
+            # guaranteed to work: the map page draws Back to Playground there,
+            # which is the entire reason the Go Home detour exists. So finish
+            # the job from here rather than handing a lost toon back to the
+            # mission layer. Bounded, because a reset that cannot leave the
+            # estate must still end as an escalation and not a hang.
+            self._estate_retries += 1
+            if self._estate_retries <= self.MAX_ESTATE_RETRIES:
+                self.log(
+                    f"reset: the toon is at its ESTATE and did not get out "
+                    f"({result.detail}) - retrying the reset from here "
+                    f"({self._estate_retries}/{self.MAX_ESTATE_RETRIES}); "
+                    f"Back to Playground is drawn at the estate"
+                )
+                self._done = False
+                self._machine = None
+                return HandlerResult.busy(release_keys=True)
+            return HandlerResult.escalate(
+                f"book reset failed at the ESTATE after "
+                f"{self._estate_retries} attempts: {result.detail} - the toon "
+                f"is at home and not in any graphed area"
             )
         return HandlerResult.escalate(f"book reset failed: {result.detail}")
 

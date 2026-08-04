@@ -40,7 +40,7 @@ from apply_filter import FilterApplier
 from cog_avoidance import AvoidanceState, CogAvoider
 from cog_identity_log import CogIdentityLog
 from cog_tracker import CogTracker, CogTrackerError
-from coordinate_detector import DetectionResult
+from coordinate_detector import DetectionResult, find_panel_candidates
 from dead_reckoning import DeadReckoner
 from door_avoidance import DoorGuardState, apply_door_guard
 from gap_planner import SteeringContext
@@ -457,17 +457,58 @@ class EmergencyStop:
 
 
 class CoordinateReader:
-    """OCR of the F1 coordinate panel against the 800x600 reference frame."""
+    """OCR of the F1 coordinate panel against the 800x600 reference frame.
 
-    def __init__(self) -> None:
+    The ROI from ``filters.json`` is a FIXED rectangle, and that is the fast
+    path: one crop, one detect, every tick.  But the panel is a billboard over
+    the toon's head rather than a HUD element -- it moves, and it renders at
+    whatever scale the camera gives it.  When it renders outside the calibrated
+    window the fixed crop is empty paper-white sky and the bot reports the
+    coordinates lost for as long as that lasts, which is a run-ending blindness
+    with the numbers plainly legible on screen (FM-51).
+
+    So a streak of unreadable ticks buys a SEARCH: ``find_panel_candidates``
+    shortlists white blobs and each is offered to the same detector, with the
+    calibrated ROI always among the candidates so a panel that came home is
+    re-adopted.  A candidate is only believed when it parses ``ADOPT_MIN_ROWS``
+    coordinate rows -- nothing else on screen produces ``int.ddd`` four times
+    over, so the reader is its own classifier and no new calibration is
+    introduced.  The search runs at most once per ``RELOCATE_EVERY_S`` and only
+    while the fast path is failing, so a healthy run never pays for it.
+    """
+
+    # Ticks of nothing-parsed before the fixed ROI is doubted.  At 30 Hz this
+    # is a third of a second -- long enough that a loading screen or a battle
+    # is over before it fires, short enough that it costs no mission.
+    RELOCATE_AFTER = 10
+    RELOCATE_EVERY_S = 1.0
+    # Rows a candidate must parse before it replaces the calibrated ROI.  Three
+    # is what the mission's own lock test accepts (`coordinate_panel_readable`);
+    # demanding four would refuse the very degraded panels this exists for.
+    ADOPT_MIN_ROWS = 3
+    _KEYS = ("x", "y", "z", "h")
+
+    def __init__(self, *, relocate: bool = True, clock=time.monotonic) -> None:
         self.filter = FilterApplier("coord-detector").filters[0]
         crops = self.filter.config["crops"]
-        self.roi = (
+        self.default_roi = (
             min(crop["top_left"][0] for crop in crops),
             min(crop["top_left"][1] for crop in crops),
             max(crop["bottom_right"][0] for crop in crops),
             max(crop["bottom_right"][1] for crop in crops),
         )
+        self.roi = self.default_roi
+        self.relocate = relocate
+        self.clock = clock
+        self._misses = 0
+        self._last_search = float("-inf")
+        # Reporting only: how many times the ROI has been moved, and where to.
+        self.relocations = 0
+        self.on_relocate = None
+
+    @classmethod
+    def _rows(cls, result: DetectionResult) -> int:
+        return sum(1 for key in cls._KEYS if key in result.coordinates)
 
     def read(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         coordinate_frame = frame
@@ -479,7 +520,48 @@ class CoordinateReader:
                 interpolation=cv.INTER_AREA,
             )
         result = self.filter.detector.detect(coordinate_frame, self.roi)
+        if self._rows(result) or not self.relocate:
+            # Any row at all means the window is still over the panel; a row
+            # rejected for its own reasons (a weak glyph, an unclassifiable
+            # sign) is FM-4/FM-42's business and must not move the window.
+            self._misses = 0
+            return coordinate_frame, result
+        self._misses += 1
+        relocated = self._maybe_relocate(coordinate_frame)
+        if relocated is not None:
+            result = relocated
         return coordinate_frame, result
+
+    def _maybe_relocate(self, frame: np.ndarray) -> DetectionResult | None:
+        """Look elsewhere for the panel.  None = kept the current ROI."""
+        if self._misses < self.RELOCATE_AFTER:
+            return None
+        now = self.clock()
+        if now - self._last_search < self.RELOCATE_EVERY_S:
+            return None
+        self._last_search = now
+        candidates = [
+            box
+            for box in ([self.default_roi] + find_panel_candidates(frame))
+            if box != self.roi
+        ]
+        best: tuple[int, tuple[int, int, int, int], DetectionResult] | None = None
+        for box in candidates:
+            attempt = self.filter.detector.detect(frame, box)
+            rows = self._rows(attempt)
+            if rows < self.ADOPT_MIN_ROWS:
+                continue
+            if best is None or rows > best[0]:
+                best = (rows, box, attempt)
+        if best is None:
+            return None
+        _, box, attempt = best
+        previous, self.roi = self.roi, box
+        self._misses = 0
+        self.relocations += 1
+        if self.on_relocate is not None:
+            self.on_relocate(previous, box)
+        return attempt
 
 
 @dataclass(frozen=True)
@@ -698,6 +780,20 @@ def parse_f1_settle(value: str):
     return float(text)
 
 
+def _note_panel_relocated(previous, box) -> None:
+    """Say on the console and in the event log that the ROI moved.
+
+    Loud on purpose: the panel rendering somewhere else is a fact about the
+    GAME (a camera the run did not choose, a resized window), so a run that
+    recovered from it silently would hide the very thing worth knowing.
+    """
+    print(f"coords: panel ROI moved {tuple(previous)} -> {tuple(box)}")
+    emit_event(
+        "coord_relocate",
+        {"from": list(previous), "to": list(box)},
+    )
+
+
 class Perception:
     """F1 refresh + screen capture + coordinate OCR + smoothing, per tick."""
 
@@ -710,6 +806,7 @@ class Perception:
         dead_reckoning: "DeadReckoner | None" = None,
         key_state=None,
         foreground_only: bool = True,
+        relocate_panel: bool = True,
     ) -> None:
         self.capture = capture
         self.f1_refresh = f1_refresh
@@ -732,7 +829,8 @@ class Perception:
             capture, "wait_for_frame_after"
         )
         self.f1_settle = 0.0 if f1_settle == "auto" else float(f1_settle)
-        self.reader = CoordinateReader()
+        self.reader = CoordinateReader(relocate=relocate_panel)
+        self.reader.on_relocate = _note_panel_relocated
         self.smoother = CoordinateSmoother()
 
     def reset(self) -> None:
@@ -1053,6 +1151,78 @@ def fix_record(fix: CoordinateFix | None) -> dict | None:
         "dead_reckoned": bool(fix.dead_reckoned),
         "blind_seconds": float(fix.blind_seconds),
         "teleported": bool(fix.teleported),
+    }
+
+
+def coord_detail_record(result: "DetectionResult | None") -> dict | None:
+    """What the coordinate READER saw this tick, row by row (None-safe).
+
+    ``fix_record`` above says what the run BELIEVED -- the smoothed pose, the
+    bridge, the status. This says what the screen actually offered, which is a
+    different question and the one that is expensive to answer after the fact:
+    reconstructing it means re-running the detector over saved frames, and the
+    recorder keeps roughly one frame a second, so the reconstruction is both
+    slow and sampled.
+
+    ``lines`` is the field that earns this: it is the per-row text, positional
+    in x/y/z/h order, with an EMPTY STRING for a row the reader could not turn
+    into a number. A row that is empty on every frame of a session is a reader
+    failing at a fixed thing, and it looks nothing like a row that drops out
+    now and then -- but only if the emptiness is recorded per tick. Live
+    2026-08-04 the dock's ``z`` row parsed on NO frame of two whole sessions
+    while x/y/h carried the lock; that had been true all evening and took an
+    accidental discovery at the end of the night to notice, because nothing
+    wrote it down.
+
+    Deliberately omits ``threshold_mask`` (an ndarray) and ``glyphs`` (per
+    glyph, far too much per tick). ``baselines`` is a COUNT, not the rows: it
+    is how many rows the detector found STRUCTURE for, so `rows_found` above
+    `len(lines that parsed)` is the FM-42/FM-45 case -- the row was there and
+    its value was refused -- which is a different bug from a row nobody saw.
+    """
+    if result is None:
+        return None
+    lines = [str(line) for line in getattr(result, "lines", ()) or ()]
+    roi = getattr(result, "roi", None)
+    return {
+        "lines": lines,
+        # Which of x/y/z/h produced a number, by name, because the positional
+        # list is only readable if you remember the order.
+        "parsed": sorted(str(k) for k in (getattr(result, "coordinates", None)
+                                          or {})),
+        "confidence": float(getattr(result, "confidence", 0.0) or 0.0),
+        "rows_found": len(getattr(result, "baselines", ()) or ()),
+        "roi": [int(v) for v in roi] if roi is not None else None,
+    }
+
+
+def fishing_record(reading) -> dict | None:
+    """What the fishing reader saw this tick (None-safe, duck-typed).
+
+    **None means "no look was taken", and that must survive into telemetry**
+    -- it is the session's own contract (a throttled tick is evidence of
+    nothing) and a recorder that repeated the last reading instead would turn
+    every gap into a confident lie about the pond.
+
+    Duck-typed like everything else this module records: no import of
+    `fishing_vision`, so a run without it records nulls rather than failing.
+    """
+    if reading is None:
+        return None
+
+    def _pt(value):
+        return None if value is None else [int(value[0]), int(value[1])]
+
+    bucket = getattr(reading, "bucket", None)
+    return {
+        "ui_present": bool(getattr(reading, "ui_present", False)),
+        "cast_center": _pt(getattr(reading, "cast_center", None)),
+        "bucket": list(bucket) if bucket is not None else None,
+        "jar": getattr(reading, "jar", None),
+        "catch_card": _pt(getattr(reading, "catch_card", None)),
+        "sell_dialogue": _pt(getattr(reading, "sell_dialogue", None)),
+        "bucket_full": _pt(getattr(reading, "bucket_full", None)),
+        "fish": len(getattr(reading, "fish", ()) or ()),
     }
 
 
@@ -1736,8 +1906,17 @@ class RunRecorder:
         battle: bool | None = None,
         door_guard: dict | None = None,
         current_area: dict | None = None,
+        coordinate_result: "DetectionResult | None" = None,
+        fishing=None,
     ) -> None:
-        """Record one loop tick; every argument is optional and None-safe."""
+        """Record one loop tick; every argument is optional and None-safe.
+
+        ``coordinate_result`` and ``fishing`` are the READERS' verdicts, as
+        opposed to what the run concluded from them -- see
+        :func:`coord_detail_record` for why that distinction is worth a column.
+        Both are additive and absent from every recording made before
+        2026-08-05, which replay as nulls.
+        """
         if self._closed:
             return
         started = time.perf_counter()
@@ -1822,6 +2001,11 @@ class RunRecorder:
                 float(cog_inference_ms) if cog_inference_ms is not None else None
             ),
             "loop_ms": float(loop_ms) if loop_ms is not None else None,
+            # Additive (telemetry schema rule): what the READERS saw, beside
+            # what the run made of it. Null on every older recording, and on
+            # any tick that did not look.
+            "coords": coord_detail_record(coordinate_result),
+            "fishing": fishing_record(fishing),
         }
         try:
             self._telemetry.write(

@@ -1062,6 +1062,56 @@ class GraphVisualizer:
             if key in coordinate
         )
 
+    # The coordinate panel's ROI is whatever the detector locked onto, and it is
+    # NOT a constant: the F1 readout is a thought bubble over the toon's head, so
+    # a camera that brings the toon closer -- standing on the fishing dock does
+    # exactly that -- grows it.  Measured live 2026-08-04: 126x97 driving, then
+    # 171x169 on the dock.  At a hardcoded 2x that is a 338 px preview, and two
+    # of them stacked do not fit a 720 px canvas, so the blit ran off the bottom
+    # and numpy refused the assignment -- killing the whole run from the
+    # DASHBOARD, three ticks into the first cast (FM-51).
+    #
+    # Both halves of that are fixed here and both are needed.  The scale now
+    # fits the vertical budget as well as the width (the old cap was on width
+    # ALONE, which is why only a tall panel could trip it), and the blit itself
+    # clips: a view is a view, and no geometry the game invents next may take
+    # the run down with it.
+    PREVIEW_MAX_WIDTH = 360
+    # py=72, two previews, the caption between them (29) and below (19), and
+    # five 20 px text rows.
+    PREVIEW_CHROME_HEIGHT = 72 + 29 + 19 + 5 * 20
+
+    def _preview_size(self, width: int, height: int) -> tuple[int, int]:
+        """Preview scale that fits the panel column AND the canvas height.
+
+        2x when it fits, which is every ordinary panel -- 126x97 doubles to
+        252x194, inside both bounds -- so this changes nothing about the
+        familiar render.  Aspect is preserved on the way down; a preview
+        squashed in one axis is a debug view that lies about the glyph shapes
+        it exists to show.
+        """
+        budget_height = max(1, (self.height - self.PREVIEW_CHROME_HEIGHT) // 2)
+        scale = min(
+            2.0,
+            self.PREVIEW_MAX_WIDTH / max(1, width),
+            budget_height / max(1, height),
+        )
+        return (max(1, round(width * scale)), max(1, round(height * scale)))
+
+    @staticmethod
+    def _blit(image: np.ndarray, patch: np.ndarray, x: int, y: int) -> None:
+        """Paste `patch` at (x, y), clipped to `image` instead of raising."""
+        if y >= image.shape[0] or x >= image.shape[1]:
+            return
+        top, left = max(0, y), max(0, x)
+        rows = min(image.shape[0] - top, patch.shape[0] - (top - y))
+        cols = min(image.shape[1] - left, patch.shape[1] - (left - x))
+        if rows <= 0 or cols <= 0:
+            return
+        image[top : top + rows, left : left + cols] = patch[
+            top - y : top - y + rows, left - x : left - x + cols
+        ]
+
     def _draw_coordinate_debug(
         self,
         image: np.ndarray,
@@ -1137,11 +1187,11 @@ class GraphVisualizer:
             )
 
         panel_right = self.graph_width + self.coordinate_width
-        preview_size = (min(360, crop.shape[1] * 2), crop.shape[0] * 2)
+        preview_size = self._preview_size(crop.shape[1], crop.shape[0])
         crop_preview = cv.resize(crop, preview_size, interpolation=cv.INTER_NEAREST)
         px = panel_x + (panel_right - panel_x - preview_size[0]) // 2
         py = 72
-        image[py : py + preview_size[1], px : px + preview_size[0]] = crop_preview
+        self._blit(image, crop_preview, px, py)
         cv.putText(
             image,
             "live crop  |  green=digit  magenta=decimal  blue=baseline",
@@ -1158,10 +1208,7 @@ class GraphVisualizer:
         if mask is not None:
             mask_preview = cv.resize(mask, preview_size, interpolation=cv.INTER_NEAREST)
             mask_preview = cv.cvtColor(mask_preview, cv.COLOR_GRAY2BGR)
-            image[
-                mask_bottom : mask_bottom + preview_size[1],
-                px : px + preview_size[0],
-            ] = mask_preview
+            self._blit(image, mask_preview, px, mask_bottom)
 
         text_y = mask_bottom + preview_size[1] + 19
         keys = key_state or {}

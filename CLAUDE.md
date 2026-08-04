@@ -172,10 +172,22 @@ Perception → planning → keys, one tick at a time:
   an `AnomalyKind`, a row in `ANOMALY_TARGET_STATE`, a state constant added to
   `HANDLER_STATES` (which is what `update()` dispatches on — a hand-written
   tuple is how RECOVER_LOCALIZATION was first added and silently never
-  ticked), and a registration. What a recovery may *report* is the same four
+  ticked), and a registration. What a recovery may *report* is the same five
   outcomes as every other: BUSY (optionally steering, holding forward, or
   wiggling), DONE, DONE-with-`reset_graph` ("recovered, but somewhere else"),
-  or ESCALATE.
+  ESCALATE, or **DEFER** — "I cannot start and I have changed nothing, give
+  the tick back" (2026-08-05, FM-58). DEFER exists because a recovery whose
+  only tool is blocked by its own TRIGGER is not a recovery, it is a way of
+  dropping out of the loop: the book reset used to hold indefinitely for an
+  icon the game hides while a battle forms, and it held in a state that polls
+  no detectors (`_poll_detectors` runs only in DRIVING, so LOW_LAFF is off)
+  and that `BATTLE_ENTRY_STATES` excludes — so the fight was never fought and
+  the toon stood there until it went sad. The runner RESTORES the pre-anomaly
+  state's clocks rather than re-entering it (restamping would re-earn the
+  stall window every lap and eat the watchdog that fired), and a defer emits
+  no `handler_outcome`/`reset`, so no budget is spent on a recovery that never
+  ran. Legal only while the handler has touched nothing — a reset with the
+  book already open over the F1 panel must HOLD, or the run drives blind.
 - **The live loop's own state** is `NavigationResources` (graphs / planners /
   per-leg targets) and `DrivingState` (the route, the pose, the per-tick door
   readout, a one-tick-old `plan_failure`) — in `navigate_mission.py`, and the
@@ -202,7 +214,15 @@ Perception → planning → keys, one tick at a time:
   the wrong street first), so every leg plans in the frame it runs in.
 - **Recovery modules** (all default-ON flags): `battle_handler.py`
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
-  real clicks gated behind `--battle-live`, default OFF); `door_recovery.py`
+  real clicks gated behind `--battle-live`, default OFF. **An UNRESOLVED fight
+  with the battle UI still on screen re-enters the fight loop rather than
+  escalating** — FM-58's other half: escalating there hands the RESET chain a
+  job the book cannot do (the game will not serve the book mid-battle) while
+  nothing is fighting the fight, since `BATTLE_ENTRY_STATES` excludes RESET so
+  the runner cannot come back to it. `max_attempts` (3) is what still
+  guarantees an exit; the separate exit-unconfirmed retry keeps its own
+  deliberate "once", since that path says the fight reported a win the screen
+  has not caught up with, which one fresh look settles); `door_recovery.py`
   (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
   (coords-lost → RESET, laff-floor-10 → RECOVER_LAFF, stall → RECOVER_STUCK.
   `StallDetector` may
@@ -326,11 +346,23 @@ Perception → planning → keys, one tick at a time:
   miss) vs 0.36 for a no-icon transition card; masked, real icons run
   0.926-1.0 (occluded / bark / grass / indoors) vs 0.882 for the worst fake
   (the phone, indoors), threshold 0.90, miss-safe by design — a missed icon
-  WAITS, and the machine's hold is INDEFINITE (log every ~30 s), because the
-  game hides the icon exactly while something another detector owns is
-  happening and escalation would fire at the moments patience fixes for free
-  (blocking `open_book` keeps its 60 s bound; template-less installs degrade
-  to the old phone-negative rule). **The Settings panel itself — FM-43's
+  never escalates, because the game hides the icon exactly while something
+  another detector owns is happening and escalating would fire at the moments
+  patience fixes for free (blocking `open_book` keeps its 60 s bound;
+  template-less installs degrade to the old phone-negative rule).
+  **It no longer WAITS, though — it DEFERS** (FM-58, 2026-08-05): an unserved
+  corner with nothing yet clicked returns `BookResetMachine.DEFER` →
+  `HandlerResult.defer`, handing the tick back to the runner, and the
+  `snapshot.battle` hold does the same while the book is still closed. The old
+  indefinite hold parked the toon inside RESET, where no detector is polled and
+  no battle can be entered, so a fight starting during the hold was never
+  fought. What makes handing back safe is that the states hiding the icon are
+  nearly exactly the states where the game ignores movement input; the
+  exception is this template's own false negatives, where driving on is what
+  you want anyway. Once anything HAS been clicked (`untouched` is False — a
+  corner click awaiting confirmation, or the second OPEN pass after the Go Home
+  detour) the old indefinite hold stands, logged every ~30 s, because the reset
+  now owns screen state the runner cannot see. **The Settings panel itself — FM-43's
   aftermath, left up by a killed run or a pre-guard reset — is dismissed, not
   waited out**: it never clears on its own, so `detect_settings_page` (the
   panel's blue close X, chrome on every tab, 0.9976-1.0 vs 0.607 worst fake

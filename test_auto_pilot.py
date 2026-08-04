@@ -30,9 +30,11 @@ class Destination:
 class Option:
     """A ``bot_init.TaskOption`` in the shape the pilot actually uses."""
 
-    def __init__(self, label, *, runnable=True, reason="", key=None):
+    def __init__(self, label, *, runnable=True, reason="", key=None,
+                 source="live"):
         self.label = label
         self.key = key or label
+        self.source = source
         self.destination = Destination(runnable, reason)
         self.task = object()
 
@@ -102,6 +104,43 @@ class TheHappyLapTests(unittest.TestCase):
             self.assertEqual(idle(auto).action, REFRESH, f"lap {lap}")
         self.assertEqual(auto.laps, 8)
         self.assertEqual(auto.starts, 8)
+
+
+class InjectedTaskTests(unittest.TestCase):
+    """``--inject-task`` brought a card on purpose; auto must run THAT one.
+
+    ``bot_init`` lists injected cards after the book's, which is right for a
+    human reading the picker and wrong for auto -- taking the book's first
+    means the injected card never runs while the book has anything in it.
+    """
+
+    def start(self, options):
+        auto, _ = pilot()
+        auto.note_options(options, full=True)
+        return idle(auto)
+
+    def test_an_injected_card_beats_a_runnable_book_task(self) -> None:
+        book = Option("deliver a package")
+        injected = Option("recover 4 goldfish", source="json")
+        decision = self.start([book, injected])
+        self.assertEqual(decision.action, START)
+        self.assertIs(decision.option, injected)
+
+    def test_an_unrunnable_injected_card_does_not_block_the_book(self) -> None:
+        # The preference is over RUNNABLE options only, so an injected card
+        # the resolver refuses cannot stall the lap on the one thing the bot
+        # cannot do -- the same rule as "the first RUNNABLE option".
+        book = Option("deliver a package")
+        injected = Option("fish somewhere ungraphed", runnable=False,
+                          source="json")
+        decision = self.start([book, injected])
+        self.assertEqual(decision.action, START)
+        self.assertIs(decision.option, book)
+
+    def test_the_book_order_is_untouched_without_an_injection(self) -> None:
+        first, second = Option("recover 3 gears"), Option("visit the HQ")
+        decision = self.start([first, second])
+        self.assertIs(decision.option, first)
 
 
 class WhenNotToActTests(unittest.TestCase):

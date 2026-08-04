@@ -35,6 +35,7 @@ class Reading:
     catch_card: Optional[Tuple[int, int]] = None
     sell_dialogue: Optional[Tuple[int, int]] = None
     exit_point: Tuple[int, int] = (750, 566)
+    bucket_full: Optional[Tuple[int, int]] = None
 
 
 def straight_aim(cast_center, target):
@@ -224,6 +225,69 @@ class DockNoneReadingTests(unittest.TestCase):
         self.assertEqual(s.update(3.0, Reading(catch_card=(400, 265))),
                          fs.WAIT)
         self.assertEqual(s.cards_clicked, 1)
+
+
+class BucketFullNoticeTests(unittest.TestCase):
+    """FM-53: the game's own "your fish bucket is full" modal.
+
+    It hides the Cast disc AND the F1 coordinate readout, and nothing dismisses
+    it -- so the session used to read it as the UI closing and walk the toon
+    off the dock blind, which reset the run in a loop.
+    """
+
+    NOTICE = Reading(ui_present=False, bucket_full=(399, 385))
+
+    def test_it_clicks_the_notices_exit(self):
+        s = session()
+        s.update(0.0, Reading())                    # UI up: cast
+        self.assertEqual(s.update(1.0, self.NOTICE), fs.CLICK)
+        self.assertEqual(s.click_point, (399, 385))
+        self.assertEqual(s.click_label, fs.BUCKET_FULL_NOTICE)
+        self.assertEqual(s.notices_clicked, 1)
+
+    def test_the_notice_is_not_an_absent_ui(self):
+        """The whole bug: absence under the modal used to end the bucket."""
+        s = session(ui_absent_grace_s=2.5)
+        s.update(0.0, Reading())
+        actions = run(s, [self.NOTICE] * 8, start=1.0, step=1.0)
+        self.assertNotIn(fs.DONE, actions)
+        self.assertEqual(s.phase, fs.FISHING)
+
+    def test_one_click_per_appearance_with_the_missed_click_escape(self):
+        s = session(retry_after_s=2.0, click_cooldown_s=0.0)
+        s.update(0.0, Reading())
+        self.assertEqual(s.update(1.0, self.NOTICE), fs.CLICK)
+        self.assertEqual(s.update(1.5, self.NOTICE), fs.WAIT)   # same appearance
+        self.assertEqual(s.update(4.0, self.NOTICE), fs.CLICK)  # a MISSED click
+        self.assertEqual(s.notices_clicked, 2)
+
+    def test_an_exit_that_never_takes_escalates_rather_than_walking_off(self):
+        """Leaving under the modal is the failure; a give-up is not."""
+        s = session(retry_after_s=0.5, click_cooldown_s=0.0, max_card_clicks=3)
+        s.update(0.0, Reading())
+        actions = run(s, [self.NOTICE] * 12, start=1.0, step=1.0)
+        # Raised exactly ONCE and then latched -- every later tick is a plain
+        # WAIT, which is what stops it decaying into a DONE.
+        self.assertEqual(actions.count(fs.ESCALATE), 1)
+        self.assertTrue(s.gave_up)
+        self.assertIn("bucket is full", s.reason)
+        self.assertIn("coordinate", s.reason)
+        # ...and it LATCHES: it must never decay into the DONE that walks away.
+        self.assertEqual(s.update(60.0, Reading()), fs.WAIT)
+
+    def test_a_dismissed_notice_re_arms_the_next_one(self):
+        s = session(click_cooldown_s=0.0)
+        s.update(0.0, Reading())
+        self.assertEqual(s.update(1.0, self.NOTICE), fs.CLICK)
+        s.update(2.0, Reading(bucket=(20, 20)))     # gone: ordinary flow again
+        self.assertEqual(s.update(3.0, self.NOTICE), fs.CLICK)
+        self.assertEqual(s.notices_clicked, 2)
+
+    def test_a_skipped_look_is_still_not_a_notice(self):
+        s = session()
+        s.update(0.0, Reading())
+        self.assertEqual(s.update(1.0, None), fs.WAIT)
+        self.assertEqual(s.notices_clicked, 0)
 
 
 class DockEscalationTests(unittest.TestCase):

@@ -1178,6 +1178,48 @@ class VerificationTests(unittest.TestCase):
             ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
         self.assertEqual(len(provider), 0)
 
+    def test_acking_an_unread_card_says_so_out_loud(self) -> None:
+        """An injected task is a task nothing read (user, 2026-08-04).
+
+        `task_on_page` answers False for "no matching card, other cards
+        present" -- the real completion signal, and also exactly what an
+        --inject-task task looks like on its FIRST verify.  So an injected
+        countless hunt acks having achieved nothing and reports the loop
+        closing.  The ack is left alone (injection is a deliberate testing
+        path) but it must not be quiet about it.
+        """
+        verifier = FakeVerifier([ProgressReading(pending=False, error="no bar")])
+        runner, provider, ex = _hunt(1, verifier)
+        said = []
+        ex.log = lambda msg, *a, **k: said.append(str(msg))
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(provider), 0)                  # still acked
+        self.assertTrue(any("never listed" in m for m in said), said)
+
+    def test_a_card_that_was_really_read_acks_without_the_warning(self) -> None:
+        """The discriminator is `raw_lines`, not the verdict."""
+        class _ReadTask:
+            raw_lines = ["WANTED", "4 Pencil Pushers", "Anywhere"]
+
+        runner = FakeRunner()
+        cog = _ReadTask()
+        runner.current_task = cog
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([cog])
+        verifier = FakeVerifier([ProgressReading(pending=False, error="no bar")])
+        ex = _make(runner, provider, resolve_map={cog: _cog_dest(count=1)},
+                   verifier=verifier)
+        ex.pre_update((0.0, 0.0))
+        said = []
+        ex.log = lambda msg, *a, **k: said.append(str(msg))
+        _win(ex)
+        for _ in range(2):
+            ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+        self.assertEqual(len(provider), 0)
+        self.assertFalse(any("never listed" in m for m in said), said)
+
     def test_a_visit_is_never_verified(self) -> None:
         """A visit card has no progress bar; the book cannot answer for it.
 

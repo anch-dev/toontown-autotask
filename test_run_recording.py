@@ -30,6 +30,7 @@ from replay_recording import (
     hud_lines,
     load_telemetry,
     panel_roi_in_frame,
+    reader_health,
     rectangles_touch,
     render_tick,
     run_export,
@@ -972,6 +973,160 @@ class FlightRecorderWiringTests(unittest.TestCase):
         street_runtime.emit_event("auto", {})
         street_runtime.emit_refusal("x", "y")
         street_runtime.pin_moment("z")
+
+
+class ReaderVerdictTelemetryTests(unittest.TestCase):
+    """The READERS' verdicts, beside what the run concluded from them.
+
+    Added 2026-08-05 after an evening spent re-running detectors over saved
+    frames to reconstruct what the bot already knew at the time -- and getting
+    it sampled, because the recorder keeps about one frame a second.
+    """
+
+    class _Detection:
+        """Duck-typed `coordinate_detector.DetectionResult`."""
+
+        def __init__(self, lines, coordinates, confidence=0.9,
+                     baselines=(1, 2, 3, 4), roi=(408, 194, 579, 362)):
+            self.lines = lines
+            self.coordinates = coordinates
+            self.confidence = confidence
+            self.baselines = baselines
+            self.roi = roi
+
+    class _Reading:
+        """Duck-typed `fishing_vision.FishingReading`."""
+
+        def __init__(self, **kw):
+            self.ui_present = kw.get("ui_present", True)
+            self.cast_center = kw.get("cast_center", (400, 440))
+            self.bucket = kw.get("bucket", (3, 20))
+            self.jar = kw.get("jar", 36)
+            self.catch_card = kw.get("catch_card")
+            self.sell_dialogue = kw.get("sell_dialogue")
+            self.bucket_full = kw.get("bucket_full")
+            self.fish = kw.get("fish", ())
+
+    def test_both_records_are_none_safe(self) -> None:
+        self.assertIsNone(street_runtime.coord_detail_record(None))
+        self.assertIsNone(street_runtime.fishing_record(None))
+
+    def test_an_empty_row_is_recorded_as_empty_not_dropped(self) -> None:
+        """The whole point: a row that produced NO number must be visible.
+
+        Live 2026-08-04 the dock's `z` parsed on no frame of two sessions
+        while x/y/h carried the lock. Positional `lines` with an empty string
+        is what makes that one query instead of an investigation.
+        """
+        record = street_runtime.coord_detail_record(self._Detection(
+            lines=("-77.520", "46.980", "", "171.549"),
+            coordinates={"x": -77.52, "y": 46.98, "h": 171.549},
+        ))
+        self.assertEqual(record["lines"], ["-77.520", "46.980", "", "171.549"])
+        self.assertEqual(record["parsed"], ["h", "x", "y"])
+        self.assertEqual(record["roi"], [408, 194, 579, 362])
+
+    def test_rows_found_outruns_rows_parsed_when_a_value_was_refused(self):
+        """FM-42/FM-45: structure found, value rejected -- a different bug
+        from a row nobody saw, and only distinguishable if both are written."""
+        record = street_runtime.coord_detail_record(self._Detection(
+            lines=("-77.520", "46.980", "", ""),
+            coordinates={"x": -77.52, "y": 46.98},
+        ))
+        self.assertEqual(record["rows_found"], 4)
+        self.assertEqual(len(record["parsed"]), 2)
+
+    def test_a_fishing_reading_records_every_channel(self) -> None:
+        record = street_runtime.fishing_record(self._Reading())
+        self.assertTrue(record["ui_present"])
+        self.assertEqual(record["cast_center"], [400, 440])
+        self.assertEqual(record["bucket"], [3, 20])
+        self.assertEqual(record["jar"], 36)
+        self.assertIsNone(record["catch_card"])
+
+    def test_the_columns_land_in_the_telemetry_row(self) -> None:
+        clock = FakeClock()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        recorder = RunRecorder(
+            Path(tmp.name) / "run", entry_point="test", argv=["t"],
+            frame_fps=1000.0, clock=clock,
+        )
+        recorder.record_tick(
+            status="FISHING",
+            coordinate_result=self._Detection(
+                lines=("-77.520", "46.980", "", ""),
+                coordinates={"x": -77.52, "y": 46.98},
+            ),
+            fishing=self._Reading(bucket=(13, 20), jar=0),
+        )
+        recorder.close()
+        rows = load_telemetry(Path(tmp.name) / "run")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["coords"]["parsed"], ["x", "y"])
+        self.assertEqual(rows[0]["fishing"]["bucket"], [13, 20])
+        self.assertEqual(rows[0]["fishing"]["jar"], 0)
+
+    def test_a_tick_that_looked_at_nothing_records_null(self) -> None:
+        """`reading=None` is "I did not look" and must stay that way here:
+        a recorder that repeated the last value would turn every throttled
+        gap into a confident claim about the pond."""
+        clock = FakeClock()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        recorder = RunRecorder(
+            Path(tmp.name) / "run", entry_point="test", argv=["t"],
+            frame_fps=1000.0, clock=clock,
+        )
+        recorder.record_tick(status="DRIVING")
+        recorder.close()
+        row = load_telemetry(Path(tmp.name) / "run")[0]
+        self.assertIsNone(row["coords"])
+        self.assertIsNone(row["fishing"])
+
+
+class ReaderHealthTests(unittest.TestCase):
+    """A row that never parses must be visible without an investigation."""
+
+    @staticmethod
+    def _tick(lines, parsed, rows_found=4):
+        return {"coords": {"lines": list(lines), "parsed": list(parsed),
+                           "confidence": 0.9, "rows_found": rows_found,
+                           "roi": [0, 0, 1, 1]}}
+
+    def test_a_row_that_never_parsed_shows_a_zero_rate(self) -> None:
+        ticks = [self._tick(("-77.5", "46.9", "", "171.5"), ("x", "y", "h"))
+                 for _ in range(50)]
+        health = reader_health(ticks)
+        self.assertEqual(health["coord_ticks"], 50)
+        self.assertEqual(health["rows"]["z"]["parsed"], 0)
+        self.assertEqual(health["rows"]["z"]["rate"], 0.0)
+        self.assertEqual(health["rows"]["x"]["rate"], 1.0)
+
+    def test_structure_found_but_refused_is_counted_separately(self) -> None:
+        """FM-42/FM-45: a row seen and rejected is not a row nobody saw."""
+        ticks = [self._tick(("-77.5", "46.9", "", ""), ("x", "y"),
+                            rows_found=4)] * 10
+        health = reader_health(ticks)
+        self.assertEqual(health["rows_refused"], 20)   # 2 refused x 10 ticks
+
+    def test_a_recording_from_before_the_column_reports_zero_not_error(self):
+        """Additive schema: old recordings must still analyze."""
+        health = reader_health([{"fix": {"ready": True}}, {}])
+        self.assertEqual(health["coord_ticks"], 0)
+        self.assertEqual(health["fishing_looks"], 0)
+        self.assertEqual(health["rows"]["x"]["rate"], 0.0)
+
+    def test_fishing_looks_count_only_ticks_that_looked(self) -> None:
+        ticks = [
+            {"fishing": {"ui_present": True, "bucket": [3, 20], "jar": 36}},
+            {"fishing": {"ui_present": False, "bucket": None, "jar": None}},
+            {},                                    # a throttled tick
+        ]
+        health = reader_health(ticks)
+        self.assertEqual(health["fishing_looks"], 2)
+        self.assertEqual(health["fishing_ui_present"], 1)
+        self.assertEqual(health["fishing_bucket_reads"], 1)
 
 
 class RecorderSerializerTests(unittest.TestCase):

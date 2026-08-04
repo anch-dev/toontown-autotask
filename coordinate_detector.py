@@ -29,6 +29,75 @@ DEFAULT_FONT = Path(__file__).resolve().parent / "fonts" / "impress-bt.ttf"
 TEMPLATE_CHARACTERS = "0123456789"
 NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
+# --- locating the panel ----------------------------------------------------
+# The bubble is white paper, so a candidate is a big near-white blob. The
+# bounds below only have to be loose enough to admit every bubble the game has
+# ever drawn and tight enough that a search returns a handful of boxes rather
+# than every cloud in the sky: the real discrimination is done by pointing the
+# reader itself at each candidate (see find_panel_candidates).
+PANEL_WHITE_LEVEL = 205
+PANEL_MIN_WIDTH = 70
+PANEL_MIN_HEIGHT = 70
+PANEL_MAX_WIDTH_FRAC = 0.60
+PANEL_MAX_HEIGHT_FRAC = 0.70
+PANEL_SEARCH_BAND = (0.0, 0.85)          # fractions of frame height
+
+
+def find_panel_candidates(
+    image: np.ndarray,
+    *,
+    limit: int = 4,
+    pad: int = 2,
+) -> list[tuple[int, int, int, int]]:
+    """Boxes that might be the F1 coordinate bubble, biggest first.
+
+    The shipped ROI is a FIXED rectangle calibrated on one camera, and the
+    bubble is a billboard over the toon's head: it moves and it SCALES.  When
+    it renders somewhere else the reader sees an empty window and reports the
+    coordinates lost forever, which is FM-51 -- so a caller that has come up
+    empty asks here for somewhere else to look.
+
+    This is deliberately a cheap, generous shortlist of white blobs and NOT a
+    classifier.  Telling the coordinate bubble from a speech balloon, a
+    nametag or a book page is a solved problem in this codebase -- run
+    :meth:`CoordinateDetector.detect` on the box and see whether four rows of
+    ``int.ddd`` come out, which is the same trick ``indoor_ui.detect_dialogue``
+    uses in reverse to reject the coordinate bubble.  Nothing but the real
+    panel produces those rows.
+    """
+    if image is None or image.size == 0:
+        return []
+    height, width = image.shape[:2]
+    top = int(height * PANEL_SEARCH_BAND[0])
+    bottom = int(height * PANEL_SEARCH_BAND[1])
+    band = image[top:bottom]
+    if band.size == 0:
+        return []
+    if band.ndim == 3:
+        white = np.all(band >= PANEL_WHITE_LEVEL, axis=2)
+    else:
+        white = band >= PANEL_WHITE_LEVEL
+    mask = white.astype(np.uint8)
+    # The text punches holes in the paper; close them so the paper is one blob.
+    mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    count, _, stats, _ = cv.connectedComponentsWithStats(mask, 8)
+    boxes: list[tuple[int, tuple[int, int, int, int]]] = []
+    for index in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[index][:5])
+        if w < PANEL_MIN_WIDTH or h < PANEL_MIN_HEIGHT:
+            continue
+        if w > width * PANEL_MAX_WIDTH_FRAC or h > height * PANEL_MAX_HEIGHT_FRAC:
+            continue
+        box = (
+            max(0, x - pad),
+            max(0, y + top - pad),
+            min(width, x + w + pad),
+            min(height, y + top + h + pad),
+        )
+        boxes.append((area, box))
+    boxes.sort(key=lambda item: item[0], reverse=True)
+    return [box for _, box in boxes[:limit]]
+
 
 @dataclass(frozen=True)
 class GlyphMatch:

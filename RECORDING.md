@@ -59,7 +59,47 @@ summary (heading_bias, raw_bias, engaged, blocked, forward_allowed,
 total_threat, away_direction, hold_turn, escaping, plus the gap-planner
 keys `gaps` — free bearing intervals in degrees — and `context_used`), the
 actual key state, cog inference ms, and loop ms. Any piece that does not
-exist on a given tick is `null`. Since the VFH gap-planner rework,
+exist on a given tick is `null`.
+
+**`coords` and `fishing` — what the READERS saw, 2026-08-05.** Everything
+above is what the run *concluded*; these two are what the screen actually
+offered, which is a different question and an expensive one to answer
+afterwards. Reconstructing it means re-running detectors over saved frames,
+and the recorder keeps roughly one frame a second — so the reconstruction is
+slow, sampled, and for the small-glyph readers **impossible**: measured
+2026-08-04, `read_bucket` returns None on a recorded JPEG and `(3, 20)` on a
+lossless capture of the same UI.
+
+* `coords` — `lines` (the per-row text in x/y/z/h order, with an **empty
+  string** for a row that produced no number), `parsed` (which rows became
+  values, by name), `confidence`, `rows_found` (how many rows the detector
+  found *structure* for) and `roi`. `rows_found` above `len(parsed)` is the
+  FM-42/FM-45 case — the row was there and its value was refused — which is a
+  different bug from a row nobody saw.
+* `fishing` — `ui_present`, `cast_center`, `bucket`, `jar`, `catch_card`,
+  `sell_dialogue`, `bucket_full`, `fish`. **Null means the tick did not
+  look**, never "nothing was there": the scan is throttled and a recorder
+  that repeated the last reading would turn every gap into a confident claim
+  about the pond.
+
+What they are for, and the column proved it on its first run. Through the
+2026-08-04 sessions the fishing trip kept losing its coordinate lock on the
+dock, and the diagnosis had to be reconstructed from a handful of recorded
+JPEGs — which said the `z` row never parsed there. **That was wrong, and
+wrong in exactly the way this column exists to prevent.** With per-tick
+verdicts, sliced to ticks whose status mentions FISHING (10 496 of them):
+
+```
+x: 89.9%   y: 93.5%   z: 90.0%   h: 32.3%
+```
+
+`h` is the crippled row, `z` is fine, and the trip was running on a 3-of-4
+margin that collapsed whenever anything took the spare. The JPEG sample had
+mislead because the recorded frames are lossier than what the bot sees — the
+same trap the note above warns about. `replay_recording.py`'s **READER
+VERDICTS** block now prints these rates and flags any row that NEVER parsed.
+The printed rates are run-wide, so slice by `mission_state` / `status` when a
+reader only fails somewhere specific, as the dock does. Since the VFH gap-planner rework,
 `heading_bias` means `chosen_target_bearing - route_heading_error` (adding
 it to the unbiased command's error reproduces the planner's chosen bearing)
 and `escaping` is always false (kept for schema compatibility; gap
@@ -307,6 +347,10 @@ Old recordings keep replaying — nothing was removed or repurposed.
   there), `"ring"` (flight mode — the frame is only on disk if it was a
   keyframe or got pinned), or null when no frame was captured that tick. The
   `frame` name is issued for every captured frame in both modes.
+- `telemetry.jsonl` gains **`coords`** and **`fishing`** (2026-08-05) — the
+  readers' own verdicts, described under "What gets written". Absent on every
+  older recording, where they read as null; `replay_recording.reader_health`
+  reports zero ticks rather than failing.
 - `manifest.json` gains `mode` (`"full"` / `"flight"`), `event_schema`,
   `events_written`, `event_errors`, `frames_captured` (frames handed to the
   writer, as against `frames_written` = frames on disk), `keyframes_written`,
@@ -363,6 +407,15 @@ All modes take the recording directory as the positional argument.
   one. Near 0% means avoidance "engaged" without ever changing behavior.
 - **Coordinate health** — ready / lost / cached-heading percentages, to
   separate perception problems from avoidance problems.
+- **Reader verdicts** (2026-08-05) — the per-ROW parse rate for the
+  coordinate panel (`x`/`y`/`z`/`h`), a **`<-- NEVER PARSED`** flag on any
+  row that produced no number all run, the count of rows found-but-refused
+  (FM-42/FM-45's "structure there, value rejected"), and the fishing
+  reader's looks / UI-present / bucket / jar counts. "Coordinates degraded"
+  tells you the pose was short; this tells you *which row* was missing,
+  which is the question that actually leads somewhere. Reads the additive
+  `coords` / `fishing` columns, so pre-2026-08-05 recordings report zero
+  ticks here rather than failing.
 
 ### `--view`: interactive frame stepper
 

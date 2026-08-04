@@ -621,6 +621,80 @@ class TestBookResetHandler(unittest.TestCase):
         result = drive_reset(handler, snap)
         self.assertEqual(result.status, HandlerResult.ESCALATE)
 
+    # -- FM-55: the bot must never be unaware it is at its estate -----------
+
+    class _EstateResult:
+        """A machine whose reset ends with the toon still at the estate."""
+
+        BUSY = br.BookResetMachine.BUSY
+        DONE = br.BookResetMachine.DONE
+
+        def __init__(self, *a, **k):
+            self.result = br.BookResetResult(
+                False, False, True, None,
+                "clicked Back to Playground; blackout not confirmed",
+                at_estate=True,
+            )
+
+        def advance(self):
+            return self.DONE
+
+    def _estate_handler(self):
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        handler._machine_cls = self._EstateResult
+        return handler
+
+    def test_a_reset_that_leaves_the_toon_at_the_estate_retries_from_there(self):
+        """Escalating hands a lost toon back to the mission layer (FM-55)."""
+        handler = self._estate_handler()
+        snap = self._snap()
+        handler.enter(snap)
+        handler._machine = self._EstateResult()
+        result = handler.step(snap)
+        self.assertEqual(result.status, HandlerResult.BUSY)
+        self.assertEqual(handler._estate_retries, 1)
+
+    def test_the_estate_retry_is_bounded_and_says_where_the_toon_is(self):
+        handler = self._estate_handler()
+        snap = self._snap()
+        handler.enter(snap)
+        for _ in range(br.BookResetHandler.MAX_ESTATE_RETRIES + 1):
+            handler._machine = self._EstateResult()
+            result = handler.step(snap)
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+        self.assertIn("ESTATE", result.detail)
+        self.assertIn("at home", result.detail)
+
+    def test_an_ordinary_failure_still_escalates_at_once(self):
+        """`at_estate` is the discriminator; nothing else changed."""
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        snap = self._snap()
+        handler.enter(snap)
+
+        class _PlainFailure(self._EstateResult):
+            def __init__(self, *a, **k):
+                self.result = br.BookResetResult(
+                    False, False, True, None, "could not reach map page")
+
+        handler._machine = _PlainFailure()
+        result = handler.step(snap)
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+        self.assertEqual(handler._estate_retries, 0)
+
+    def test_a_confirmed_teleport_out_of_the_estate_is_not_at_estate(self):
+        """Going home and then leaving is the detour WORKING, not a failure."""
+        machine = br.BookResetMachine(
+            br.BookResetActions(
+                capture_fn=lambda: make_frame(is_open=True, is_map=True),
+                dry_run=True, click_delay=0, sleep_fn=lambda s: None,
+                log=lambda *a: None))
+        machine._went_home = True
+        machine._finish(br.BookResetResult(True, True, True, None, "teleported"))
+        self.assertFalse(machine.result.at_estate)
+        machine._went_home = True
+        machine._finish(br.BookResetResult(False, False, True, None, "nope"))
+        self.assertTrue(machine.result.at_estate)
+
     def _handler_with(self, ocr_lines, *, available_graphs):
         acts = br.BookResetActions(
             capture_fn=lambda: make_frame(is_open=True, is_map=True),
@@ -982,7 +1056,7 @@ class TestOptionsIconGuard(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
                          "cv2 or the battle-wait capture missing")
-    def test_machine_holds_instead_of_clicking_the_phone(self):
+    def test_machine_defers_instead_of_clicking_the_phone(self):
         frame = self._battle_frame()
         clicks = []
         clock = FakeClock()
@@ -993,17 +1067,20 @@ class TestOptionsIconGuard(unittest.TestCase):
             sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
         machine = br.BookResetMachine(acts)
         for _ in range(5):
-            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            self.assertEqual(machine.advance(), br.BookResetMachine.DEFER)
             clock.t += 1.0
         self.assertEqual(clicks, [], "clicked the corner at the Options phone")
 
     @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
                          "cv2 or the battle-wait capture missing")
-    def test_machine_holds_indefinitely_while_the_corner_is_unserved(self):
-        # The hold has NO timeout: the game hides the icon exactly while
-        # something another detector owns is happening (battle forming, door
-        # or tunnel transition), so the machine waits it out -- however long
-        # -- rather than escalating into clicks the game will not serve.
+    def test_machine_defers_forever_while_the_corner_is_unserved(self):
+        # Never escalates and never clicks, however long the corner stays
+        # unserved: the game hides the icon exactly while something another
+        # detector owns is happening (battle forming, door or tunnel
+        # transition), and a timer here would fire at the moments patience
+        # fixes for free.  What CHANGED is where the waiting happens -- DEFER
+        # hands the tick back to the runner instead of holding inside RESET,
+        # where no detector is polled and no battle can be entered.
         frame = self._battle_frame()
         clicks = []
         clock = FakeClock()
@@ -1015,10 +1092,34 @@ class TestOptionsIconGuard(unittest.TestCase):
             sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
         machine = br.BookResetMachine(acts)
         for _ in range(10):
-            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            self.assertEqual(machine.advance(), br.BookResetMachine.DEFER)
             clock.t += 120.0                       # far past any old timeout
         self.assertIsNone(machine.result, "escalated instead of waiting")
         self.assertEqual(clicks, [], "clicked an unconfirmed corner")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
+                         "cv2 or the battle-wait capture missing")
+    def test_a_machine_that_has_clicked_holds_rather_than_defers(self):
+        # DEFER's precondition is "nothing has been touched".  Once a corner
+        # click is out and awaiting confirmation, the machine owns screen
+        # state that the runner cannot see, so an icon that vanishes now must
+        # HOLD -- handing the tick back could leave an opened book over the F1
+        # panel with nobody expecting it.
+        frame = self._battle_frame()
+        good = make_frame(is_open=False, is_map=False)
+        state = {"served": True}
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: good if state["served"] else frame,
+            click_fn=lambda x, y: None,
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        machine.advance()                       # clicks "open book"
+        self.assertFalse(machine.untouched, "no click was issued")
+        state["served"] = False
+        clock.t += 120.0
+        self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
 
     @unittest.skipUnless(HAVE_CV2 and os.path.exists(BATTLE_WAIT_IMG),
                          "cv2 or the battle-wait capture missing")
@@ -1036,7 +1137,7 @@ class TestOptionsIconGuard(unittest.TestCase):
             sleep_fn=lambda s: None, log=lambda *a: None)
         machine = br.BookResetMachine(acts)
         for _ in range(3):
-            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            self.assertEqual(machine.advance(), br.BookResetMachine.DEFER)
         self.assertEqual(game.clicks, [])
         state["battle"] = False
         for _ in range(40):
@@ -1083,11 +1184,16 @@ class TestOptionsIconGuard(unittest.TestCase):
         self.assertFalse(acts.open_book())
         self.assertEqual(clicks, [], "gave up but still clicked the phone")
 
-    def test_handler_holds_while_a_battle_is_on_screen(self):
+    def test_handler_defers_while_a_battle_is_on_screen(self):
         # snapshot.battle (the red gag panel) preempts the reset: battle entry
         # does not preempt RESET at the FSM level, so the handler itself must
         # respect a fight the guard's corner check cannot see (mid-battle the
         # phone rides ABOVE the timer, outside the corner window).
+        #
+        # With the book not yet opened it DEFERS rather than holding: holding
+        # here is what left the toon standing in a fight nothing was fighting
+        # (RESET polls no detectors and BATTLE_ENTRY_STATES excludes it), so
+        # the tick goes back to the runner, which can enter BATTLE.
         acts = br.BookResetActions(
             capture_fn=lambda: make_frame(is_open=True, is_map=True),
             ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
@@ -1099,7 +1205,7 @@ class TestOptionsIconGuard(unittest.TestCase):
         handler.enter(snap_battle)
         for _ in range(3):
             self.assertEqual(handler.step(snap_battle).status,
-                             HandlerResult.BUSY)
+                             HandlerResult.DEFER)
         self.assertIsNone(handler._machine, "the reset ran during a battle")
         snap_clear = TickSnapshot(now=1.0, state="RESET", leg_index=0,
                                   leg_description="leg", battle=False)
@@ -1168,10 +1274,11 @@ class TestBookIconGate(unittest.TestCase):
                 self.assertFalse(br.corner_serves_book(blank))
 
     @unittest.skipUnless(HAVE_CV2, "cv2 missing")
-    def test_machine_holds_on_an_unconfirmed_corner(self):
+    def test_machine_defers_on_an_unconfirmed_corner(self):
         # A corner showing neither icon state nor the phone (a fade, an
-        # unknown UI) is not clicked and not escalated: the machine waits for
-        # whatever hid the icon to resolve through its own channel.
+        # unknown UI) is not clicked and not escalated: the machine hands the
+        # tick back and lets whatever hid the icon resolve through its own
+        # channel.
         blank = np.full((600, 800, 3), 140, np.uint8)
         clicks = []
         clock = FakeClock()
@@ -1182,7 +1289,7 @@ class TestBookIconGate(unittest.TestCase):
             sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
         machine = br.BookResetMachine(acts)
         for _ in range(8):
-            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            self.assertEqual(machine.advance(), br.BookResetMachine.DEFER)
             clock.t += 300.0
         self.assertIsNone(machine.result, "escalated instead of waiting")
         self.assertEqual(clicks, [], "clicked an unconfirmed corner")

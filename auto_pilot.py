@@ -112,6 +112,15 @@ def is_runnable(option: Any) -> bool:
     return bool(getattr(getattr(option, "destination", None), "resolvable", False))
 
 
+def is_injected(option: Any) -> bool:
+    """Did this option come from ``--inject-task`` rather than the book?
+
+    ``bot_init.SOURCE_JSON``, matched by value so nothing is imported: this
+    module stays pure stdlib and duck-typed like the rest of its inputs.
+    """
+    return str(getattr(option, "source", "")) == "json"
+
+
 def refusal_reason(option: Any) -> str:
     """Why the resolver will not run ``option`` -- for the park message."""
     destination = getattr(option, "destination", None)
@@ -353,8 +362,23 @@ class AutoPilot:
         return AutoDecision(action, reason=reason)
 
     def _start_the_first_one(self) -> AutoDecision:
+        """Start the first RUNNABLE option -- injected ones first.
+
+        ``bot_init`` appends ``--inject-task`` cards after the book's, which is
+        the right order for a picker a human reads (what the toon really has,
+        then the run's extras) and the wrong one for auto: a run started with
+        ``--inject-task`` brought that card ON PURPOSE, and taking a book task
+        ahead of it means the injected one is never run at all while the book
+        has anything in it. So an injected card is preferred when there is one,
+        and everything after -- the runnable test, the repeat guard, the park
+        -- is unchanged.
+        """
         options = self._options or []
-        option = next((o for o in options if is_runnable(o)), None)
+        runnable = [option for option in options if is_runnable(option)]
+        option = next(
+            (o for o in runnable if is_injected(o)),
+            runnable[0] if runnable else None,
+        )
         if option is None:
             return self._park(self._nothing_runnable(options))
         label = option_label(option)

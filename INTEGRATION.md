@@ -107,7 +107,10 @@ the toon still standing on the street, so `_active_handler(RETURNING)` returns
   (a RESET that reports `done()` parks in `IDLE` with controls off instead;
   if it carries `reset_graph`, the active leg is first switched onto that
   playground graph with graph/reset/replan edges raised — FM-10);
-  `HandlerResult.escalate()` → `RESET` (or `FAILED` if already in `RESET`).
+  `HandlerResult.escalate()` → `RESET` (or `FAILED` if already in `RESET`);
+  `HandlerResult.defer()` → **back to the state the anomaly fired from**, with
+  that state's clocks restored rather than restamped, and no `handler_outcome`
+  / `reset` event (see the `DEFER` note under `HandlerResult` below).
 - Out of `RETURNING`: `done()` **advances** the leg via `_advance(via_transition=
   True)` → `TRANSITION` (a landed teleport is an arrival, not a recovery: the
   mission carries on at the next leg, which `Mission.__post_init__` requires to
@@ -206,7 +209,7 @@ class LowLaffWatchdog:
 
 ### `HandlerResult` (frozen dataclass)
 ```
-status: "BUSY" | "DONE" | "ESCALATE"    (class consts BUSY/DONE/ESCALATE)
+status: "BUSY" | "DONE" | "ESCALATE" | "DEFER"   (class consts of those names)
 release_keys: bool = True    # BUSY: release all movement keys this tick
 hold_forward: bool = False   # BUSY: hold the forward key
 command: ControlCommand | None = None   # BUSY: full steering override
@@ -219,7 +222,39 @@ jump: bool = False           # BUSY: hold the JUMP key (Ctrl) this tick
 ```
 Constructors: `HandlerResult.busy(release_keys=, hold_forward=, command=,
 detail=, wiggle_forward=, wiggle_turn=, jump=)`, `HandlerResult.done(detail="",
-*, reset_graph=None, reset_area=None)`, `HandlerResult.escalate(detail="")`.
+*, reset_graph=None, reset_area=None)`, `HandlerResult.escalate(detail="")`,
+`HandlerResult.defer(detail="")`.
+
+`DEFER` (additive, 2026-08-05) is *"I cannot start and I have changed nothing —
+give the tick back"*. It exists because **a recovery whose only tool is blocked
+by its own trigger is not a recovery, it is a way of dropping out of the loop**.
+The book reset forced it: the game hides the Shticker book icon exactly while a
+battle is forming, a transition is running or the reward screen is up, so the
+reset held at its OPEN stage — and it held in a state where `_poll_detectors`
+never runs (detectors are polled only in `DRIVING`) and `BATTLE_ENTRY_STATES`
+excludes `RESET`. A fight that started during that hold was therefore never
+fought: the toon stood with its keys released until it went sad (FM-58). What
+makes handing back safe is that the states hiding the icon are very nearly the
+states where the game ignores movement input; the exception is the icon
+template's own miss-safe false negatives, where the toon really can move and
+really should keep driving.
+
+Three rules, all load-bearing:
+- **Only before the handler has touched anything.** `BookResetMachine.untouched`
+  is the precondition: still at OPEN, book never opened, not even a corner click
+  awaiting confirmation. Once the reset owns screen state — most sharply an open
+  book over the F1 panel — it must HOLD, or the run drives blind.
+- **Restore, don't re-enter.** The runner puts back `state_entered` /
+  `_last_progress` / `_best_distance` as they were. Going through `_enter` would
+  restamp them, a wedged toon would re-earn the stall window every lap, and the
+  deferral would eat the very watchdog it came from.
+- **A defer is not an attempt.** It emits `handler_defer` only — no
+  `handler_outcome`, no `reset` — so `max_resets` and the executor's reset
+  accounting are untouched. It also does not raise `replan`/`reset` pendings.
+
+With no recorded origin (`RETURNING`, or a handler entered by a direct caller)
+a DEFER degrades to the pre-DEFER hold. Repeat fires of the same anomaly while
+an episode is open are logged once and then every ~30 s, and pinned once.
 
 `jump` (additive, 2026-08-02) is deliberately **not** part of `ControlCommand`:
 that dataclass is the follower/avoidance seam and its shape is read by the

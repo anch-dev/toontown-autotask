@@ -9,6 +9,173 @@ Figure out where to go, go there, repeat — with task OCR deciding the
 destination, graph navigation getting there, cog detection avoiding (or
 seeking) fights, and a state machine noticing when anything goes wrong.
 
+## A recovery that cannot start now hands the tick back (2026-08-05, offline)
+
+From a design question rather than a crash: *should recovery mode even happen
+if the Shticker book — or "RUN" — isn't available?* The bot's answer used to be
+"enter the recovery, then wait inside it until the tool comes back". Reading
+the FSM says why that is worse than it looks. `_poll_detectors` is called in
+exactly one branch (`elif self.state == self.DRIVING`) and
+`BATTLE_ENTRY_STATES` excludes `RESET`, so the hold happens in a state that
+polls no watchdogs and cannot enter a fight — and the game hides the book icon
+*precisely* while a battle is forming. A stall firing into a forming battle
+therefore parked the toon inside RESET for the whole fight, picking no gag,
+with LOW_LAFF disarmed, until it went sad. The battle handler had the same
+shape from the other side: an unresolved fight (RUN not clickable) escalated
+into a reset the game will not serve mid-battle, with nothing left fighting.
+
+**A recovery whose only tool is blocked by its own trigger is not a recovery —
+it is a way of dropping out of the loop.** The fix is a fourth handler outcome,
+`HandlerResult.DEFER`: *I cannot start and I have changed nothing, give the
+tick back*. The runner restores the pre-anomaly state — restoring its clocks,
+not restamping them, or a wedged toon re-earns its stall window every lap and
+the deferral eats the watchdog that fired — and emits no `handler_outcome` and
+no `reset`, so no recovery budget is spent on a recovery that never ran.
+Deferring to `DRIVING` is not a fallback but the point: it is the only state
+that can observe, and `_battle_ticks` accumulates above the state dispatch, so
+a fight confirmed during the churn is entered on the very next tick.
+
+Bounds: legal only while `BookResetMachine.untouched` (an open book covers the
+F1 panel, so a reset that owns screen state must still HOLD); with no recorded
+origin — `RETURNING`, a direct caller — a DEFER degrades to the old hold; and
+`BattleHandler` re-enters the fight loop on an unresolved fight with the UI
+still up, bounded by `max_attempts` 3.
+
+Deliberately not fixed: a blind window that ends with the toon RELOCATED is not
+noticed on the way back (only the book can answer "which area am I in"), so it
+converges the slow way via RECOVER_LOCALIZATION → RESET and an FM-31 estate
+detour. It recovers, so it was left alone.
+
+Offline: 12 new tests, full suite 2435 green but for the four documented
+inherited failures. FM-58 has the detail. **Wants a live read** — the real rate
+of book-icon false negatives, and whether the churn stays this quiet on a
+street.
+
+## Live validation log — 2026-08-04 (fishing: the pale Cast disc, FM-56)
+
+One run, `recordings/20260804-210127-flight`. The bot drove to the TTC pond in
+6s, acquired the fishing UI, and fished — and then ended the bucket **twice**
+with `off the dock - the fishing UI closed` while the UI was plainly up
+(`rec_15977218.jpg`: Cast button, jar 36, bucket 2/20, exit X, timer 39,
+coordinates readable). Both exits cascaded identically — the toon cannot walk
+while the UI pins it, an in-flight cast's catch card landed over the F1 panel,
+and the leg went blind: STALLED → 6 unstick rounds → RECOVER DOOR →
+PLAN_FAILED → `gave up after 3 resets back to the playground`, 10 fish lost.
+
+**FM-56**: the Cast disc has a THIRD state — pale, drawn while the toon is
+mid-swing, red-hue pixels at sat 82-114 against 176-255 settled. `ui_present`
+is that one widget, so a fade outliving the 2.5s grace reads as the UI
+closing. Normally the fade is one frame (9 of 10 occurrences across six
+recorded sessions); the tenth latched for 4.11s. Fixed at the vision layer:
+`CAST_MIN_SAT` 140 → 80 **plus** a dialogue veto, because saturation alone
+cannot separate a pale disc from the cream dialogues' own red close buttons
+(the notice's appears at 115, the sell panel's at 110, both above the 90 the
+pale disc needs) — position can, since the real disc is inside no panel on all
+seven captures that draw it. Shipped detector measures **3 543 false
+positives (4.98%)** over the 71 105 pre-fishing frames, *better* than the
+3 555 (5.00%) of the rule it replaces; pale absence runs over the recorded
+dock sessions go 10 → 0.
+
+Two things that only measurement caught: `exit_point` looked like the ideal
+independent witness and is a **constant** (71 105 hits on 71 105 non-fishing
+frames), and recorded JPEGs are lossier than the live feed — `read_bucket`
+returns None on a recording frame and (3, 20) on a lossless capture of the
+same UI.
+
+**Where fishing actually stands.** The trip runs end to end as far as it can:
+two runs (`20260804-200805`, `20260804-221030`) drove out, fished, walked to
+the fisherman and **sold the bucket in one click**. What no run has reached is
+`VERIFY`, and that is not a maturity gap but a property of the harness — see
+below. `request_stop()` is still unwired. Four of the six fishing failure
+modes so far (FM-52, FM-53, FM-56 and FM-56's cascade) are one weakness
+wearing different hats — the session keys "is this screen up / where am I" on
+single small landmarks, and the dock is where modals, cards and animations
+keep landing on top of them.
+
+**But that phase census says nothing about the back half, and reading it as
+if it did was an error — user, 2026-08-04.** Every one of these runs was
+driven by `--inject-task inject_fishing_task.json`, and **completion comes
+from reading a REAL card in the book**. The toon has no fishing task: INIT
+read `tasks=4` and its real slots hold *Deliver A Package* (slot 1, which the
+injected task also claims) and *Defeat 4 Pencil Pushers* (slot 2).
+
+There are **two** places an injected task auto-acks, and the runs take the
+first:
+
+* `_begin_verify` — `verifier.can_verify(task)` refuses a task the book does
+  not carry, so the trip acks WITHOUT ever entering VERIFY. Measured: the
+  ack lands **16 ms** after the sell click, with no book opened and no
+  `panel_blocked`. This is documented at the method and is why the phase
+  census shows no VERIFY.
+* `task_on_page` → `pending is False` — had it got that far, a Goldfish card
+  absent from a page holding other cards reads as "replaced by its turn-in
+  card", i.e. finished.
+
+So VERIFY under injection is not merely unreached: **both routes end in a
+completion nothing checked**, which is more dangerous than a visible failure,
+since a run reporting "the loop closed" is exactly what nobody re-checks.
+Both now log a WARNING naming the ack as unverified.
+
+The tell was in the INIT log all along and went unread: the injected option
+prints `raw_lines=[] raw_fields=set() field_confidence={} confidence=1.0`
+beside real cards carrying populated `raw_lines` at confidence 0.597 and
+0.960. **An injected task is a task nothing read.**
+
+So: injection validates the trip out to the dock, the bucket and the sale.
+Anything at or past VERIFY needs a genuine fishing ToonTask picked up in
+game and a run with no `--inject-task`.
+
+The session then lost the TTR connection; after reconnecting, two more runs.
+
+**Run 2 never moved the toon at all** — `WARNING: could not focus Toontown`.
+`DXCamCapture.focus()` was a bare `SetForegroundWindow`, which Windows refuses
+to a process that neither owns the foreground nor has just synthesised input,
+so a bot launched from a background shell (or one whose own dashboard window
+took focus on creation) silently got nothing: every arrow key landed elsewhere,
+the leg reported `no progress for 20s`, and the run reset in a loop having
+never walked a step. `focus()` now falls back to the documented stray-ALT-press
+workaround and retries; measured against the live window it goes False → True,
+and run 3 logged the warning once at startup and never again.
+
+**Run 4 verified FM-56 live and moved the frontier.** With the pods free the
+bot fished **48 casts** with no false "the fishing UI closed" — where the same
+code had died at 14 and 20 casts before the fix — and ended the bucket
+honestly on the documented condition: `only 0 jellybean(s) left - a cast costs
+1`, bucket 13/20. It then clicked the exit X, left the dock, and the SELL WALK
+went blind: COORDS_LOST → reset, three times, and the laps after it could not
+re-acquire either (`no coordinate lock within 15s`).
+
+That last part is NOT a fishing bug, and it is the next thing to look at: on
+the dock the F1 panel is read on a 3-of-4 margin, and run 4 lost the spare.
+
+**Which row is weak was got WRONG first, and the fix for that is the reason
+per-tick reader telemetry landed the next day.** Re-running the detector over
+two recorded JPEGs said the `z` row never parsed. The `coords` column, over
+the **10 496** ticks whose status mentions FISHING, says otherwise:
+
+```
+x: 89.9%   y: 93.5%   z: 90.0%   h: 32.3%
+```
+
+`h` is the crippled row and `z` is fine. The JPEG sample misled because
+recorded frames are lossier than what the bot sees — the same trap that makes
+`read_bucket` return None on a recording and (3, 20) on a lossless capture of
+the same UI. Fixing `h` on the dock's taller panel is the open work, and
+CLAUDE.md's FM-42 warnings about that reader apply.
+
+Worth noting for anyone re-running: after the reconnect the toon came back in a
+**different district** (`Splat Summit`, having been `Zapwood` all evening),
+which changes who else is standing on the pods.
+
+**Run 3 is FM-57**, and it answers the standing "occupied dock" question with a
+no: another player was standing on `fishing-pod-1`, the toon arrived on the
+spot (0.694 units off the node) and was ejected 2.2 units in a single 16 ms
+tick, and the give-up blamed it for "standing on the dock already". TTC's pond
+has several pods; `graphs.json` has one. The diagnosis is fixed; the remedy
+(graph the other pods, or wait for a free one) is not, and is the open item.
+`--auto`'s repeat guard ended the run honestly — *"started ... 3 times and the
+task list never changed"* — which is the stand-down working as designed.
+
 ## Live validation log — 2026-07-26 (INIT → START, TTC playground)
 
 First real end-to-end run of the dashboard workflow. INIT now reads the
@@ -2535,10 +2702,67 @@ Three pieces landed together, all offline, full suite green:
       sheets + summary.md, sized so an AI agent understands an incident in
       ~3 file reads. Verified end-to-end on a synthetic flight run and on
       real recording 20260802-223651.
-- [ ] **Live validation**: a real --auto session with flight recording on.
-      Watch: recording overhead in the perf line, pin count and disk use,
-      and whether the pinned windows actually contain the interesting
-      seconds (the pre_s=10 default is a guess).
+- [x] **Live validation** (2026-08-04, three `--auto` sessions). The loop
+      closed on its first outing: the recorder produced the evidence, the
+      evidence produced a measurement, and the measurement closed **FM-16**,
+      open since 2026-07-27 for want of exactly this capture.
+      - **Overhead: not visible.** 29.1-29.7 fps against the 30 cap with the
+        recorder on (`bot 5.2-14.8 ms`, worst tick 27-116 ms), i.e. within
+        the noise of the cv dashboard's own 11-12 ms. The one 22.2 fps line
+        is the first sample of a run, paddle warm-up included.
+      - **Disk: 33 MB of JPEG over 73 s** (489 frames, mean 66 KB) - and
+        that is ~4.6 fps averaged, not the 1 fps keyframe design, because
+        four separate pin bursts covered half the run. A run that pins
+        rarely will be far cheaper; a run in trouble costs ~27 MB/min.
+      - **The pin windows did contain the interesting seconds** - inside a
+        burst the median frame gap is **94 ms** and every failure/reset had
+        footage either side. Two caveats, both worth fixing:
+        **(a)** the burst delivers ~10.6 fps, not the nominal 15, and the
+        `pin` event's own `frames` count (679) overstates what reached disk
+        (275 in the window) by 2.5x - an agent sizing a montage off that
+        field will expect footage that is not there;
+        **(b)** a **killed** run loses its in-flight `pin` events and its
+        `recorder_stop` summary entirely, because both are written when the
+        burst/run ENDS. Run 20260804-180412 has two dense bursts on disk
+        (55-65 s, 66-74 s, 184 frames) that no `pin` event names, so
+        `--list` shows one incident where there were two, and there is no
+        exit summary to read overhead off. Flush pending bursts on SIGTERM.
+- [x] **Second live session (2026-08-04, the fishing loop).** Three `--auto`
+      runs driven by Claude end to end — start the bot, tail `events.jsonl`,
+      react to the incident, `watch_incident` the pixels, measure, fix,
+      re-run. It found **three** bugs in a bit over an hour, and the third is
+      the one that matters most about the method: the FM-52 fix *looked* like
+      it had failed (the same COORDS_LOST cascade came back), and it was the
+      MEASUREMENT — `detect_sell_dialogue` firing on 0 of 376 frames where it
+      had fired on 283 of 338 the run before — that said "different cause",
+      not a second look at the code. FM-51 / FM-52 / FM-53.
+      - **Overhead: 0.28 ms/tick**, 24.6-27.4 fps against the 30 cap
+        (`bot 8.8-13.7 ms`, dashboard 11.5-12.4). Same "invisible" verdict as
+        the first session.
+      - **Disk, with no pins at all: 5.3 MB/min** — 268 frames over 295 s,
+        **0.91 fps**, i.e. the 1 fps keyframe design rate exactly. That is the
+        other end of the first session's 27 MB/min and it brackets the cost:
+        a healthy run is ~5 MB/min, a run in trouble ~5x that.
+      - **The ±10 s pin windows did contain the interesting seconds**, again:
+        every incident diagnosed here was diagnosed off pinned footage, and
+        the FM-53 sheet caught the modal appearing 3.9 s before the walk began.
+      - **A CRASH pinned nothing** — the run that died on FM-51 exited
+        `0 pinned, 0 pins`, so its fatal second had only 1 fps keyframes.
+        Every other give-up pins; this was the gap. `navigate_mission`'s crash
+        handler now calls `pin_moment(post_s=0)` before `close()`, which
+        finalizes a live pin while the event stream is still open.
+      - Caveat (b) from the first session **reconfirmed and still open**: a
+        killed run loses its `recorder_stop` summary, so two of these three
+        runs have no exit line to read overhead from.
+      - The session ran to **eight** live runs and **five** failure modes,
+        FM-51 through FM-55. Two things about the method are worth keeping:
+        the measurement caught the agent being wrong **twice** (a predicted
+        "0 false positives" that was really 2015 of 74 465, and a "the arrival
+        radius is too loose" theory that the poses falsified — the failing
+        toon was *closer* to the node than the fishing one), and the user's
+        two interventions (a toon on the dock; the bot must never be unaware
+        it is at home) each named a root cause the evidence supported but the
+        agent had filed as noise.
 - [ ] replay_recording.py --view/--rerun cannot consume flight recordings
       (they assume a frame per tick); watch_incident is the reader for
       those. Extend --rerun to keyframe+pin windows if tuning ever needs it.

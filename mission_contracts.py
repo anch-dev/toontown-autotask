@@ -251,6 +251,38 @@ def wiggle_pulse(elapsed: float, *, on: float, off: float) -> bool:
     return (elapsed % period) < on
 
 
+def sprint_tap(
+    elapsed: float, *, tap: float, gap: float, hold: float, period: float
+) -> bool:
+    """True while forward should be DOWN for a sprint DOUBLE-TAP.
+
+    The wiggle above asks "does anything change if I move?".  This asks the
+    one specific question that clears FM-16: Toontown leaves the camera in its
+    zoomed-out *sprinting* pose when a battle the toon was joining ends before
+    it gets in, and the ONLY input that puts the camera back is a sprint --
+    tap forward, release, hold forward.  A single long pulse is not a sprint,
+    which is exactly why the FM-3 wiggle cannot cure it and the run walks the
+    escalation ladder to a book reset instead.
+
+    Expressed as a level function of the clock, like both wiggle primitives,
+    so the caller holds no state: within each ``period`` the key is down for
+    ``tap``, up for ``gap``, then down for ``hold``.  ``gap`` must span at
+    least one tick or the two taps arrive as one press -- at 30 Hz (33 ms) the
+    shipped 0.12 s is three ticks of margin.
+
+    Measured live 2026-08-04 on a shifted camera: one double-tap took the
+    coordinate bubble from 112x118 px at y=153 back to 182x178 at y=60 -- its
+    calibrated geometry -- and the shipped OCR ROI went from 0 rows parsed to
+    all 4.
+    """
+    if elapsed < 0 or period <= 0:
+        return False
+    phase = elapsed % period
+    if phase < tap:
+        return True
+    return tap + gap <= phase < tap + gap + hold
+
+
 def wiggle_sweep(now: float, *, period: float) -> int:
     """Left/right sweep direction for the forward pulse.
 
@@ -273,7 +305,8 @@ def wiggle_sweep(now: float, *, period: float) -> int:
 class HandlerResult:
     """What a state handler wants to happen after its ``step``.
 
-    ``status`` is one of :data:`BUSY` / :data:`DONE` / :data:`ESCALATE`:
+    ``status`` is one of :data:`BUSY` / :data:`DONE` / :data:`ESCALATE` /
+    :data:`DEFER`:
       * BUSY     - remain in the state; apply ``command`` (or ``hold_forward``
                    / ``release_keys``) this tick.
       * DONE     - the state finished successfully; MissionRunner resumes the
@@ -281,6 +314,36 @@ class HandlerResult:
                    DONE parks the bot in IDLE with controls off instead.
       * ESCALATE - the state could not recover; MissionRunner escalates to
                    RESET (or to FAILED if it was already RESETTING).
+      * DEFER    - the recovery could not even START, and nothing has been
+                   consumed: give the tick back.  MissionRunner restores the
+                   state the run was in before the anomaly fired, WITHOUT
+                   restamping its clocks, and the detector is free to ask
+                   again.
+
+    DEFER exists because a recovery whose only tool is blocked by its own
+    trigger is not a recovery -- it is a way of dropping out of the loop.  The
+    book reset is the case that forced it: the game hides the Shticker book
+    icon exactly while a battle is forming, a transition is running or the
+    reward screen is up, so the reset held indefinitely at its OPEN stage --
+    and it held in a state where ``_poll_detectors`` does not run (detectors
+    are polled only in DRIVING) and ``BATTLE_ENTRY_STATES`` excludes RESET.
+    A fight that started during that hold was therefore never fought: the toon
+    stood with its keys released until it went sad.  Deferring returns the run
+    to DRIVING, which is the only state that can observe -- and because
+    ``_battle_ticks`` accumulates above the state dispatch, a battle already
+    confirmed during the churn is entered on the very next tick.
+
+    Two rules bound it, and both are load-bearing:
+
+      * **Only before the handler has touched anything.**  A reset that has
+        already opened the book must keep holding: the book covers the F1
+        panel, so returning to DRIVING there drives blind.  DEFER means "no
+        state was changed", not "I would rather not".
+      * **A defer is not an attempt.**  It emits no ``handler_outcome`` and no
+        ``reset`` event, so every budget keyed on those (``max_resets``,
+        the executor's reset accounting) is untouched -- spending a recovery
+        budget on a recovery that never ran is how this becomes a slower
+        version of the bug it fixes.
 
     ``command`` lets a handler steer (e.g. door-recovery's 180 + walk
     forward); when None the runner falls back to ``release_keys`` /
@@ -332,6 +395,7 @@ class HandlerResult:
     BUSY = "BUSY"
     DONE = "DONE"
     ESCALATE = "ESCALATE"
+    DEFER = "DEFER"
 
     status: str = BUSY
     release_keys: bool = True
@@ -386,6 +450,16 @@ class HandlerResult:
     @classmethod
     def escalate(cls, detail: str = "") -> "HandlerResult":
         return cls(cls.ESCALATE, release_keys=True, detail=detail)
+
+    @classmethod
+    def defer(cls, detail: str = "") -> "HandlerResult":
+        """"I cannot start and I have changed nothing -- give the tick back."
+
+        Only legal before the handler has touched the game (see the class
+        docstring).  Keys are released for this one tick: the FSM did nothing,
+        and the restored state drives normally from the next tick on.
+        """
+        return cls(cls.DEFER, release_keys=True, detail=detail)
 
 
 @runtime_checkable

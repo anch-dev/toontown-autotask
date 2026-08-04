@@ -15,13 +15,25 @@ What each reader is, and what it refuses
 ----------------------------------------
 
 **The Cast button** (:func:`detect_cast_button`) is the fishing UI's presence
-test, and it is POSITIVE: a saturated-red, near-circular, near-solid disc in a
+test, and it is POSITIVE: a red, near-circular, near-solid disc in a
 band around the toon's chest.  Measured over the six captures that show it, the
 disc is 26-28 x 27-29 px, area 582-606, bbox fill 0.77-0.83, centred within
 0.8 px of (399.6, 440.1).  The three other saturated-red things on a fishing
 frame are all outside the band or the wrong shape -- the jellybean jar's lid
 (60x21 at (176, 508), fill 0.84 but aspect 2.9), the bucket's handle knob
 (14x18 at (681, 544)) and the exit X (18x19 at (751, 567)).
+
+**The disc has THREE states, not two, and the third one is PALE** (FM-56, live
+2026-08-04).  While the cast animation plays -- rod swung back, lure in the
+air -- the client draws it desaturated: the same disc in the same place, red
+hue intact, but its red-hue pixels measure sat 82-114 (median 96) where a
+settled disc measures 176-255 (median 255).  The old floor of 140 called that
+NO DISC, and since ``ui_present`` is this one widget, a fade that outlived the
+session's absence grace ended the bucket and walked the toon off a dock it was
+still pinned to.  Normally the fade is a single frame; it was measured
+latching for 4.1s of consecutive frames, which is what made it fatal.
+:data:`CAST_MIN_SAT` is therefore 80, under the measured 82 -- see the
+constant for the false-positive sweep that priced it.
 
 **The button is GREEN while the mouse is held down.**  All three ``arrowN``
 captures -- the only mid-drag frames we have -- show a bright green sphere
@@ -154,12 +166,34 @@ FONT_PATH = Path(__file__).resolve().parent / "fonts" / "impress-bt.ttf"
 CAST_SEARCH_FRAC = (0.35, 0.60, 0.65, 0.87)
 CAST_HUE_LOW = 8            # red wraps through 0
 CAST_HUE_HIGH = 172
-CAST_MIN_SAT = 140
+# THE DISC HAS A THIRD STATE AND IT IS PALE, NOT ABSENT (FM-56, live
+# 2026-08-04).  While the cast animation plays -- the rod swung back, the lure
+# in the air -- the client draws the disc DESATURATED: same place, same size,
+# same red hue, but its red pixels run sat 82-114 (median 96) against 176-255
+# on a settled one.  At the old floor of 140 that read as no disc at all, and
+# `ui_present` is the disc alone, so a fade outliving the session's 2.5s
+# absence grace ended the bucket and walked the toon off a dock it was still
+# pinned to -- twice in one live run, each time into the blind-walk cascade.
+# 80 sits under the measured 82, and the curve is flat from 110 down to 60 so
+# the margin is free.  Swept over the 71 105 pre-fishing frames the floor on
+# its own would cost 3 555 (5.00%) -> 4 537 (6.38%) false positives, all
+# tunnel transitions whose red street-name text falls in the search band; the
+# dialogue veto in `detect_cast_button` takes back slightly more than that,
+# landing the shipped detector at 3 543 (4.98%) -- better than the rule it
+# replaces AND able to see a pale disc.
+# The GREEN held-mouse state is refused by HUE and is untouched by this.
+CAST_MIN_SAT = 80
 CAST_MIN_VAL = 90
 # Area as a fraction of the whole frame: measured 582-606 px of 480 000.
 CAST_AREA_FRAC = (300.0 / (REF_W * REF_H), 1400.0 / (REF_W * REF_H))
 CAST_ASPECT = (0.72, 1.40)  # measured 26/28 .. 28/27 = 0.93 .. 1.04
 CAST_MIN_FILL = 0.62        # measured 0.77-0.83; the jar lid is 0.84 but 2.9 wide
+# A candidate inside a panel this big is that panel's own button, not the disc
+# (see `detect_cast_button`).  0.02 of the frame = 9 600 px at 800x600: the
+# three dialogues that can cover the dock measure 48 100 (catch card), 61 800
+# ("bucket is full") and 261 600 (sell), while the biggest speck the panel
+# mask finds on a plain dock frame is ~2 000.
+CAST_PANEL_MIN_AREA_FRAC = 0.02
 
 # --- the pond --------------------------------------------------------------
 WATER_HUE = (76, 94)
@@ -295,6 +329,62 @@ TICK_AREA_FRAC = (40.0 / (REF_W * REF_H), 700.0 / (REF_W * REF_H))
 # Where inside the panel to look for the tick, as fractions of the panel bbox.
 _TICK_SEARCH = (0.60, 0.80, 1.05, 1.10)
 
+# --- the "your fish bucket is full" notice ---------------------------------
+# The game's own modal, thrown up on the dock the instant the bucket hits its
+# limit: "Your fish bucket is full. Go sell your fish to the Pet Shop Clerk and
+# come back.", with a red Exit button and NOTHING else -- no Cast disc, no jar,
+# no bucket plaque.  Measured on `reference_ui/fishing/bucket_full.png` (live
+# capture 2026-08-04, the frame FM-53 was diagnosed from): a 303x204 cream card
+# at (249, 222) -- area 0.126 of frame, green ring 0.510 -- with the Exit
+# button at (399, 385), i.e. (0.496, 0.798) of the card.
+#
+# It matters because it COVERS THE F1 COORDINATE READOUT and nothing dismisses
+# it: `detect_cast_button` returns None under it, so the session read it as the
+# fishing UI closing and walked off blind (FM-53).
+#
+# Two existing gates already keep it out of `detect_catch_card` -- it is
+# LANDSCAPE (303/204 = 1.49 against the card's 0.55-1.00) and it hangs too low
+# (y 222 against `CARD_MAX_TOP_FRAC`'s 210) -- and the same landscape/size
+# split is what tells it from the card here.  ONE capture, so the bands are
+# generous around the measurement; what carries the identification is the
+# positive evidence, not the size: the green ring AND a located red button.
+NOTICE_AREA_FRAC = (0.05, 0.25)
+NOTICE_W_FRAC = (0.25, 0.55)        # the sell panel is 0.745 and excluded here
+NOTICE_H_FRAC = (0.22, 0.50)
+NOTICE_ASPECT = (1.15, 2.20)        # measured 1.49; the catch card is 0.78
+NOTICE_EXIT_FRAC = (0.496, 0.798)
+# Where in the card to look for the button, as fractions of its bbox.
+NOTICE_EXIT_SEARCH = (0.25, 0.60, 0.75, 1.00)
+NOTICE_EXIT_AREA_FRAC = (80.0 / (REF_W * REF_H), 900.0 / (REF_W * REF_H))
+NOTICE_EXIT_ASPECT = (0.6, 1.7)     # measured 22x21 = 1.05
+
+# ...and the ring is what actually does the work, at its OWN threshold rather
+# than the shared `PANEL_MIN_GREEN_RING`.  At 0.06 this detector fired on
+# **2015 of 74 465** recorded frames: a cream Toontown building wall clips to a
+# landscape slab of about this size (the Post Office at (439, 392) 361x196
+# rings 0.083) and any red nametag arrow below it passes for an Exit button.
+# Measured over 3 446 frames of the two runs and four negatives -- the modal
+# rings **0.508-0.528** on all 446 frames it is up for, a band that tight
+# because the game draws it at one fixed size, against **0.073-0.418** for 107
+# accepted negatives.  Threshold mid-gap.  The other two panels sit far below
+# it (catch card 0.384, sell panel 0.152) and are excluded here by design.
+NOTICE_MIN_GREEN_RING = 0.46
+
+# ...and even THAT is not enough, because the game reuses this widget exactly.
+# `recordings/20260801-171020` is a session that spent 854 frames showing
+# "The server appears to be temporarily unavailable, still trying..." -- the
+# same card, the same green border, the same size, and a single red button.
+# No geometry can tell it from the fishing notice; only the words differ, and
+# clicking its button means Cancel-the-reconnect.
+#
+# What does separate them is that a fishing notice is a message ABOUT THE POND
+# and is drawn over it, while a connect/disconnect dialog is drawn over a
+# client that is not in the world at all.  Mean value outside the card:
+# **150.9-152.7** on the live dock frames against a flat **40.2** on the server
+# dialog.  Threshold mid-gap, and it states a rule worth having anyway -- the
+# bot must not click buttons on a screen with no game behind them.
+NOTICE_MIN_WORLD_VALUE = 90.0
+
 # --- the exit X ------------------------------------------------------------
 # Identical to the pixel on all eight dock captures: (751.1, 566.8).
 EXIT_POINT_FRAC = (751.1 / REF_W, 566.8 / REF_H)
@@ -330,6 +420,10 @@ class FishingReading:
     catch_card: Optional[Tuple[int, int]]
     sell_dialogue: Optional[Tuple[int, int]]
     exit_point: Tuple[int, int]
+    # The game's "your fish bucket is full" modal, and where to click to
+    # dismiss it.  Additive and defaulted, so every hand-built reading in the
+    # tests and every caller that predates FM-53 keeps working unchanged.
+    bucket_full: Optional[Tuple[int, int]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -519,18 +613,44 @@ def _red_mask(hsv: np.ndarray) -> np.ndarray:
             & (sat >= CAST_MIN_SAT) & (val >= CAST_MIN_VAL)).astype(np.uint8)
 
 
-def detect_cast_button(frame: np.ndarray) -> Optional[Tuple[int, int]]:
+def detect_cast_button(
+    frame: np.ndarray, panels: Optional[Sequence[Tuple[int, int, int, int, int]]] = None
+) -> Optional[Tuple[int, int]]:
     """The red Cast disc's centre, or None.
 
-    A positive match: colour, then shape, then position.  Returns None on a
-    mid-drag frame (the disc is green then -- see the module docstring), on
-    the fisherman's sell panel and on any ordinary street or playground frame.
+    A positive match: colour, then shape, then position, then NOT INSIDE A
+    DIALOGUE.  Returns None on a mid-drag frame (the disc is green then -- see
+    the module docstring), on the fisherman's sell panel and on any ordinary
+    street or playground frame.
+
+    **The panel test is what pays for the pale state** (FM-56).  Admitting the
+    desaturated disc means admitting saturations the cream dialogues' own red
+    close buttons also reach: at :data:`CAST_MIN_SAT` 80 the sell panel offers
+    one at (489, 473) and the "bucket is full" notice one at (399, 383), both
+    the right size and roundness, and no saturation floor separates them from
+    a disc measured at 82-114 -- the notice's button appears at 115 and the
+    sell panel's at 110, above the pale disc's own 90.  Position does: on all
+    seven captures that draw the disc it is inside NO panel (the catch card
+    hangs at y 26-274, the disc sits at 440), and both false positives are
+    inside the dialogue that drew them.  So a red blob inside a dialogue is
+    that dialogue's button, not the Cast button.
+
+    ``panels`` is :func:`_panels`' output, passed in by :func:`read_fishing`,
+    which has already paid for it; omitted, it is computed here.  Only panels
+    at least :data:`CAST_PANEL_MIN_AREA_FRAC` of the frame veto, because the
+    mask finds dozens of 1-2 px specks on any frame and one landing on the
+    disc would silently cost the reading.
     """
     if not _usable(frame):
         return None
     x0, y0, x1, y1 = _box(frame, CAST_SEARCH_FRAC)
     if x1 <= x0 or y1 <= y0:
         return None
+    if panels is None:
+        panels = _panels(frame)
+    frame_px = float(frame.shape[0] * frame.shape[1])
+    dialogues = [p for p in panels
+                 if p[2] * p[3] >= CAST_PANEL_MIN_AREA_FRAC * frame_px]
     region = frame[y0:y1, x0:x1]
     n, _labels, stats, centroids = cv.connectedComponentsWithStats(
         _red_mask(_hsv(region)))
@@ -546,9 +666,13 @@ def detect_cast_button(frame: np.ndarray) -> Optional[Tuple[int, int]]:
         fill = area / float(w * h)
         if fill < CAST_MIN_FILL:
             continue
+        cx = int(round(centroids[i][0])) + x0
+        cy = int(round(centroids[i][1])) + y0
+        if any(px <= cx <= px + pw and py <= cy <= py + ph
+               for px, py, pw, ph, _ in dialogues):
+            continue
         if best is None or area > best[0]:
-            best = (float(area), (int(round(centroids[i][0])) + x0,
-                                  int(round(centroids[i][1])) + y0))
+            best = (float(area), (cx, cy))
     return None if best is None else best[1]
 
 
@@ -858,6 +982,131 @@ def detect_sell_dialogue(frame: np.ndarray,
     return None
 
 
+def _notice_exit_point(
+    frame: np.ndarray, panel: Tuple[int, int, int, int]
+) -> Optional[Tuple[int, int]]:
+    """The red Exit button inside a bucket-full notice, or None.
+
+    LOCATED, never assumed, and the whole identification rests on it: a cream
+    landscape slab with a green border is not rare enough to click on its own,
+    and clicking the wrong thing on a dock the toon is pinned to is expensive.
+    So no button, no notice -- the same miss-safe rule `detect_book_icon`
+    follows, where a missed match costs a wait and a wrong one costs the run.
+    """
+    px, py, pw, ph = panel
+    h, w = frame.shape[:2]
+    fx0, fy0, fx1, fy1 = NOTICE_EXIT_SEARCH
+    x0 = max(0, min(w, px + int(fx0 * pw)))
+    y0 = max(0, min(h, py + int(fy0 * ph)))
+    x1 = max(0, min(w, px + int(fx1 * pw)))
+    y1 = max(0, min(h, py + int(fy1 * ph)))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    mask = _red_mask(_hsv(frame[y0:y1, x0:x1]))
+    n, _labels, stats, centroids = cv.connectedComponentsWithStats(mask)
+    frame_area = float(h * w)
+    best = None
+    for i in range(1, n):
+        bw, bh, area = int(stats[i][2]), int(stats[i][3]), int(stats[i][4])
+        if not (NOTICE_EXIT_AREA_FRAC[0] * frame_area <= area
+                <= NOTICE_EXIT_AREA_FRAC[1] * frame_area):
+            continue
+        if bh <= 0 or not (NOTICE_EXIT_ASPECT[0] <= bw / bh
+                           <= NOTICE_EXIT_ASPECT[1]):
+            continue
+        if best is None or area > best[0]:
+            best = (area, (int(round(centroids[i][0])) + x0,
+                           int(round(centroids[i][1])) + y0))
+    return None if best is None else best[1]
+
+
+def _world_value(frame: np.ndarray, panel: Tuple[int, int, int, int]) -> float:
+    """Mean brightness of everything OUTSIDE this card.
+
+    "Is there a game behind this dialog?"  A pond is bright; a client sitting
+    on a connect/disconnect screen is near-black.
+    """
+    x, y, pw, ph = panel
+    value = _hsv(frame)[:, :, 2]
+    mask = np.ones(value.shape, bool)
+    mask[max(0, y):y + ph, max(0, x):x + pw] = False
+    return float(value[mask].mean()) if mask.any() else 0.0
+
+
+def _has_blue_tick(frame: np.ndarray, panel: Tuple[int, int, int, int]) -> bool:
+    """Does a blue confirm tick appear ANYWHERE inside this card?
+
+    The whole card, not `_TICK_SEARCH`'s bottom-right corner: this asks a
+    different question from "where do I click" -- it asks whether the card
+    offers a choice at all -- and a two-button card centres its pair.
+    """
+    x, y, pw, ph = panel
+    h, w = frame.shape[:2]
+    hsv = _hsv(frame[max(0, y):y + ph, max(0, x):x + pw])
+    if hsv.size == 0:
+        return False
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    mask = ((hue >= TICK_HUE[0]) & (hue <= TICK_HUE[1])
+            & (sat >= TICK_MIN_SAT) & (val >= TICK_MIN_VAL)).astype(np.uint8)
+    n, _labels, stats, _c = cv.connectedComponentsWithStats(mask)
+    frame_area = float(h * w)
+    for i in range(1, n):
+        bw, bh, area = int(stats[i][2]), int(stats[i][3]), int(stats[i][4])
+        if not (TICK_AREA_FRAC[0] * frame_area <= area
+                <= TICK_AREA_FRAC[1] * frame_area):
+            continue
+        if bh > 0 and 0.5 <= bw / bh <= 2.0:
+            return True
+    return False
+
+
+def detect_bucket_full(frame: np.ndarray,
+                       panels: Optional[List[Tuple[int, int, int, int, int]]]
+                       = None) -> Optional[Tuple[int, int]]:
+    """The bucket-full notice's Exit click point, or None.
+
+    The game's "go sell your fish" modal, which appears on the DOCK and hides
+    the F1 coordinate readout behind it.  Returns where to click to dismiss it.
+
+    ``panels`` is the same one-scan-per-frame optimisation the other two panel
+    detectors take.
+    """
+    if not _usable(frame):
+        return None
+    h, w = frame.shape[:2]
+    frame_area = float(h * w)
+    for x, y, pw, ph, area in (_panels(frame) if panels is None else panels):
+        if area < NOTICE_AREA_FRAC[0] * frame_area:
+            break                      # sorted largest-first: nothing left
+        if area > NOTICE_AREA_FRAC[1] * frame_area:
+            continue
+        if not (NOTICE_W_FRAC[0] * w <= pw <= NOTICE_W_FRAC[1] * w):
+            continue
+        if not (NOTICE_H_FRAC[0] * h <= ph <= NOTICE_H_FRAC[1] * h):
+            continue
+        if ph <= 0 or not (NOTICE_ASPECT[0] <= pw / ph <= NOTICE_ASPECT[1]):
+            continue
+        if _green_ring_fraction(frame, (x, y, pw, ph)) < NOTICE_MIN_GREEN_RING:
+            continue
+        if _world_value(frame, (x, y, pw, ph)) < NOTICE_MIN_WORLD_VALUE:
+            continue                   # a dialog on a blank client, not a pond
+        if _has_blue_tick(frame, (x, y, pw, ph)):
+            # A QUESTION, not a notice.  The game reuses this exact widget --
+            # same cream, same green border, same landscape shape, ring 0.474
+            # against the notice's 0.510 -- for its yes/no dialogs, and the
+            # Party Planner's "Would you like to plan a new party right now?"
+            # is 855 of the 910 false positives the ring alone still let
+            # through (`recordings/20260801-171020`).  The difference is the
+            # BUTTONS: a notice has exactly one and it is red, a question has
+            # a blue tick beside the red cross.  Clicking a question's red X
+            # answers "no" to something nobody asked the bot about.
+            continue
+        point = _notice_exit_point(frame, (x, y, pw, ph))
+        if point is not None:
+            return point
+    return None
+
+
 def detect_catch_card(frame: np.ndarray,
                       panels: Optional[List[Tuple[int, int, int, int, int]]]
                       = None) -> Optional[Tuple[int, int]]:
@@ -921,8 +1170,10 @@ def read_fishing(frame: np.ndarray) -> FishingReading:
         raise ValueError("read_fishing needs a BGR frame")
     panels = _panels(frame)
     sell = detect_sell_dialogue(frame, panels)
-    card = None if sell is not None else detect_catch_card(frame, panels)
-    cast = detect_cast_button(frame)
+    notice = None if sell is not None else detect_bucket_full(frame, panels)
+    card = (None if sell is not None or notice is not None
+            else detect_catch_card(frame, panels))
+    cast = detect_cast_button(frame, panels)
     present = cast is not None
     fish = find_fish(frame) if present else ()
     return FishingReading(
@@ -934,6 +1185,7 @@ def read_fishing(frame: np.ndarray) -> FishingReading:
         catch_card=card,
         sell_dialogue=sell,
         exit_point=exit_point(frame),
+        bucket_full=notice,
     )
 
 

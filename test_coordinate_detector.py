@@ -6,7 +6,11 @@ import cv2 as cv
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from coordinate_detector import CoordinateDetector, GlyphMatch
+from coordinate_detector import (
+    CoordinateDetector,
+    GlyphMatch,
+    find_panel_candidates,
+)
 
 
 EXPECTED = {"x": 87.7, "y": -22.0, "z": 4.025, "h": 66.0}
@@ -48,6 +52,88 @@ def coordinate_panel(
     bgr = cv.cvtColor(np.asarray(image), cv.COLOR_RGB2BGR)
     roi = (ox, oy, ox + 126, oy + 91) if in_frame else None
     return bgr, roi
+
+
+CALIBRATED_ROI = (411, 78, 537, 175)
+
+
+def displaced_panel(
+    origin: tuple[int, int] = (406, 153),
+    font_size: int = 14,
+) -> np.ndarray:
+    """A full frame with the coordinate bubble drawn somewhere else, smaller.
+
+    FM-16's geometry: a battle the toon was joining that ends before it gets
+    in leaves Toontown's camera in its zoomed-out sprinting pose, and the
+    bubble -- a billboard over the toon's head, not a HUD element -- follows
+    it.  Measured live 2026-08-04 it went from 182x178 px at y=60 to 112x118
+    at y=153, entirely below the calibrated ROI.
+    """
+    image = Image.new("RGB", (800, 600), (70, 130, 190))
+    draw = ImageDraw.Draw(image)
+    ox, oy = origin
+    line_step = font_size + 1
+    draw.rounded_rectangle(
+        (ox - 4, oy - 4, ox + 108, oy + 114),
+        radius=12,
+        fill="white",
+        outline="black",
+        width=2,
+    )
+    font = ImageFont.truetype("fonts/impress-bt.ttf", font_size)
+    for row, text in enumerate(
+        ("(87.700", "-22.000", "4.025)", "H: 66.000", "Zone: 2000,")
+    ):
+        draw.text((ox + 5, oy - 1 + row * line_step), text, font=font, fill="black")
+    return cv.cvtColor(np.asarray(image), cv.COLOR_RGB2BGR)
+
+
+class PanelLocatorTests(unittest.TestCase):
+    """FM-16: find the bubble when it is not where the calibration says."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.detector = CoordinateDetector()
+
+    def test_calibrated_roi_misses_a_displaced_panel(self) -> None:
+        # The premise. Without this the rest proves nothing.
+        result = self.detector.detect(displaced_panel(), CALIBRATED_ROI)
+        self.assertEqual(result.coordinates, {})
+
+    def test_locator_finds_it_and_the_reader_reads_it_there(self) -> None:
+        frame = displaced_panel()
+        candidates = find_panel_candidates(frame)
+        self.assertTrue(candidates)
+        best = max(
+            (self.detector.detect(frame, box) for box in candidates),
+            key=lambda r: len(r.coordinates),
+        )
+        self.assertEqual(best.coordinates, EXPECTED)
+
+    def test_trailing_lines_do_not_shift_the_row_keys(self) -> None:
+        # The located box is the whole bubble, so it contains "Zone: 2000,"
+        # below the four numeric rows. Those must not take a coordinate slot:
+        # a row that steals a key mirrors the toon exactly as FM-42 does.
+        frame = displaced_panel()
+        box = find_panel_candidates(frame)[0]
+        self.assertEqual(self.detector.detect(frame, box).coordinates, EXPECTED)
+
+    def test_nametag_sized_white_boxes_are_not_candidates(self) -> None:
+        # A street is full of small white boxes with dark text in them.
+        image = Image.new("RGB", (800, 600), (70, 130, 190))
+        draw = ImageDraw.Draw(image)
+        for x in (100, 300, 500):
+            draw.rectangle((x, 200, x + 55, 230), fill="white", outline="black")
+        frame = cv.cvtColor(np.asarray(image), cv.COLOR_RGB2BGR)
+        self.assertEqual(find_panel_candidates(frame), [])
+
+    def test_a_full_screen_wash_is_not_a_candidate(self) -> None:
+        # A loading screen or an open Shticker book is not a bubble.
+        frame = np.full((600, 800, 3), 250, dtype=np.uint8)
+        self.assertEqual(find_panel_candidates(frame), [])
+
+    def test_empty_input_is_not_an_error(self) -> None:
+        self.assertEqual(find_panel_candidates(np.zeros((0, 0, 3), np.uint8)), [])
 
 
 class CoordinateDetectorTests(unittest.TestCase):

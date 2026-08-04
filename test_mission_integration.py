@@ -352,6 +352,114 @@ class ResetHandlerTests(unittest.TestCase):
         self.assertFalse(directive.release_keys)
 
 
+class DeferredRecoveryTests(unittest.TestCase):
+    """HandlerResult.DEFER: the recovery could not start and changed nothing.
+
+    A recovery whose only tool is blocked by its own trigger must hand the
+    tick back rather than wait inside a state that polls no detectors and
+    cannot enter BATTLE.  The book reset is the case that forced it: the game
+    hides the Shticker book icon exactly while a battle is forming, so a fight
+    that started during the old indefinite hold was never fought.
+    """
+
+    def _reach_reset(self, handler, *, detector=None) -> MissionRunner:
+        detector = detector or OneShotDetector(AnomalyKind.COORDS_LOST)
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[detector],
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        return runner
+
+    def test_defer_returns_to_the_state_the_anomaly_fired_from(self) -> None:
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        self.assertEqual(handler.exited, 1, "the handler was never exited")
+
+    def test_defer_does_not_restamp_the_progress_clocks(self) -> None:
+        # The whole hazard of handing the tick back: if _enter re-stamped
+        # state_entered / _last_progress, a wedged toon would re-earn the
+        # stall window every lap and the watchdog that fired could never fire
+        # again -- the deferral would eat the detector it came from.
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        detector = OneShotDetector(AnomalyKind.COORDS_LOST)
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[detector],
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        entered, progress = runner.state_entered, runner._last_progress
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertNotEqual(runner.state_entered, entered)
+        runner.update(obs(9.0, ready=True), snap(9.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        # The DRIVING baselines, not the RESET entry's and not a fresh `now`:
+        # eight seconds of deferral must count against the stall window.
+        self.assertEqual(runner.state_entered, entered)
+        self.assertEqual(runner._last_progress, progress)
+
+    def test_defer_is_not_an_attempt(self) -> None:
+        # No handler_outcome and no reset event: every budget keyed on those
+        # (max_resets, the executor's reset accounting) must be untouched by a
+        # recovery that never ran.
+        import navigate_mission as nm
+
+        events: list = []
+        original = nm.emit_event
+        nm.emit_event = lambda name, data=None: events.append((name, data))
+        try:
+            handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+            runner = self._reach_reset(handler)
+            runner.update(obs(2.0, ready=True),
+                          snap(2.0, state="RESET", ready=True))
+        finally:
+            nm.emit_event = original
+        names = [name for name, _ in events]
+        self.assertNotIn("handler_outcome", names)
+        self.assertNotIn("reset", names)
+        self.assertIn("handler_defer", names)
+
+    def test_a_battle_confirmed_during_the_churn_is_entered(self) -> None:
+        # The question the whole design turns on: the blind window ends in the
+        # good state the run was waiting to be able to see.  _battle_ticks is
+        # counted above the state dispatch and is not cleared by
+        # _trigger_anomaly, so the fight is entered on the first tick back in
+        # DRIVING -- no ticks lost to re-confirmation.
+        handler = ScriptedHandler(
+            [HandlerResult.defer("no book icon")] * 5
+        )
+        runner = self._reach_reset(handler)
+        # The fight forms while the reset is bouncing off the hidden icon.
+        for tick in range(2, 2 + runner.battle_confirm_ticks):
+            runner.update(
+                obs(float(tick), battle=True),
+                snap(float(tick), state=runner.state, battle=True),
+            )
+        self.assertEqual(runner.state, MissionRunner.BATTLE)
+
+    def test_no_origin_holds_exactly_as_before(self) -> None:
+        # RETURNING is a planned mission step, not a recovery: nothing recorded
+        # an origin for it, so a DEFER degrades to the pre-DEFER hold rather
+        # than dropping the run somewhere arbitrary.
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")] * 3)
+        runner = MissionRunner(
+            going_home_mission(),
+            handlers={MissionRunner.RESET: handler},
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RETURNING)
+        runner.update(obs(1.0), snap(1.0, state="RETURNING"))
+        self.assertEqual(runner.state, MissionRunner.RETURNING)
+
+
 # ---------------------------------------------------------------------------
 # RETURNING: the planned book teleport (Leg.teleport_to)
 # ---------------------------------------------------------------------------
