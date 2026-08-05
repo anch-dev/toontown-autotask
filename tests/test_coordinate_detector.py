@@ -1,4 +1,6 @@
 import json
+
+from ttbot.paths import FONTS
 import unittest
 from pathlib import Path
 
@@ -6,7 +8,7 @@ import cv2 as cv
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from coordinate_detector import (
+from ttbot.perception.coordinate_detector import (
     CoordinateDetector,
     GlyphMatch,
     find_panel_candidates,
@@ -43,7 +45,7 @@ def coordinate_panel(
             outline="black",
             width=2,
         )
-    font = ImageFont.truetype("fonts/impress-bt.ttf", font_size)
+    font = ImageFont.truetype(str(FONTS / "impress-bt.ttf"), font_size)
     line_step = font_size + 1
     for row, text in enumerate(lines):
         draw.text((ox + 7, oy - 1 + row * line_step), text, font=font, fill="black")
@@ -80,7 +82,7 @@ def displaced_panel(
         outline="black",
         width=2,
     )
-    font = ImageFont.truetype("fonts/impress-bt.ttf", font_size)
+    font = ImageFont.truetype(str(FONTS / "impress-bt.ttf"), font_size)
     for row, text in enumerate(
         ("(87.700", "-22.000", "4.025)", "H: 66.000", "Zone: 2000,")
     ):

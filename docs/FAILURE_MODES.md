@@ -1,0 +1,4158 @@
+# Failure-mode catalogue (M1)
+
+Observed failure modes from stress runs, with status. Add entries as runs
+surface them; close them with a mitigation and how it was verified.
+
+> **2026-07-24 — VFH gap-planner rework.** The scalar-bias steering in
+> `ttbot/navigation/cog_avoidance.py` (signed threat sum + smoothing + engage/release +
+> block/escape state machine) was replaced by a bearing-space gap planner
+> (`ttbot/navigation/gap_planner.py`): cog threats, corridor walls, and shop doors paint
+> blocked wedges into a ±100° histogram; the planner steers at the free gap
+> closest to the route pull, with commit hysteresis and a sweep-through
+> penalty. The FM-4 invariants (never turn toward the threat, never a
+> key-free blocked tick) and FM-8's door awareness are now structural
+> properties of the formulation rather than bolted-on overrides; the FM-2
+> ghost/blind-spot memory layer survives unchanged and feeds the histogram.
+> Per-FM notes below. Validation: full unit suite + `--rerun` counters on
+> the recorded fatals; live re-validation pending.
+
+## FM-58: the reset waits for a book the battle is hiding, and nothing fights the battle — MITIGATED 2026-08-05
+
+**The shape.** Every recovery the bot has escalates into the book reset, and the
+book reset cannot start unless the Shticker book icon is confirmed in its corner
+(FM-43: clicking an unconfirmed corner opens Settings). So the machine held —
+`corner_serves_book` false → `BUSY`, indefinitely, by design, on the argument
+that "the game hides the icon exactly while something another detector owns is
+happening, and that other channel will resolve it".
+
+**That argument is wrong about which channels are still running.** Inside
+`RESET`:
+
+- `_poll_detectors` is called in exactly one branch, `elif self.state ==
+  self.DRIVING` — so STALLED, COORDS_LOST and **LOW_LAFF are all disarmed**;
+- `BATTLE_ENTRY_STATES = (ACQUIRING, DRIVING, TRANSITION)` excludes `RESET`, so
+  a fight **cannot be entered**;
+- `BookResetHandler.step` holds again, separately and also indefinitely, while
+  `snapshot.battle` is up.
+
+The sequence that follows is a slow death. A stall fires during a forming battle
+(the pre-battle panel is readable-but-FROZEN, so the battle detector does not
+fire and the stall watchdog wins the race — FM-43's live case). RESET is entered,
+the icon is gone, the machine holds. The gag panel comes up, `snapshot.battle`
+goes true, the handler's battle hold takes over. The combat stack never runs
+because the runner cannot enter BATTLE from RESET. The toon stands with its keys
+released, picks no gag, and the cogs work through its laff — which LOW_LAFF
+cannot see either. It is the FM-15 ending reached by a new road: the bot was not
+waiting for the book, it was waiting for the book with its eyes closed and its
+hands down.
+
+**The same shape through the battle handler.** `run_battle` escalates an
+unresolved fight (RUN not clickable, round loop timed out) into RESET while the
+battle UI is still on screen — i.e. it hands the book chain a job the book
+cannot do for exactly as long as the trigger persists, and by then
+`BattleHandler` is `_done` so nothing is fighting either.
+
+**Mitigation — `HandlerResult.DEFER`** (contract layer; INTEGRATION.md has the
+full note). *"I cannot start and I have changed nothing — give the tick back."*
+The runner restores the state the anomaly fired from and the detector is free to
+ask again. Returning to `DRIVING` is not a fallback: it is the only state that
+can observe, and because `_battle_ticks` is counted above the state dispatch and
+is not cleared by `_trigger_anomaly`, a battle already confirmed during the churn
+is entered on the very next tick with no ticks lost to re-confirmation.
+
+What makes handing back safe rather than reckless: the set of states that hide
+the book icon is very nearly the set where the game has taken the toon and
+ignores movement input (forming battle, reward screen, tunnel/door transition).
+The one case where the toon really can move is `detect_book_icon`'s own
+miss-safe false negatives (threshold 0.90; worst real icon 0.926 vs worst fake
+0.882 — it *will* miss on occlusion), and there driving on is exactly right.
+Every such miss used to become a dead run; it is now a no-op.
+
+Three rules bound it, and the reasons are in INTEGRATION.md: DEFER is legal only
+while `BookResetMachine.untouched`; the runner **restores** the origin's clocks
+instead of re-entering (or a wedged toon re-earns its stall window every lap and
+the deferral eats the watchdog it came from); and a defer emits no
+`handler_outcome` and no `reset`, so no recovery budget is spent on a recovery
+that never ran. `BattleHandler` takes the matching fix: an unresolved fight with
+the battle UI still up re-enters the fight loop, bounded by `max_attempts` (3),
+instead of escalating into a reset that can only wait for it.
+
+**Known and accepted.** A blind window that ends with the toon RELOCATED (a
+fight's RUN dropped it in the playground, a transition completed) is not
+detected on the way back: `DRIVING`'s whole vocabulary is battle / coordinate
+lock / plan failure, and only the book can answer "which area am I in". It
+converges the slow way — plan failure → RECOVER_LOCALIZATION → wiggle ×2 →
+escalate → RESET, which by then succeeds because the book is back — at the cost
+of an FM-31 Go Home detour, since `anomaly:*` is not in `IN_PLACE_CONTEXTS`. It
+recovers, so it was deliberately left alone.
+
+**Verified:** offline. `test_mission_integration.DeferredRecoveryTests` (the
+origin restore, the clocks NOT restamped, no outcome/reset event, a battle
+confirmed during the churn entered on the next tick, and the no-origin hold),
+`test_book_reset` (machine and handler defer on an unserved corner; a machine
+that HAS clicked holds instead), `test_battle_handler`. Full suite 2435 tests,
+green but for the four documented inherited failures. **Wants a live read** —
+what no offline test can settle is the real rate of icon false negatives and
+whether the churn stays as quiet on a live street as it does in the fixtures.
+
+## FM-62: the user reaches for the game with the mouse and the run dies — MITIGATED 2026-08-05
+
+**Seen:** 2026-08-05, run 4 of the fishing session, mid-lap:
+
+```
+fishing: clicked catch card at (482, 265)
+CRASHED: pyautogui.FailSafeException: PyAutoGUI fail-safe triggered from
+         mouse moving to a corner of the screen.
+```
+
+pyautogui checks `FAILSAFE_POINTS` at the start of **every** call — including
+keyboard ones — and raises if the cursor is sitting on one. Measured on this
+machine those points are all four screen corners:
+`[(0,0), (0,1599), (2559,0), (2559,1599)]`.
+
+**And the Toontown window sits flush against the screen's top-left**, measured
+`0,0 .. 548,437`. So the game's OWN top-left corner *is* the fail-safe point
+`(0, 0)`, and a user reaching for the game window with the mouse kills the
+bot. That is not a hypothetical: three earlier runs the same night were fine,
+and this one died while the user was at the machine.
+
+It was not the bot's own pointer. The log shows the catch-card click and the
+pointer park that follows it both completing and printing — the park goes to
+frame `(16, 588)`, screen `(27, 633)`, nowhere near a corner. What died is the
+**next tick's `pg.press("f1")`**, which runs 30 times a second on the loop
+thread with nothing above it to catch anything. Every mouse path in the bot is
+already wrapped by its session layer and returns a sentence; the F1 refresh
+was the one unguarded synthetic-input call in the run, and it is also by far
+the most frequent.
+
+**Fixed** with `street_runtime.press_key`: a refused press returns False and
+the tick carries on, degrading to *exactly* the path the not-foreground case
+already takes — the panel goes stale rather than absent, which is designed and
+tested behaviour rather than a new one. `tap_key` uses it too and now returns
+how many presses actually went out, because the indoor camera cycle is 5 taps
+then 3 and a half-sent cycle leaves the camera somewhere the exit cannot
+correct. The three deferred `pyautogui.click` sites (`book_reset`,
+`combat_actions`, `indoor_ui_actions`) take the same guard inline, no import,
+treating a refusal as a click that did not land — which each of their callers
+already retries.
+
+**Nothing is disabled globally, deliberately.** `pyautogui.FAILSAFE` stays on.
+The corner is redundant here as a stop — this bot has Escape wired as a global
+emergency stop, checked every tick, and closing the dashboard window ends a
+run cleanly (which is how run 3 ended) — but it is not this agent's call to
+switch off a safety on software that drives someone else's mouse. What it must
+not be is a crash. It says so once per run, on the console, naming Escape.
+
+**Worth telling the user:** moving the game window off the screen corner
+removes the hazard at the source.
+
+## FM-61: the cast map was wrong on both axes in opposite directions — and the one knob for it is a scalar — MITIGATED 2026-08-05
+
+**Seen:** every fishing session so far. 36% of casts landed a fish over 75
+casts, and sweeping `--fishing-drag-gain` across sessions never converged.
+The suspicion on the list was "the gain wants another nudge".
+
+**It was not the gain, and no value of it would have been.** `fishing_aim`'s
+calibration had to infer the drag from the gold power arrow, because a
+Windows screen grab does not composite the cursor — three capture pairs, and
+a scalar `DRAG_GAIN` standing in for the unmeasurable distance from the
+arrow's centroid out to the pointer. A LIVE run has no such problem: the bot
+*commands* the release point, and `fishing_aim.find_lure` sees where the lure
+came down. So `(release → landing)` is directly measurable, and 40 of them
+were taken off `recordings/20260805-003040-flight` (a cast contributes once
+two consecutive recorded frames agree to within 6 px, i.e. once the lure has
+stopped arcing; `find_lure` reads recorded JPEGs fine — 267 of 368 dock
+frames).
+
+| model | m | RMS | median |
+| --- | --- | --- | --- |
+| shipped (`DRAG_TO_LANDING` / 1.9) | (-4.3064, -2.5272) | 52.8 px | 36.8 px |
+| best single scalar gain (1.84) | (-4.4468, -2.6100) | 52.2 px | — |
+| **live diagonal refit** | **(-3.4525, -2.8373)** | **10.2 px** | **7.3 px** |
+
+The x factor was 20% too long and the y factor 12% too short — `gain_x` 2.37
+against `gain_y` 1.69. That is the one shape a single multiplier cannot
+produce, which is exactly why turning it never worked: it moves both axes
+together. A fish shadow is 37-53 px wide, so the shipped map missed by about
+one whole fish and the refit misses by a fifth of one.
+
+Two richer models were fitted and both REJECTED on the same grounds the
+original three-pair fit rejected a full 2x2: adding an offset took RMS
+33.1 → 32.0 on the unfiltered set and a full 2x2 took it to 32.3, neither
+worth two parameters.
+
+**Fixed** by measuring rather than tuning. `POINTER_TO_LANDING` is the live
+fit and is what `landing_for_drag` / `plan_cast` use; `DRAG_TO_LANDING` and
+`landing_for_arrow_centroid` are untouched, because they are the arrow fit
+and still mean it. `DRAG_GAIN` survives as a **trim** with a default of
+**1.0**, so `--fishing-drag-gain` still says "throw further" and now starts
+from a measurement. The 40 casts are kept in
+`reference_ui/fishing/live_casts_20260805.json` and `fishing_aim._fit_live`
+re-derives the constant from them, with a test that fails if the two drift
+apart. A second test pins the comparison above, so the refit cannot be
+quietly undone.
+
+One side effect worth knowing: the y map is steeper, so the same gesture
+reaches further and **nothing castable clamps any more** — the deepest
+800x600 drag now lands at y 20 against the old map's y 66, past the far bank
+at y 60.
+
+**Confirmed live on the next runs, against data it was not fitted on:** median
+prediction error **8.1 px** over 38 casts, and flat across the throw range —
+7.1 / 7.5 / 10.8 px near to far, correlation with distance **−0.07** — so the
+map is not out at the edges either. Over 214 casts across six laps with exact
+per-cast attribution the catch rate is **36% → 47%** overall and **53%** on
+the casts that had a fish to aim at (35% on blind lobs into open water; 36% of
+casts have no fish on the reading at all). Coordinate health improved with it,
+because a fishing lap no longer ends in the reset chain: DRIVING real-lock
+53.5% → 65.3%, RESET ticks 1141 → 0.
+
+Two live measurements are now recorded automatically so this never has to be
+reconstructed from a console log again: `fishing_actions` emits a
+`fishing_cast` event per cast (drag, predicted landing, the fish aimed at,
+every fish on the reading) and a `fishing_catch` event per dismissed card.
+The second is what makes per-cast attribution exact — dismissing a card also
+reels the line in, so a catch belongs to the most recent cast before it —
+and it exists because the loose alternative (did the executor's bucket line
+change between two casts) produced a slice where blind lobs out-caught aimed
+ones, contradicting the same run's totals.
+
+**Do NOT chase far casts as a calibration bug.** The first 38 aimed casts of
+that session read 67% / 58% / 43% near-to-far, which is exactly the shape a
+residual non-linearity in the length would make, and is the same shape the
+2026-08-04 session reported. At 70 casts it is **57% / 48% / 50%** — flat
+within noise — and the prediction error above, which does not depend on
+catching anything, was flat all along. The small-sample version is convincing
+and wrong, and it has now looked convincing twice.
+
+**Still open, but smaller than it looks:** the residual does have some shape —
+signed radial error correlates with drag length at -0.55 on the fitting set,
+short casts landing long — which is what a linear *screen-space* map does when
+the thing it models is a 3D landing on a water plane in perspective. At 10 px
+(a fifth of a fish) it costs nothing measurable; the fix if it ever matters is
+to rectify the pond rather than to add terms.
+
+## FM-60: the bot walks to the fisherman with an empty bucket and hangs there — MITIGATED 2026-08-05
+
+**Seen:** 2026-08-05, `recordings/20260805-003040-flight`, twice in one run —
+`selling stuck (the fisherman's panel never appeared in 20s - is the toon up
+against him?)` at 28890656 and again at 29310109. The second one reset into
+`book reset failed: could not reach map page` and parked the run.
+
+`rec_28875578.jpg` shows what the fisherman actually does about an empty
+bucket: he says **"Come back here to sell fish to the Pet Shop for
+jellybeans"** in an ordinary speech balloon and opens no panel at all. So
+`SellStop` waits out its whole `appear_timeout_s`, escalates, and spends a
+book reset on a sale that was never going to happen.
+
+Why the toon was there with nothing to sell is the interesting half, and the
+code had already diagnosed it correctly one line before doing the wrong thing.
+FM-57's branch fires when the dock serves no UI *and* the toon has been moved
+off the spot it arrived on, and its own comment says it: *"Stepping off and
+walking back on cannot free a spot somebody else is occupying, so the lap sold
+an empty bucket and went round."* It then called `_begin_selling` anyway — the
+other branch's cure. The run's log has the whole thing in three lines:
+
+```
+executor: fishing -- stuck on the dock - the fishing UI never appeared in 15s
+executor: the dock will not fish and the toon is 3.9 units from where the leg
+          left it -- it was pushed off the spot (another toon on the pod?),
+          which stepping off and back on cannot fix
+executor: off the dock (the dock would not serve a UI) -- walking to the fisherman
+```
+
+**Fixed in two places, because there are two faults.**
+
+*The remedy now follows the diagnosis.* A displaced toon goes round the reset
+chain instead of to the fisherman: a pod somebody else is standing on is freed
+by TIME, and the reset is the only thing here that spends any — it teleports
+to the playground and re-drives the whole approach, by which point the other
+player has usually wandered off.
+
+*And nothing waits at the fisherman with an empty bucket.* The walk is still
+made — it is also FM-54's step-off-and-back-on, the only way to re-ask a dock
+the toon is already standing on for a UI — but no `SellStop` is built, so
+arriving goes straight back to the dock. What is skipped is the WAIT, not the
+walk.
+
+"Empty" is judged the way this stack judges every reader, and the asymmetry is
+deliberate: only POSITIVE evidence counts as fish — a catch card the executor
+watched land, or a bucket counter actually read above zero — so an unread
+counter never says "empty" (FM-40's rule, one module over). And it is a
+**high-water mark** taken every tick, not the session's last reading: the
+readings that end a bucket are taken while the UI is going away and routinely
+come back `0/20`, which is precisely the reading that would strand a full
+bucket. A needless walk to the fisherman costs a walk; a skipped sale costs
+the bucket.
+
+## FM-59: a coordinate panel loses a row and every row below it changes meaning — MITIGATED 2026-08-05
+
+*Was OPEN with two faults; a third and worse one turned up on the next run
+and is (3) below. All three are the same underlying fact: **the four numeric
+rows are keyed top-down by POSITION**, so a row that is missing does not
+abstain, it renames every row under it.*
+
+### (3) A row the reader cannot key at all is DROPPED, and the rows below slide up
+
+**Seen:** 2026-08-05, `recordings/20260805-003040-flight/rec_28875578.jpg`.
+Another toon's speech balloon overlapped the coordinate bubble from the left
+and its black outline merged with the `2` of the `2.503` row. That row came
+back with a decimal anchor and no usable digit slots, and
+`_numeric_row_slots`'s caller dropped it with a bare `continue`:
+
+```
+frame shows   (-70.507   2.503   1.975)   H: 171.146
+old reader    lines=('-70.507', '1.975', '171.146')   parsed=x,y,z
+```
+
+So `z` was read as **y**, `H` was read as **z**, and the heading — the row the
+mission's lock actually needs — vanished. A plausible-looking pose with no
+heading in it, which is the shape of `no coordinate lock`. Sliced by state
+over that run, ACQUIRING had a **0.0% real-lock rate over 278 ticks** and its
+single commonest reading was exactly this.
+
+It is FM-42's fault through a door FM-42 does not cover. That guard keeps a
+row whose SIGN or GLYPHS are refused in its x/y/z/h slot precisely so the rows
+below cannot shift; it simply was never applied to a row that fails EARLIER,
+on its digit slots.
+
+**Fixed** by identifying a row by its **decimal anchor** rather than by its
+baseline, and by holding the slot: a baseline with an anchor and no usable
+digits now registers as an empty row, exactly as a refused one does. The
+anchor is what makes that safe — `int.ddd` three deep is the shape of a
+coordinate row and of nothing else in the bubble, so an anchor is evidence a
+row is THERE even when its value is unreadable. The dedupe is the other half:
+a row split by an overlap yields two baselines (41 and 53 on that frame)
+resolving to the same anchor, and registering both would shift the rows below
+DOWN a key — the same fault mirrored.
+
+```
+new reader    lines=('-70.507', '', '1.975', '171.146')   parsed=x,z,h
+```
+
+**Measured, old against new, on identical recorded frames** (the recordings'
+own `coords` telemetry is *not* a usable baseline — it was written from the
+lossless live frame, and the recorded JPEG reads a digit differently often
+enough to drown the signal). Each disagreement was judged against an
+independent witness: the nearest frame within 1.5 s that both readers agree
+on with all four rows parsed, with the tolerance set by the measured walk
+speed and turn rate.
+
+| | |
+| --- | --- |
+| frames compared | 4 129 |
+| identical | 3 819 |
+| NEW-BETTER | 18 |
+| **NEW-WORSE** | **0** |
+| tie (placeholder rows only, no values) | 67 |
+| no witness | 225 |
+
+### (1) A panel clipped by the FRAME EDGE row-shifts
+
+**Seen:** 2026-08-05, `recordings/20260804-231841-flight`, in the per-tick
+`coords` telemetry added the same day.
+
+*First written up with a fabricated cause ("the ROI was adopted from the
+Shticker book"). It was not, and `parsed=xyz` should have killed that on
+sight: a book page has no x/y/z rows. Corrected here from the frame.*
+
+On `rec_24220312.jpg` the toon is mid-jump and the bubble has ridden up until
+the frame edge cuts its first numeric row off. The tracker follows it there —
+correctly, the bubble really is at the top — and reads:
+
+```
+24220312  lines=['93.104','0.525','28.292','']        parsed=x,y,z
+24220343  lines=['93.104','0.525','28.292','01.116']  parsed=h,x,y,z
+24220375  lines=['-99.266','93.104']                  parsed=x,y
+```
+
+On the frame, `93.104` is the **y** row, `0.525)` is **z**, and `28.292` is
+the row drawn as **`H:`**. So x←y, y←z, z←H: every row read one key too high,
+and the assignment changes tick to tick. Unlike (3) there is nothing to
+abstain on — the row is not in the image at all.
+
+It did no damage that time: `position` never moved across the whole window,
+so the reckoner's teleport refusal rejected every one of them. That is the
+net catching it, not the reader being right.
+
+**Fixed** in `find_panel_candidates`: a blob whose paper runs off the TOP of
+the frame is not offered as a candidate, because it is unkeyable. The other
+three edges are deliberately left alone and the asymmetry is the point — the
+search band's own bottom is at 0.85 of the frame, so a blob reaching it is
+truncated by the BAND and only loses trailing rows (`h`), which is the
+ordinary three-row read; and a left/right clip loses digits *inside* a row,
+which is what FM-42's border-ink abstention already refuses.
+
+Swept over 5 288 recorded frames the rule costs **37 adoptable clipped
+boxes** (0.7%) — frames that now read nothing instead of a shifted pose —
+and it fires on `rec_24220312.jpg` itself, with the same box and the same
+parse the report names.
+
+### (2) The lock outlives what it was locked to
+
+```
+24220312  RESET      roi=(409,   0, 602, 129)  parsed=xyz
+24229937  ACQUIRING  roi=(409,   0, 602, 129)  parsed=-     <- inherited, blind
+24239906  ACQUIRING  roi=(411,  78, 537, 175)  parsed=yzh   <- relocates, works
+```
+
+The reset teleports the toon, the bubble returns to its ordinary place, and
+the ROI locked to the old one parses **nothing** for ten seconds — which is
+exactly the `no coordinate lock within 15s on leg 1/1` that failed run 4 of
+2026-08-04 and sent it round the reset chain. The same shape appears with the
+dock's tall ROI `(409, 82, 617, 263)` carrying on into DRIVING and IDLE after
+the toon has left the boards. Nothing invalidated an ROI when the world it
+was measured in went away.
+
+**Fixed:** `CoordinateReader.reset_roi()` hands the box back to the
+calibrated one, and `Perception.reset()` calls it — which is already the
+seam every world change runs through (`directive.reset_coordinates`, set by a
+zone transition, a mission load and a completed recovery alike). Going back
+to the calibrated ROI rather than searching is deliberate: it is where the
+bubble renders in the ordinary case, so the common path costs nothing, and if
+the new world puts it elsewhere the ordinary miss-then-search runs exactly as
+before. Confirmed live on the next run — the dock ROI `[406,184,576,350]` is
+handed back and the following lap relocates *from* the calibrated box, which
+it could only do having returned to it.
+
+Note what none of the three faults is: the value refusals are **zero** on
+these ticks. Nothing is being misread glyph-by-glyph — the box is in the
+wrong place, or the panel is short a row. That distinction is only visible
+because `lines`, `rows_found` and `parsed` are recorded separately.
+
+**What is still open.** Raising `ADOPT_MIN_ROWS` from 3 to 4 is NOT a fix
+worth trying: it would reject the legitimate dock relocation, where `h` is
+the row that fails, which is the very thing a correct ROI is needed to fix.
+And (3) restores the row's KEY, not its value — on the frame above the bot
+gets `x`, `z` and `h` and still no `y`, so a lock that needs all of `x,y,h`
+still waits. What it no longer does is drive on a pose whose meaning has
+silently changed.
+
+Measured cost of the stale lock, sliced by state over that run — ACQUIRING is
+the column that matters, because it is the bot trying to get a lock in order
+to start driving, and the dock's 19 434 parked ticks (where nothing reads the
+pose at all) drown it out of any run-wide average:
+
+| state | ticks | x | y | z | h |
+| --- | --- | --- | --- | --- | --- |
+| DONE (parked on the dock) | 19 434 | 97.5% | 98.5% | 97.2% | 10.4% |
+| DRIVING | 1 363 | 82.5% | 88.9% | 83.6% | 65.4% |
+| **ACQUIRING** | **487** | **65.1%** | **72.9%** | **43.7%** | **4.9%** |
+
+## FM-57: the pond has several pods and the graph knows one — a player standing on it stops the whole task — PARTLY MITIGATED 2026-08-04
+
+*This is the answer to the standing question "occupied dock: does it fail
+honestly as never-arrived, and does the stall/unstick chain converge?"
+**No, and no.***
+
+**Seen:** 2026-08-04, `recordings/20260804-215059-flight`. The bot drove to the
+dock, waited out its 15s and gave up with
+
+```
+executor: fishing -- stuck on the dock - the fishing UI never appeared in 15s
+  - the toon may be standing on the dock already, which is what suppresses it
+```
+
+which is the opposite of what had happened. `rec_18832406.jpg` shows the toon
+standing on the GRASS beside the pond with **two other players on the pods** —
+one of them on ours. The telemetry is exact (node 16 is at `-77.52, 46.98`;
+run 1 fished from precisely `-77.520, 46.980`):
+
+```
+18825718   x=-77.062 y=46.459   dist=0.694   <- arrived ON the spot
+18825734   x=-75.149 y=45.324   dist=2.892   <- 2.2 units in ONE 16 ms tick
+18825750+  x=-75.149 y=45.324   dist=2.892   <- frozen there for 15 s
+```
+
+2.2 units in 16 ms is ~137 units/s against a measured walk speed of 20.5, and
+the controls are OFF for the whole FISHING phase. The toon did not move: it was
+**ejected by another player's collision** the instant it reached the spot.
+
+**Why every downstream symptom then looks like something else.** The leg
+legitimately reported *arrived* (it really did touch 0.694, inside
+`STAND_ARRIVAL_RADIUS` 1.25) — so this is NOT the honest never-arrived failure
+one might expect. The UI never came, FM-54's remedy fired on a diagnosis that
+did not apply, the lap walked off to sell an **empty bucket**, that leg failed
+`no route to the fisherman`, and the run spent all three resets and parked on
+`no progress for 20s on leg 1/1 (ttc -> the fishing dock)` — later laps could
+not even reach the pod, because walking into another toon's collision is not
+progress. Four different messages, one cause, and none of them names it.
+
+**The real shape of it.** TTC's pond has SEVERAL fishing pods —
+`rec_18832406.jpg` shows at least three — and `graphs.json` has exactly one,
+`fishing-pod-1` (node 16). A single graphed pod makes the task depend on one
+public square metre being free. Later in the same session the toon was seen
+standing on a different pod at `-90.230, 42.520`, **13.5 units** from node 16:
+the alternatives are real, reachable and ungraphed.
+
+**Mitigated, not fixed.** What landed is the DIAGNOSIS, because acting on the
+wrong cause is what turned one blocked pod into a parked run: the executor now
+records where the dock leg left the toon (`_dock_arrival_pos`) and, since the
+controls are off for the entire phase, reads any movement since as something
+the game did — at or over `DOCK_DISPLACED_UNITS` (1.5, above the 1.25 arrival
+radius and under the measured 2.9) it says so instead of blaming the toon for
+standing on a dock it was shoved off. No graph is needed for that, only the two
+positions, which is why the test is in the executor and not the session. An
+unreadable position makes NO claim either way.
+
+**Still open, and it is the actual fix.** Graph the other pods and let the trip
+pick a free one (or wait for one). Waiting is the convergent answer that costs
+nothing — the toon is parked anyway and players move on within minutes —
+whereas the reset chain spends the run's whole budget on a condition no reset
+can change, which is FM-34's lesson at a different UI. Neither is landed here:
+choosing between them wants the pods' coordinates, which is a graphing session.
+
+Regression: `test_fishing_pipeline` — a displaced toon is reported as pushed,
+a toon that never moved still reads as FM-54, and an unreadable position
+claims nothing.
+
+## FM-56: the Cast disc has a PALE third state — the bot walks off a dock it is still sitting on — MITIGATED 2026-08-04
+
+**Seen:** 2026-08-04, `recordings/20260804-210127-flight`, **twice in one
+run** — bucket 2/20 (exit `t_ms 15977125`) and bucket ~10/20 (exit
+`t_ms 16312140`). Both times the console said
+
+```
+executor: fishing -- off the dock - the fishing UI closed
+executor: off the dock (the fishing UI closed) -- walking to the fisherman
+```
+
+and both times the UI was plainly still up. `rec_15977218.jpg` is the tick
+the bot declared it closed: Cast button, jar 36, bucket 2/20, exit X, round
+timer 39, coordinates readable. Each exit then cascaded — the toon cannot
+walk while the fishing UI pins it to the boards, an in-flight cast landed a
+catch card nobody was left to dismiss, the card covered the F1 panel's
+numeric rows, and the leg went blind: STALLED → 6 unstick rounds →
+RECOVER DOOR → PLAN_FAILED → `gave up after 3 resets back to the playground`.
+The task failed having caught 10 fish.
+
+**Cause.** `ui_present` is `detect_cast_button` alone, and the module
+documented the disc as having two states: saturated red, or GREEN while the
+mouse is held. It has a **third**. While the cast animation plays — rod swung
+back, lure in the air — the client draws the disc **desaturated**: same
+place, same size, same red hue, but its red-hue pixels measure sat **82-114
+(median 96)** against **176-255 (median 255)** on a settled one. The floor
+was `CAST_MIN_SAT = 140`, so the pale disc read as no disc at all.
+
+Normally that costs nothing — the fade is a single frame, and
+`DEFAULT_UI_ABSENT_GRACE_S` is 2.5s precisely so one odd frame cannot end a
+bucket. Measured over the six recorded dock sessions the pale state occurs
+**10 times**, nine of them lasting one frame. The tenth **latched**: five
+consecutive frames, **4.11s**, all at sat 96-97. That is the one that fired,
+and there is nothing rare about the input — it is what an ordinary cast
+looks like.
+
+Note what this is NOT, both checked before the fix: no catch card follows any
+fade (the "modal backdrop dim" theory is dead — the timelines show cards
+appearing unrelated to fades), and the fades are not the documented green
+state (hue 1 vs hue 49).
+
+**Fix, in two parts, because the first alone does not work.** `CAST_MIN_SAT`
+140 → **80**, under the measured 82. But saturation alone cannot separate the
+pale disc from the cream dialogues' own red close buttons: swept over the
+reference captures, the "bucket is full" notice offers one at (399, 383) from
+threshold **115** down and the sell panel one at (489, 473) from **110** down,
+both above the **90** the pale disc needs — there is no window, and shipping
+the threshold alone broke three golden tests. **Position is the
+discriminator**: on all seven captures that draw the disc it lies inside NO
+panel (the catch card hangs at y 26-274, the disc sits at 440), and both
+false positives lie inside the dialogue that drew them. So
+`detect_cast_button` now takes `_panels`' output — passed through by
+`read_fishing`, which has already paid for it — and vetoes a candidate inside
+any panel of at least `CAST_PANEL_MIN_AREA_FRAC` (0.02 of frame). The size
+floor matters: the panel mask finds dozens of 1-2 px specks on a plain dock
+frame and one landing on the disc would silently cost the reading, while the
+three dialogues that can cover a dock measure 48 100, 61 800 and 261 600 px.
+
+**Priced, not assumed, and it came out cheaper than the old rule.** Over the
+**71 105** frames recorded before fishing existed (2026-07-31..08-02:
+streets, battles, interiors, the book, playgrounds — the toon was never on a
+dock, so every hit is a false positive):
+
+| detector | false positives | rate |
+| --- | --- | --- |
+| sat 140, no veto (the old rule) | 3 555 | 5.00% |
+| sat 80, no veto | 4 537 | 6.38% |
+| **sat 80 + dialogue veto (shipped)** | **3 543** | **4.98%** |
+
+The loosened floor alone costs ~1 000 frames — all tunnel transitions, whose
+red street-name text falls in the search band — and the veto takes back
+slightly more than that, so the shipped detector is strictly better than the
+one it replaces on the negatives while being the only one that sees a pale
+disc. (The threshold curve is flat from 110 down to 60, which is why 80 was
+free to choose for margin under the measured 82.) Re-measured over the six
+recorded dock sessions the pale absence runs go **10 → 0** while the green
+mid-drag runs are untouched.
+
+**One measurement trap worth recording**, because it nearly produced a fix
+built on nothing: `exit_point` looked like an ideal independent witness — it
+returned (751, 567) on every faded frame. It fires on **71 105 of 71 105**
+non-fishing frames, because it is `_point(frame, EXIT_POINT_FRAC)`, a
+constant: "where to click", not "is it there". Sweeping it over the negatives
+is the only reason that did not ship. Related: the recorded JPEGs are lossier
+than what the bot sees — `read_bucket` returns None on a recording frame and
+(3, 20) on a lossless capture of the same UI — so offline measurement
+understates the counter readers.
+
+Regression: `test_fishing_vision` — two live pale captures from different
+sessions (`reference_ui/fishing/cast_pale.png`, `cast_pale2.png`) detect at
+the measured centre and read `ui_present`; a guard asserting those fixtures
+really are pale (median red sat under the old 140, at or over the new floor),
+so a later tidy-up cannot raise the floor back over the band and still pass;
+both dialogue buttons stay refused; and the catch-card capture proves the
+veto ignores specks rather than the disc.
+
+**Still open.** `ui_present` remains ONE widget's colour, and the 2.5s grace
+is what stands between a rendering state nobody has enumerated and the end of
+a bucket. The independent witnesses that would make it a vote — the bucket
+plaque and the jellybean jar, which are read every tick anyway — abstain on
+recorded frames, so wiring them in cannot be verified offline against the
+recordings; it wants a live session logging both.
+
+## FM-55: the bot does not know it is at home — a failed Go Home detour drives a phantom route into the jellybean bank — MITIGATED 2026-08-04
+
+*Root cause named by the user, 2026-08-04: **the bot should never be unaware
+that it's at home.** It explains a cluster of anomalies that had been read all
+evening as unrelated noise.*
+
+**Seen:** 2026-08-04, `recordings/20260804-202331-flight`, and in weaker form
+in every run before it. The symptom set was
+`PLAN_FAILED: position 105.1 units off ttc (max 45.0)`,
+`WRONG_INTERIOR: black-screen transition while driving a non-tunnel leg`,
+door recovery finding no door out, a 65 s coordinate blackout, and
+`book reset failed: clicked Back to Playground; blackout not confirmed`.
+Each looks like its own bug. `rec_13660109.jpg` shows what they all are: the
+toon is **inside its estate house, at the jellybean bank**, with the bank's
+deposit dialog open over the screen (jar 50 → bank 1155, Cancel / OK).
+
+**Cause.** A reset that fires with the toon already in a playground has no
+*Back to Playground* button to click, so it detours through **Go Home** to the
+estate, where the button exists again (FM-31). That teleport is the detour
+working. But **every failure path after the Go Home click leaves the toon at
+the estate and reports a plain failure** — `estate never finished loading`,
+`could not reach map page after Go Home`, `clicked Back to Playground;
+blackout not confirmed` — and nothing tells the runner where the toon now is.
+`CurrentArea` still names the playground it started in.
+
+From there it is deterministic. RESET → FAILED → park → `--auto` starts the
+task again → the planner routes against a playground graph the toon is not
+standing in → the follower drives a phantom route through a house it has no
+graph for → the toon walks into the jellybean bank → **the bank's dialog
+covers the F1 panel** → COORDS_LOST → reset → and the loop closes, because
+that reset is again fired from "a playground" and again detours through Go
+Home. The tick machine already tracked `_went_home`; it simply never published
+it.
+
+**Fix, in two parts.** `BookResetResult.at_estate` — set at the single
+`BookResetMachine._finish` seam (five ways out of the estate stages, and any
+one of them forgetting would be the whole bug back) whenever the toon went
+home and the teleport out was not confirmed; a confirmed teleport clears it,
+because the toon left. And the handler ACTS on it rather than escalating: the
+estate is the one place the ordinary reset is guaranteed to work — Back to
+Playground is drawn there, which is the entire reason the detour exists — so
+it re-runs the reset **from the estate**, bounded by `MAX_ESTATE_RETRIES` (2),
+and only then escalates with a message that says the toon is at home and in no
+graphed area. Escalating immediately is what handed a lost toon back to the
+mission layer, and the mission layer is exactly the thing that cannot cope.
+
+Regression: `test_book_reset` — the retry, its bound and its wording, an
+ordinary failure still escalating at once (`at_estate` is the discriminator),
+and a confirmed teleport out **not** setting the flag.
+
+**Still open, and the live run says so directly.** `at_estate` is *bookkeeping
+about a teleport the bot performed*, not *detection of where the toon is*. The
+run taken straight after this fix (`20260804-203438-flight`) started with the
+toon already at the estate, so no Go Home was ever clicked, `_went_home` stayed
+False, and the reset escalated exactly as before. The console said the quiet
+part out loud on its first line:
+
+```
+init: area=unknown laff=unknown gags=T3:? S3:5 tasks=4
+executor: starting task FISH -- Toontown Central: fishing at the dock (node 16)
+```
+
+**The bot announced that it did not know where it was, and started a mission
+anyway.** That is the general form of the user's rule and the complete fix:
+an unknown `CurrentArea` should refuse to plan and reset first, rather than
+routing against whatever graph it last believed in. Two supporting pieces
+would make it a positive read rather than an absence: the estate names itself
+in the book's location box (`"...'s Estate"`, in no vocabulary today — adding
+it makes `area=estate` a *reading* instead of a blank), and the estate map
+page is the one that draws Back to Playground without a Go Home first.
+
+## FM-54: a toon already standing on the dock never gets a fishing UI — and a reset returns it there — MITIGATED 2026-08-04
+
+**Seen:** 2026-08-04, `recordings/20260804-194709-flight`, the run taken after
+the FM-52 and FM-53 fixes. The bot drove to the pond and got **no fishing UI
+at all**: `the fishing UI never appeared in 15s` → book reset → back to the
+dock → the same 15 s → reset, three identical laps. The pixels
+(`rec_11408062.jpg`) show the toon standing squarely on the boards at
+(-75.640, 48.809), so "is the toon on the dock?" — the question the old
+give-up asked — was answered yes and got the bot nowhere.
+
+**Cause — MEASURED, and it is not what the give-up said.** The dock node
+`ttc:16` is at (-77.345, 48.711) and the leg arrives anywhere within
+`task_missions.STAND_ARRIVAL_RADIUS` (2.5). That is a **disc, and only part of
+it is the boards**:
+
+| | distance from the node | offset from it | ticks |
+|---|---|---|---|
+| fished (`191657`) | 1.74 | (-0.18, **-1.73**) | 948 |
+| fished (`185951`) | 1.74 | (-0.18, **-1.73**) | 7761 |
+| never fished (`194709`) | 0.98-1.71 | (**+1.10**, +0.13) | 99 |
+
+Both successful runs settle on the *identical* spot, **(-77.52, 46.98)**, and
+hold it for thousands of ticks — that is the board. The failed run sat at
+(-76.25, 48.84), about **1.9 units away on the other side of the node**, which
+is grass. So the toon was **CLOSER to the node than when it fishes**: distance
+is not the discriminator, DIRECTION is, and "arrived" and "standing on the
+dock" are two different claims.
+
+Why it settled there is on the frames: **another toon (`Rodney Fizzleboom`)
+was standing on the board with a rod out** for the whole 15 s window
+(`rec_11408062.jpg`, `rec_11415968.jpg`). Toons collide, so ours could not
+reach the spot, stopped short of it inside the arrival disc, and the leg
+called that arrival.
+
+**The user's mechanism, and it compounds this:** the fishing UI is triggered
+by **walking on to** the dock, not by standing on it. Leaving the UI by its
+red X does not move the toon, so a trip cut short — the red X, a crash, a
+watchdog reset, a stopped run — parks it on the boards with no UI and no way
+to ask for one. FM-52 and FM-53 both leave the toon exactly there.
+
+Either way the reset is the wrong answer, and that is what makes it a loop
+rather than a stumble: it teleports the toon to the playground and walks it
+back into the same disc, against the same occupant. Nothing in the chain
+gets it onto the board.
+
+**Fix.** `FishingSession` now distinguishes the two ways a bucket can fail:
+`never_fished` (the dock never served a UI at all) against a bucket that went
+wrong halfway. The executor answers `never_fished` by **stepping off the dock
+and walking back on** — reusing the sell trip, which is that walk and does
+both jobs at once: it leaves the boards, it empties a bucket that may also be
+full (the other thing that stops a dock fishing — FM-53's modal says so in as
+many words), and `_back_to_the_dock` walks the toon back on afterwards, which
+IS the re-entry. Once per lap, so the recovery cannot become its own loop, and
+`max_fishing_rounds` still bounds the whole thing. A give-up *after* fishing
+started is unchanged and still escalates straight to the reset.
+
+**The aiming fix, agreed with the user 2026-08-04.** The re-entry above is a
+recovery, not a cure — it walks the toon back into the same disc. So the disc
+itself was moved onto the boards: `ttc:16` re-graphed
+(-77.345, 48.711) → **(-77.52, 46.98)**, the pose the toon actually fishes
+from, and `task_missions.STAND_ARRIVAL_RADIUS` 2.5 → **1.25**. Against the
+measured poses that separates them with room either way — the fished-from pose
+is now **0.00** from the node and the grass pose **2.25** — and it changes the
+failure's SHAPE: a dock the toon cannot reach now fails to *arrive*, honestly,
+instead of arriving somewhere that will not fish. The constant is used by
+nothing but the dock and fisherman legs, so interiors are untouched.
+
+**Still open:** none of this is verified live yet, and the occupied-dock case
+now needs watching in its new form — a blocked toon pushes at the boards until
+the stall watchdog fires, which is the existing unstick/reset machinery rather
+than anything fishing-specific. Whether that converges, or wants a deliberate
+wait-and-retry, is the next live question. The graph convention already allows
+numbered boards (`fishing_dock2`, …) as the other answer; only one is graphed
+today.
+
+## FM-53: "your fish bucket is full" — the game's own modal walks the toon off the dock blind — MITIGATED 2026-08-04
+
+*FM-52's shape at the other end of the trip, and the reason the FM-52 fix
+looked like it had not worked. It had; this is a second, independent blinder.*
+
+**Seen:** 2026-08-04, `recordings/20260804-191657-flight`, the run taken
+immediately after the FM-52 fix landed. The bucket reached 20/20 and the same
+cascade came back — COORDS_LOST on the walk to the fisherman, reset, park,
+retry, **identical failure a second time**. The measurement is what separated
+it from FM-52: `detect_sell_dialogue` fires on **0 of 376** frames in that
+window, so whatever blinded the bot this time, it was not the sell panel.
+
+`watch/around-9645000ms/sheet_0.jpg` names it. On the cast that fills the
+bucket the game throws up its own modal on the dock:
+
+> *Your fish bucket is full. Go sell your fish to the Pet Shop Clerk and come
+> back.*  **[Exit]**
+
+**Cause.** Three facts, and each is needed. The modal **hides the Cast disc**,
+so `detect_cast_button` returns None and the reading says `ui_present=False`.
+`FishingSession` treats persistent absence as the UI closing — which is
+correct when it means the toon is off the dock, and here means a card is on
+top of it — so it finished the bucket with *"the fishing UI closed"* and
+handed over to the walk. And the modal **covers the F1 coordinate readout**
+(it lands at (249, 222) 303x204; the dock's panel ROI is (408, 195, 579, 363),
+squarely behind it), so that walk was blind exactly as FM-52's was, with the
+same reset loop behind it. **Nothing dismisses it on its own** — the run
+reached the fisherman twice with the modal still up.
+
+**Fix.** `fishing_vision.detect_bucket_full` — the same cream-slab census the
+other two panel readers use, gated on the green ring, on being LANDSCAPE
+(303/204 = 1.49; the catch card is 0.78, and it is already excluded from
+`detect_catch_card` by that aspect and by hanging below `CARD_MAX_TOP_FRAC`)
+and on being far smaller than the sell panel (w 0.379 of frame against 0.745).
+Size is not what identifies it, though: **a located red Exit button is**, and
+no button means no notice — miss-safe, as `detect_book_icon` is, because a
+missed match costs a wait and a wrong one clicks something unknown on a dock
+the toon is pinned to. Reference capture `reference_ui/fishing/bucket_full.png`
+(the frame the diagnosis came from). Then `FishingSession._step_notice` clicks
+Exit, ahead of the phase dispatch, with the catch card's one-click-per-
+appearance rule and its missed-click escape — and, above all, **a notice frame
+resets the absence streak instead of feeding it**: the modal being up is
+positive evidence the toon is still on the boards. An Exit that will not take
+ESCALATEs and latches, because the one thing the session must never do is
+leave the dock underneath this thing.
+
+**Measurement, and it moved the detector.** Calibrated on one capture, so the
+honest number is the false-positive rate on frames where the modal is
+certainly absent — every recording on disk, 74 465 frames over 23 runs
+(streets, playgrounds, interiors, battles, the Shticker book, the gag shop,
+the sell panel, every catch card). The first cut, sharing the modules'
+`PANEL_MIN_GREEN_RING` of 0.06, fired on **2015 of them (2.7%)**: a cream
+Toontown building wall clips to a landscape slab of about the right size (the
+Post Office at (439, 392) 361x196, ring 0.083) and any red nametag arrow below
+it passes for an Exit button. Size and shape are simply not rare in this game.
+
+**Three gates, each measured, each added because the sweep found what the last
+one let through:**
+
+1. **The green ring**, at its own threshold rather than the shared 0.06. The
+   modal rings **0.508-0.528 on all 446 frames it is up for** — a band that
+   tight because the game draws it at one fixed size — against **0.073-0.418**
+   for the 107 negatives that cleared every other gate. Threshold mid-gap at
+   `NOTICE_MIN_GREEN_RING` 0.46; the other two panels live far below it (catch
+   card 0.384, sell panel 0.152). This killed the building walls.
+2. **No blue tick anywhere in the card.** The game reuses this widget for its
+   yes/no dialogs — the Party Planner's *"Would you like to plan a new party
+   right now?"* rings 0.474 and passed. The difference is the BUTTONS: a
+   notice has exactly one and it is red, a question has a blue tick beside the
+   red cross, and clicking a question's cross answers "no" to something nobody
+   asked the bot about.
+3. **A world behind it.** `recordings/20260801-171020` spent 854 frames on
+   *"The server appears to be temporarily unavailable, still trying…"* — the
+   same card, the same border, a single red **Cancel**. No geometry can tell
+   it from the fishing notice; only the words differ. What separates them is
+   that a fishing notice is a message *about the pond* and is drawn over it,
+   while a connect/disconnect dialog is drawn over a client that is not in the
+   world at all: mean value outside the card is **150.9-152.7** live against a
+   flat **40.2** there. `NOTICE_MIN_WORLD_VALUE` 90, and it states a rule worth
+   having anyway — never click a button on a screen with no game behind it.
+
+**Final sweep: 446 hits over 78 579 recorded frames, and all 446 are in the
+run where the modal genuinely was up.** Regression:
+`test_fishing_session.BucketFullNoticeTests` — the click, the absence streak NOT
+advancing under it (the bug itself), one-click-per-appearance with the retry
+escape, the latching escalation, and a skipped look still not being a notice.
+
+**Still open:** one capture. Whether the modal is drawn at the same size for a
+longer message, and whether the game re-shows it if the bot casts again after
+dismissing it, are both unmeasured — the second is not reachable in practice
+because the bucket-full exit fires between casts, before another cast is due.
+
+## FM-52: the sell panel blinds the walk that is going to it — the fishing trip deadlocks at the fisherman — MITIGATED 2026-08-04
+
+*The first live fishing bucket got all the way to the fisherman and could not
+sell it. The panel the bot came for is what stopped it.*
+
+**Seen:** 2026-08-04, `recordings/20260804-185951-flight`, first live fishing
+run. 50 casts, 17 fish, the jar ran dry, the session took the exit X and the
+executor walked to the fisherman. Then:
+
+```
+414.6s  executor  SELLING: walking to the fisherman
+426.9s  refusal   coordinate_detector x784: no rows parsed (over 27.3s) [COORDINATES LOST]
+436.9s  fsm       DRIVING->RESET (COORDS_LOST): coordinate lock lost for 10s
+455.0s  handler   BookResetHandler/RESET->ESCALATE: book reset failed: could not reach map page
+455.0s  executor  PARKED: reset failed
+```
+
+`watch/incident-118/sheet_0.jpg` last cell is the answer: the fisherman's
+panel is open — *"You have 17 fish in your bucket worth a total of 175
+jellybeans"*, Cancel / **Sell All** — and it fills the middle of the screen,
+over the F1 readout. The bot never clicked it.
+
+**Cause.** Two facts that are individually fine and together deadlock.
+(1) The sell panel opens on **PROXIMITY** — FISHING.md guessed right about the
+mechanism and missed the consequence: it appears ~2 s of walking BEFORE the
+leg's 2.5-unit arrival radius, i.e. **mid-leg**. (2) It covers the coordinate
+panel. So the pose the leg needs to finish is hidden by the panel that means
+the leg is finished, and `_step_selling` set `_at_fisherman` from the
+mission's `_DONE` and nothing else — it handed the tick back to the loop and
+never looked at the screen. The leg cannot arrive, ever. The COORDS_LOST
+watchdog then escalates into a book reset, which the same panel also blocks
+("could not reach map page"), and the run parks.
+
+This is `building_exit`'s lesson arriving from a new direction, and that
+docstring already says it in as many words: *never look at the coordinate lock
+here — waiting for one deadlocks.*
+
+**Measurement** (`fishing_vision.detect_sell_dialogue` over the 338 recorded
+frames of the walk, joined to telemetry):
+
+| | frames | coordinates readable | mission states |
+|---|---|---|---|
+| panel **up** | 283 | **1 (0.4%)** | DRIVING, RESET — never DONE |
+| panel **down** | 55 | 30 (55%) | — |
+
+The panel appears at +12.6 s and the coordinates die at +13.4 s and stay dead
+until the reset teleport removes the panel at +40.8 s. It comes out false if
+the coordinates had failed without the panel (the pond, the camera) or if the
+panel had only appeared after the leg was already DONE.
+
+**Fix, in two halves — the second is not optional.**
+*(a) `task_executor._step_selling`:* the panel **is** the arrival. One reading
+per tick, taken before the arrival test, and `sell_dialogue` sets
+`_at_fisherman` exactly as the mission's DONE does. The leg stays an extra way
+in, not a replaced one, and `reading=None` is still "I did not look".
+*(b) `navigate_mission`'s `panel_blocked` term:* `TaskExecutor.
+hides_coordinate_panel` joins the three book readers, so every clock that
+punishes a missing lock is rebased while the bot is parked at the panel.
+Without it the executor stops driving and COORDS_LOST fires 10 s later anyway
+— at a bot doing precisely the right thing. It is the fourth entry in that
+list and the first the GAME opens rather than the bot; FM-22 is the same
+lesson through `init_runner`.
+
+Regression: `test_fishing_pipeline` — arrival by panel mid-leg (claimed tick,
+keys released, Sell All relayed), arrival by leg still working, a skipped look
+not counting as arrival, and `hides_coordinate_panel` true at the fisherman
+and false on the dock.
+
+## FM-51: the dashboard kills the run — a taller F1 panel overflows the coordinate preview — MITIGATED 2026-08-04
+
+*The first live fishing run died three ticks into its first cast, and nothing
+in the fishing pipeline was wrong. The **view** raised.*
+
+**Seen:** 2026-08-04, `recordings/20260804-185503-flight`, the first live
+flight-recorded run. The toon drove to the TTC pond, arrived, and the executor
+printed `on the dock -- waiting for the fishing UI`. 0.9 s later:
+
+```
+coords: panel ROI moved (411, 78, 537, 175) -> (408, 191, 579, 360)
+CRASHED: ValueError: could not broadcast input array from shape (338,342,3)
+                     into shape (281,342,3)
+  ttbot/dashboard/navigation_visualizer.py:1161 in _draw_coordinate_debug
+```
+
+Not a fishing bug and not an OCR bug: the relocation is **correct**. The F1
+readout is a thought bubble over the toon's head, so its ROI is whatever the
+detector locked onto and is not a constant — the dock camera brings the toon
+close and the bubble grows with it, 126x97 while driving to **171x169** on the
+boards. `watch_incident --incident 24` shows exactly that, a legible bubble
+half the height of the frame (`watch/incident-024/sheet_0.jpg`, last cell).
+
+**Cause.** `_draw_coordinate_debug` scaled the crop a hardcoded 2x and capped
+only its **width**: `preview_size = (min(360, w * 2), h * 2)`. Two of those
+previews are stacked (crop over threshold mask) above five text rows on a
+720 px canvas, which affords 250 px each. A 169 px ROI wants 338. numpy sized
+the destination slice at the 281 rows that remained and refused the
+assignment — and `render_tick` is on the loop thread, so a *debug overlay*
+took the whole run down.
+
+**Measurement** (`coord_relocate` events across every recording on disk, plus
+the configured ROI in `filters.json` — three distinct ROIs ever): the two dock
+ROIs overflow the height budget (342x338 and 342x336 previews against 250) and
+the driving ROI does not. **Overflowing on height: 2. On width: 0.** The cap
+that existed was on the axis that has never once been the problem.
+
+**Fix (`navigation_visualizer._preview_size` + `_blit`):** the scale now fits
+the vertical budget as well as the width, aspect preserved (a preview squashed
+in one axis lies about the glyph shapes it exists to show), and it still
+resolves to exactly 2x for every ordinary panel — 126x97 doubles to 252x194,
+inside both bounds — so the familiar render is byte-identical. Both blits then
+**clip** rather than raise: a view is a view, and no geometry the game invents
+next may take a live run down with it. Regression:
+`tests/test_visualizer_preview.py` (9 tests — the live 171x169 geometry, the
+unchanged 126x97 one, aspect, and clipping at each edge).
+
+**Verified live:** the restarted run (`20260804-185951-flight`) relocated to
+the same ROI (408, 195, 579, 363), did not crash, and cast.
+
+**Still open:** the crash produced **no pin** — the flight recorder's exit
+summary reads `0 pinned, 0 pins`, so the fatal moment was covered only by the
+1 fps keyframe stream. A crash is the incident most worth having dense frames
+for, and it is the one path that does not ask for them.
+
+## FM-50: an on-screen 0 reads as a confident 6 — the badge argmax has no margin — MITIGATED 2026-08-03
+
+*FM-35's outcome (an empty bag passes the START gate) through the opposite
+door: not an abstention nobody mentioned, but a wrong number stated with
+confidence.*
+
+**Seen:** live capture 2026-08-03 (`reference_ui/gag_page_level3_no_gags.png`,
+levels 1-3 unlocked, every count 0, sticky note 0/25). The reader returned
+`THROW 1:0 2:0 3:6 | SQUIRT 1:0 2:0 3:0` — and THROW's deciding cell reading
+6 means the track is not LOW, so `sufficient` held and a toon with **zero
+gags** passed the START gate silently. The user's question was the right one:
+the two level-3 zeros are the *same glyph* — why does only one misread?
+
+**Cause.** The two badge windows sit one row-pitch apart, so they sample the
+glyph at different sub-pixel phases and the anti-aliased skirt crosses the
+`DIGIT_MAX_SAT` mask differently — the masks come out `.###../##..#./…` vs
+`.##.#./##..#./…`. At ~6x8 px the rendered "0", "6" and "9" are the same ring
+give or take a pixel, so shape-normalised IoU packs all three within
+hundredths and the argmax flips on that phase alone: THROW L3 scored
+**6:0.650, 9:0.643, 0:0.634** (wrong, margin 0.007) while SQUIRT L3 scored
+**0:0.594, 9:0.584** (right, margin 0.010 — the same coin flip landing
+heads). `_Atlas.match_digit` took the argmax with **no margin test** — the
+gap `parse_card` is documented as still having, and the rule `laff_reader`
+and `indoor_visit.match_interior` both already apply.
+
+**Fix (`gag_reader.MIN_DIGIT_MARGIN` 0.025):** a non-bar glyph whose winner
+beats the runner-up by less than the floor abstains. Measured over all 28
+known glyphs on the six captures: every CORRECT read wins by ≥ 0.042, the
+wrong 6 by 0.007 and the lucky 0 by 0.010 — a 4x gap, floor mid-gap. The
+"1"-bar path keeps its no-margin sanity check (the aspect rule narrowed the
+alphabet to one before the matcher was asked). Both level-3 cells now
+abstain — deliberately including the one that was right by luck — which
+lands both tracks in `GagStock.unread_tracks`, the loud FM-35 degradation
+preflight warns about, where the wrong count was silent everywhere (it also
+poisoned the dashboard's Gags row and `restock_order`'s top-ups). All 26
+previously-correct reads are unchanged. Regression:
+`test_gag_reader.NearTieAbstainsTests`, including a corpus sweep that fails
+if a template or mask change compresses the 0.042/0.025 gap.
+
+**Still open:** the margin abstains rather than *reads* the 0. Reading it
+needs what `laff_reader` did — grey-level, aligned matching instead of a
+binarised shape-normalised IoU — and a capture of a real 6 or 9 badge to
+calibrate against, which no reference yet shows.
+
+## FM-49: gags spent mid-run never route to the gag shop — the START gate is the only gag check — MITIGATED 2026-08-03
+
+**Seen:** live (user report, 2026-08-03): "the bot does not go to the gag shop
+once it realizes it's out of gags mid run." A hunt long enough to empty both
+attack tracks kept hunting: every battle folds its post-fight bag into
+`init_report.gags` (FM-40's seam, working as designed), but the ONLY consumer
+of the sufficiency rule was `preflight.evaluate` — which runs at START and
+never again. So the bot knew the bag was empty, displayed it on the Gags row,
+and drove into the next fight anyway, where an unwinnable battle ends in a
+flee/timeout → reset → resume → still gagless, around again until
+`max_resets` failed the task.
+
+**Cause.** The restock machinery (`RestockTrip` / `restock_tick`) was built
+for the START flow, where the executor is held BEFORE activation —
+`TaskExecutor.hold` deliberately did nothing to a running task ("a hold placed
+on an already-running task is not a thing today"), and nothing re-evaluated
+`GagStock.sufficient` between START and the next START.
+
+**Fix (three seams).** `TaskExecutor.post_update` now goes inert while held —
+an ACTIVE executor can be suspended without it mis-reading the detour
+mission's DONE as its own task arriving — and the new
+`TaskExecutor.resume_from_detour` re-plans the SAME task from wherever the
+toon stands with the tally preserved (the `"resume"` pending, `_after_reset`'s
+mechanism, applied immediately so the trip's stale terminal DONE is never
+observed). The loop's new `maybe_start_midrun_restock` applies the START
+gate's own rule each driving tick to the freshest stock: executor active in
+RUN phase, plain ACQUIRING/DRIVING tick, no return leg, stock read
+insufficient → hold, drive the same `RestockTrip` detour
+(`resume_task=True`), work the counter, resume. It runs AFTER `post_update`
+(the fight that emptied the bag banks its defeat first) and a started trip
+ends the tick (a mission swap invalidates the computed directive). An
+unroutable shop denies ONCE per battle (`midrun_restock_denied`) rather than
+retrying every tick. Because the trigger also fires on a task resumed after a
+reset, the flee-loop above now converges: fled fight → reset (in place, FM-48)
+→ resume in the playground → shop trip → hunt continues stocked. Verified:
+`test_task_executor.MidRunRestockTests` (suspension freezes the tally and
+consumes nothing; resume re-plans with defeats preserved and re-arms the
+runner before any post_update can look); full suite green. Live read pending.
+
+## FM-48: a fled battle's reset Go-Homes to the estate from the very playground RUN landed in — MITIGATED 2026-08-03
+
+**Seen:** live (user report, 2026-08-03): running away from a street battle
+teleports the toon to the playground, but no graph transition follows — the
+ran-away escalation lands in RESET with `CurrentArea` still naming the street,
+the book's map page draws no "Back to Playground" button (there is nowhere to
+go back to), and the FM-31 detour fires: Go Home → estate load → re-open the
+book → Back to Playground → arrive where the toon was already standing. The
+better part of a minute of teleports, per fled fight ("go home → back to
+playground spam", the user's notes).
+
+**Cause.** The reset machine's missing-button branch had one answer (the
+Go Home round trip) because it could not tell WHY it was running: for a wedged
+toon the round trip is the whole point (it physically moves the toon, FM-31),
+while for a post-RUN toon it is pure waste. The location read already
+distinguished the cases — `LocationReading.in_playground` — but nothing
+consulted it there.
+
+**Fix (`book_reset` + `MissionRunner.reset_context`).** The runner now stamps
+WHY at every entry into RESET/RETURNING (`anomaly:<kind>`,
+`escalated:<state>`, `requested:<reason>`, `returning`), and the registered
+`BookResetHandler` reads it (`reset_context_fn`). For causes where the game
+itself relocated the toon (`IN_PLACE_CONTEXTS`: the battle escalation, the
+RETURNING leg and its RESET retry), the machine is armed `allow_in_place`: at
+READ, a missing button **plus a location read positively naming the
+playground hub** finishes the reset by closing the book —
+`BookResetResult.in_place`, no teleport — and the handler still localizes
+(`reset_graph`) off the read, so the graph transition the RUN never produced
+happens here. Both channels must agree: an unresolved read, a street-naming
+read, or an unarmed machine all degrade to the old detour, because the
+missing-button detector being wrong must cost a round trip, not strand a
+closed book as a "completed" reset. Wedge/coords-lost causes are deliberately
+NOT whitelisted — an in-place completion changes nothing physical and would
+loop the very watchdog that fired it. Verified:
+`test_book_reset` (machine: armed+playground-read closes in place, book ends
+closed, no Go Home; flag-less, unresolved-read and street-read cases all still
+detour; street resets untouched — handler: `escalated:BATTLE` finishes in
+place with `reset_graph`, `escalated:RECOVER STUCK` still teleports) and
+`test_mission_integration.ResetContextStampTests`. Live read pending.
+
+## FM-47: the rendered fallback eats a building line as a location — "Toonfown Post Office" becomes a third "Toontown Central" — MITIGATED 2026-08-03
+
+*FM-24's lesson through a different door. There the rendered fallback answered
+"Big Wigs" to "The Cogs" on a RECOVER source; here it answered "Toontown
+Central" to a building name, and the LOCATION SCAN believed it.*
+
+**Seen:** offline 2026-08-03, on the first capture of the Postmaster Pete card
+(`reference_ui/tasks_book/toontasks_1_visit_post_office.png` — VISIT /
+Toontown Post Office / Loopy Lane / Toontown Central). The card parsed with
+`raw_lines` reading `['VISIT', 'Postmaster Pete', 'Toontown Central', 'Loopy
+Lane', 'Toontown Central']`, `building=None`, and `task_resolver` refused it —
+"VISIT task has no building name to match" — for a door that has been in the
+loopylane graph as `Toontown Post Office` all along.
+
+**Cause.** Three layers, each behaving as specified. PaddleOCR reads the
+building line as **"Toonfown Post Office"** (the Impress font's `t` passes for
+`f`; both the rec-only and pipeline paths read the identical string, so this is
+the font, not the engine). That snaps onto no location — 50.0 against
+"Toontown Central" at cutoff 72 — so the reading comes back `source='ocr'` at
+0.38, under `ACCEPT`. The composite then consults `RenderedLineReader`, which
+**cannot say "not in vocabulary"** — it returns the nearest candidate whatever
+the line says — and its rendered "Toontown" prefix matches the strip at 0.62.
+That clears `LOC_ACCEPT` (0.55), the bottom-up location scan claims the line
+as a THIRD location, and `claim_building` — whose own 85-cutoff snap against
+the graph-harvested building names reads the same misread text at **95** —
+never sees a leftover line to claim.
+
+**Fix (`task_reader.parse_card`, the location scan):** with a real OCR
+primary, a line may be claimed as a location only by an **`ocr+snap`**
+reading. A `'render'`-sourced answer there means the primary READ different
+text that snapped to nothing — evidence the line is NOT a location, the same
+asymmetry FM-24 applied to the cog source ("only evidence actually read may
+decide"). Unsnapped raw OCR caps at 0.4 confidence and cannot reach
+`LOC_ACCEPT`, so with paddle present the rule is exactly "snapped or
+leftover". Render-only installs are exempt — there every reading is
+`'render'`, and that degradation already announces itself loudly at
+`default_reader`. Verified: the card parses to the full VISIT and resolves to
+loopylane door 37 (fuzzy 100); every existing golden and book-page fixture
+still passes (they never leaned on the fallback for a location line), 329
+tests across the reader/resolver/book modules. Regression:
+`test_tasks_book.PostOfficeVisitTests`.
+
+## FM-46: the bot parks its pointer on the next page's button and blinds itself — MITIGATED 2026-08-02
+
+*FM-41's trap one step worse. There the parked cursor put the CLOSE cross into
+its gold rollover image and the fix was reading both states; here the pointer
+graphic sits ON the forward arrow and there is nothing left to read.*
+
+**Seen:** live 2026-08-02 ~22:27, Visit Will Wiseacre (Loopy Lane, indoor0).
+No recording flushed; the evidence is the user's screen video
+(`~/Videos/2026-08-02 22-18-32.mp4`, the visit spans t≈510 s to the end) and
+the dashboard in it. The toon entered, the reader worked the conversation
+("NPC: next line (clicked frame (619, 152))" on the panel), and then a 5-line
+balloon — "Why, you can teleport to your friends using the Friends List, or to
+any neighborhood using the Shticker Book." — sat unclicked while the machine
+moved on to `LEG 1/1 indoor0 -> exit | WAITING FOR COORDINATES | WIGGLING
+FORWARD`. The balloon covered the coordinate ROI (the dashboard's OCR crop
+shows the balloon's own text), so the walk-out leg had no coordinates and the
+run wedged, eventually escalating through a book reset that a battle-formed
+Options phone turned into open Settings (FM-43's tail).
+
+**Root cause:** consecutive dialogue pages draw their page button on the same
+few pixels. The video's geometry, calibrated against a frame where the OCR
+read succeeded (ROI y 78..175 as the ruler), puts this page's forward arrow at
+frame ≈(620, 150) — the previous click was (619, 152), and `pyautogui.click`
+leaves the pointer where it clicked. The pointer graphic covers the ~9 px
+glyph whole (the video shows a sliver of blue peeking out from under the
+cursor), so `_find_button` finds no paint blob, `detect_dialogue` reports the
+balloon present but button-less, `identify` correctly refuses to call that
+actionable (the button IS the discrimination — 0 false positives over 7622
+frames rest on it), and `npc_interaction`'s quiet clock — armed, because
+earlier pages WERE recognised — ended the conversation. Every layer behaved
+as designed; the bot's own hand was on the screen. Ruled out on the same
+video: the balloon's size and edge gates (top edge lands at frame y≈13,
+inside `BALLOON_EDGE_MARGIN`'s reach only below y=3; width/height/aspect all
+pass with margin).
+
+**Fix (two ends, `ttbot/indoor/indoor_ui_actions.py`):** every dialogue click now parks
+the pointer at a neutral corner afterwards (`park_pointer`, `PARK_POINT_FRAC`
+= bottom-left, where no reader looks), and `NpcUiSession.read` heals the
+stale-pointer case the click path cannot bracket — a present, button-less
+balloon with the OS pointer inside its box gets the pointer moved off, no
+click issued from memory, and the next throttled scan sees the button through
+the ordinary path (`_unhide_button`). FM-41's "parking is not the fix" note
+still stands for what it was about — the rollover reader is still needed for
+the hover an intentional click causes — but occlusion cannot be read around,
+only removed. Verified by unit tests (`PointerParkingTests`, session heal
+tests); wants a live multi-page conversation to confirm end-to-end.
+
+## FM-45: the bot wins a fight and never notices, again — two 9-bearing rows starve the 3-of-4 exit — MITIGATED 2026-08-02
+
+*FM-37 one row worse. Its mitigation assumed at most one coordinate row would
+be unreadable at a time; a pose can hold two.*
+
+**Seen:** live 2026-08-02 (dashboard screenshot, no recording; the pose is
+what makes it reproducible). A Loopy Lane RECOVER hunt won a fight and the
+toon stood free at `(-495.455, 34.326, -0.475) H: 49.782` with the F1 bubble
+plainly on screen — coordinate detector confidence 0.916, all four baselines
+found. The battle panel read `coords: unreadable (in battle)` on every frame;
+the runner sat in BATTLE for over a minute, headed for `max_wait_ticks` →
+`stalled` → book reset with the defeat unbanked, exactly FM-37's tail.
+
+**Cause.** `x = -495.455` and `H: 49.782` are precisely the rows containing a
+`9` — the digit FM-37's closing note says the bank cannot read with margin at
+bubble size (0.0037–0.0138 against `minimum_margin` 0.015). Both rows were
+therefore value-rejected — correctly, per FM-4 — on every frame of a standing
+toon, so only y/z parsed and `coordinate_panel_readable`'s two clauses (3 of 4
+rows parsed; x-and-y) both starved, forever. The dashboard shows the
+distinction that matters: the annotated crop draws every glyph green (score ≥
+0.28 — margin is drawn nowhere), while the authoritative `lines:` readout has
+the x and h slots empty.
+
+**Fix.** `combat_controller.coordinate_panel_readable` gains a genuinely
+structural clause: rows **registered** by the detector (digit slots + a
+decimal anchor on a shared baseline — `DetectionResult.baselines`, which the
+FM-42 placeholder path emits even for value-rejected rows) count toward
+`EXIT_COORD_ROWS`, provided at least `EXIT_PARSED_ROWS` (**2**) rows actually
+parsed. Both old clauses are kept, so no exit that fired before can regress.
+
+**Two parsed rows, not one, and that number is measured.** Scored FM-37-style
+over the 19 recordings on disk 2026-08-02 (21 747 BATTLE-state frames: 8 408
+in-fight by `find_panel` ground truth with panel segments ≤ 25 s merged,
+13 339 free tails/phantoms; consecutive accepts at the 0.4 s cadence,
+phase-swept, worst phase):
+
+| rule | in-fight accepts | worst in-fight run (8 fires) | free blocks fired |
+|---|---|---|---|
+| shipped (3-of-4 ∪ x&y) | 55 | 7 † | 11 of 19 |
+| + structure, ≥1 parsed | 424 | **12 — fires mid-fight** | 12 of 19 |
+| + structure, ≥2 parsed (**ships**) | 58 | 7 † | 12 of 19 |
+
+The ≥1 variant fails because of a hazard FM-37's recordings never showed: the
+round-movie camera parks a fully drawn bubble inside the ROI for ~5 s
+mid-fight (`20260731-092044` rec_176473859–176478921, `20260731-183120`
+rec_22188765–22193703, both ending < 0.3 s before the next CHOOSING panel),
+during which exactly ONE row parses — z or h — frame after frame. † The old
+rule's 7 is not a near-miss: eyeballed, that stretch (`20260801-212849`
+rec_29246156+) is a toon standing free between two fights < 25 s apart that
+the segment-merge glued together — the healthy exit firing, cut short by the
+state change. The FM-45 frame itself (y+z parsed, 4 registered) exits under
+the shipping rule.
+
+Regression tests: `test_combat.CoordinatePanelReadableTests` (the FM-45
+shape, the round-movie shape, structure-without-parses, parses-without-
+structure). Scoring scripts in the session scratchpad; re-run needs only
+`recordings/` and mirrors `tools/measure_battle_exit.py --coords`.
+
+**Still open, same as FM-37:** the digit bank's `9` is the root cause and
+still starves the planner/follower whenever a standing pose contains one; and
+a pose could in principle reject THREE rows (three 9-bearing values), which
+would starve even this rule — the active-probe idea (wiggle to change the
+digits, FM-21's pattern) is the known next step if that is ever seen.
+
+## FM-44: a VISIT task reads as a cog hunt — the header vote was a coin flip — MITIGATED 2026-08-01
+
+*Observed 2026-08-01 on a fresh capture of a card the reader had always got
+right: `reference_ui/tasks_book/toontasks_1_visit_2.png`, the same "Honey Haha
+/ The Laughin' Place / Silly Street" VISIT already in the fixtures as
+`toontasks_1_visit.png`.*
+
+**Seen.** The card parses as
+
+```
+DEFEAT_COG  cog="Honey Haha The Laughin' Place"  street='Silly Street'
+            playground='Toontown Central'  supported=True  conf=0.36
+```
+
+— not merely mislabelled but *routable*: `supported=True` with a location, so
+the resolver arms a generic cog hunt on Silly Street (the target snaps to no
+suit name, the FM-24 / FM-28 shape) instead of a door visit. The wrong kind
+also costs the card its layout: only `CAPTIONED_KINDS` treat the name under
+the icon as a caption, so on a DEFEAT reading it joined the building line
+into one wrapped target.
+
+**Root cause.** A VISIT card is the one shape where the slab-font header is
+the *only* witness of kind — it is not green (COMPLETE), carries no progress
+bar, and prints no icon-band label (`from:` / `to:` / `Return to:` are what
+settle RECOVER / DELIVER / COMPLETE). `parse_card` then takes the classifier's
+argmax unconditionally (`kind = kind or header_word or 'WANTED'`), and on this
+word pair the classifier had no opinion:
+
+| capture | VISIT | DEFEAT | margin |
+|---|---|---|---|
+| `toontasks_1_visit` (old) | **0.3558** | 0.3511 | 0.0047 |
+| `toontasks_1_visit_2` (new) | 0.3582 | **0.3596** | 0.0014 |
+
+The two 30x102 header strips differ by **45 pixels of 3060, max delta 32/255**
+— antialiasing between two frames of the same book page. The first capture was
+never working; it was on the lucky side of a tie.
+
+What made it a tie is the VISIT **template**. `_HARVEST_SPEC` cut it from
+`reference_ui/tasks/25-10-11_toonnewshascompetition.webp` as the `(0.6, 1.0)`
+tail of a strip with a corner of the neighbouring DEFEAT card merged in — 98x38
+for a word whose ink on a book card is 102x30, i.e. aspect **2.58 against the
+3.40 it is matched on**. `HeaderClassifier` scales templates by HEIGHT alone,
+so that template renders 0.60 of a real strip's width and can only ever match a
+*piece* of the word, while DEFEAT's clean 117x27 renders 0.85 and matches all
+of it. Every other template is harvested from a clean strip; VISIT was the only
+bad one.
+
+**Mitigated 2026-08-01,** two changes in `ttbot/tasks/task_reader.py`:
+
+* **VISIT is re-harvested from the book poster** (`toontasks_1_visit.png`, the
+  same `(142, 105, 386, 277)` crop the DELIVER template already uses, no
+  sub-slice): 102x30, aspect 3.40. VISIT on the failing capture goes
+  **0.358 → 0.755** against DEFEAT's unchanged 0.360, and the whole-card
+  confidence 0.36 → 0.75. No other template changed a byte.
+* **`classify` prefers candidates that SPAN the strip** (`COVERAGE_FLOOR`
+  0.70). Scaling by height alone leaves the correlation blind to how much of
+  the strip a word explains — a template at two thirds width slides inside it
+  and scores like a whole-word match. Measured over every header fixture the
+  true word covers **0.74–1.03** of its strip and the wrong words that outscore
+  it cover **0.42–0.67**. This is not optional polish: the better VISIT
+  template raised VISIT's score on every *other* card by 0.06–0.11, enough to
+  beat DEFEAT on its own fixture 0.4264 to 0.4050 — the same bug mirrored. It
+  is a **preference, not a filter**, because a strip with junk merged into it
+  has no candidate that spans it at all (the `visit_blake_ice` golden carries a
+  card corner beside the word, best coverage 0.57), and there the width is no
+  evidence and the plain best score is taken.
+
+Verified offline over all 16 header fixtures (both book VISIT captures, the
+`visit_blake_ice` / `defeat_buildings` / `6_bloodsuckers` goldens, four
+`examples0` WANTED cards, and the RECOVER / DELIVER / COMPLETE book pages):
+every one classifies as before except the failing capture, which is fixed, and
+`visit_blake_ice`, which drops 0.920 → 0.817 and stays correct. Unit coverage:
+`SecondCaptureOfTheSameVisitTests` and `HeaderTemplateCoverageTests` in
+`tests/test_tasks_book.py`.
+
+**Left open.** The margin, not the winner, is what failed here, and
+`parse_card` still has **no abstain**: it takes the argmax however close the
+top two are. On a card whose kind nothing else can corroborate, a near-tie is
+no opinion at all — the rule `laff_reader` and `indoor_visit.match_interior`
+both apply — and marking such a card unsupported is cheaper than routing a
+VISIT as a cog hunt. The coverage rule makes ties rarer; it does not make them
+impossible, and the next bad template will be silent in exactly the same way.
+
+## FM-43: the book reset clicks the Options phone while a battle forms — MITIGATED 2026-08-01
+
+*Observed live 2026-07-31 (`recordings/20260731-183120`, frames 22392109..22408171),
+and it is the mechanism behind FM-15's "the click opens Settings" ending.*
+
+**Seen.** The toon bumps a Cashbot on Silly Street while a second toon joins
+the fight. During the ~15 s pre-battle window the F1 bubble stays READABLE but
+FROZEN (`-150.654` on every frame), so the battle detector — which requires
+coordinates *lost* — never fires, the stall watchdog does (frozen pose, no
+progress), and the runner enters RESET at t=22406390. The reset's first act is
+clicking the book toggle in the bottom-right corner — but a forming battle
+hides the book icon and slides the toon's Options phone down into the book's
+slot, so the click lands on the phone and opens the Gameplay settings page
+(`rec_22408078`). From there every retry clicks deeper into a UI the reset
+cannot read, and a book left on a Settings page is exactly the sticky state
+that derails every later INIT and reset.
+
+**Root cause.** The phone is always on screen, hanging in the right-edge icon
+column at a height that depends on what else is stacked there (street y≈0.65,
+playground/mid-battle y≈0.75). Whenever the game will not serve the book —
+battle forming, reward screen, NPC conversation, door transition — the book
+icon is hidden and the phone drops into its corner slot (y≈0.90), which is
+precisely where `BOOK_TOGGLE_FRAC` clicks. `open_book` had no notion that the
+corner might hold something other than the book. And battle entry cannot
+rescue it: `BATTLE_ENTRY_STATES` excludes RESET, so once the reset starts,
+even a confirmed fight never preempts it.
+
+**Mitigated 2026-08-01,** two guards in `ttbot/recovery/book_reset.py`, both measured:
+
+* **The corner is template-matched before it is clicked**
+  (`detect_options_icon`: the phone icon, cropped from the failure recording
+  into `reference_ui/return_to_pg/options_phone_icon.png`, matched over the
+  tight window `OPTIONS_ICON_ROI_FRAC` around the click point). Phone-in-corner
+  scores 0.96–1.00 on street/battle frames; the highest no-phone corner
+  anywhere in ~16 000 swept frames across three recordings is the playground's
+  green "?" book at 0.53, every open-book corner ≤ 0.40; threshold 0.65.
+  (Door-transition fades and indoor lighting dim a real phone to 0.57–0.76, so
+  the guard can miss *there* — a miss is the old behaviour, and the reset does
+  not run indoors.) While the icon holds the corner, `BookResetMachine` waits
+  BUSY without clicking — the icon clears on its own when the game gives the
+  book back (fight resolved, conversation closed) and the reset resumes; if it
+  never clears within `options_wait_timeout` (60 s) the reset finishes as a
+  failure and escalates, because clicking the phone is *always* wrong. The
+  blocking `BookResetActions.open_book` (INIT's `survey_book`, the CLI) takes
+  the same wait.
+* **`BookResetHandler.step` holds while `snapshot.battle` is up** — mid-fight
+  the phone rides *above* the round timer, outside the corner window, so the
+  corner check alone would resume too early and click into the battle UI the
+  game will not serve (FM-30's lesson). The red-gag-panel signal is already
+  computed every tick; the handler simply refuses to advance the machine while
+  it is set, uncapped, because the screen being a battle is ground truth and
+  it clears when the fight ends.
+
+Verified offline: the frame the failure clicked on scores 1.000 and every
+battle-phase reference capture (waiting, choosing, info panel, run-confirm,
+reward) ≥ 0.96; sweep numbers above. Unit coverage:
+`TestOptionsIconGuard` in `tests/test_book_reset.py` (golden detection, negative
+corners, machine hold/give-up/resume, blocking-flow wait, handler battle hold).
+
+**Tightened 2026-08-02, three ways** (`corner_serves_book`, BOOK_RESET.md has
+the measurements):
+
+* **The negative rule became a positive one**: the corner is clicked only
+  once the book ICON itself masked-matches there, closed ("?" book) or hover
+  (open book + red arrow, the bot's-own-cursor rollover) state — so the
+  attack-movie window, transition fades and every UI state no capture has
+  shown are all refused by construction, not just the one phone the old
+  guard knew. Real icons 0.926–1.0 across bark / grass / indoor / occluded
+  backdrops, worst fake 0.882 (the phone, indoors), threshold 0.90. A
+  template-less install degrades to the old phone-negative rule.
+* **The machine's hold is now INDEFINITE** (the old 60 s
+  `options_wait_timeout` escalation is gone from the tick path; the blocking
+  `open_book` keeps it because a blocking call must return): the icon is
+  hidden exactly while something another detector owns is happening, so the
+  fight/transition/reward resolves through its own channel and the reset
+  resumes — a timer would escalate at precisely the moments patience fixes.
+* **The Settings panel FM-43 leaves behind is dismissed, not waited out**
+  (`detect_settings_page` → the SETTINGS stage clicks the panel's blue close
+  X): it never clears on its own, and it is what a killed run or a pre-guard
+  reset parks the screen on. Settings pages score 0.9976–1.0 on the X
+  template vs 0.607 for the worst non-settings frame, threshold 0.80.
+
+**Left open.** The stall watchdog firing on a frozen pre-battle panel at all
+is FM-15's remaining "wait out an unexplained coords freeze" work, not this
+fix's. And the indefinite hold trades a clean escalation for patience: a
+corner that never confirms for a reason no other detector owns now waits
+(loudly, one log line every 30 s) instead of parking — the accepted cost of
+never again clicking blind.
+
+## FM-42: the X coordinate loses its minus sign — a 5x3 minus is not "no sign" — MITIGATED 2026-07-29
+
+*Observed live four times across three runs (HANDOVER_COORD_SIGN.md has the
+frame-vs-telemetry evidence); the panel prints `(-58.336` and the bot records
+`+58.336`, for runs of tens to hundreds of consecutive ticks.*
+
+**Seen.** Steering inverts (`remaining` climbed 120 → 282 over a whole leg while
+the bot believed it was closing, and drove the toon into the Trolley); the
+mirrored pose sits 62 units off `ttc` → `PLAN_FAILED` → localization recovery →
+RESET; the FM-31 Go Home detour lands the toon at the ungraphed estate, where
+every replan fails the same way and `--auto` relaps forever. Dead reckoning
+*hides* it rather than catching it: `_is_teleport` correctly refuses the
+120-unit flip, but a refusal neither re-anchors nor restarts the runway, so
+after `max_seconds` the wrong sign wins — the FM-33 mechanism.
+
+**Root cause.** `_numeric_row_slots` inferred the minus from a connected
+component with `h <= 8`, `aspect >= 1.8`, ending 0-4 px left of the first
+integer digit — and the X row's minus, the only one drawn beside the opening
+`(`, rasterises at **5x3 px, aspect 1.67**. Measured over 2 371 frames of
+`20260729-210642`/`-211423`: the 5x3 raster appears on 933 of 1 061 negative-X
+rows and every one failed the aspect gate, silently yielding "positive". The
+5x2 raster (aspect 2.5) that passes appeared on 128. Y and Z carry the same
+bug at low rate (their minus goes 6x3 a few frames per thousand); H never (no
+minus, and the colon's dots sit at gap 8, outside the window).
+
+**Mitigated 2026-07-29.** The sign window (right edge 0-4 px left of the first
+digit) is now *classified*, not pattern-matched: a thin bar (`h <= 0.32x` row
+height, `w >= 4`, aspect >= 1.4) is a minus; a tall narrow blob (`h >= 0.68x`,
+aspect <= 0.45) is X's `(`, i.e. positive; anything else — or both at once —
+returns sign `None` and the row is rejected through the same placeholder path
+as a weak glyph, so it keeps its x/y/z/h slot and cannot shift the rows below
+it. (The paren is matched against the row's *band*, not its strict baseline
+test — a `(` descends and can miss that cut by a pixel — but a component must
+overlap the band by half its height, or the row above's descending paren
+reads as this row's.) Second mechanism found on the way: a **drifting panel
+clips the ROI**, the minus lands on the border where `_components` drops it,
+and `-62.943` read as a confident `+62.943` (`20260729-211423`
+`rec_46015859`). An EMPTY sign window — "positive by absence", which is what
+a clipped minus fakes — is therefore cross-examined: any row mark wholly left
+of the window (X's `(`, H's colon) proves the number's left edge interior and
+the row is safe (a left-clipped panel and visible marks further left cannot
+both be true; `20260722-042637`'s healthy rows carry a 1-2 px outline sliver
+down the ROI edge, and the indoor layout parks the whole panel ~7 px left);
+with no such proof, glyph-sized border ink in the row's band abstains the row
+when it is >= 3 px wide or the digits start left of a parked panel's 13-22 px.
+
+**Verified offline** over all four 2026-07-29 recordings (~22 000 frames,
+old rule vs new reconstructed per row): 933 negative-X rows corrected plus 2 y
+and 2 z (each of the four hand-read against the pixels: `-25.113`, `-25.125`,
+`-2.361`, `-5.310`); 5 166 negative-X and 1 654 negative-y rows in the two
+larger, indoor-heavy recordings kept their sign. Abstentions added: 4 on the
+evidence recordings (exactly the clipped rows) and 194 of ~19 700 rows on the
+indoor recordings — hand-checked samples are all drifted panels, several more
+than half outside the ROI, including 33 z rows whose old "negative" reads
+were partial-digit garbage. Adjacent-frame same-magnitude flips (|v|>2) go
+5/2/4 x/y/z + 3 x in the second recording → **0 everywhere**; the survivors
+in `20260729-111100` (one y at ~1-2 units, two x at 3.8 indoors) are
+identical under old and new code, i.e. not this failure. The handover's four
+evidence frames read `-58.336` / `-61.177` / `-101.074` exactly; the fourth
+abstains on a weak glyph as it did before, which is the preferred failure.
+Unit fixtures: `SignFlipFixtureTests` in `tests/test_coordinate_detector.py` (needs
+the local recordings), plus a synthetic negative-X panel test that runs
+everywhere.
+
+**Left open.** The estate strand (reset chain reporting "Go Home did not
+teleport" when it plainly did) is its own bug and was not touched. A drifted
+panel remains only partially defended: the border guard catches clipped
+glyphs, but a panel drifted far enough that a whole leading digit is outside
+the ROI with the rest parked normally would still read a shortened magnitude —
+no such frame has been observed. A *downstream* mirror detector (same
+magnitude, opposite sign, one tick) was considered and deliberately not
+added: `dead_reckoning._is_teleport` already refuses the jump, and making
+that refusal permanent for the mirror signature would also refuse a real
+book-reset relocation that happens to land mirrored — the expiry is FM-33's
+safety valve for exactly that. The right defense was to stop producing
+mirrored reads, and to prefer abstention when the sign is unprovable.
+
+## FM-41: the bot still cannot dismiss a closing balloon — a one-word balloon and a button that changes colour under its own cursor — MITIGATED 2026-07-29
+
+*FM-36 again, same symptom, two new blind spots, and the second one the bot
+inflicts on itself. Both found in the recordings of the two live runs that
+followed the FM-36 fix.*
+
+**Seen.** Two runs stuck in front of an NPC with the balloon plainly on screen
+and a page button plainly on it, ending the way FM-36 ended — quiet clock,
+"the NPC panel closed", then a walk-out leg that dies for no coordinate lock,
+because a balloon is what is hiding the F1 bubble.
+
+* `recordings/20260729-142437`: a Toon HQ officer signing off with **"Bye!"**.
+  The balloon is up and unclicked for frames 492..2035 — over 1500 consecutive
+  frames.
+* `recordings/20260729-143306`: the fishing tutor's last line, *"Just stand on a
+  dock near the pond to fish."*, up and unclicked for frames 1443..2975 — 1533
+  consecutive frames. The same recording **opens** with a close cross the bot
+  clicked correctly, which is what made the failure look intermittent.
+
+**Root cause 1 — a one-word balloon is TALLER THAN WIDE.** "Bye!" measures
+60x63 px: area fraction 0.0055, width fraction 0.075, aspect **0.95**, against
+post-FM-36 floors of 0.0075 / 0.11 / 1.35. It failed all three, so it was never
+a candidate and the red cross sitting in it was unreachable — FM-36's root
+cause 1 exactly, one size down. The floors were lowered once for "Good luck!"
+(106x65) and the aspect rule was left alone because every balloon then measured
+was wider than tall; the game wraps balloon text at a fixed width but does not
+pad it out to one, so "wider than tall" is simply false below two words. Now
+0.0040 / 0.060 / 0.80.
+
+**Root cause 2 — the CLOSE cross has a rollover image, and the bot's own
+pointer is what triggers it.** The cross is a red disc at rest (hue 178) and a
+**gold** one with the mouse over it (hue **23 exactly**, all 1534 samples, sat
+169..176, val 230..232, 10x9 px). Nothing in `indoor_ui` knew about the second.
+What makes it the bot's own doing: `IndoorUiActions` leaves the pointer where it
+last clicked, and consecutive pages put the forward arrow and the close cross on
+the same row a few pixels apart — in `20260729-143306` the bot clicked a forward
+arrow at (623, 151) and the cross came up at (617, 151), 6 px away, gold, and
+stayed gold for the whole 1533-frame stall. That it is a *state* and not a
+different NPC's artwork is settled by frames 4893/4894 of that recording: same
+balloon, same box, same button point, gold on one frame and red on the next.
+Now `BALLOON_BUTTON_CLOSE_HOT_HUE` 19..30, reported as `BUTTON_CLOSE` — one
+button, two images, and nothing downstream should care which was drawn. The low
+edge is held off 18 because the interior woodwork these balloons hang against
+runs hue 10..18.
+
+**One consequence worth knowing:** the button's position fraction inside the
+balloon is NOT scale-free. The glyph is a fixed size a fixed inset from the
+paper's corner, so it lands at 0.93 of a 212 px balloon and **0.583** of the
+60 px one — 0.03 over the old `BALLOON_BUTTON_MIN_X_FRAC` of 0.55, which is now
+0.50.
+
+**Verified offline**, module-at-HEAD vs module-now, scored on what the run acts
+on (`identify` returning `UI_DIALOGUE`), every 5th frame of each window:
+
+| frame set | before | after |
+|---|---|---|
+| `142437`, "Bye!" window | 0 / 309 | **309 / 309** |
+| `143306`, gold-cross window | 0 / 307 | **307 / 307** |
+| `143306`, the red cross that worked | 4 / 4 | **4 / 4** |
+| all 8 reference dialogue captures | 6 / 8 | **8 / 8** |
+| street + playground, no NPC (7622) | 0 FP (462 candidates) | **0 FP** (1776) |
+
+and on 7150 recorded INDOOR frames — where the buttons are real and the
+woodwork the gold band has to stay clear of is everywhere — the hues actually
+accepted are 0/1/3/177/178 (the cross) and 93/101/102 (the arrow), and nothing
+else: the gold band fires on no scenery in any of them. Cost: `detect_dialogue`
+goes 3.4 → 7.3 ms on nametag-heavy playground frames, paid at ~3 Hz and only
+while parked at an NPC.
+
+**Measured and rejected.** `BALLOON_MIN_RING_DARK` is the module's only real
+anti-impostor gate and "Bye!" clears it by 0.014 (0.314 against 0.30), which is
+thin enough to want lowering. Lowering it to 0.25 took the street/playground
+sweep from **0 button-bearing false positives to 5**, every one of them at ring
+0.29. Widening the ring band instead does not separate them either: at
+`BALLOON_RING_PX` 5 the gap between "Bye!" (0.473) and the worst impostor
+(0.411) is 0.06, and at 3 it opens to 0.155 but collapses
+`dialogue_bubble_with_coord_bubble` to 0.284, under that same impostor. The
+floor stands and the thin margin is a known gap.
+
+**Not fixed, stated plainly.** The gold cross rests on one NPC's two episodes,
+exactly as the red one rested on one NPC's two captures — a third state, or a
+rollover on the forward arrow, would present identically and is not ruled out
+(10 047 indoor frames show the arrow only ever at hue 94/102/103, including
+frames immediately after a click). The size floors now rest on "Bye!" at the
+small end; a shorter word still has nothing under it, and at 60 px the balloon
+is close enough to the `BALLOON_BUTTON_MIN_X_FRAC` floor that a narrower one
+would fail on the button's position rather than on the balloon's size. New
+captures: `dialogue_bubble_one_word.png`, `dialogue_bubble_close_hover.png`.
+
+## FM-40: the gag pouch is wrong after a fight — an empty bag is not an unreadable one — MITIGATED 2026-07-29
+
+*Every cell the toon has emptied prints a legible `0`, so a spent bag is a
+perfectly readable grid of zeros — and the battle seam tested that grid for
+TRUTH, so the one frame the run most needed was the one it always threw away.*
+
+**Seen.** "The gag pouch status is updated wrong after a fight", drifting in
+both directions: the dashboard's Gags row and the next START's preflight
+carrying a bag the toon is not holding.
+
+**Cause, three of them, all on the path from the battle grid to
+`init_report.gags`.**
+
+*(1) A count of zero is falsy.* `battle_report._grid_legible` — which is both
+the machine's "is this frame worth remembering" and the report's "is there
+anything here" — asked `slot.occupied and slot.count`. Level 1 reads `0` on
+literally every recorded battle frame, and a track the toon has spent reads `0`
+across the row, so **the emptier the bag the less legible it looked**. Measured
+over `recordings/20260729-113514` (the FM-38 session, third symptom): of the
+1 145 frames whose gag panel was on screen, **1 116 read
+`THROW {1:0, 2:0} SQUIRT {1:0, 2:0}` and every one was discarded**. The fight
+published no stock at all, so the live loop's fold had nothing to fold and went
+on showing the Shticker-book survey taken before the toon threw its last gag —
+FM-35 arriving through the battle seam instead of through the reader. That is
+the "too high" direction, and it is the dangerous one: it starts a mission.
+
+*(2) The freshest legible frame is not the best one.* A grid read is per-badge
+OCR of 6 px digits and it comes back either coherent or SHORT, and a short read
+is a plausible-looking wrong bag rather than an obvious failure. In
+`recordings/20260727-020833` one fight read
+`THROW {1:0,2:0,3:1} SQUIRT {1:0,2:5,3:5}` — eleven gags — on 390 consecutive
+panel frames, while the sticky note, on the 41 of them where it parsed, said
+**13**. Under "keep the newest legible frame" the fight publishes whichever of
+those 390 happened to be last: a bag two gags short, at `CONF_UNCHECKED`,
+because the note that would have caught it is not on that particular frame.
+That is the "too low" direction, and it ends in a needless gag-shop detour.
+
+*(3) The cross-check disagreed with itself.* `stock_from_state` decremented the
+sticky note by `len(spent)` and the grid by `_apply_spent`, which are not the
+same number: a spend against a level the grid never read is DROPPED and one
+against a cell already showing `0` is CLAMPED. Either moved the note without
+moving the grid, and the coherent frame that resulted was reported as a
+"partial grid read" and published nothing.
+
+**Fix.**
+
+* `_grid_legible` asks the question `_raw_counts` answers — *did any badge on
+  this panel parse* (`count is not None`). `occupied` is not consulted, because
+  `combat_vision` sets it True for a blue cell whose badge did NOT parse.
+* Occupancy travels separately, off the panel, as `_raw_unlocked` →
+  `GagStock.unlocked` — `gag_stock.top_unlocked_level`'s rule applied at this
+  seam too, so a level whose cell is open but whose digit abstained no longer
+  drops the track a level. It also makes `inherit_unlocked`'s union honest in
+  the direction only the battle panel can witness: a level unlocked at a reward
+  screen mid-run.
+* `better_snapshot` replaces "newest legible": a frame the note CORROBORATED is
+  only ever displaced by another corroborated one, and a frame its own note
+  contradicts is never remembered at all. What that costs in freshness is
+  exactly what `spent_gags` was built to repair — the same trade the live loop's
+  fold already states out loud, *stale-but-true beats fresh-but-wrong*.
+* Coherence is judged on the RAW frame, before any spend arithmetic.
+* `combat_controller` resolves the pending gag commit ABOVE the exit branch,
+  which RETURNS: a fight ending on the tick the coordinate debounce completes
+  left the killing blow unbilled and published a bag one gag too full.
+* `TOTAL_GAGS_BOX` tightened off the top (the caption "Total gags" and its
+  descenders were bleeding into the number's band). Over the 1 916 recorded
+  battle frames with a panel up, scored against the summed grid: the note went
+  from parsing **144** frames (102 agreeing / 42 disagreeing) to **416**
+  (374 agreeing) with **the same 42** disagreements — nearly three times the
+  corroboration and not one new quarrel. Both reference captures unchanged.
+
+Untouched on purpose: the LENIENT hunt verdict, the STRICT gag read (a
+contradicted read still publishes nothing), and `gag_stock`'s "an unread track
+is UNKNOWN, not zero".
+
+**Verified offline.** New tests in `tests/test_battle_report.py` (empty bag legible
+and publishing, occupancy off the panel, both spend-accounting asymmetries,
+`better_snapshot`) and `tests/test_combat.py`
+(`SnapshotChoiceMachineTests`), each re-run against a pre-fix copy of the
+module: 6 of them fail there and pass here. Full suite otherwise unchanged.
+
+## FM-39: the laff dial reads 41 out of 18, all session, and nothing objects — MITIGATED 2026-07-29
+
+*The bot's only "am I about to die" channel published an impossible number at
+confidence 0.26, and every gate that reads it used it.*
+
+**Seen.** A live run with the toon standing at **18 / 18**:
+
+    preflight GO: ready (laff=41, gags=T2:2 S2:2, gag check on)
+    init: area=Toontown Central / Loopy Lane laff=41 / 18 gags=T2:2 S2:2 tasks=2
+
+and `Laff  41 / 18` on the dashboard panel. Not flaky: 100 frames sampled from
+`recordings/20260729-111100/` returned `current=41, maximum=18, confidence=0.26`
+on **100 of 100**. Earlier in the same session, a different toon state printed
+`laff recovery: HEALING 5/15` while the dial read **5 / 17** — that time the
+current was right and the MAXIMUM was wrong. Single-digit currents read fine
+throughout, which is what made it look intermittent.
+
+**Cause — four of them, and the reader had no way to notice any.** The eye was
+cut out as two fixed sub-rectangles of the blob bbox and thresholded at a fixed
+grey level, with the oval rim dropped by a component-area heuristic; at 6 px the
+rim, the notch between the ovals and the digits are the same handful of pixels,
+so the "18" strip arrived broken and carrying rim fragments. Both matchers then
+worked on a BINARISED mask, and a 5x8 px glyph binarised is nearly solid ink —
+measured, the per-digit IoU scored `"4"` at 0.56 against a real `"8"`. The
+whole-string fallback matched against `_Atlas._num_masks`, which hstacks glyph
+masks with a **1 px separator** at font size 64: a 1% gap where the game draws
+20%, so the template for `"11"` is nearly a solid block and a real `##.##`
+scored 0.26 against it against 0.47 for `"17"`. And `_read_eye` preferred that
+fallback **unconditionally** whenever the per-digit vote fell under 0.5 — which
+is exactly what happened: per-digit read `18` at 0.488, the fallback read `41`
+at 0.256, and 41 was published.
+
+Then nothing caught it. There was no confidence floor at all, so 0.26 was as
+good as 0.9; and no caller checks that a toon's current laff cannot exceed its
+maximum. Scored against the new ground truth the old reader returned an
+impossible `current > maximum` pair on **17 of 81** legible frames.
+
+**Fix.** `laff_reader` rewritten; the module docstring carries the reasoning.
+The eye is found as a REGION (white ovals hole-filled from a padded border —
+the padding is what tells the notch between the eyes from a digit's counter —
+then eroded off the rim), the digits are read in GREY intensity normalised to
+the eye's own white level rather than binarised, candidate numbers are rendered
+as STRINGS through the font's own advance widths (`_Atlas.str_mask`;
+`_num_masks` is untouched, `gag_reader` and `indoor_ui` match badges against
+it), and the best candidates are re-scored with `matchTemplate` over a 1 px-
+padded crop so the sub-pixel phase is searched — a `"1"` is two pixels wide and
+half a pixel of phase halves the correlation, which is the whole `11` → `17`
+error. And it now **refuses**: below `MIN_CONFIDENCE`, within `MIN_MARGIN` of
+the runner-up, or on an impossible pair, `read_laff` returns `None`. Abstaining
+is free — `watchdogs`, `laff_recovery`, `preflight` and `live_laff` all keep
+their previous reading — and a confident wrong number is not.
+
+**Verified.** New ground truth `eval/laff_ground_truth.json`: 100 frames from eight
+local recordings, every value read BY EYE off 10-20x crops and never from the
+reader's output (the nametag lesson — a label set the matcher produced proves
+nothing). 81 legible, covering 5/17, 18/18, 17/17, 11/17, 14/18, 15/18, 9/18,
+2/23, 14/23, 17/23, 21/23, 23/23, 20/20, and 19 with no dial including the sad
+state. `tools/evaluate_laff_reader.py` before → after:
+
+    legible 81   correct 59 (72.8%) → 79 (97.5%)
+    WRONG       22 (19 of them reading HIGH) → 0
+    abstained    0 → 2
+    impossible  17 → 0
+    false reads  0 → 0   (19/19 no-dial frames correctly abstain both ways)
+
+The two abstentions are one blurred `"18"` (two frames) that genuinely reads as
+`"16"` by eye at the pixel level; the margin floor catches it at 0.013 where
+every correct read clears 0.036. Cost 2.2 ms/frame at ~1 Hz. Unit tests:
+`tests/test_laff_reader.py` `EyeGeometryTests` / `StringTemplateTests` /
+`RefusalTests` / `HarnessTests`, plus `GroundTruthTests`, which scores the
+whole set when the recordings are still on the machine and skips when they are
+not.
+
+**Not fixed.** The margin floor is calibrated against two wrong samples — it is
+the right *idea* (an ambiguous read is not an answer) but its exact value is
+not measured the way the confidence floor is. If a live run starts abstaining
+often, `MIN_MARGIN` is the first knob, and `ttbot/perception/laff_reader.py <frame.png>` prints
+each eye's confidence and margin to say which one refused.
+
+## FM-38: the bot fights with an empty bag until the timeout, and fights on to 5 laff — MITIGATED 2026-07-29
+
+*The policy could only ever attack, so a fight it could not win and a fight it
+was losing had exactly the same exit: the 180 s battle timeout.*
+
+**Seen (two symptoms, one missing idea).** A live run where the executor
+resumed a cog hunt after a reset without re-running the preflight gag check, so
+the toon walked back out with nothing.
+
+*(1) Empty bag.* Captured battle screen: one level-3 cog at full green health,
+the gag panel up and perfectly legible, THROW's two unlocked cells reading **0**
+and SQUIRT's two reading **0**, laff 15/18. Console, every round:
+
+    combat: gag grid unreadable -- retrying the read
+    combat: gag grid still unreadable after 8 ticks -- acting on best guess: gag THROW[0]
+    combat: gag click did not register (phase still CHOOSING) -- retrying same track gag THROW[0] (retry 1)
+    combat: gag click still unconfirmed after 2 retries -- waiting for the phase to change
+
+An earlier fight in the same run did the same thing from round 5, once its four
+rounds had emptied the bag, and ended at `battle: 180s timeout reached` →
+`attempting RUN as last resort` → a full playground reset.
+
+*(2) Dying.* Across those consecutive fights the toon went 18/18 → **5/18** and
+never once left on account of its health. The only low-laff response in the
+whole bot is `laff_recovery`, which runs *after* a battle — too late for a toon
+that goes sad during one.
+
+**Cause.** `ThrowSquirtPolicy.choose` ended in a single fall-through:
+`return CombatAction(kind="retry")` whenever no attack slot was clickable. That
+one line covers **two different facts** — a grid that did not parse, and a bag
+that is genuinely empty — and only the first is worth re-reading. The
+controller's answer to `retry` is to re-read for `grid_retry_ticks` and then
+best-guess a click; a click on an empty cell cannot register, so the phase never
+leaves CHOOSING and the round repeats until the outer timeout. The grid was
+never unreadable: `combat_vision` prints `occupied=True, count=0,
+clickable=False` for an empty cell and `occupied=False` for one it could not
+read, and the reference capture proves it (`TTRAccurateTests`: THROW reads
+`[0, 5, 2, None…]`). Nothing consumed the distinction.
+
+The laff half is simply an absence: `BattleState.own_laff` was carried, parsed
+and displayed, and no decision anywhere read it.
+
+**Fix** (`ttbot/combat/combat_policy.py`, pure — both are decisions, so neither belongs in
+the controller). Two new exits on top of the existing 2+-cog RUN:
+
+* `track_stock` / `attack_stock` grade the bag STOCKED / EMPTY / UNKNOWN /
+  ABSENT. EMPTY needs **positive** evidence — a badge that actually parsed as
+  `0`, and not one track that came back unreadable — so a frame that parsed
+  nothing stays UNKNOWN and gets the old `retry` treatment unchanged. ABSENT
+  (a track the toon does not own) is compatible with an empty bag; UNKNOWN is
+  not. RUN after `empty_bag_reads` (3) consecutive EMPTY decisions, which is
+  deliberately fewer than the controller's `grid_retry_ticks` (8), so the exit
+  is reached before the first blind best-guess click.
+* RUN when laff is at or below what the cog in front of the toon can land in
+  **one round** (`COG_MAX_HIT[level]`, level 3 → 10), i.e. when the next round
+  could end the run. Absolute, never a fraction of maximum: a 137-laff toon at
+  30 is in no danger from a level-3 cog and an 18-laff toon at 10 is. Checked
+  *before* the gag pick — having something to throw is not a reason to stay in
+  a fight that ends the run.
+
+Both refuse to act on a number they cannot believe. `plausible_laff` requires a
+reading at all, `own_laff_confidence ≥ 0.6`, a maximum inside 15–137 and
+`current ≤ maximum` (the live `41` on an 18/18 toon fails that last one), and
+the low reading must repeat, with the **same maximum**, for `low_laff_reads` (2)
+consecutive decisions. An unreadable laff is not evidence of a healthy toon, but
+it is even less evidence of a dying one, and RUN is not free — FM-17, a
+successful RUN still escalates into a full playground reset.
+
+Every RUN now carries a `fallback_reason`, which the controller already logs for
+any action kind and puts on `BattleDebugState`, so the console says which of the
+three reasons fired.
+
+Regression tests: `test_combat.TrackStockTests`, `AttackStockTests`,
+`PlausibleLaffTests`, `CogMaxHitTests`, `ThrowSquirtEmptyBagTests`,
+`ThrowSquirtLowLaffTests`, `EmptyBagEndsTheFightTests` (the live symptom end to
+end through a real `BattleMachine`: RUN is the first click and no gag click is
+ever issued), plus three assertions on the TTR reference capture that a stocked,
+healthy frame is never run away from.
+
+**Not fixed.** `battle_report._grid_legible` requires a *truthy* count, so an
+all-zero grid is not remembered as the last legible one and an empty-bag fight
+publishes no gag reading at all — the same conflation, in the other module.
+And `BattleMachine._choose_and_act` sets `_waiting_for_phase_change` for a RUN
+exactly as for a gag, so a RUN whose click does not register is never re-issued;
+the machine idles to `max_wait_ticks`. Both predate this fix and both are
+outside `combat_policy`.
+
+## FM-37: the bot wins a fight and never notices — the battle exit asked for a position instead of a panel — MITIGATED 2026-07-29
+
+*One digit the OCR would not commit to threw away a completed task. The exit
+signal was right; the question it was asked was not.*
+
+**Seen:** Loopy Lane, a WANTED hunt for 5 cogs at level 2+. The toon entered a
+single level-3 fight at 17/17 carrying 5 THROW and 5 SQUIRT, acted for four
+rounds, and won — the gag-XP reward screen appears at
+`recordings/20260729-103054/rec_7562500.png`. The bot's mission state stayed
+`BATTLE` for **112 s**, the toon fell to 5/17 while standing in the street, and
+the run ended with
+
+    combat: no phase progress, giving up
+    battle: gags after the fight - THROW 1:0 2:3 | SQUIRT 1:0 2:0
+
+then a full Shticker-book reset. **No defeat was banked**, so on resume the
+executor restarted the tally at the book's 4 of 5 — the fight that would have
+finished the task at 5/5 counted for nothing. Cost: a completed task, 12 laff,
+the squirt stock and a minute of reset.
+
+**Cause.** `combat_controller._default_coords_probe` answered "is the battle
+over?" with `"x" in coords and "y" in coords` — a complete horizontal
+*position*, not the presence of the *panel*. The toon finished that fight
+standing at `x = -248.569`. The final `9` of that number is a hair-thin call
+for the digit matcher at the larger bubble size: score 0.861, margin **0.0138**
+against `CoordinateDetector.minimum_margin` 0.015. So the x row was rejected —
+correctly, and for exactly the reason FM-4 exists: a weak glyph must never emit
+a plausible-looking wrong coordinate. The other three rows (`53.005`,
+`-0.475`, `H 264.218`) read perfectly on every frame.
+
+The part that turns a marginal glyph into a lost minute is that **a standing
+toon reads the same digits every frame**. This was not a flake waiting to
+clear: from the moment the reward screen lifted at `rec_7567687` to the reset
+at `rec_7610937` — 43 s, 550 frames — the panel was plainly on screen and the
+probe said "still fighting" on every single one. `max_wait_ticks` then fired
+the stall (`no phase progress`), which is an escalation, not a win, so the
+BATTLE handler returned `escalate` and `battle_report` never published a
+defeat. Any coordinate containing a `9` at that bubble size does the same
+thing, which is why the bug is intermittent by *location* rather than by luck —
+two fights in the same session exited cleanly (`coordinates readable x8`) from
+positions whose rows all parsed.
+
+**Fix.** `combat_controller.coordinate_panel_readable`: the panel is on screen
+when **three of its four numeric rows parsed, whichever three** — or the old
+x-and-y test, kept as an OR purely so no exit that fires today can regress. A
+coordinate row is an integer part, a decimal point and exactly three fractional
+digits on a shared baseline inside the ROI; three of those stacked there is the
+bubble and essentially nothing else. It is a *structural* test, which is the
+point: it does not depend on the glyph classifier being confident about every
+digit, and the classifier's confidence is what failed.
+
+A confirmed exit no longer implies a usable pose, and that is an accepted
+trade: a resume without `x` is an ordinary ACQUIRING wait, whereas the defeat
+is banked either way — and the unbanked defeat was the expensive half.
+
+**Measured** (2026-07-29) over 7 460 recorded BATTLE-state frames from eight
+recordings, ground truth from `combat_vision.find_panel` (a CHOOSING gag panel
+is unambiguous; panel segments ≤ 25 s apart are one fight, since a round movie
+is 12–17 s, and the two longer gaps were checked by eye — a toon standing on
+the street). Scored the way the debounce actually runs: consecutive accepts at
+the machine's 0.4 s cadence, phase-swept over the 15 fps recordings, worst
+phase reported.
+
+| set | frames / blocks | old `x&y` | shipped rule |
+|---|---|---|---|
+| toon certainly still fighting | 3 913 / 18 | 16 accepts, longest run **1** | 17 accepts, longest run **1** |
+| toon free (post-fight + two verified street stretches) | 3 547 / 16 | 155 accepts, fires in **0** blocks | 990 accepts, fires in **3** blocks |
+
+Leaving a fight early is the dangerous direction, so the number that matters is
+the longest in-fight run: **1 of the 8 required**, unchanged from the old rule.
+Replaying the FM-37 battle frame by frame with the real `CoordinateReader`, the
+exit now fires 25.5 s after the last CHOOSING panel (~3 s after the reward
+screen lifts, i.e. as soon as the panel is back), ending the BATTLE state at
+73 s instead of 113 s and on `done()` instead of `escalate`. It also ends a
+*phantom* battle in `20260729-113514` 145 s early — 52 s of that episode is a
+toon standing free on the street with cogs walking past, which the old rule
+could not see either.
+
+Regression tests: `test_combat.CoordinatePanelReadableTests`,
+`BattleExitDebounceTests`, and `RecordedBattleExitTests`, which asserts the
+rule against 13 named frames of the real recording (skipped where
+`recordings/` is absent).
+
+**Not fixed, and it is the underlying weakness:** `coordinate_detector` cannot
+read a `9` at ~15 px ink height with any margin (0.0037–0.0138 across the two
+recordings that hit it), so *any* row containing one is dropped for as long as
+the toon stands still. The battle exit now survives it; the follower and the
+planner do not — the same recording shows repeated `RECOVERING - POSITION
+OFF-GRAPH` at the same spot. Retuning the digit bank is a change to every
+steering tick and was left alone deliberately.
+
+## FM-36: the bot walks off mid-conversation — it cannot see half the balloons or half the buttons on them — MITIGATED 2026-07-29
+
+*Four live reproductions on the same afternoon, reported as several unrelated
+symptoms. Two independent blind spots in `indoor_ui`'s balloon reader, both of
+which produce the identical downstream story.*
+
+**Seen:** an NPC visit to Toon HQ. The bot drove in, reached the NPC, worked the
+task panel, clicked one line of dialogue and then announced
+
+    executor: the NPC panel closed -- walking back out
+    executor: could not walk back out (no coordinate lock within 15s ...)
+
+with the NPC's balloon still on screen carrying a visible page arrow. In an
+earlier run of the same seam the process exited cleanly with the toon left
+standing inside. Recordings `20260729-110430`, `20260729-111100`,
+`20260729-113514`.
+
+**Root cause 1 — the balloon's size floors.** `BALLOON_MIN_AREA_FRAC` 0.012 and
+`BALLOON_MIN_W_FRAC` 0.18 were set to keep nametags out, and **a short line
+makes a nametag-sized balloon**: "Good luck!" measures 106x65 px, 0.0098 of the
+frame and 0.133 of its width, so it failed both. The balloon was not a
+candidate at all, and the CLOSE cross sitting in it was unreachable. Lowered to
+0.0075 / 0.11. What makes that safe is a measurement rather than nerve: over
+2806 recorded street and playground frames the candidate count runs 76 (old) →
+464 (new) → 750 (0.003 / 0.07), and the number of candidates carrying a page
+button is **0 at every one of those settings**. The button is the whole
+discrimination; the floors are now only a cheap first reject. Cost: 4.29 →
+5.71 ms per `detect_dialogue` on nametag-heavy playground frames, and it only
+runs while parked at an NPC, throttled to ~3 Hz.
+
+**Root cause 2 — the page button's hue.** `_find_arrow` looked for a blue glyph
+in hue 95..125. That band is one phase of one of the two buttons the game draws:
+
+* **The last page of a conversation carries a red CLOSE cross, not an arrow**
+  (hue ~178). It was never actionable, so the closing balloon was never
+  dismissed. `npc_interaction` saw a balloon it could do nothing with, counted
+  three quiet seconds, and reported DONE — which is exactly what it is designed
+  to do, given a reading that says "nothing to click".
+* **The forward arrow PULSES**, and its dim phase reads hue ~94, one degree
+  under the floor. Measured across `20260729-111100`: 1069 glyphs cleared the
+  size-and-position gates at hues 94 (221), 103 (557) and 178 (291), so the old
+  band accepted **52%** of them. Over the NPC window of `20260729-113514` it
+  accepted **6.5%** of 215 balloon frames.
+
+**Why the walk-out failed too.** It is downstream, not a second bug. A balloon
+shoves the F1 coordinate thought bubble into the top-left corner, clipped by
+the frame edge so its first line is cut off — visible in every stuck frame, and
+it snaps back the instant the balloon closes. The exit leg then correctly
+reports no coordinate lock. Nothing about the coordinate reader needs changing;
+dismissing the balloon is the fix.
+
+**Two things that looked like bugs and were not.**
+*The console prints FRAME coordinates, not screen ones.* `NpcUiSession._perform`
+logs the point `indoor_ui` computed, and `IndoorUiActions.click_point` adds the
+capture offset afterwards. Subtracting the offset from the logged value a second
+time produced a phantom "every click lands at y≈105". Measured over the 213
+button detections in `20260729-113514`, the button's frame y runs 135..152,
+median 152 — which is what the console printed. Frame (625,152) + offset (11,45)
+= screen (636,197), against a manual click at screen (638,197) that worked. The
+log line now says `clicked frame (x, y)`.
+*A click that "did not take" was mostly a click that was never repeated.* The
+retry is what covers a stale point (the balloon slides ~12 px per frame for ~0.3 s
+as it resizes, and the glyph is 7 px wide), and the retry stopped because the
+button had gone invisible to the detector — the same root cause.
+
+**Fix.** The mask is saturation-and-value only and the hue is asked per BLOB,
+against two bands: `BALLOON_BUTTON_FORWARD_HUE` 86..130 (both pulse phases with
+margin) and `BALLOON_BUTTON_CLOSE_HUE`, which wraps through red. `DialogueState`
+gains `button_kind`; nothing decides on it — both glyphs are "click here" and
+the conversation still ends by the balloon not coming back.
+
+**Verified offline**, module-at-HEAD vs module-now, scored on what the run
+actually acts on (`identify` returning `UI_DIALOGUE`):
+
+| frame set | before | after |
+|---|---|---|
+| reference dialogue captures | 2 / 6 | **6 / 6** |
+| DP1 window, "He's done already?" | 5 / 34 | **28 / 34** |
+| DP2 window, "Have fun in Toontown!" | 1 / 43 | **39 / 43** |
+| DP3 window, `20260729-113514` | 14 / 220 | **213 / 220** |
+| street + playground, no NPC (2806) | 0 | **0** |
+| reference panels / shop / interior / tasks / combat (32) | 0 | **0** |
+
+(the shortfalls are frames where the balloon is mid-animation or absent, not
+misses on a settled one). Exactly one blob has ever cleared the size and
+position gates on a non-NPC frame — green scenery (hue 60) in a notch of the F1
+bubble's outline — and neither hue band admits it. A "sits on white paper" gate
+was measured as extra insurance and DROPPED: real buttons score 0.62..0.71 and
+that scrap scores 0.75, so it separates nothing. New captures:
+`dialogue_bubble_close_button.png`, `dialogue_bubble_dim_arrow.png`,
+`dialogue_bubble_three_lines.png`, `dialogue_bubble_short_line.png`.
+
+**Not fixed, stated plainly.** Only two captures of the CLOSE cross exist, so
+its band rests on two glyphs from one NPC; a shop or a differently-skinned NPC
+could draw it elsewhere. The size floors now rest on one balloon at the small
+end, "Good luck!" — a shorter line still has nothing under it. And a first
+click on a still-animating balloon can still miss (it slides ~12 px per frame
+for ~0.3 s while resizing, against a 7 px glyph); the retry absorbs it rather
+than the reading being made stale-proof.
+
+## FM-35: the START gate calls a spent bag stocked — a dropped badge digit takes the whole cell with it — MITIGATED 2026-07-29
+
+*Three live reports the same day, one root: `gag_reader` abstains on a count,
+and everything downstream reads the silence as something other than "I did not
+see". First a toon with no gags at all was cleared to start; then a toon that
+had just unlocked level 2 was judged on its level-1 stock; then the same toon
+read `T2:1 S2:?` and still would not go shopping. Each fix was correct and each
+uncovered the next, because the reader was quietly abstaining under all of
+them — the five captures now read 20 of 20 counts.*
+
+**Symptom:** a new toon whose gag page reads "Total gags 0 / 20" — level 1
+unlocked in THROW and SQUIRT, a legible `0` in each — was let straight out of
+the playground on START. No gag-shop detour, no warning, nothing on the
+dashboard to say the check had not really run. Reported live the day after the
+`stock_level_for` fix that this same toon prompted, so it read as that fix
+having gone the wrong way; it had not.
+
+**Cause:** one cell. `gag_reader.read_cell_count` matched THROW's zero at 0.49
+and SQUIRT's — the identical glyph one row down — at **0.37**, under the 0.46
+confidence floor, so SQUIRT was dropped. That left SQUIRT with *nothing*
+readable in it, and `GagStock` treats a track that read nothing as UNKNOWN
+rather than empty (the fix of earlier the same day, and still right:
+`test_preflight.test_a_track_that_read_NOTHING_is_unknown_not_empty`). An
+unknown track is never LOW; `sufficient` needs **both** attack tracks LOW; so an
+empty bag reported as fine. `readable` — `any` track, not all — was true, so
+even the "counts did not read" warning stayed silent.
+
+The reason the digit scored so poorly is that it is **pale blue on the cell's
+blue tile**, not white on blue. Measured on the four gag-page captures: value is
+220-250 on *both* glyph and tile and separates nothing at all; saturation is the
+entire signal, tile 190-250 against a glyph core of 40-60 with a wide
+anti-aliased skirt between. `DIGIT_MAX_SAT = 90` kept only the cores, so the
+matcher was being handed a thin, broken ring — every read in the codebase's
+history was scraping the floor, and 5 of the 16 known counts across those
+captures were wrong or dropped.
+
+**Mitigation:**
+
+* `gag_reader.DIGIT_MAX_SAT` 90 → **110**. Measured across all four captures,
+  every threshold in 100..135 reads all sixteen known counts correctly; 110 is
+  mid-band and puts the worst correct read at 0.50 against the 0.46 floor. The
+  ceiling is the gag icon's own cream pixels, which pass the same mask.
+* `GagStock.unread_tracks`, and `preflight` now warns on **any** unread attack
+  track rather than only on a bag that read nothing at all. One silent track is
+  already enough to suspend the whole LOW check, so that is the point at which
+  it has to be said out loud.
+
+The UNKNOWN-track rule itself is untouched: guessing zero for a silent track is
+what sends a stocked toon shopping in a loop (the failure it was written for).
+The fix belongs in the reader, and the warning is what makes the next such
+silence visible before it costs a run.
+
+**Verification:** `test_gag_reader.EmptyBagTests` (new, on
+`reference_ui/gag_page_no_gags.png`) drives the whole chain — both zeros read,
+both tracks LOW, `preflight.evaluate` → GAG_SHOP. `GOLDENS` now carries all four
+captures and `KNOWN_ABSTENTIONS` is **empty**, with
+`test_no_unlocked_cell_abstains_on_any_capture` to keep it that way; the two
+"10"s that used to abstain read at 0.52-0.56. Full suite green (the four
+pre-existing unrelated failures aside: `corridor_geometry`,
+`navigation_visualizer.FRAME_TOON_ANCHOR`, two `test_navigate_street` graph
+assertions).
+
+### Second report, same day: a freshly unlocked level disappears
+
+**Symptom:** the same toon unlocks level 2 in both attack tracks and buys ONE of
+each. The dashboard keeps judging it on its **level-1** stock — of which a new
+toon has plenty — and START says GO. Reported as "can we not simply make the
+policy look at the highest unlocked gag?!", which is what the policy already
+believed it was doing.
+
+**Cause:** two more places where a dropped badge digit took more with it than
+the count.
+
+1. **`top_unlocked_level` was derived from `counts`** — the levels whose badge
+   *parsed* — on the reasoning that `gag_reader` only records a level whose cell
+   read as unlocked. True, but backwards: the reader drops a cell whose badge
+   abstains, so an unlocked top level with an unreadable number reads as one
+   level *lower*, silently. The docstring even noted it ("errs toward stocking a
+   cheaper gag, which is the harmless direction") — it is not harmless, it makes
+   a spent toon look stocked.
+2. **A lone "1" is the hardest glyph on the page.** `read_cell_count`
+   correlated the whole badge against rendered whole numbers (`laff_reader`'s
+   matcher), which works when the strip's *aspect ratio* carries signal. A "1"
+   is a 3×8 bar: it correlates at **0.35-0.37** against every candidate,
+   under the floor. So level 2 abstained, vanished from `counts`, and took the
+   toon's real fighting level with it.
+
+**Mitigation:**
+
+* **Occupancy travels separately.** `GagStock.unlocked`, filled by the reader
+  from `is_cell_unlocked` — a blue-fraction test with a 0.66-0.85 vs ~0 margin,
+  which no 6 px digit will ever match. `top_unlocked_level` reads it and falls
+  back to `counts` only for hand-built stocks.
+* **The badge is read one digit at a time** (`_glyph_columns` +
+  `_Atlas.match_digit`), the fix CLAUDE.md has wanted since the "10" case. The
+  same "1" scores 0.52. Components are merged on **x-overlap** first, because a
+  glyph can break in two — the "5" on both developed-toon captures loses its top
+  bar, and the pieces stack vertically, whereas two digits never share a column.
+  Measured: 16/16 across the four captures, worst digit 0.51, and a multi-digit
+  read reports its *weakest* digit as its confidence.
+* **The evidence is the deciding CELL, not the track.** `is_track_low` now asks
+  `level_read(track, stock_level_for(track))`. A level-1 count is no evidence at
+  all about a toon who fights with level 2, and `track_read` — any cell — let it
+  pass as if it were. `unread_tracks` moved to the same question, so
+  `preflight`'s warning covers it.
+* **`describe()` prints the level even when the count is unknown** (`T2:?`).
+  "T1:10" on this toon is how the report started; the dashboard must show which
+  level the rule is using the moment the cell lights up.
+* **`inherit_unlocked`** at the one seam that swaps stocks: the live loop folds
+  `battle_report`'s post-fight bag over the book survey's, and a battle grid
+  carries no occupancy map. A freshly unlocked level holding zero can read as
+  nothing at all there, so one fight would have undone the fix. Union, not copy
+  — a toon can unlock a level at a reward screen, where the battle grid is the
+  fresher witness.
+
+**Verification:** `test_gag_stock.UnlockedNotCountedTests` (the level-2 toon,
+the unread deciding cell, the battle fold) and
+`test_gag_reader.PerDigitMatchingTests` (the split "5" read as one digit, the
+lone "1" at 0.52, occupancy surviving a blinded digit reader). The four captures
+still read 16/16, and `gag_page_schticker_book`'s THROW level-2 "8" — an
+abstention since the reader was written — now reads too.
+
+### Third report, same day: "T2:1 S2:?"
+
+**Symptom:** the same toon, now with the fixes above. The dashboard reads the
+level correctly and still will not go to the shop: `T2:1 S2:?` — THROW's level-2
+count read, SQUIRT's did not, and with SQUIRT undecided the LOW check cannot
+fire, because it needs **both** attack tracks. This is the deciding-cell rule
+working exactly as designed and still producing the wrong answer, because the
+reader is what is broken.
+
+**Cause:** the first capture of a "1" in the wild
+(`reference_ui/gag_page_level2_unlocked.png`, THROW 7/1, SQUIRT 7/1, note
+16/20). The two level-2 "1"s are the *same glyph one row apart*, and template
+IoU scored them **0.51 and 0.44** against a 0.46 floor. That spread is not the
+digits differing — it is the matcher having no opinion. A "1" in this font is a
+bare vertical bar: normalise it to a square and it overlaps the rendered
+template about as well as it overlaps anything, so its IoU lands in the same
+band whatever the pixels do. The floor was sitting inside the "1" distribution,
+which makes the read a coin flip per row.
+
+**Mitigation:** stop asking IoU to discriminate a featureless bar. Measured over
+all 22 glyphs on the five captures (0, 1, 4, 5, 6, 7, 8): **every "1" is
+0.25-0.38 wide over tall; every other digit is 0.62-0.88.** No overlap, a 1.6×
+gap. So `NARROW_GLYPH_ASPECT` (0.5) *identifies* the glyph, `match_digit` is
+asked only how well it matches that one candidate — the same narrowing
+`match_number`'s existing aspect gate does — and it is graded against
+`MIN_BAR_CONFIDENCE` (0.30), a sanity floor rather than a discrimination one.
+`_Atlas.match_digit` grew an optional `candidates` argument for this; its other
+callers are unchanged.
+
+**Verification:** `test_gag_reader.FreshlyUnlockedLevelTests` reads the capture
+end to end — both "1"s, `T2:1 S2:1`, no warnings, `evaluate` → GAG_SHOP — and
+`test_only_a_one_is_a_bare_bar` re-derives the aspect separation from every
+golden, so the constant cannot drift away from its evidence. All **five**
+captures now read every count correctly: 20 of 20, none wrong, none abstained.
+`test_the_squirt_one_still_scores_under_the_general_floor` pins why the special
+case exists, so a future matcher improvement retires it deliberately rather than
+leaving it as dead weight.
+
+## FM-34: a hurt toon in the playground keeps teleporting to the playground — MITIGATED 2026-07-29
+
+**Symptom:** reported live. A toon below the laff floor, standing in the
+playground, runs the "back to playground" book sequence over and over and never
+gets anywhere. Nothing fails, nothing stops, and the run makes no progress.
+
+**Cause:** the laff floor had two enforcers and both answered a low reading with
+an *action* rather than with waiting.
+
+* `AnomalyKind.LOW_LAFF` mapped straight to `RESET`. A reset does not heal a
+  toon — only time in a playground does — so the chain ran: book teleport →
+  park in IDLE → the executor resumes the task from the playground → DRIVING →
+  the dial still reads 5 → `LowLaffDetector` re-arms and fires three seconds
+  later → book teleport. In a playground it is worse still, because there IS no
+  "Back to Playground" button there (FM-31) and the reset detours through
+  **Go Home** and the estate to arrive back where the toon was standing.
+* `preflight.evaluate` returned `REFUSE`, which `--auto` counts as a failed
+  START. Four polite retries inside a minute exhausted the repeat guard and
+  stood the whole unattended run down — for a condition that was always going
+  to clear on its own.
+
+The detector itself was never wrong: it reported the dial and nothing else.
+What was missing was somewhere for "wait" to live.
+
+**Mitigation:** a new recovery state, `RECOVER_LAFF`, and `ttbot/recovery/laff_recovery.py`
+behind it (the usual four edits: kind → state, the state constant into
+`HANDLER_STATES`, a `DEFAULT_HANDLERS` stub, a registration in the wave-2 seam).
+
+* The handler stands still — keys released, one dial read a second — until the
+  toon has healed past `laff_floor + resume_margin` (capped by its maximum, or
+  a 15-laff starter toon is asked for 20 it cannot reach), then reports DONE and
+  the runner resumes the leg. **No START button and no user**, which is what
+  `--auto` needs.
+* **Where it waits is the graph key, never the name.** `CurrentArea` calls a
+  TTC street "Toontown Central" too, so a name test would wait out a street
+  forever. A toon that is demonstrably not in a playground gets ONE escalation
+  into the reset chain — the return-to-playground used for the thing it is
+  actually good at — and waits on the far side of it. `max_trips` is what makes
+  that a step instead of the loop above: the budget is refilled by a real
+  recovery (a DONE) or a long quiet gap, never by being re-entered.
+* `preflight` gained a `HEAL` verdict (still `may_start == False`) and
+  `AutoPilot.note_waiting`, which keeps the list and the pick, rolls back the
+  repeat counter and paces its own retry. Its `heal_budget_s` is the honest end
+  for the one case nothing here fixes: a toon parked on a STREET between tasks,
+  where laff never comes back because nothing drives a parked toon home.
+* `live_laff` now takes the NEWEST of every laff source rather than the first,
+  and the loop polls the dial while parked in IDLE — the watchdog only reads in
+  DRIVING, so a healing toon used to be judged forever on the reading that
+  parked it.
+
+**Verification:** `test_laff_recovery` (the wait, the resume threshold and its
+cap, the single trip, the budget refill, the end-to-end LOW_LAFF → heal →
+resume through a real `MissionRunner` that never enters RESET),
+`test_auto_pilot.WaitingForLaffTests`, `test_preflight`,
+`test_watchdogs.MappingTests`. Live confirmation pending.
+
+## FM-33: the toon teleports mid-street — the panel re-locks on a row-shift misread — MITIGATED 2026-07-29
+
+**Symptom:** the position jumps hundreds of units with no zone change and the
+run keeps driving from the wrong place: the follower re-plans against the new
+pose, the gap planner paints walls that are not there, and the leg either
+finishes early or the stall watchdog resets a healthy run.
+
+**Cause:** the same OCR row-shift as FM-7 — a failed row in the F1 panel slides
+every remaining row up a slot, so the toon's **y** is read as its **x**. FM-7
+added `CoordinateSmoother._plausible`, which rejects a sample implying more
+than 100 units/s. That check has a hole it cannot see from where it stands:
+
+* its reference is the **previous accepted raw sample**, and
+* it **clears that reference** whenever the sample window clears — which is
+  exactly what a misread lasting longer than `LOST_AFTER` (0.25 s) causes.
+
+So the sequence is: panel degrades → coordinates go lost → window and reference
+are dropped → the next five reads are the misread, with nothing left to be
+implausible against → the smoother re-locks on it and publishes it as an
+ordinary `ready` fix. Every consumer downstream believes the toon teleported.
+
+There is a second, smaller hole at the other end: through a *short* rejection
+the window is still full, so the smoother keeps reporting `ready` while
+publishing the **frozen median from before the misread**. The bridge treated
+that as a real fix, re-anchoring on a stale pose every tick and restarting its
+own runway — so the blind window did not begin until the smoother gave up.
+
+**Mitigation:** the dead-reckoning bridge is the only thing that still knows
+where the toon really was, so it now judges the fixes it is handed
+(`DeadReckoner._is_teleport`) instead of only standing in when there are none:
+
+* a reported pose further from the **last real fix** than
+  `TELEPORT_SLACK_UNITS + TELEPORT_SPEED_UNITS_S * elapsed` (8 units + 3× the
+  measured walk speed) is refused, and the estimate stands in;
+* a refused fix does **not** re-anchor and does **not** restart the runway, so
+  a misread that persists is bridged for `max_seconds` and then wins. That
+  expiry is the safety valve: a relocation the bot did not cause is
+  indistinguishable from a misread, and three seconds on a stale pose is far
+  cheaper than never believing the screen again;
+* the anchor is the last real **position**, never the current estimate. The
+  model's worst case is a toon wedged on geometry — the estimate runs 60 units
+  up the street while the toon has not moved — and measured against the
+  estimate the truth coming back would look like a teleport and be refused
+  forever. Measured against the anchor it is a toon that went nowhere, which is
+  always plausible;
+* `CoordinateFix.teleported` carries the smoother's rejection to the bridge, so
+  a frozen median is no longer mistaken for a reading (`_bridge` offers it as
+  not-ready), and carries both rejections out to telemetry, the `DRIVING |
+  DEAD RECKONING 0.4s (TELEPORT)` status and the perf line's `teleports` count.
+* `DeadReckoner.reset()` drops the anchor with the pose — a tunnel IS a
+  relocation, and judging the new frame against the old one's coordinates would
+  refuse every one of them.
+
+**Verification:** unit tests (`test_dead_reckoning.TeleportRejectionTests`,
+`PerceptionBridgeTests`, `test_navigate_mission.SpeedGateTests`), plus the raw
+OCR of all 17 recordings replayed through the real
+`CoordinateSmoother → Perception._bridge → DeadReckoner` chain:
+
+* 255 reckoner refusals over 46 200 ticks, and **all 255 are in DRIVING** — 0
+  in ACQUIRING, TRANSITION, ENTERING TUNNEL or BATTLE, which is the split that
+  matters, since those are the states where a genuine relocation lives;
+* the refused reads are row-shift misreads by inspection (20260722-022934
+  t=14116.5: true pose (-91, 104), panel re-locks on (103, -0.5) — the toon's
+  y in the x slot; 20260727-020833 t=130180: (-513, 96) vs (95.9, 0.0), same
+  shape);
+* hold-offs are short — most a single tick, the longest ~1.2 s — and when the
+  panel recovered in the 022934 case the estimate was within **3 units** of the
+  truth it had been holding.
+
+## FM-33: one noisy pose costs an NPC building its whole indoor drive, silently — MITIGATED 2026-07-29
+
+**Symptom:** in an `indoor1` NPC building the camera switches correctly and then
+nothing happens — no interior mission is loaded, the toon never walks to the
+NPC, and **the console says nothing at all** about why.
+
+**Root cause, two of them stacked.**
+
+*The decision was made on one frame.* `_step_locating` matched the very first
+pose it got a lock on and, on a refusal, parked in `AT_NPC` immediately and
+permanently. That is the worst frame in the run to trust: it is the first read
+after a zone change AND a camera change. And the margin it has to clear is
+tight — `indoor0` and `indoor1` sit **4.19 units apart**, so
+`DEFAULT_SPAWN_MARGIN` of 2.0 leaves only **1.10 units** of read error before
+the two tie and `match_interior` reports "too close to call". (`indoor2` gets
+3.62 units; it is not the problem and never was.) One noisy read inside that
+band ended the indoor drive for the whole visit.
+
+Worth noting what this looked like *before* `indoor1` was drivable at all
+(FM-32): with only `indoor0`/`indoor2` on offer, an `indoor1` pose is 4.19 from
+`indoor0` and 9.23 from `indoor2` — margin cleared, cap cleared — so the old bot
+confidently drove the **wrong room**. Enabling `indoor1` is what turned a silent
+wrong answer into a visible refusal.
+
+*And a refusal is invisible.* Every give-up route in `indoor_visit` reports its
+reason to `describe()` — the dashboard's task-phase row — and to nothing else.
+No action is raised, so neither caller printed a line. A bot that stops driving
+without saying why is indistinguishable from a bot that has hung, which is
+exactly how this was reported.
+
+**Fix** (`ttbot/indoor/indoor_visit.py`):
+
+* **A refused match is retried, not obeyed.** The toon is standing still, so
+  asking again next tick is free. A genuinely ambiguous pose stays ambiguous
+  and the timeout is what gives up — the same outcome, no longer reachable by
+  one bad frame.
+* **The timeout gives up softly.** The margin is a *confidence* test, and
+  failing it forever is a worse answer than a low-confidence one: a toon whose
+  real spawn sits a little off its recorded one is ambiguous on **every** frame
+  and would park on the doormat every time. Being wrong is cheap and bounded —
+  the toon walks to a spot in the room it is already standing in and stops, with
+  the user right there and nothing acked by walking — while refusing is the
+  feature not working. So after `locate_timeout_s` the match is re-asked with
+  `margin=0.0` and the nearest wins, saying "too close to call ... driving it
+  anyway, check me". The **distance cap does not stand down**: nothing within
+  `max_distance` means this layout is not graphed, and the nearest of a set that
+  does not contain the answer is a different room, not a low-confidence guess.
+* **Everything is on the console now.** `IndoorVisit.phase_changed` is set for
+  the one tick a phase boundary is crossed and both callers print `describe()`
+  on it; the reason carries the read pose and the read count; `_begin_inside`
+  names the whole candidate table with its spawns on the way in (an empty one —
+  a door with nothing graphed behind it — otherwise looks identical to a panel
+  that never read); and `RestockTrip.describe_inside` carries the reason through
+  on its give-up branch.
+
+**Not confirmed live, and the instrumentation is the point.** The recorded
+spawns look trustworthy — exit → `expected-spawn` is the same `(+1.1, +3.5)`
+door-entry vector in all three layouts, so they were all recorded the same way —
+which argues the refusal was a marginal read rather than bad data, and the retry
+should be enough. The next run says which: look for `executor: indoors --` lines
+naming the read pose against the offered spawns. If the pose is consistently
+~2 units off `indoor1`'s recorded spawn, the fix is to re-record that node in
+Graph Studio, not to loosen the margin further.
+
+**Verified:** `test_indoor_visit.InteriorChoiceTests` — one noisy read no longer
+costs the drive, a persistently ambiguous pose drives the nearest after the
+timeout and says so, an ungraphed pose still parks, and a panel that never reads
+still blames the panel rather than the match.
+
+## FM-32: walking through a door never tells the bot it went anywhere — MITIGATED 2026-07-29
+
+**Symptom:** two, and they look unrelated, which is why they were reported as
+two bugs. Both are the first live run of the indoor half.
+
+* **An NPC building / Toon HQ:** the camera switches correctly, then the run
+  ends with `Mission complete.` and the process exits — the toon never takes a
+  step toward the NPC.
+* **The gag shop:** the camera switches correctly, then
+
+  ```
+  gag shop: walking in (gagshop)
+  Executor loaded mission interior-npc-gagshop: 1 legs.
+  Parking in IDLE: toon is in Toontown Central / Playground (ttc) but the
+  mission has no leg on that graph -- inject/START a new task.
+  gag shop: the trip was interrupted - press START again to retry
+  ```
+
+  and the dashboard asks for a START while the toon stands in the shop.
+
+**Root cause, both halves: the door leg is the mission's LAST leg.** A zone
+transition moves `CurrentArea` in `MissionRunner._advance`, which reads the
+graph off the leg it is advancing *to* — and there isn't one. `_advance` takes
+the `next_index >= len(legs)` branch straight into `DONE` and returns before the
+area is ever touched. So the runner walks the toon into a building and goes on
+believing it is standing on the street outside, which is not a cosmetic lie:
+
+1. The interior mission's one leg runs on `gagshop`/`toonhq`/`indoor*`, and
+   `_reconcile_leg_with_area` refuses to plan a mission that has no leg on the
+   area the toon is in. It parks in IDLE, correctly and for exactly the reason
+   it exists — it was told the toon was in `ttc`. `restock_tick` reads IDLE as
+   "a watchdog ate the detour" and cancels it.
+2. The executor never got that far because it hit the second defect first.
+
+**The second defect: a hand-back on a stale directive.** `_step_indoor` returned
+`ExecutorTick(handled=False)` on the tick it *loaded* an indoor mission, so the
+loop would drive it. But the directive for that tick describes the mission just
+replaced, and both loads happen on a **terminal** one — the doormat's `DONE`
+when the walk to the NPC goes in, the approach mission's `DONE` (parked at the
+counter) when the walk out does. An unclaimed `DONE` is how the live loop ends a
+run, so it printed `Mission complete.` on the very tick the bot decided to walk.
+The WAIT branch beneath it already guarded `state not in (_DONE, _FAILED)` for
+this exact reason; the two early returns did not.
+
+The gag shop escaped defect 2 only because the loop `continue`s after its own
+`apply_mission` and a live `restock_trip` disables the terminal-state break —
+which is why the same bug surfaced as two different symptoms.
+
+**Fix:**
+
+* Adopt the area at the moment it becomes knowable. Which interior this is
+  cannot be known when the visit is planned (a street's buildings share a
+  handful of layouts) — it comes from the spawn match, so the adopt belongs
+  right there, next to the load: `TaskExecutor._adopt_area(indoor.interior)` on
+  `APPROACH`, and `runner.adopt_area(restock_trip.interior, ...)` in the loop's
+  gag-shop relay. Both are the mirror of the `adopt_area(outside_graph)` that
+  already ran on the confirmed exit, and for the identical reason.
+* Park the tick that loads an indoor mission (`_parked_inside()`) instead of
+  handing it back. Nothing is lost: the loop drives the new mission from the
+  next tick, when the directive finally describes it.
+
+**Also fixed, and needed before any of it could run:** `indoor1` was refused as
+a candidate layout. Its NPC node had been labelled but left typed `door` (from
+being graphed as one), and a graph of only doors has no backbone for
+`GraphPlanner` — so a toon that walked into that layout parked for the user.
+Retyped as the waypoint it is, plus one stray unlabelled door node at
+(-76.3, -73.9), ~70 units outside a room that spans 20, deleted: isolated so it
+changed no route, but it stretched the interior's dashboard viewport to four
+times the room. `test_graph_io.ShippedInteriorTests.KNOWN_INCOMPLETE` is now
+empty — all three NPC layouts drive.
+
+**Verified:** `test_task_executor.IndoorVisitTests` — the walk-in adopts the
+interior, the walk-out hands it back, and a new
+`test_neither_indoor_load_hands_back_a_terminal_tick` walks the whole doormat →
+NPC → doormat sequence asserting every tick is claimed. Three existing tests
+asserted `handled=False` on the two load ticks; they encoded the bug and were
+inverted. Offline, all four interiors (`gagshop`, `toonhq`, `indoor0/1/2`) plan
+both the NPC and the exit route from their recorded spawn. Live re-run pending.
+
+## FM-31: the return-to-playground reset does nothing when the toon is already in the playground — MITIGATED 2026-07-29
+
+**Symptom:** a reset requested while the toon is standing in a playground never
+happens. The book opens, the map page comes up, the click goes out, and there is
+no blackout — so the handler escalates and the mission FAILS, having moved the
+toon nowhere.
+
+**Root cause:** the playground's map page draws **only "Go Home"**. There is
+nowhere to go *back* to, so the Back-to-Playground button is not rendered at
+all and `BACK_TO_PLAYGROUND_FRAC` lands on empty page. Nothing in the flow
+could notice: `BUTTON_BAND_FRAC` is deliberately wide enough to accept either
+map layout (it has to be — narrowing it once rejected every in-playground map
+page, see BOOK_RESET.md), so "the map page is up" and "the button I am about to
+click exists" were the same question, and the answer was always yes.
+
+This is not a corner case. A stall or coords-lost watchdog escalates to RESET,
+and a toon wedged *in* the playground is precisely where that happens — the one
+place the reset could not fire.
+
+**Fix** (`ttbot/recovery/book_reset.py`): ask the narrower question with a narrower band.
+`BACK_BUTTON_BAND_FRAC` covers that button alone (0.575 yellow on a street map
+page, **exactly 0.000** in the playground) and `BookState.has_back_to_playground`
+gates it at 0.20. When the button is absent, both the tick machine
+(`READ` → `GO_HOME` → `HOME_LOAD` → back to `OPEN`) and the blocking
+`run_book_reset` detour through **Go Home** first: teleport to the estate, wait
+out the loading blackout, re-page the book, then run the ordinary reset from
+there — which is also the only version of a reset that actually relocates a toon
+already standing in the playground.
+
+Three deliberate asymmetries: the detour is **one-shot** and a second pass with
+the button still missing clicks it anyway (a detector wrong somewhere unforeseen
+degrades to the old behaviour, not to a refusal); the **pre-detour location
+reading is kept**, because the re-read happens at the estate and names no
+playground while the first one names where the toon was — which is where the
+book returns it, and what the runner localizes against (FM-10); and the zone
+load gets its own `zone_load_timeout` / `home_settle` clocks, a teleport being
+far slower than a click settling.
+
+**Verified:** `test_book_reset` — real-capture golden on the street and
+in-playground map pages, plus a fake game whose Back-to-Playground click is a
+no-op in the playground and whose Go Home teleports through a loading blackout
+to an estate where the button exists (machine and blocking paths, ordering, the
+one-shot guard, and the surviving location reading). Live confirmation pending.
+
+## FM-30: a cog bumps the toon during the book check and the FSM never sees the fight — MITIGATED 2026-07-28
+
+**Symptom:** a cog hunt reaches its tally, the executor opens the Shticker book
+to confirm the count against the ToonTasks page, and a cog walks into the toon
+while the book is open. The dashboard's panel flips to **BATTLE** — and the bot
+does not fight. It sits through the read, and then tries to go back to the
+playground through the book: a click sequence the game will not serve
+mid-battle, so it lands on Settings (FM-15's ending, reached down a different
+path).
+
+**Root cause:** the runner's battle check sat **below** the `panel_blocked`
+early return in `MissionRunner.update`. `panel_blocked` means "the bot has its
+own book open over the F1 panel" (FM-12 / FM-22): coordinates are unreadable by
+design, so the branch rebases every clock that punishes a missing lock, releases
+the keys, and returns. Returning is the part that hurt — `_battle_ticks` was
+never incremented and `_poll_detectors` never ran, so for the whole multi-second
+read the FSM could not enter BATTLE no matter what was on screen. The dashboard
+disagreed with it because `battle_active` is `directive.state == BATTLE **or**
+battle`, i.e. it shows the raw `is_battle_frame` signal the FSM was ignoring.
+
+Once the read finished and `panel_blocked` dropped, whichever clock was closest
+to its limit won — usually `CoordsLostDetector`, whose escalation is a
+return-to-playground RESET.
+
+**Fix**, three parts:
+
+1. **`navigate_mission.MissionRunner.update`** counts `_battle_ticks` and
+   resolves `battle_confirmed` *above* the `panel_blocked` branch, which now
+   only short-circuits when no battle is confirmed. Safe because
+   `is_battle_frame` gates on the RED gag panel's colour and aspect — an open
+   book is a cream page and cannot produce one — and `battle_confirm_ticks`
+   still applies. `BATTLE_ENTRY_STATES` was named for this (ENTERING_TUNNEL is
+   excluded, as it always was).
+2. **`battle_handler.BattleHandler.request_flee`** + `_FleePolicy`: a caller can
+   say "run from this fight, don't win it". It steers a not-yet-built attempt
+   and swaps the live policy underneath `_RunTrackingPolicy` for one already
+   running, since a fight is normally in flight by the time anyone notices it
+   started. The wrapper then reports `ran_away` and the handler's existing
+   escalate → RESET chain runs unchanged. Cleared by `enter()`, so it belongs to
+   one fight.
+3. **`task_executor`**: a BATTLE seen during VERIFY requests the flee and arms
+   `_verify_after_reset`. The tally already says the task is done, so winning
+   buys a defeat nobody needs and several minutes of clicking — and clicking RUN
+   drops the toon in the playground, a better place to re-open the book than the
+   spot the cog picked. When the recovery chain parks in IDLE, `_after_reset`
+   re-plans as it always did but lands in **VERIFY** instead of RUN: a book that
+   agrees acks and the fresh plan never runs, a book that disagrees drops into
+   RUN and drives it from the playground. The flag is dropped the moment a fight
+   ends anywhere but a reset (the RUN roll can fail and the toon wins where it
+   stands), so no later unrelated reset inherits it.
+
+**Not fixed here:** the RESET chain still opens the book and clicks *Back to
+Playground* from a playground the successful RUN already delivered the toon to.
+That is FM-17, and it stays open — the redundant trip is what establishes the
+ground-truth location that seeds `CurrentArea`, so closing it needs a location
+source the flee itself can provide.
+
+**Verified:** `test_a_battle_preempts_the_bot_held_book` and
+`test_a_held_book_without_a_battle_still_pauses_the_clocks`
+(test_navigate_mission), `test_request_flee_makes_a_winnable_fight_run` /
+`_mid_fight_swaps_the_live_policy` / `_does_not_outlive_its_fight`
+(test_battle_handler), and `test_a_battle_mid_check_asks_to_flee_not_to_fight` /
+`test_a_flee_reset_comes_back_to_the_check_not_the_hunt` /
+`test_a_fight_won_in_place_does_not_leave_the_flee_flag_armed`
+(test_task_executor). Live re-validation pending.
+
+## FM-29: a cog hunt resets itself every turnaround — "2.2 units moved in 45s" while driving perfectly — MITIGATED 2026-07-28
+
+**Symptom:** during a cog hunt the console prints
+
+```
+ANOMALY STALLED -> RESET: hard stall: 2.2 units moved in 45s (floor 3)
+```
+
+with the toon visibly walking the whole time. The run is then dragged back to
+the playground for nothing, and the executor has to resume the hunt from
+scratch — a minute of the run per false fire, and it repeats.
+
+**Root cause:** `StallDetector`'s hard threshold measured **net displacement
+between the window's endpoints**, and a cog hunt is a `task_missions`
+**shuttle** — two legs walking the length of a street in opposite directions,
+cycling forever (`shuttle_labels`, `Mission.cycle_from`). Any 45 s window that
+straddles a turnaround therefore ends where it began: ~440 units out, ~440
+back, `net = 0.0`. The soft threshold was never exposed to this because
+`_engaged` already gave it a spread escape; the hard one deliberately had none,
+on the reasoning that "a cog standoff that genuinely traps the toon is still a
+failure once it lasts this long". True — but a standoff shuffles inside a few
+units, which is nothing like a street traverse, and the endpoint metric cannot
+tell them apart.
+
+This was reported as a dead-reckoning regression. `ttbot/recovery/watchdogs.py` was not
+touched by that commit; what landed alongside it was the task executor driving
+**cog-hunt shuttles** as routine work, which is what first pointed a 45 s
+window at a turnaround. Dead reckoning is genuinely adjacent, though — a
+reckoned pose is barred from the tracker for the *opposite* reason (a wedged
+toon reckons forward at 20 units/s and would re-arm the watchdog meant to catch
+it), so both fixes come down to the same rule: **the stall detector may only
+count evidence that the toon really is or is not getting anywhere.**
+
+**Fix** (`watchdogs.StallDetector`), two independent guards:
+
+1. **A leg change re-bases the tracker.** Arriving at a leg's target is the
+   loudest possible statement that the mission is advancing, and it makes the
+   pre-arrival samples a finished journey's. Same treatment as `_STALE_GAP_S`,
+   from `TickSnapshot.leg_index`, which the snapshot already carried. This is
+   what covers the shuttle turnaround itself.
+2. **The hard threshold takes a spread escape too**, at `hard_spread_units`
+   (30 — about 1.5 s of walking, five times the soft `engaged_spread_units`).
+   Distance from the window's origin, not the endpoints, so a toon that walked
+   away and came back reads its excursion honestly. This covers the case the
+   leg re-base cannot: a homing lock pulling the toon out and back **within**
+   one leg, which has no arrival to re-base on.
+
+A standoff at 8 units of spread still fires, unchanged — the existing
+`test_hard_stall_fires_regardless_of_cause` was deliberately left passing as
+the guard against over-correcting.
+
+**Verified:** `test_hard_stall_survives_a_cog_hunt_shuttle_turnaround`
+reproduces the report exactly (the pre-fix detector fires
+`hard stall: 0.0 units moved in 45s` on it), plus
+`test_hard_stall_still_fires_on_a_cog_standoff` and
+`test_leg_change_rebases_the_tracker`. Full unit suite green.
+
+**Live watch:** the hard stall should now be rare enough that one firing is
+informative. If it fires on a hunt again it is the real thing — a wedged toon
+— which is exactly the unstick work still open at the top of CLAUDE.md.
+
+## FM-28: "Recover 4 Goldfish by: Fishing" reads as a DELIVER, then as a generic cog hunt — MITIGATED 2026-07-28
+
+**Symptom:** `reference_ui/tasks_book/toontasks_1_recover_by_fishing.png` came
+back as `DELIVER`. Fishing is not implemented anywhere in the bot, so any
+reading that is not a refusal is a wrong one.
+
+**Root cause:** `by:` was not in the label vocabulary. OCR read it cleanly
+(`'by'` at 0.999) and `_snap` correctly matched nothing — but the label is a
+CLOSED field, so `CompositeReader` fell through to the rendered-line secondary,
+which returns the nearest entry whatever the line says, and it answered `to:`.
+The same hazard as FM-24, one field over.
+
+Worse than the wrong kind is what a *fixed* label vocabulary alone would have
+given: the card is headed RECOVER and laid out exactly like a cog recover, so
+`by:` mapping to plain RECOVER makes "Fishing" a cog source, which snaps onto
+nothing, which leaves `cog=None` — a **generic hunt**, sending the toon to farm
+a street for an item no cog carries.
+
+**Fix:** `vocab.BY_LABEL` + `vocab.ACTIVITIES` (closed, currently just
+`Fishing`), and its own kind `RECOVER_ACTIVITY` carrying `Task.activity` and
+`supported=False`. `KIND_HEADING` maps it back to the `RECOVER` heading it
+prints, so the header still corroborates. `task_resolver` refuses it with the
+reason ("recovering by fishing is not supported"), which parks the run on the
+dashboard instead of driving anywhere.
+
+**Also fixed here:** the card's bar OCRs as `'O of4 recovered'` — a zero read as
+the letter O *and* the space after "of" swallowed. The progress regex rejected
+both, so the line fell through to the rendered-line fallback, which guessed
+`0 of 1`. A wrong N/M is worse than none: VERIFY trusts the book's numbers over
+its own tally. `_PROGRESS_RE` now accepts `O`/`o` as a digit and an absent
+space (`test_task_reader.TestProgressPattern`).
+
+**Verified:** reads `RECOVER_ACTIVITY` / item `4 Goldfish` / activity `Fishing`
+/ `cog=None` / progress `(0, 4)`, resolves to a refusal naming fishing, and
+round-trips through the injection schema. Regression tests:
+`test_tasks_book.RecoverByActivityTests`, `test_task_reader.TestLabelKinds`.
+
+## FM-27: a grey cog portrait costs a RECOVER card its "from:" label, and the bot hunts every cog — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** on
+`reference_ui/tasks_book/toontasks_2_wanted_and_recover.png`, the lower card —
+*RECOVER / 5 Adding Machines / from: / Cashbots / Anywhere / 0 of 5 recovered* —
+read as `DEFEAT_COG cog='Cashbofs 5 AddingMachine'`, and the bot then targeted
+**every** cog on the street instead of Cashbots.
+
+**Evidence:** OCR read every line well (`'Cashbofs'` 0.94, `'5 AddingMachine'`
+0.98). But `find_lines` never produced a `from:` line at all, and
+`normalize_card` found only **one** icon on the card instead of two.
+
+**Root cause: a desaturated portrait is a hole in its own icon square.**
+Icon detection is `(S >= 90) & (V > 60)`, which finds the icon's coloured
+backing square. A Cashbot's head is **grey**: measured over the right-hand
+icon, median S is 28 and only 44% of the square passes the gate (the working
+captures measure 0.62–0.94), so the component failed
+`area > 0.45 * w * h` and no icon box was emitted.
+
+Then the cascade. Icon interiors are excluded from text ink *by their boxes* —
+with no box, the portrait's dark pixels became ink, and the row-profile bander
+merged them with the `from:` label sitting beside them into one 67-row band
+(rows 60–127). `_split_band` only emits bands of `BAND_H_MIN..BAND_H_MAX` =
+6..60 rows, so the whole band was discarded. No label → no kind → the header
+decided `DEFEAT` → a DEFEAT card never groups its icon captions (that branch is
+skipped because their target line sits where a caption would) → the item and cog
+captions were joined by `_read_wrapped_target` into one cog name → `_dept_of`
+found no department → `homing_spec` returned `("any", ())`, which is *every cog*.
+
+**Fix (one line):** `_fill_holes` on the saturation mask before component
+analysis. What is saturated is the backing square; the portrait on it is an
+enclosed hole and belongs to the icon.
+
+**Verified:** the right-hand icon is found, the `from:` label survives, and the
+card reads `RECOVER cog='Cashbot'` → `Punchline Place: defeat 5x Cashbot` with
+homing restricted to the eight Cashbot names. All 16 reference cards across
+both fixture sets are unchanged. It also confirmed the FM-24 `count_known`
+design: this recover card *does* print `0 of 5 recovered`, so it verifies on the
+book's own N/M, while the single-item card (no bar) takes the `pending` path.
+Regression tests: `test_tasks_book.TwoCardPageTests`.
+
+## FM-26: a DELIVER card is read as a cog hunt for "Professor Wiggle A Goldfish Receipi" — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** the card in
+`reference_ui/tasks_book/toontasks_1_deliver.png` — *DELIVER / A Goldfish
+Receipt / to: / Professor Wiggle / Professor Wiggle's House of Giggles /
+Punchline Place / Toontown Central* — came back as
+`DEFEAT_COG cog='Professor Wiggle A Goldfish Receipi'`, resolving to "farm
+Professor Wiggle A Goldfish Receipi on Punchline Place".
+
+**Evidence:** the OCR read every line perfectly (`DELIVER` 0.999, `to` 0.999,
+the building 0.988). Nothing downstream knew the kind existed.
+
+**Root cause, a cascade from one missing word.** `DELIVER` was not in
+`vocab.HEADERS`, so there was no template and the heading fell through to
+`DEFEAT` (0.416). The icon-band label was read against `from:` / `Return to:`
+only, so it could not say otherwise. With the card taken for a DEFEAT, caption
+grouping never ran — that branch is skipped for WANTED/DEFEAT precisely because
+their target line sits where a caption would — so the two icon captions landed
+in `leftover` and `_read_wrapped_target` **joined them into one cog name**, and
+the building line, third in `leftover`, was dropped entirely.
+
+**Fix.** `DELIVER` + `TO_LABEL` in the vocabulary, a harvested `deliver.png`
+header template, and a `VISIT`-shaped parse branch (item caption left, NPC
+right, `claim_building` underneath). `task_resolver` sends `DELIVER` down
+`_resolve_visit`: a delivery is a visit carrying something — same door, and
+handing the item over is part of the NPC conversation, which is the user's half
+either way. `task_missions` / `TaskExecutor` needed no change; a DOOR
+destination already plans a VISIT mission and parks inside for the user.
+
+**The kind now comes from the LABEL, not the heading.** The mid-band label names
+what the right-hand portrait is *for* (`from:` a cog, `to:` an NPC, `Return to:`
+a turn-in), so it identifies the kind outright, and it reads at 0.8–1.0 where
+the slab-font headers read at 0.35–0.6. That mattered immediately: a sixth
+template made the header matcher *worse*, with DELIVER outscoring DEFEAT on the
+DEFEAT fixture 0.411 to 0.405 — a hundredth, on a font that ships only as a
+Panda3D `.bam` and so can only be matched as harvested pixels. `classify` now
+takes the words the card could actually be: one to corroborate when the label
+has settled it, else the three `UNLABELLED_HEADERS`.
+
+**Verified:** all 13 reference cards read the right kind, and the heading in
+`raw_lines[0]` now always agrees with it (it did not before: a DELIVER template
+won the six-way vote on the COMPLETE and RECOVER book cards). The DELIVER card
+resolves to `Punchline Place: enter 'Professor Wiggle's House of Giggles'`.
+Regression tests: `test_tasks_book.DeliverCardTests` and the rewritten
+`test_task_reader.TestHeaderClassifier`, which pins the six-way limitation as
+well as the narrowed question.
+
+## FM-25: a COMPLETE task is unresolvable unless it is handed in at Toon HQ — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** a finished task
+(`reference_ui/tasks_book/toontasks_1_complete_at_building.png`) read
+correctly — kind `COMPLETE`, NPC `Sharky Jones` — and then resolved to
+**unresolved: COMPLETE task: the card names nowhere to turn it in**. Only the
+COMPLETE cards saying `Toon HQ` had ever worked.
+
+**Evidence:** every line was on the Task. `raw_lines` held
+`['COMPLETE', 'Return to:', 'A Goldfish Receipi', 'Sharky Jone',
+'14 Karat Goldfish', 'Loopy Lane', 'Toontown Central']`, and the location came
+back `street='Loopy Lane', playground='Toontown Central', building=None`. The
+building name was read off the card and then dropped on the floor.
+
+**Root cause:** `parse_card` claims the body lines above the recognised
+locations as the building name **in the VISIT branch only**. On a COMPLETE card
+those lines fell through to the trailing "unclaimed lines: keep raw" loop, which
+only applies *locations* — so `14 Karat Goldfish` matched nothing and vanished.
+`_resolve_complete` then saw a card with no building and no `toon_hq` and
+correctly reported that the card named nowhere. The resolver had handled the
+named-building shape since it was written (it routes it through `_resolve_visit`
+exactly like a visit); it was simply never fed one.
+
+**Fix:** the leftover-lines→building block is now a local `claim_building()`
+shared by VISIT and COMPLETE. Plus a fallback in `_resolve_complete`: a building
+that matches no door no longer costs a card the HQ Officer it *also* names —
+Toon HQ is tried before giving up.
+
+**Verified:** the card resolves to `Loopy Lane: enter '14 Karat Goldfish'
+(node 45)` and plans a drivable door mission; the Toon HQ card
+(`toontasks_1_complete.png`) is unchanged. Regression tests:
+`test_tasks_book.CompletedAtANamedBuildingTests` and two resolver tests for the
+unmatched-building fallback.
+
+## FM-24: "Recover <item> from: The Cogs" reads as a hunt for Big Wigs — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** the card in
+`reference_ui/tasks_book/toontasks_1_recover.png` — *RECOVER / A Goldfish
+Receipt / from: The Cogs / Anywhere* — came back as
+`RECOVER cog='Big Wig'`, i.e. a hunt for one specific level-8 Bossbot.
+
+**Evidence:** the OCR was fine (`'The Cog'` at 0.91 confidence — the plural's
+`s` is clipped by the caption's baseline). The damage was downstream: the card's
+`from:` caption was read against `COG_PLURALS + COG_NAMES`, a 64-entry
+vocabulary of *specific suits* with no way to say "any cog". The snap missed
+(cutoff 72), so `CompositeReader` fell through to the rendered-line secondary —
+which returns the NEAREST vocabulary entry whatever the line says — and it
+answered `Big Wigs` at 0.57.
+
+**Root cause, two halves.** (1) The vocabulary could not express the source.
+A RECOVER card's holder is the WANTED target language — specific suit,
+department, generic, level-gated — plus the definite article the game prints on
+the generic and department forms (`The Cogs`, `The Sellbots`) and never on a
+specific one (`Legal Eagles`, see `key_from_legal_eagle.webp`). (2) Nothing
+stopped the reader **inventing** one. A guessed suit name is far worse than no
+name: it picks the street by that suit's department and arms homing on that one
+name, so the toon walks past every cog the item actually drops from. Same
+lesson as FM-14, one field over.
+
+**Fix:** `task_vocab.cog_source_candidates()` (the target language + articled
+forms) and `task_reader._parse_cog_source()`, which strips the article — except
+on the two suits whose NAME starts with one — and runs the rest through
+`_parse_target`, so generic / department / level-gated / specific all land in
+the fields the resolver already reads. The field is now set **only** on an
+`ocr+snap`; anything else leaves `cog` unset and flags it in `raw_fields`, which
+degrades to a generic hunt instead of a wrong specific one.
+
+**Second half — the task could never end.** A RECOVER card prints no count (the
+item drops at random), so `CogSpec.count` was None, `defeat_count` fell back to
+1, and the executor acked the task after the first won fight whatever dropped.
+The book cannot help with an N/M either: a recover card has no progress bar, and
+a finished task is not ticked but **REPLACED** by its turn-in card. So the plan
+now carries `count_known=False` — the tally may never ack on its own,
+`defeat_count=1` exists only to bring every won fight back to the book — and
+`ProgressReading` carries the coarser `pending`: is the task's card still on the
+page (`navigate_mission.task_on_page`)? Gone means done. Still there means keep
+hunting, for free. Unreadable means keep hunting *and* spend a verify round, so
+a reader that never works parks the run instead of acking blind. An EMPTY read
+is "cannot tell", never "gone" — `read_tasks_via_book` returns `[]` both for a
+toon with no tasks and for a page it never reached.
+
+**Verified:** the card reads `RECOVER cog='Cogs'` / item raw / Anywhere and
+resolves to a generic hunt with the homing spec `("any", ())`. Regression tests:
+`test_tasks_book.GenericRecoverCardTests`, `test_task_reader.TestParseCogSource`,
+`test_task_executor.CountlessHuntTests`,
+`test_navigate_mission.TaskOnPageTests`. **Live run still pending** — the
+card-gone verification has only been exercised against fakes.
+
+## FM-23: routing to a Loopy Lane door straight-lines across the street from the wrong end — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-28):** a mission targeting `14 Karat Goldfish` on
+`loopylane` aimed at the door from far too early — the route left the street
+backbone at node 5 and drew one 278-unit segment to the doormat, across every
+turn the toon still had to walk.
+
+**Evidence:** `GraphPlanner.plan((-57.9, 94.3), target_id=45)` returned
+
+```
+__route_start__ -> 1 -> 2 -> 3 -> 4 -> 5 -> __door_attach__ (= node 5's own position) -> 45
+```
+
+The attachment node landed *on top of node 5*, 278 units from the door, instead
+of on the corridor beside it.
+
+**Root cause: a degenerate corridor claims to contain the whole world.**
+`loopylane` carries a stray self-loop, `{"start": 5, "end": 5, "distance": 0.0}`
+— a graph-editor accident, harmless to routing itself and therefore never
+noticed. `_attach_target_door` ranks candidate corridors by
+`(not contains, gap)`, containment first, so that "the corridor whose area
+contains the door" always beats a merely-near one. For the self-loop,
+`corridor_area(pos5, pos5, …)` builds a zero-length `CorridorArea`, whose
+`measure()` returns `(0.0, 0.0)` for **every** point (the `length <= 0` guard in
+`_segment_measurement` short-circuits before projecting), and `contains()` then
+tests `0 <= 0 <= 0` and `-20 <= 0 <= 20` — True, for any point on the map. The
+degenerate edge therefore contained the door, sorted ahead of the genuinely
+nearest corridor (14→15, gap 26.5), and won.
+
+`project_to_segment` on the same edge returns `t = 0.0`, so the attachment
+landed exactly on node 5 and the final-approach edge became the 278-unit
+straight line the user saw. Note the split also collapses: `remove_edge(5, 5)`
+followed by `add_edge(5, ATTACH)` and `add_edge(ATTACH, 5)` is one undirected
+edge written twice.
+
+**Fix (three parts, `ttbot/navigation/navigation.py` + `graphs.json`):**
+- `CorridorArea.contains` returns False when `length <= 0`. A zero-length
+  corridor is a point, not a rectangle; it contains nothing. This is the actual
+  defect — the ranking was right, the predicate lied to it.
+- `_attach_target_door` and `plan`'s start projection both skip zero-length
+  edges. There is nothing to splice a node onto along a point, `t` is
+  meaningless there, and splitting a self-loop mangles the graph as above.
+- The stray `5–5` edge is deleted from `loopylane` (and `loopylane_old`).
+
+Either half of the fix alone is sufficient for this street; both are in because
+the data fix does not generalise (any editor session can author another
+self-loop) and the code fix does not tidy the graph.
+
+**Verified:** the route now runs the full backbone
+`… -> 13 -> 14 -> __door_attach__ (-584.7, 34.6) -> 45`, attaching perpendicular
+to corridor 14→15 and walking the last 26.5 units into the door; the offline
+follower sim drives it to arrival in 707 steps. Re-injecting the self-loop
+in-memory no longer changes the route. Regression tests:
+`VirtualDoorAttachmentTests.test_degenerate_edge_does_not_capture_the_door_attachment`
+and `.test_degenerate_corridor_contains_nothing`.
+
+## FM-22: a finished task restarts itself, then the run dies printing "Stopped." — MITIGATED 2026-07-28
+
+**Symptom (user, 2026-07-27):** after a task completes the bot reads the task
+page, then runs the *entire* INIT sequence (reading the task page a second
+time), and some time later the console prints a bare `Stopped.` and the
+dashboard stops responding.
+
+**Evidence:** recording `20260727-020833` (a `--task-mission` Bloodsucker hunt
+on Loopy Lane). The state trace shows the completion three times over:
+
+```
+row 5852  ACQUIRING  | hunting 2/2 Bloodsucker      <- believed complete
+row 5853  IDLE       | IDLE - WAITING TO START      <- exactly ONE tick
+row 5854  ACQUIRING  | LEG 1/2 loopylane ...        <- the same task, restarted
+```
+
+and then from row 15890 an unbroken `FAILED ("no coordinate lock within 15s")
+→ ACQUIRING → FAILED` oscillation, ten times, before the telemetry stops
+mid-tick with no terminal record.
+
+**Three independent bugs, in the order they fire.**
+
+1. **The acked task was resurrected.** `TaskExecutor._activate` took its task
+   from `runner.current_task`, which deliberately *outlives* the ack — it is the
+   runner's display/queue slot, and the gag-shop `hold` depends on that
+   (ttbot/tasks/task_executor.py's `hold` docstring). Nothing marked it consumed, so with
+   `auto_start` on (the `--task-mission` flag) the executor re-planned the
+   just-acked task one tick after parking. The same path made `_park_failed`
+   pointless: park, re-activate, fail, forever.
+2. **The after-a-task survey blinded the runner.** `task_finished` starts the
+   book survey on `init_runner`; because of (1) the runner was back in
+   ACQUIRING a tick later, so the Shticker book covered the F1 panel while the
+   FSM was driving. The `panel_blocked` guard that exists for exactly this
+   listed only `progress_reader` and `gag_reread` — `init_runner` was missing.
+   So the runner failed the mission every 15 s on coordinates the bot itself
+   was hiding, which is FM-12's lesson re-learned through a third reader.
+3. **The crash was mute.** `stop_reason` starts as `"Stopped."` and every
+   `break` overwrites it, so that string on the console *means* an exception
+   escaped the loop — but the `finally` printed it, held the dashboard 15 s
+   with a dead loop behind it (the "unresponsive" window), and only then did the
+   interpreter get to print the traceback. A crash was indistinguishable from a
+   clean shutdown followed by a frozen window.
+
+**Fix (landed).**
+
+- `TaskExecutor._done_with` records the task the executor has acked or given up
+  on, and `_activate` refuses it. Per-task, not a latch: `auto_next` still
+  chains into a *different* queued task, and a deliberate re-run still works
+  because the dashboard's START goes through `offer_plan`, which `_activate`
+  honours first.
+- `init_runner.busy` joined the `panel_blocked` term.
+- The loop grew an `except Exception` that prints the traceback *first*, names
+  itself `CRASHED: <exception>` on the console and in the dashboard, and exits
+  non-zero.
+
+**And the survey it runs is now the right size.** A finished task genuinely
+needs a fresh task LIST — an NPC replaces the card rather than ticking it, so
+nothing else is honest — but it does not need the map or gag pages. The toon
+has not moved while parked (and an INIT-sourced area would *overwrite* a zone
+transition observed during the task, which is strictly worse information), and
+gag stock is folded in from each fight's `BattleReport` as it ends. So
+`start_task_refresh` re-reads the ToonTasks page only, and `apply_task_refresh`
+is allowed to touch the picker and nothing else. `run_init` gained
+`known_playground_graph`/`known_playground_name` for it: a survey that read no
+map page must still be able to offer the Toon HQ pickup, which is the only
+option a toon whose last task just finished may have left.
+
+**Verified:** `test_task_executor.FinishedTaskStaysFinishedTests` (5 tests —
+completion, parked failure, START re-run, auto_next chaining) fails without the
+`_done_with` guard and passes with it; `test_bot_init` covers the tasks-only
+survey still offering Toon HQ and a real location still winning. (2) and (3)
+live in `main()`, which has no test harness — they need a live run to confirm,
+and (3) is what will name the fourth bug if one is still there.
+
+## FM-21: an off-graph position ended the run outright — MITIGATED 2026-07-27
+
+**Symptom (user, 2026-07-27):** the planner reports the toon is too far from
+the navigation graph and the run stops with `MISSION FAILED ... cannot plan`.
+No recovery was attempted, and the process exited.
+
+**Mechanism — the failure was on the wrong side of the integration seam.**
+`GraphPlanner.plan` raises when the start position is further from every edge
+than `maximum_start_distance` (45 units). That call lived in `main()`'s tick
+body, *after* `runner.update()` had already returned, and its `except
+ValueError` set `stop_reason` and `break`-ed the loop. So:
+
+- no detector could see it (detectors are polled inside `update()`),
+- there was no `AnomalyKind` for it and no state to map one to,
+- and the `break` ignored the `executor_handled` / `restock_trip` guards that
+  the *other* terminal path (`directive.failure`) carries — so a plan refusal
+  during a gag-shop restock trip killed the process, which is the exact M5
+  failure those guards exist to prevent.
+
+**Why it deserves a recovery at all.** There are two ways to be off-graph and
+they want opposite responses. Either the coordinate was **misread** — the F1
+panel is OCR'd and a squished info bubble produces confident, steady, wrong
+numbers (FM-6; the ~440-unit jump in recording 20260722-042637) — in which case
+nothing is wrong with the toon and moving it slightly is enough. Or the toon
+**really is** somewhere the graph does not cover, and the honest answer is the
+universal one: go back to the playground.
+
+**Fix (landed).** The refusal is reified as `mission_contracts.PlanFailure`,
+reported on `Observation`/`TickSnapshot`, and mapped
+`AnomalyKind.PLAN_FAILED → RECOVER_LOCALIZATION`.
+`localization_recovery.LocalizationRecovery` spends the cheap test first: it
+wiggles (the FM-3 forward-pulse-plus-sweep, now a shared primitive rather than
+a re-derivation), returns DONE, and lets the runner's ordinary
+ACQUIRING → re-lock → re-plan decide whether it worked. Being *re-entered* is
+the failure signal, so the handler counts attempts and escalates to the RESET
+chain after two. `navigation.OffGraphError` (a `ValueError` subclass, so every
+existing caller is unaffected) carries the distance/limit so the detector can
+tell an off-graph refusal from "no route to target" — the latter is a
+graph/mission bug that wiggling cannot fix, so it is deliberately NOT claimed
+and still fails immediately.
+
+**Preserved behaviour.** With no detector registered
+(`--no-localization-recovery`) MissionRunner fails the mission with the
+identical message, one tick later. The plan attempt no longer `break`s, so the
+restock-trip guard bug above is gone as a side effect.
+
+**Verified:** `tests/test_localization_recovery.py` (24 tests) covers the error type,
+the shared wiggle primitives, unclaimed-failure-still-fails, detector routing,
+the attempt budget and its reset, and the end-to-end runner path;
+`tests/test_drive_tick.py` covers the refusal being data rather than an exception.
+Not yet seen live.
+
+## FM-20: nothing confirms WHICH cog was fought — every battle counts toward the task — PARTLY FIXED 2026-07-27 (level yes, name not yet)
+
+**Symptom (user, 2026-07-27):** a cog hunt banks a defeat for any battle that
+ends, including fights the bot did not choose — a joined battle (FM-15), a cog
+bumped by accident on the way somewhere, a wrong-level cog homed into (FM-18).
+The tally is therefore a count of *fights*, not of *the task's* cogs.
+
+**Mechanism — the count is a state transition, not an observation.**
+`task_executor._step_run` (`ttbot/tasks/task_executor.py:379`) increments `self.defeats` on
+every `BATTLE -> ACQUIRING` edge while the plan kind is `COG`. Nothing between
+those two states reads the cog's name or level. The VERIFY phase does catch the
+*consequence* — it reads the ToonTasks page and lets the book's N/M override the
+bot's own count — but that is an after-the-fact correction that costs a book
+open and a return to hunting, and it cannot tell the bot *why* it disagreed.
+
+**The fix the user wants (nothing landed): read the cog's info panel in the
+battle, before committing.** Clicking a cog in a battle opens the top-right
+info panel with its **name, level and department**, and that panel is already
+readable: `combat_vision.read_cog_info_panel` (`ttbot/combat/combat_vision.py:1446`) snaps the
+name and department to the closed `task_vocab` vocabulary by whole-word template
+match in the suit font, and reads "Level: N" — TTR-verified against
+`reference_ui/combat/` (COMBAT.md "Calibration provenance"). This is a
+*fundamentally better* identity source than the nametag classifier the homing
+path uses: rendered UI text at full size instead of a 30 px world-space tag, so
+it does not sit at the noise floor the way `nametag_classifier`'s level digits do
+(NAMETAG_YOLO.md).
+
+**What landed 2026-07-27 — the channel, and the level half of the identity.**
+Piece 3 below is done and piece 1 is what remains. Every resolved fight now
+publishes a structured `battle_report.BattleReport` on
+`BattleHandler.last_battle_report` (`ttbot/combat/battle_report.py`, a pure module: stdlib +
+`gag_stock`, everything else duck-typed, so the seam unit-tests with no cv2 and
+no game). It carries the levels the cog plates read — which cost nothing, the
+plates are parsed every CHOOSING frame — plus a `cog_names` tuple that is
+present in the shape and always `None` until the click below exists.
+`task_executor._defeat_counts` asks `battle_report.hunt_verdict` whether the
+fight satisfies the plan's own `HomeTarget`, and a battle whose cog was **read**
+below the task's `min_level` no longer increments the tally. So the "defeat N
+level 3+ Cogs" case — the one the user raised — is closed.
+
+Direction of the seam matters and is deliberate: **combat reports, the caller
+judges.** `BattleHandler` stays task-agnostic (and stdlib-only at import, which
+is what keeps it testable without a GPU); the executor owns the judgment,
+because the task's vocabulary and the classifier's are different vocabularies —
+the same distinction `task_resolver.homing_spec` exists for (FM-14).
+
+The verdict is **lenient in the same asymmetric way as the homing lock**
+(FM-18): only evidence actually READ may reject. An unread plate counts, a
+missing report counts (`--no-battle`, a stub handler, any fake), and a
+multi-cog roster counts if *any* of its cogs satisfies the spec. Being strict
+would stall a hunt on an OCR hiccup, and the VERIFY phase is still there to
+catch a systematic overcount by trusting the book's N/M.
+
+Not addressed by this: a battle the bot did not choose still counts if its cog
+happens to pass the level floor (a joined fight, FM-15), and nothing checks the
+cog's *name*. Both need the click.
+
+**Verified:** `tests/test_battle_report.py` (27 tests: the report, the verdict's
+lenient and rejecting cases, the gag reader), `tests/test_task_executor.py`
+`DefeatIdentityTests` (7 tests: the floor reaching the gate, a low cog never
+reaching the requirement, no-handler fallback), `tests/test_battle_handler.py`
+`BattleReportPublicationTests` (publication once per fight, incl. the
+exit-retry). Not yet seen live.
+
+One piece is missing (and one is now moot):
+
+1. **The click that opens it.** `combat_actions.click_cog_target`
+   (`ttbot/combat/combat_actions.py:211`) assumes clicking the status plate selects a cog and
+   is a clearly-marked UNVERIFIED stub — the same missing capture that blocks
+   multi-cog fighting (COMBAT.md TODO 1). Whether the plate click, the cog model
+   click, or the nametag click is what raises the panel needs one live capture to
+   settle. Note `read_cog_info_panel` also has a **close button** in its region
+   map, so the panel can be opened and dismissed without disturbing the round.
+2. **A place in the battle loop to do it.** Naturally at the start of the first
+   CHOOSING phase, before any gag click: identity is only useful while the fight
+   can still be abandoned via RUN.
+3. ~~**A channel to the task handler.**~~ **DONE 2026-07-27** — see above.
+   `BattleReport` is the structured result and `hunt_verdict` the judgment;
+   landing the click means filling `cog_names` and nothing at the call sites
+   changes. The remaining upside of the click is the *deliberate* mismatch:
+   with a name read at the first CHOOSING phase the bot could RUN instead of
+   spending gags on a cog that was never going to count.
+
+Related: FM-18 (homing into a wrong-level cog) is the *upstream* half of the same
+problem — this panel read is what would catch it at the last possible moment, and
+is the answer to the residual FM-18 leaves open (a cog whose level was never
+read at all).
+
+## FM-19: a door's forward-block leaves the toon standing still — FIXED 2026-07-28
+
+**Symptom (user, 2026-07-27):** when forward is blocked by a **door**, the toon
+stops and stays stopped. When forward is blocked by a **cog** it turns and
+carries on, which is what the door case should do too.
+
+**Mechanism — "forward is vetoed" and "hold a turn" are two different flags, and
+only the second guarantees a key.** The gap planner distinguishes
+`blocked` (no admissible gap anywhere) from `forward_blocked` (the DEAD-AHEAD bin
+is painted by a veto source — blocking cog, corridor wall, or door). Both clear
+`forward_allowed`, but only `blocked` sets `hold_turn`
+(`ttbot/navigation/cog_avoidance.py:915`-`932`). In `street_runtime.apply_heading_bias`
+(`ttbot/mission/street_runtime.py:129`-`137`) the turn keys for a merely `forward_blocked` tick
+come from the deadband alone:
+
+```
+forward = forward_allowed and |error| <= stop_to_turn_angle   # False
+left    = error >  steering_deadband   # 7.0
+right   = error < -steering_deadband
+```
+
+so if the chosen bearing lands **inside ±7°** the tick emits *no key at all* —
+forward vetoed, neither turn armed — and since nothing moves, the next tick is
+identical. That is the freeze. A cog rarely produces it because a cog wedge
+widens with proximity (`cog_wedge_base_degrees` 8 → +22 point-blank), which
+pushes the nearest free gap well past the deadband; a **door** wedge is narrow
+and close-range (`door_wedge_max_distance` 13 units), so the free gap beside it
+routinely sits at 3-6° and the bot vetoes forward while commanding nothing.
+
+**A second, independent path to the same freeze.** `door_avoidance.apply_door_guard`
+runs LAST and, outside the inner radius, only *drops* keys: `veto_left` /
+`veto_right` remove a turn toward a coned door and the function "never ADDS
+forward or re-enables anything the cog layer vetoed" (`ttbot/navigation/door_avoidance.py:465`-`479`).
+So when the planner has already vetoed forward and the guard vetoes the very turn
+the planner chose, every key is off again — this time with a perfectly large
+bias. Only the inner-radius `block_forward` branch substitutes a definite
+away-turn.
+
+**Fix (landed 2026-07-28, offline-validated).** *Forward vetoed* now implies a
+definite rotation, exactly as *no gap at all* already did. FM-4 established the
+invariant "a blocked tick never releases every key" and pinned it for `blocked`;
+it was simply never extended to `forward_blocked`. Both seams now carry it:
+
+- `street_runtime.apply_heading_bias`: with `forward_allowed` False and neither
+  turn key surviving the deadband, `forced_turn_direction` holds a rotation
+  toward the sign of the chosen bearing — the wedge is painted relative to the
+  FACING, so rotating toward the free gap is what moves the veto off dead-ahead —
+  falling back to `away_direction` and finally to LEFT, since a bearing of
+  exactly 0 with no commitment may still not emit zero keys.
+- `door_avoidance.apply_door_guard`: when a veto removes the last surviving key
+  while forward is already False, the guard commands
+  `DoorGuardState.escape_direction` (the block's own `away_direction` while
+  latched, else away from the nearest door on a vetoed side — rotating away is
+  what carries it out of the approach cone). That turn may point at a cog the
+  gap planner was steering away from, and that is the accepted trade: rotating in
+  place cannot walk into a cog, whereas a door is irreversible and a frozen toon
+  is a lost run. **Forward is still never granted** — FM-8, untouched.
+
+**Which path it actually was.** A sweep of every forward-vetoed single-door
+geometry (door bearing -60..+60 by 1°, distance 4-12.9 units, nine route pulls;
+3960 vetoed ticks) says the freeze is entirely the SECOND path: **116 key-free
+ticks, every one of them with a large bias** (e.g. a planner target of -44.8°),
+none from the deadband. The mechanism is the pair of reference frames — the
+planner picks the free gap on the door's own side because that is where the route
+pull points, and the guard's ±60° cone is far wider than the ~26-31° door wedge,
+so it vetoes exactly that turn. The deadband story above is real in principle but
+was **not reachable from a lone door**: a wedge wide enough to cover dead ahead
+pushes the gap edge past 7° on its own. 0 key-free ticks after the fix.
+
+Pinned by `test_navigate_street.HeadingBiasTests` (the whole deadband band ×
+every away-side commitment: forward vetoed ⇒ exactly one turn key) and
+`test_door_avoidance.KeyFreeTickTests` (the veto of a last key, an already
+key-free command, both sides vetoed, and that no branch grants forward).
+
+## FM-18: homing locks before the level is ever read, and never re-checks — MITIGATED
+
+**Symptom (user, live 2026-07-27):** on a hunt that needs level 3+ cogs, the bot
+detects a **level 2** cog and homes into it anyway.
+
+**Mechanism — the lock is taken leniently and then treated as final.** Two
+correct-in-isolation pieces:
+
+1. *The level arrives late, by design.* `CogIdentityLog` classifies a track once
+   when it first appears and re-reads it only after the tag has grown 25%
+   (`growth_reclassify`), while `nametag_classifier` skips the level pass
+   entirely on tags under `min_level_height` (30 px). A cog first seen down the
+   street is therefore read as `name=…, level=None`, and its real level lands
+   several seconds later, as the toon closes on it.
+2. *The lenient level rule (FM-14's fix) then admits it.* `_spec_match` rejects a
+   level only when one was actually READ and is below the floor — an unread level
+   is a maybe. That is deliberate and still correct: requiring a positive read is
+   what made level-gated hunts never lock at all.
+
+The bug is the seam. `_update_home_lock` re-validated the lock only for
+*presence* — "is the locked track still live?" — and never re-ran `_spec_match`
+against it. So the ordinary sequence is: lock at distance on `level=None`
+(legitimately), read the level at close range, get a 2, and **keep walking into
+it** because nothing ever asks the question again. `home_streak` resetting to 0
+does not help: streaks gate *acquiring* a lock, not keeping one. The `_spec_confirmed`
+ranking does not help either — it only runs at lock time, when nothing is
+confirmed yet.
+
+**Fix (landed 2026-07-27, offline-validated).** `_update_home_lock` now re-checks
+the spec against the locked track every frame and releases the lock the moment
+the track *contradicts* it — a level read below the floor, or a name read outside
+the allow-list. The release is immediate, with no flicker tolerance, because this
+is **new information rather than a missing frame** (the `home_unlock_frames`
+grace period continues to cover the missing-frame case). The search for a fresh
+candidate then runs in the same frame, so a hunt with a second, matching cog on
+screen transfers to it instead of stalling. Leniency is untouched in the other
+direction: an identity that goes back to unread contradicts nothing and keeps its
+lock, which is what stops this from re-opening FM-14.
+
+**Verified:** four new `test_cog_avoidance.HomingTests` — late low level releases
+the lock and cannot re-lock (the streak restarted) and avoidance resumes; a late
+out-of-allow-list name releases it; an identity regressing to unread does NOT;
+and a contradicted lock hands over to the matching cog on the other side of the
+screen. Suite: 1196 tests, the same 4 unrelated failures (a WIP test module, and
+graph assertions against a locally-edited graphs.json).
+
+**Residual — this fixes the late read, not the absent one.** A cog whose level is
+*never* read still passes the floor leniently and still gets homed into. That is
+the deliberate FM-14 trade (a wasted fight is cheaper than a hunt that never
+starts), and the honest cure is not on the nametag path at all: it is FM-20's
+in-battle info-panel read, which sees the level as rendered UI text and can RUN
+from a mismatch before a gag is spent.
+
+## FM-17: a successful RUN from a battle still walks all the way back to the playground — OPEN
+
+**Symptom (user, live 2026-07-27):** the bot clicks **Run** in a battle and the
+run succeeds — yet it does not update its graph, and it then goes through the
+whole "Back to Playground" sequence anyway, as if the fight had never been
+resolved.
+
+**Mechanism — the run-away path is hardcoded to escalate, on a premise that is
+wrong for TTR.** `BattleHandler.advance` (`ttbot/combat/battle_handler.py:520`):
+
+```python
+if ran_away:
+    # Ran to the playground (multi-cog policy or the live-timeout last
+    # resort): the street leg is invalid; escalate so the RESET chain
+    # parks safely in IDLE (see module docstring).
+    return HandlerResult.escalate(...)
+```
+
+Running from a street battle in Toontown does **not** move the toon to the
+playground — it leaves it standing on the same street, a few units from where the
+fight started, in the same coordinate frame, on the same graph. The comment's
+premise is the bug: because the code believes the leg is invalid, a *successful*
+run is escalated into `RESET`, which opens the book and clicks Back to
+Playground. Only when THAT completes does anything update the area/graph
+(`HandlerResult.reset_graph` / `reset_area` → `CurrentArea`, FM-10) — which is
+why the graph looks stale in the meantime: **nothing on the run-away path updates
+it, because nothing needs to.** The toon never left.
+
+The cost is not cosmetic. `ThrowSquirtPolicy` RUNs from every 2+-cog battle, so
+on a busy street this is the common exit; each one now costs a book reset, a
+teleport, and the executor's resume-from-playground — minutes — instead of "turn
+around and keep hunting". It also routes a perfectly healthy situation through
+the RESET machinery that FM-15 shows is the dangerous one.
+
+**Fix direction (nothing landed):** treat a *confirmed* run-away as an ordinary
+resumption. The exit condition is already available and already trusted — the
+coordinate probe (`_exit_confirmed`, FM-11: the F1 panel is readable only while
+roaming, 0 of 656 battle frames read a position) — so a run that resolves with
+readable coordinates should return `HandlerResult.done(...)` and let ACQUIRING
+re-lock and re-plan on the **current** graph, exactly as a won battle does.
+
+Two guards worth keeping:
+
+- Escalate only when the run cannot be confirmed (still in the battle UI, or no
+  coordinates) — that is the case the current code is accidentally right about.
+- If a run ever DOES change zone, the bot has no sensor for it: `CurrentArea`
+  would still say the street and planning would land the FM-10 shape (a position
+  hundreds of units off the graph → MISSION FAILED). Gating the `done` path on
+  the fresh position actually being near the active graph keeps the safe failure
+  and needs no new perception.
+
+Note the interaction with FM-20: a run-away must NOT count toward a cog hunt, and
+today the `BATTLE -> ACQUIRING` edge is exactly what increments the tally — so
+resuming instead of escalating makes the miscount reachable on a path that
+currently avoids it by accident. The two want landing together.
+
+**Update 2026-07-27 — the missing mechanism now exists; the policy change does
+not.** `HandlerResult.done(reset_graph=, reset_area=)` used to be consulted only
+on a RESET→DONE, so a non-RESET handler had no way to report "recovered, but
+somewhere else": its only options were DONE (resume in a frame the toon may have
+left) or ESCALATE (the full book reset this FM is about). It is now honoured in
+every handler state — a non-RESET DONE records the area as ground truth and lets
+ACQUIRING's leg/area reconciliation follow it (INTEGRATION.md §2).
+
+`battle_handler` was deliberately NOT changed. Flipping the run-away path to
+`done()` is a live behaviour change entangled with FM-20's tally, exactly as the
+paragraph above says, and it wants a live session to confirm the run leaves the
+toon on the same street. The seam is no longer the blocker; the policy call is.
+
+## FM-16: TTR camera shifts when a joined battle ends before the toon gets in — MITIGATED 2026-08-04
+
+**Symptom (user, 2026-07-27):** the toon is queued to join a battle already in
+progress and **the battle ends before it can enter**. The game leaves the camera
+in a shifted position. This is a **bug in Toontown Rewritten, not in the bot** —
+a human player hits it too.
+
+**The recovery is a double-tap forward (sprint).** Sprinting resets the camera;
+nothing else the player does fixes it. Any bot-side handling has to reproduce
+that specific input: **two forward presses in quick succession**, not a held
+forward and not the existing pulse.
+
+**Why the bot cares.** A shifted camera is the FM-3 family: the F1 coordinate
+bubble is attached to the toon in 3D, so moving the camera moves and rescales it
+out of the fixed OCR ROI — coordinates are lost, and they stay lost until the
+camera is fixed, because driving normally does not fix it. The existing
+wiggle-forward recovery (`WIGGLE_ON_S` 0.4 on / `WIGGLE_OFF_S` 0.8 off) presses
+forward in single long pulses spaced 0.8 s apart, which is **not** a sprint
+double-tap — so today's recovery for lost coordinates cannot clear this state,
+and the run walks the escalation ladder to a book reset instead.
+
+Note the ordering with FM-15: this is the *other* outcome of the same joined-
+battle situation. FM-15 is "the battle starts and the bot doesn't notice"; this
+is "the battle never starts and the camera breaks". A longer unexplained-
+coords-lost timeout (FM-15's first fix) is correct for both, but only buys time
+here — the camera needs the sprint.
+
+**Fix direction (nothing landed):** add a sprint gesture (two forward taps
+~100 ms apart, tunable) to the coordinate-loss recovery ladder, tried once
+before the wiggle escalates further. Cheap, safe when the camera is fine, and it
+is the only known cure for this state. Wants a live capture of a shifted-camera
+frame first — nothing in `reference_ui/` or the recordings shows one, so the
+ROI displacement is currently only described, not measured.
+
+---
+
+### Reproduced, measured and fixed — live 2026-08-04
+
+**The capture the entry was waiting for.** `recordings/20260804-180412-flight`
+is 489 frames of a run driven entirely in the shifted state, and the toon's
+own game session had hit the joined-battle glitch beforehand. The displacement
+is no longer "described": the coordinate bubble's white paper measures
+
+| camera | commonest bubble box (x, y, w, h) | frames |
+| --- | --- | --- |
+| normal (`recordings/20260804-180248-flight`) | **(408, 58, 186, 182)** | 28 of 68 |
+| shifted (`recordings/20260804-180412-flight`) | **(404, 151, 116, 122)** | 257 of 489 |
+
+(`tools/measure_panel_roi.py --boxes`; the boxes carry the locator's 2 px pad, so the
+paper itself is 182x178 and 112x118.) — 0.62x the size and 93 px lower. The
+calibrated ROI is `(411, 78)-(537, 175)`, so the shifted bubble's paper begins
+below the ROI's bottom edge and its four numeric rows (y≈148..200) fall
+entirely outside it.
+
+**What it costs the run.** Counted over the whole recording with the shipped
+detector (`tools/measure_panel_roi.py`, which is this diagnostic kept):
+
+```
+20260804-180412-flight: 489 frames, 64 with no bubble
+  calibrated ROI:    17 rows,    1 frames with >=3
+  located    ROI:   243 rows,    4 frames with >=3
+```
+
+Fourteen times the rows from the *same detector on the same pixels*, pointed at
+the bubble instead of at the calibration. The bot's own console said
+`no rows parsed` 590 times in one burst; every mission failed at
+`no coordinate lock within 15s`; the RESET that followed reported
+`already in a playground and Go Home did not teleport`, `--auto` re-picked the
+same task, and the run looped there until it was killed. Two consecutive runs
+died this way without ever reaching the task.
+
+(The `>=3` column is low because the flight recorder writes **JPEG-85** and
+these glyphs are ~9 px tall: re-encoding an uncompressed live frame at q85 took
+the same panel from `-130.000 / 57.000 / 0.526 / 234.000` — four rows — to two
+rows and one *wrong* digit (`0.626`). The recording understates the panel; the
+live path does not see JPEG. Worth knowing before diagnosing a shifted-camera
+recording by `--rerun`.)
+
+**The cure, measured.** One sprint double-tap — `keyDown/keyUp` forward, ~90 ms
+gap, then forward held ~0.55 s — moved the bubble from `(406, 153, 112, 118)`
+straight back to `(410, 60, 182, 178)`, its calibrated geometry, and the
+shipped ROI went from **0 rows to 4** on the very next frame. Nothing else
+tried touched it: the full 8-step Tab camera cycle produced boxes of
+112-142 px and two modes with no bubble at all, mouse-wheel zoom did nothing
+across 7 notches, releasing every held key did nothing, and the game window was
+exactly 800x600 throughout.
+
+**What landed.**
+
+1. **The sprint opens the coordinate-loss ladder** —
+   `mission_contracts.sprint_tap` is a third motor primitive beside
+   `wiggle_pulse` / `wiggle_sweep`, a level function of the clock so the runner
+   holds no state: down `SPRINT_TAP_S` (0.08), up `SPRINT_GAP_S` (0.12), down
+   `SPRINT_HOLD_S` (0.6), per `SPRINT_PERIOD_S` (2.0). At 30 Hz that is 3 ticks
+   down / 4 up / 18 down — a real double-tap, which no single pulse can be.
+   `MissionRunner._wiggle_forward` spends its first `SPRINT_WINDOW_S` (4.0 s,
+   **two gestures**) there and then hands over to the FM-3 pulse, whose own
+   cycle starts fresh. The sweep is suppressed while sprinting — a turn between
+   the taps is not a double-tap — which is precisely why the window is two
+   gestures and not more: FM-3's cure *is* the sweep, zone entries are constant
+   and this is rare, so the specific cure gets the same two tries
+   `localization_recovery` gives itself and no more. Status reads
+   `SPRINT DOUBLE-TAP`; `--no-sprint-recovery` restores the old ladder exactly.
+2. **The reader stops assuming the panel is where it was calibrated** —
+   `coordinate_detector.find_panel_candidates` shortlists white blobs and
+   `street_runtime.CoordinateReader` offers each to the same detector once
+   `RELOCATE_AFTER` (10) consecutive ticks have parsed **nothing at all**, at
+   most once per `RELOCATE_EVERY_S`. A candidate is adopted only if it parses
+   `ADOPT_MIN_ROWS` (3) coordinate rows — the reader is its own classifier, the
+   trick `indoor_ui.detect_dialogue` already uses in reverse to *reject* this
+   bubble, so no new calibration enters the bot. The calibrated ROI is always
+   among the candidates, so a camera that recovers puts the window back rather
+   than leaving it parked. **One row parsed holds the window**: a row rejected
+   for its own reasons (FM-4's weak glyph, FM-42's unclassifiable sign) is not
+   evidence the window is in the wrong place. Each move prints
+   `coords: panel ROI moved ... -> ...` and emits a `coord_relocate` event,
+   because the cause is a fact about the GAME and a silent recovery would hide
+   it. `--no-coord-relocate` turns it off.
+
+The two are deliberately both: the sprint is the cure and puts every *other*
+reader (nametags, the gag page, the indoor UI — all calibrated on the normal
+camera) back on its calibration too, while the relocation is what keeps the
+toon driving through the seconds before it lands, and covers any camera state
+a sprint does not fix.
+
+**Verified:** `test_navigate_mission.SprintRecoveryTests` (the gesture is a
+double-tap and not a pulse, it goes straight, the pulse takes over after two
+gestures, a recovered lock ends it, the battle/black-screen vetoes still hold,
+and `sprint_window=0` reproduces the old timings),
+`test_navigate_mission.CoordinateReaderRelocationTests` (fast path costs
+nothing, a streak moves the window and reads, the search is rate-limited, one
+parsed row holds the window, it comes home, it can be switched off),
+`test_coordinate_detector.PanelLocatorTests` (the calibrated ROI really does
+miss the displaced panel, the locator finds it, the trailing `Zone:` line does
+not steal a coordinate slot, nametags and a full-screen wash are not
+candidates). Live: the double-tap measurement above.
+
+**Still open.** The *trigger* is unverified end to end — the fix was measured
+against a camera already stuck, not against a joined battle ending mid-entry,
+so what has never been watched is a run entering that state and climbing out of
+it by itself. Watch for `SPRINT DOUBLE-TAP` on the dashboard followed by the
+coordinate lock returning, with no `coord_relocate` needed.
+
+## FM-15: joining another toon's battle → coords-lost RESET → the click lands on Settings — OPEN
+
+**Symptom (live, 2026-07-27):** the toon walks into a battle that is **already
+running** — another toon's fight, mid-round. The bot shows no battle UI and no
+coordinates, waits, concludes it is lost, and starts a book reset. The click at
+`BOOK_TOGGLE_FRAC` is not the Shticker book during a battle, so it opens the
+game's **Settings**, and the run ends sitting in the options screen.
+
+**Mechanism — three layers, each individually reasonable:**
+
+1. *Entry is undetectable in that moment.* `BattleEnteredDetector`'s gate is a
+   CONJUNCTION — the red gag panel (`find_panel`) **and** a cog plate with a
+   parsed "Level N" (`ttbot/combat/battle_handler.py:100`). Joining mid-round there is no gag
+   panel: the toon is dropped into the running round's attack movie / "Waiting
+   for other Toons…" state, and the panel only appears when the *next* round's
+   choosing phase opens. `BATTLE_ENTERED` never fires and the runner stays in
+   DRIVING. The conjunction was calibrated against battles the bot *starts* by
+   bumping a cog, where CHOOSING is the first thing on screen.
+2. *Coordinate loss then reads as "the toon is lost".* The battle hides the F1
+   panel, so `CoordsLostDetector` (10 s, `ttbot/recovery/watchdogs.py:211`) accumulates across
+   DRIVING ticks whose frames are actually a battle, fires `COORDS_LOST`, and
+   the runner enters RESET.
+3. *The reset cannot work inside a battle, and its first click is dangerous.*
+   `BOOK_TOGGLE_FRAC` (762/800, 560/600) is the **battle round-timer** during a
+   fight and the teal **Options gadget** on Loopy Lane (MILESTONE 2026-07-27);
+   `open_book` clicks it blind and `_click_until` retries. Here it opened
+   Settings — the "book left on Options" hazard in CLAUDE.md, reached this time
+   without anyone killing the run.
+
+This is the same *escalate-into-a-battle* failure as MILESTONE's "BATTLE can
+escalate without leaving the battle", reached through a different door: there
+the runner knows it is in a battle and escalates anyway; here it never knew.
+One guard fixes both — **probe for battle evidence before entering RESET**.
+
+**Not an anomaly to be avoided (user, 2026-07-27).** An existing battle has a
+**large join hitbox**, so the bot will inevitably be pulled into fights it did
+not start, and once it is in one it should behave exactly like any other
+accidental cog fight — the battle stack already handles that. Nothing here is
+about *entering*; the whole failure is the **blind window** between the join and
+the first gag panel, where the bot has neither coordinates nor battle UI.
+
+**Fix direction (nothing landed) — first move is simply to wait longer:**
+
+- **Be patient when coordinates are lost for no known reason.** The join wait
+  can outlast `CoordsLostDetector`'s 10 s, and the battle UI appears at the end
+  of it — so most of these resolve themselves if nothing escalates. Raise the
+  unexplained-loss timeout to ~30 s (the *unexplained* case only: a loss with a
+  known cause — blackout, the bot's own book over the panel — keeps its current
+  handling), which gives `BattleEnteredDetector` the chance to fire on the next
+  round's CHOOSING phase and hand the fight to `BattleHandler` normally. This is
+  the cheapest fix and it needs no new detector.
+- Widen battle detection for the coords-lost case as the follow-up. FM-5's
+  original `is_battle_frame` gate *was* "coords lost + not a blackout +
+  battle-ish frame"; the wave-2 detector traded that away for the stricter
+  conjunction. When the F1 panel has also gone, weaker evidence is enough —
+  `is_waiting_panel` (MILESTONE bug 8), the pale-green toon laff panels, or cog
+  plates alone. This shortens the blind window rather than just tolerating it.
+- Gate RESET on a battle probe regardless: with battle evidence present, never
+  open the book — wait, or take the existing RUN exit.
+- `open_book` should verify the icon under `BOOK_TOGGLE_FRAC` before clicking
+  (already on the open list). That alone downgrades this from "the bot is in
+  Settings" to a clean reset failure.
+
+**Note the interaction with the wiggle:** coordinate loss also arms the
+forward-pulse wiggle recovery after 1.5 s (`WIGGLE_AFTER_S`), and battle entry
+only preempts it once the battle is *detected* — which is precisely what fails
+here. So through the whole blind window the bot is pulsing forward and sweeping
+left/right at a toon that is pinned in a battle queue. Harmless as far as
+anything observed, and it is *nearly* the FM-16 camera fix by accident, but a
+longer coords-lost timeout extends this stretch and it should be checked.
+
+## FM-14: a generic cog task never homes — every cog is avoided — MITIGATED
+
+**Symptom (live, 2026-07-27):** `defeat 3 cogs` shuttles the toon up and down
+Loopy Lane correctly, but it **avoids every cog it meets**, so the tally never
+moves. A *named* hunt behaves the way the feature is supposed to: the toon
+eventually locks onto a matching tag and walks into it.
+
+**Mechanism — the homing spec is armed with the task's cog word verbatim.**
+`task_resolver` sets `CogSpec.name = task.cog`, which for a generic task is one
+of `task_vocab.GENERIC_COG_WORDS` — literally `"Cogs"` / `"Skelecogs"` /
+`"Version 2.0 Cogs"` (the mission is even named `task-cog-Cogs`, MILESTONE
+2026-07-26). `task_missions` copies that into `HomeTarget.name`,
+`navigate_mission` calls `CogAvoider.set_home_target("Cogs")`, and
+`_spec_match` (`ttbot/navigation/cog_avoidance.py:513`) compares the string case-insensitively
+against the **classifier identity** of a nametag — always a real cog name
+(Flunky, Bloodsucker, …). Nothing can ever match, so `_update_home_lock` never
+locks: homing reads as *armed* (`homing` is True, the dashboard says so) while
+every cog keeps its blocking wedge and plain avoidance runs unchanged. The
+sentinel that actually means "any cog will do" is the string `"any"`, which
+only `--home-cog any` produces — the task path cannot emit it.
+
+**Two more gates on the same path, both silent:**
+
+- **Department tasks are equally unmatchable.** "3 Lawbots" resolves with
+  `CogSpec.dept="Lawbot"` and a dept plural in `name`, but `HomeTarget` carries
+  only name/min_level/count and `_spec_match` never looks at `dept` — and a
+  nametag identity is a cog name, not a department. Homing on a department
+  needs a name→dept lookup (`COG_DEPARTMENTS`) at the match site.
+- **`min_level` rejects nearly everything.** "3 Level 2+ Cogs" arms
+  `min_level=2`, and `_spec_match` requires a *read* level ≥ that. Level digits
+  sit at the template-matching noise floor (NAMETAG_YOLO.md;
+  `set_home_target`'s own docstring warns of exactly this), so most detections
+  abstain with `level=None` and are rejected **even when the name matches** — a
+  named hunt with a level rider is as blind as a generic one.
+
+**Fix (landed 2026-07-27, offline-validated).** The card's word and the
+classifier's word are now translated between instead of compared:
+
+- **`task_resolver.homing_spec(name, dept)`** is the one translation, returning
+  `(label, allowed names)`. A specific cog (plural canonicalized) passes
+  through; a department becomes its eight cog names; a generic word, an unknown
+  word or nothing becomes `"any"`. A *misread* card therefore degrades to
+  hunting anything rather than silently hunting nothing — the old failure was
+  unbounded, this one is bounded. It returns a plain tuple pair so the pure
+  steering side can use it without importing the mission layer.
+- **`CogAvoider.set_home_target` takes an explicit `names` allow-list**, and the
+  spec is stored as a *label* plus a *match set* — which is what lets "Lawbot"
+  match eight tags none of which says "Lawbot". An empty match set means "any".
+- **The level floor is now lenient.** `_spec_match` rejects a level only when
+  one was actually READ and is below the floor; an unread level is a maybe. To
+  stop that from throwing away good information, `_spec_confirmed` marks the
+  matches that satisfied every criterion by a real read, and lock selection
+  ranks `(confirmed, size)` — so a confirmed level-6 at distance beats an
+  unknown one point-blank, and with no floor armed the ranking collapses to
+  size exactly as before.
+- `task_missions.home_target_for` wraps that into the `HomeTarget` (additive
+  `names` field, carried to every shuttle leg and armed by the live loop), and
+  **`navigate_street --home-cog` goes through the same translation** so the CLI
+  control is faithful and now accepts a department too.
+
+**Verified:** `test_task_resolver.TestHomingSpec` (the vocabulary, incl. "dept
+never widens a specific cog" and "every emitted name is one a classifier can
+return"), `test_cog_avoidance.HomingTests` (+11: unread level locks, read-low
+still rejects, confirmed outranks unread, allow-list match/reject/prefer,
+re-arming replaces the list), and `test_task_missions.HomingChainTests`, which
+drives the whole chain — task card word → mission → a real `CogAvoider` locking
+onto a detection — because every layer here was individually reasonable and the
+bug lived only in the hand-off. Suite: 1173 tests, the 4 failures unrelated
+(a WIP test module, and graph assertions against a locally-edited graphs.json).
+Direct before/after: arming `"Cogs"` never locks on an unclassified cog,
+`"any"` locks in 2 frames; `"Lawbots"` never locks on a Bloodsucker, the
+allow-list does.
+
+### Second mechanism: the target was armed and locked, and still avoided
+
+**Symptom (live, 2026-07-27, after the fix above):** "it just avoided a cog
+right in front of it again", noticed while the toon was about to turn at a
+shuttle waypoint. The user's read was that navigation/shuttling outranks
+homing.
+
+**Half right, and the half that is wrong is the useful half.** The route *pull*
+is overridden correctly — `plan()` replaces `route_bearing` with the target's
+bearing, and a hard shuttle turn does not move the steering target by a degree
+(now pinned by `test_route_pull_never_outvotes_the_target`, sweeping ±80°).
+What covered the cog was the route *geometry*. Exempting the target's own cog
+wedge left two painters untouched, and both are fed by the navigation graph:
+
+- **The corridor wall.** The walkable set is the active corridor plus the next
+  one, and the wall probe reaches 10 units. Approaching the END of a corridor —
+  which is exactly the shuttle waypoint the toon turns at — the forward probes
+  land outside it, so the target's bearing is hard-blocked and vetoed.
+  Measured on a 100-unit corridor with the toon at x=93 and a cog dead ahead:
+  **steering target −47.5° instead of 0°, forward vetoed.** This is precisely
+  the "it was about to turn for shuttling" observation.
+- **Shop doors.** A cog standing in front of a storefront sits inside that
+  door's hard wedge, and Loopy Lane is lined with storefronts. Same setup with
+  a door 8 units ahead: **+42.2° instead of 0°.**
+
+The graphed corridor is a narrow band drawn for route-following, while cogs
+wander the whole street — so "the cog is outside the corridor" is routine, not
+exceptional.
+
+**Fix (landed 2026-07-27):** `GapPlanner._clear_home_lane` frees a window
+(`home_clearance_degrees`, 16°, widened at use to at least one bin over
+`min_gap_width_degrees`) around the locked target's bearing of **every**
+painter — wall, door and other cogs — after all of them have run and before
+`forward_blocked` is read. The justification is evidential: a cog is standing
+at that bearing, so the lane is walkable by demonstration, which is better
+evidence than a corridor polygon drawn for a different purpose.
+
+**What it deliberately does not relax:** the irreversible part. `door_avoidance`'s
+key-level veto still runs after the planner and still owns doormat capture
+(FM-8), and the stall watchdog still backstops a target that turns out to be
+behind real geometry. The freed window is a *lane*, not a licence — a wall 40°
+away from the target stays blocked (`test_the_freed_lane_is_only_around_the_target`),
+and with no target armed nothing changes at all.
+
+**Verified:** six new `test_gap_planner.HomingTests` (corridor end, shop door,
+route-pull sweep, lane-not-licence, clearance self-widening, and "walls and
+doors still block with no target"). Regression recordings rerun: 0
+target-outside-gap violations on all three — though note they carry no homing
+spec, so that confirms *no collateral damage*, not that homing works. Suite:
+1180 tests, same 4 unrelated failures.
+
+**Still open — this fixes arming, not identity.** Homing now steers into a cog
+of the right *kind*; nothing yet verifies which cog was actually FOUGHT (see the
+cog-hunt identity note in MILESTONE.md), and a generic hunt with a level rider
+will now walk into cogs whose level it never read, which may be below the floor.
+That is the deliberate trade: a wasted fight the book's VERIFY count absorbs,
+against a hunt that never started. **Wants live confirmation** — the eyeball
+test is that a "defeat 3 cogs" run now closes on cogs instead of steering
+around them.
+
+## FM-13: "throw twice in a row" instead of alternating throw→squirt — MITIGATED
+
+**Symptom (live):** `ThrowSquirtPolicy` is supposed to alternate THROW round 1,
+SQUIRT round 2, THROW round 3, … but the toon threw twice in a row.
+
+**Two distinct mechanisms, both fixed:**
+
+- **(a) A squirt click that didn't register + parity already advanced.** The
+  old policy advanced its alternation parity (`_round`) *inside* `choose()`. If
+  the round-2 SQUIRT click failed to register (the phase never left CHOOSING),
+  the controller re-chose — but the parity had already ticked past SQUIRT, so
+  the re-choose returned THROW → a second throw. **Fix — commit semantics:** a
+  round only counts as committed once the phase *actually changes* after the
+  click. `choose()` is now a pure read; the controller (`BattleMachine`) calls
+  `policy.commit()` only when the phase leaves CHOOSING. A click that leaves the
+  phase in CHOOSING is re-issued on the **same** track (bounded by
+  `max_click_retries`), visibly logged and recorded on
+  `BattleDebugState.click_retries`. The squirt-row click fraction was
+  sanity-checked against `reference_ui/combat/ttr_screenshot_accurate.png`
+  (`test_squirt_row_click_lands_below_throw_row_on_ttr`): the SQUIRT row is one
+  grid pitch below THROW, same column, inside the panel — squirt and throw are
+  genuinely distinct targets.
+- **(b) A silent cross-track fallback.** When the round's desired track was
+  depleted the policy quietly fell back to the other track, so a legitimate
+  THROW→THROW (because SQUIRT was empty) looked like the bug with no
+  explanation. **Fix:** the fallback is kept (it is correct) but now stamps
+  `CombatAction.fallback_reason` with a human-readable why, logged loudly and
+  surfaced on `BattleDebugState.fallback_reason`.
+
+**Verified:** `test_combat.ThrowSquirtPolicyTests` (parity advances only on
+`commit`, survives a retry round, records `fallback_reason`),
+`test_combat.ClickRetryTests` (a never-registering click re-issues the SAME
+track and never SQUIRT), and the squirt-row geometry test above. Live
+confirmation pending.
+
+## FM-12: coordinate detection never resumes after a won battle — MITIGATED
+
+> **2026-07-24 — structural follow-up (tick-based handlers).** The root cause
+> below — the fight running to completion *inside one* `runner.update()` tick
+> and blocking the loop for a minute+ — is now **eliminated by construction**:
+> `BattleHandler`/`BookResetHandler` advance tick-based state machines
+> (`BattleMachine`/`BookResetMachine`) one capture-analyze-act cycle per tick
+> and return BUSY, so the loop keeps ticking (and rendering) throughout and
+> `observation.now` advances normally between ticks. The re-audit of the "F1 not
+> reactivated after a fight" report (a *second* live sighting) found **no new
+> bug**: the resume chain is sound (per-tick `perception.read()` keeps running
+> through BATTLE; the DONE path raises the `reset` edge → `perception.reset()`;
+> ACQUIRING re-fills the 5-sample smoother on a fresh clock). The wall-clock
+> rebase and watchdog gap-reset below are **kept as defense-in-depth** (a single
+> handler tick can still legitimately span a couple of seconds — a book-reset
+> teleport blackout, a slow OCR read). New instrumentation: the live loop now
+> logs the per-tick raw-coordinate read outcome and smoother sample count during
+> ACQUIRING/TRANSITION, so a wedged re-lock is diagnosable from the console.
+
+**Symptom (live, 2026-07-24):** the toon bumps a cog, fights and *wins* the
+battle (the coordinate-based exit fires, so the F1 panel is provably readable
+again — FM-11), the `BattleHandler` returns DONE, but the mission's own
+coordinate acquisition "never reactivates" and the run dies with **MISSION
+FAILED** moments later. The game-side panel is fine; the failure is entirely
+mission-side resume state.
+
+**Mechanism — a stale wall clock across the one blocking tick.** The fight
+(`run_battle`) runs to completion *inside a single* `runner.update()` tick and
+**blocks the whole live loop for the entire battle (a minute+)**. But the live
+loop samples `now = time.monotonic()` *once*, at the top of the tick, *before*
+calling `update()` — so the `observation.now` the FSM sees on the
+battle-completion tick predates the fight by ~60 s. When
+`MissionRunner._apply_handler_result` resumed the leg it did
+`_enter(ACQUIRING, now)` with that stale `now`, stamping `state_entered` ~60 s
+in the past. On the *very next* (real-time) tick, ACQUIRING's reacquire check
+`now - state_entered >= reacquire_timeout` (15 s) evaluated to ~60 s ≥ 15 s and
+**fired immediately**, failing the run before the smoother — freshly reset by
+the resume tick's `reset_coordinates` — could read a single sample: *"no
+coordinate lock within 15s"*. Coordinate detection therefore "never resumed".
+A secondary risk from the same frozen span: the pose/coord watchdogs
+(`StallDetector`, `CoordsLostDetector`, `LowLaffDetector`) are only polled in
+DRIVING, so they never observe the intervening BATTLE ticks and cannot
+self-reset via their `state != DRIVING` guard; an accumulator armed just
+before the fight (the lost lock that *started* the battle; a stall the fight
+extended) could then trip the instant the FSM resumed DRIVING and spuriously
+escalate a just-won battle into a RESET.
+
+**Fix (landed 2026-07-24, offline-validated):**
+
+- *Re-base the reacquire clock on handler completion.* The BATTLE/RECOVER_DOOR
+  DONE→ACQUIRING branch of `_apply_handler_result` now nulls the wall-clock
+  baselines (`state_entered`, `_last_progress`, `_coords_lost_since`) after
+  `_enter(ACQUIRING, now)`, so the next tick re-stamps them from a *fresh*
+  `now` (update()'s existing `state_entered`/`_last_progress` re-stamp plus the
+  `_coords_lost_since` re-stamp) — the same rebase `start()` already does on
+  IDLE→ACQUIRING. The reacquire timeout thus measures from the real post-fight
+  time, giving the smoother its full window to re-lock.
+- *Re-base the watchdogs across a blocking-handler gap.* Each of the three
+  watchdogs now tracks the wall-clock of its last DRIVING poll and, on the next
+  poll, resets its accumulator if the gap exceeds `_STALE_GAP_S` (5 s) — far
+  larger than any real inter-tick delta (a cog-inference tick is well under a
+  second) but always crossed by a battle/reset freeze or a zone transition, so
+  the reset is only ever correct. A stale pre-fight baseline can no longer trip
+  a watchdog the instant the loop resumes.
+
+**FM-3 note:** the reported failure is deterministically the stale-clock bug
+(the exit probe proved the panel readable at battle end), not the FM-3 camera
+squish. The resume path still hardens against FM-3 anyway — the ACQUIRING
+wiggle-forward recovery runs as before once the fresh reacquire window is
+counting, so an oversized post-battle info bubble is pulsed back into the OCR
+ROI rather than starving acquisition.
+
+**Verified:** `test_battle_handler.BattleFsmEndToEndTests`
+(`test_long_blocking_battle_reacquires_instead_of_failing` — a battle tick at a
+stale `now`, then a resume tick 60 s later reacquires instead of failing, then
+locks and drives) and `test_watchdogs` (per-detector blocking-handler-gap
+re-base for stall / coords-lost / low-laff). Full suite green (723 tests). Live
+confirmation pending.
+
+## FM-11: false "battle over" mid-fight + round-2 PASS — MITIGATED
+
+**Symptom (live, 2026-07-24):** the toon bumps a cog, the engine throws in
+round 1, and **during the round-1 attack movie the controller logs "battle
+over"** (false). The mission resumes, hunts for coordinates it cannot read
+mid-battle, and cascades into a book-reset that shows the playground on the
+dashboard. When the battle UI returns for round 2 the engine then just
+**PASSes**, wasting the turn.
+
+**Mechanism — two independent bugs:**
+
+1. *False exit.* `combat_controller.run_battle`'s exit rule was "sustained
+   4 s absence of ALL battle evidence" — phase `NOT_IN_BATTLE` **and** no
+   toon panels (`find_toon_panels`, the pale-green screen-fixed laff panels).
+   The premise was that the toon panels survive attack-movie camera swings;
+   the offline measurement backed a worst-case 1-frame blind window. Live,
+   under a specific gag animation / full-screen movie effect the pale-green
+   panel detector went blind past the 4 s threshold while the world-attached
+   cog plates were also off-frame, so all-evidence-absent held long enough to
+   declare exit mid-fight. It is a coverage gap of a *presence* detector, and
+   any presence detector shares the risk.
+
+2. *Round-2 PASS.* `ThrowSquirtPolicy` was stateless and fell through to a
+   **silent PASS** whenever `state.cogs` was empty (cog plate momentarily not
+   parsed after the movie) or no THROW/SQUIRT slot read as clickable. There
+   was no read-retry and (despite the docs) no throw/squirt alternation — it
+   always preferred THROW.
+
+**Fix (landed 2026-07-24, offline-validated):**
+
+- *Coordinate-based exit (authoritative).* The battle is over when the **F1
+  coordinate panel is readable again** — hidden by the game during battle,
+  back only while roaming. `run_battle` now takes a `coords_probe`
+  (`frame -> bool`) and exits after `exit_coords_reads` **consecutive**
+  successful reads. Measured on the 9 local
+  battle recordings: **0 of 656 battle frames** read a position, vs 60–100%
+  on genuine street frames — a near-zero-false-positive signal. The old
+  toon-panel/phase evidence is downgraded to telemetry on the debug
+  snapshot; it no longer triggers exit. `battle_handler._exit_confirmed`
+  keys on the same probe, and because exit now *implies* readable
+  coordinates, the resume tick immediately has a valid position — the
+  coordinate-hunt → book-reset cascade cannot recur.
+
+  **Amended 2026-07-28: the debounce is 8 reads, not 3.** Live, the same
+  false exit came back as `battle over after 1 round(s) (coordinates
+  readable x3)` — the battle camera swings between rounds and some angles
+  briefly uncover the F1 panel, so three *consecutive* reads (~1 s) are
+  reachable mid-fight. The recordings simply never held that camera angle,
+  which is why the offline measurement said zero. 8 reads (~3 s at the
+  default 0.4 s tick) is longer than any inter-round camera swing; the price
+  is ~2 s of extra idling after a genuine win. The signal is still one-sided
+  — a battle frame *can* read a position, a street frame effectively always
+  can — so length of the run, not the reading itself, is what carries it.
+
+- *Multi-round alternation + no silent PASS.* `ThrowSquirtPolicy` alternates
+  THROW/SQUIRT each round (parity persists across the attack movie via the
+  per-battle policy instance) at the cog's level or the nearest stocked
+  level, falling back to the other track when the desired one is depleted.
+  When it cannot read a stocked attack gag it returns
+  `CombatAction(kind="retry")`; the controller re-reads for up to
+  `grid_retry_ticks` (8) and then loudly logs and best-guess clicks the
+  remembered gag position — **PASS is never the silent fallback for a failed
+  read**.
+
+**Verified:** `tests/test_combat.py` (coord-debounce, no-exit-while-unreadable,
+alternation incl. parity-survives-retry, closest-level, retry→best-guess,
+delayed-read-acted) and `tests/test_battle_handler.py` (coords exit confirmation,
+debug snapshot). Full suite green (707 tests). Live confirmation pending.
+**Open coverage:** the coordinate premise rests on the game hiding the F1
+panel for the whole battle (holds across all 9 recordings); a battle sub-UI
+that somehow exposed a readable panel would need the AND-with-absence
+fallback the task called out (not needed at 0/656).
+
+## FM-10: false "MISSION FAILED" from a stale graph after a playground reset — MITIGATED
+
+**Symptom (live, 2026-07-24):** a recovery (stall / coords-lost / laff<10
+watchdog, or a 2+-cog run-away / wrong-door escalation) triggers a book reset
+("Back to Playground"). The toon lands in the playground, but the run then
+dies with **"MISSION FAILED — Position is 200.9 units from the navigation
+graph"**.
+
+**Mechanism:** a completed RESET parked the runner in IDLE **without
+switching graphs** — the active leg still named the *street* graph it had been
+driving. The F1 panel reports positions in each area's own coordinate frame,
+so after the teleport the toon's position is in the *playground* frame. On the
+next plan (on resume / START), `GraphPlanner.plan` projected that
+playground-frame point onto the stale street graph, measured it ~100–200 units
+away, and raised past `maximum_start_distance` (45) — caught by the live loop's
+planning `try/except` (ttbot/mission/navigate_mission.py) as a MISSION FAILED. The FSM
+already swaps graphs + re-localizes for street↔street tunnel transitions
+(`_advance` via_transition); the reset path simply never mirrored that.
+
+**Fix (landed 2026-07-24):** a completed reset is now treated like a zone
+transition. `BookResetHandler` maps the book's ground-truth "You are in:"
+playground name to a graphs.json key (`PLAYGROUND_GRAPHS`, TTC→`ttc` today;
+filtered against graphs.json availability) and returns it on the DONE result
+(`HandlerResult.reset_graph`, additive). `MissionRunner._localize_to_playground`
+then points the active leg at the mission's leg on that graph (the playground
+approach leg) and raises the graph/reset/replan edges, so the live loop reloads
+the playground graph and drops the stale street-frame samples before parking in
+IDLE (controls off, unchanged). When the destination playground is unknown,
+ungraphed, or absent from the current mission (e.g. a pure street shuttle),
+`reset_graph` is None / the swap is a no-op — the bot still parks in IDLE with a
+warning, **never a spurious failure**. All reset entry points funnel through the
+same RESET→DONE rule, so watchdog, battle-escalation and door-escalation resets
+are all covered. Verified by `test_mission_integration.PlaygroundResetLocalizationTests`
+(graph swap + the concrete 97.9-units-off-street vs on-ttc contrast, missing/
+absent-graph park-not-fail, and street↔street transitions unaffected) and
+`test_book_reset.TestBookResetHandler` (playground→graph resolution). Full suite
+green (707 tests). **Resume-after-reset stays future work** — the bot still parks
+in IDLE; the fix only guarantees the *later* localization targets the playground
+graph rather than the street graph.
+
+**Generalized (2026-07-24, `CurrentArea`):** the reset-only leg-search was
+promoted to a ground-truth **`CurrentArea`** owner on `MissionRunner` — "where
+the toon IS" decoupled from which leg is active (INTEGRATION.md §8). A completed
+reset sets `CurrentArea` to the playground the book read **regardless of mission
+legs** (the book reading now also returns the human name via the additive
+`HandlerResult.reset_area`), tunnel transitions move it to the next leg's graph,
+and mission start seeds it from leg 0. Planning now reconciles the active leg
+against `CurrentArea` at ACQUIRING (`_reconcile_leg_with_area`, sharing
+`_switch_active_leg_to` with `_localize_to_playground`): a mismatch moves the leg
+pointer onto the toon's actual graph when the mission has such a leg, or parks in
+IDLE when it does not — so an off-graph plan is never even attempted, not just
+caught. This also fixes the *sibling* complaint that after a reset the dashboard
+kept showing the street graph: the displayed graph now **follows `CurrentArea`**,
+so it shows the playground even when the mission has no leg there (and flags
+ungraphed areas rather than lying). Covered by `tests/test_current_area.py`.
+
+## FM-9: false "no progress" fail-stop on detour routes — MITIGATED
+
+**Symptom (live, 2026-07-24):** on `loopylane-danger-loop`, after reaching
+the waypoint beside the mml tunnel and turning back, the run sometimes died
+with "no progress for 20s on leg 3/3" while the toon was visibly driving
+the route.
+
+**Mechanism:** the runner's stall clock counted progress only when
+`ControlCommand.distance_to_target` shrank — and that field is the
+STRAIGHT-LINE distance to the final route point. The danger return leg is
+1,048 units long with detours; measured on the real route, the euclidean
+distance to the target *rises* from 418 to 428 across ~142 units of honest
+driving (plus two more ~100-unit plateaus). Any cog slowdown stretched a
+plateau past the 20 s `stuck_timeout` and the fail-stop killed a good run.
+
+**Mitigation (2026-07-24):** `PathFollower.update` now also reports
+`route_distance_remaining` — the distance left ALONG the route (projection
+→ segment end → final point), monotonically decreasing under forward
+progress regardless of route shape. Additive field (None default; old
+telemetry and hand-built commands unaffected; the bias merge passes it
+through `replace()`). The mission loop's Observation prefers it for the
+stall clock, falling back to straight-line only when the follower didn't
+supply it (tunnel-entry walk). Verified by
+`test_navigation.RouteDistanceRemainingTests` (euclidean grows while the
+route metric shrinks on a U-route; monotone along the whole route). The
+watchdog StallDetector (position-history based) is unaffected — it never
+had this bug.
+
+## FM-8: doormat capture — doors are sticky traps — MITIGATED
+
+**Seen:** 2026-07-22, recording 20260722-110407 (post-FM-7 live run,
+36 s). A high-threat cog (0.63) forced a correct escape arc that carried
+the toon ~25 units off-route into the shop frontage; the post-escape route
+correction kept it hugging the storefronts and at t≈33.9 s it clipped a
+doormat at (-295.7, -14.7). Doors auto-open and irreversibly pull the toon
+inside: heading spun 172°→0°, position pinned, blackout, interior
+re-lock, honest FAILED ("unexpected zone transition while driving").
+**Mechanism:** cog escapes and route corrections are door-blind; a doormat
+is a ~5–8-unit trigger zone with no exit. The graph already knows every
+door's position (schema v2 door nodes).
+**Fix (landed 2026-07-22, replay-validated):** ttbot/navigation/door_avoidance.py DoorGuard
+— culprit was door 25 "Sidesplitter's Mending" at (-296.8, -11.2); the
+doormat triggered at ~3.6-4.3 units. Approach-cone veto (guard radius 13,
+cone 60°) + forward-block/turn-away (inner radius 8.5, release-only
+hysteresis ×1.3/+20°), target-door exemption, escape-side shaping, merged
+via street_runtime.bias_and_guard (door veto applied LAST — doors are
+irreversible, so it wins over cog bias). KEY DESIGN FINDING: bearings are
+measured against the motion TRACK, not the OCR facing — the smoothed
+heading was frozen at 172.1° through the whole fatal arc, so a
+facing-based guard would never have fired. Replay: veto at 12.7 units,
+forward blocked at 8.4 (~0.45 s before the real capture); healthy driving
+across both recordings: one 5-tick intervention that was itself arguably
+a save (closing to 7.7 units of a doormat), zero forward blocks, zero
+shaping flips. Suite: 391 tests OK. Pending live confirmation.
+**Gap-planner update (2026-07-24):** escape-side shaping
+(`shape_away_direction`) is deleted — nearby door positions now paint
+hard wedges in the planner (via SteeringContext), so the gap CHOICE avoids
+shopfronts, and corridor-wall wedges keep avoidance arcs on the street
+(the original off-route drift mechanism). The track-referenced key-level
+`apply_door_guard` veto is unchanged and still applied last.
+
+## FM-7: threat scorer underestimates close-but-off-center cogs — MITIGATED
+
+**Seen:** 2026-07-22, recording 20260722-042637 (post-FM-4 live run). 32
+ticks pressed a turn key toward a close cog (tag height ≥ 0.045) while
+avoidance never engaged; e.g. t≈22.8 s a cog at offset +0.38, height 0.078
+scored threat 0.17 (below engage) and route steering held `..R` into it.
+Root cause: the centrality falloff (offset→0.45) crushed threat regardless
+of proximity — physically wrong, cogs are wide. Compounding: ghost memory
+only latched at threat ≥ 0.3, so exactly these underscored close cogs got
+no flicker-smoothing either (the fatal Short Change flickered at 0.14–0.31
+and never built a stable response).
+**Fix (landed 2026-07-22, rerun-validated):** one proximity ramp
+(`_lane_widening`, 0 at height 0.045 → 1 at 0.075) widens the centrality
+falloff (0.45→0.90), the block lane (0.18→0.32, escape margin widened in
+lockstep to keep hysteresis), and lowers the ghost threshold (0.3→0.1)
+for close cogs. Plus an indicator-filter size guard (box ≥ 10% frame
+height is never an indicator). Rerun of 042637: unengaged toward-turns at
+close cogs 14→1 on frame ticks; t≈22.8 s engages same tick (threat 0.58);
+the fatal 66–69 s window holds a continuous block + away-turn from 65.5 s.
+FM-4 invariants still hold on both older recordings.
+**Gap-planner update (2026-07-24):** the widened-threat scoring survives in
+`_assess` (it sets wedge cost/hardness and ghost thresholds), the widened
+blocking lane survives as the forward-veto criterion, and the "cogs are
+wide" insight is now also geometric: wedge half-width grows with proximity
+(8° -> 30° point-blank, `cog_wedge_base/widen_degrees`).
+**Open follow-up:** the right edge band genuinely ate six Short Change
+tags in the fatal window (42–48 px — smaller than the 50–51 px indicator
+graphic, so no size threshold separates them). Needs a stationarity
+discriminator: indicators are near-motionless, real tags drift and grow.
+
+## FM-6: coordinate OCR emits plausible-looking wrong numbers — MITIGATED
+
+**Seen:** 2026-07-22, recording 20260722-042637, t≈59 s: the smoothed
+position teleported to (-33.9, -0.5) and back within ~0.2 s. User also
+observed 6 read as 8 in live play.
+**Diagnosis (frame rec_21179906):** three independent weaknesses. (1) Row
+assignment is positional: when the x row fails to parse (squished bubble),
+the remaining rows shift — real y/z/h were read as x/y/z, and every digit
+scored ~0.9 (crisp, correct digits of the wrong rows). (2) A glyph under
+minimum_score became "" in the join, silently dropping a digit
+(-433.9 → -33.9 shaped corruption). (3) 6-vs-8 wins can be hair-thin: at
+small rasters the margin between the two is ~0.007.
+**Mitigations (landed 2026-07-22, calibrated on 200 real frames):**
+(a) speed gate in CoordinateSmoother (MAX_SPEED_UNITS_S=100) rejects
+teleport-scale reads — covers the row-shift case, which no per-glyph check
+can catch (the digits are genuinely correct, just misassigned);
+(b) whole-row rejection in CoordinateDetector: any glyph below
+minimum_score OR with best-vs-runner-up margin < 0.015 invalidates its
+row (a rejected row = degraded tick the smoother absorbs; a wrong number
+poisons the follower). Cost: 1/200 frames lost x+y; catches were all
+genuinely bogus reads. The h row rejects slightly more often (small
+digits) and falls back to the heading cache.
+**Durable fix (open):** anchor row identity (e.g. the "(" glyph marks the
+x row) instead of positional assignment; part of the scale-tolerant OCR
+work in FM-3.
+
+## FM-4: route attraction reverses the avoidance turn (additive superposition) — MITIGATED
+
+**Seen:** 2026-07-22, recording 20260722-034922. User observation: "the arrow
+is pointing to the right but the toon doesn't seem to turn right at all" —
+the dashboard steer arrow (which renders the avoidance bias) said RIGHT while
+the toon turned LEFT into the cog and entered battle.
+**Diagnosis (telemetry, fatal window ~18904921–18906640):**
+`apply_heading_bias` adds the avoidance bias to the route heading error and
+re-derives keys from the sum. The moment the toon starts turning away, its
+deviation from the route grows the route error, which overpowers the ±35°
+clamped bias and flips the net turn back toward the threat — a positive
+feedback loop (more avoidance → more route error → stronger pull into the
+cog). Trace: bias -27.8° → keys RIGHT (correct); one tick later route error
++39.6° vs bias -10.6° → keys LEFT (toward cog), and LEFT for the rest of the
+approach. One blocked tick (18905781) emitted zero keys — frozen pivot.
+Same shape present in the 20260722-025914 collision. The earlier "late/weak
+engagement" theory is real but secondary (bias sat under the 7° deadband for
+~11 s of approach).
+**Fix (landed 2026-07-22, validated by --rerun on both recordings):**
+priority steering — AvoidanceState now carries `away_direction` (from threat
+geometry, never the summed error), `hold_turn`, `escaping`;
+`apply_heading_bias` suppresses the toward-side key while engaged and holds
+the away-turn whenever |bias| alone clears the deadband. Blocked state is a
+state machine: re-aims at the dominant close blocker each tick, holds until
+its |offset| ≥ ESCAPE_OFFSET_MARGIN 0.30, then escapes (forward + away-turn
+arc, re-blocks if the lane is re-entered); zero-key blocked ticks are
+impossible. Retune: bias_gain 45→60, smoothing 0.6→0.5. Rerun invariants:
+0 violations across both recordings (no toward-turn while engaged, no
+key-free blocked tick); both fatal windows now command RIGHT (away)
+throughout, including the 8-tick frozen stretch in 025914. Pending live
+confirmation on a fresh danger-loop run.
+**Gap-planner update (2026-07-24):** the priority-steering override layer
+(`away_direction` suppression in `apply_heading_bias`) is gone — the same
+guarantees are now structural: the bias is defined as
+`chosen_target_bearing - route_error`, so the merged error IS the planner's
+target and the route pull cannot tug it; blocked wedges are never candidate
+bearings; gaps requiring a facing-sweep through a hard wedge pay a scoring
+penalty (`crossing_penalty`); no-gap ticks hold a definite rotation key.
+Pinned by GapSteeringMergeTests + the `--rerun` violation counter.
+
+## FM-5: mission runner is battle-blind — FIX IN PROGRESS
+
+**Seen:** 2026-07-22, end of recording 20260722-034922. On collision the
+battle UI hides the coordinate panel; the runner treated the coordinate loss
+as camera squish (FM-3) and wiggle-pulsed forward into the cog's face for
+~6 s until timeout.
+**Fix (landed 2026-07-22, validated on real frames):** BATTLE state in
+MissionRunner — `is_battle_frame` wraps combat_vision.find_panel (HSV red
+gag-panel check, no paddle in its import chain), gated to coords-lost +
+non-blackout ticks, debounced 2 consecutive ticks (a raw signal already
+suppresses wiggling). Entry releases all keys, status "IN BATTLE";
+stuck/reacquire timers frozen inside. Exit = panel gone AND coords re-locked
+→ ACQUIRING with forced re-plan; BATTLE_TIMEOUT_S 300 → FAILED. Fixture
+check on 20260722-034922: 20/20 battle frames positive, 0 false positives on
+driving / wiggle stretch / battle-intro pan / blackout. Fighting the battle
+is out of scope here (combat wiring is M5).
+
+## FM-3: coordinate loss after zone entry (camera-settle) — MITIGATED
+
+**Seen:** 2026-07-22, recording 20260722-033228. Entering Loopy Lane, the bot
+locked coordinates for <1 s, then lost them for ~4.3 s and froze (keys
+released) until the user manually pressed forward.
+**Diagnosis (frame rec_17893000, mechanism corrected by the user):** the
+coordinates were on screen and perfectly readable the whole time — but the
+info bubble (attached to the toon in 3D) renders much larger and shifted
+whenever an object behind the toon squishes the camera up against it, so the
+fixed OCR ROI sees only a fragment of giant text. This is NOT specific to
+zone entry — it can happen at random times throughout traversal whenever
+geometry sits behind the toon (tunnel exits are just a common case, wall at
+the toon's back). Moving the toon forward un-squishes the camera; hence
+manual-forward fixed it.
+**Mitigation (landed):** wiggle recovery in MissionRunner — coordinates lost
+>1.5 s in ACQUIRING/DRIVING/TRANSITION (and screen not a loading blackout) →
+pulse forward 0.4 s on / 0.8 s off until lock returns; status shows
+"WIGGLING FORWARD". Bounded by the existing stuck/reacquire timeouts.
+**Durable fix (open):** scale-tolerant coordinate OCR fallback — locate the
+white bubble blob, normalize scale, re-run the detector. Would remove the
+blind window entirely instead of recovering from it.
+
+## FM-2: cog avoidance barely works in live evaluation — OPEN
+
+**Seen:** 2026-07-22, user dry-run evaluation on Loopy Lane. Playground
+navigation near perfect; avoidance "barely works" with major problems.
+**User observation:** cog nametags were often NOT detected when partially
+blocked by the info bubble (believed to be the F1 coordinate panel overlay,
+top-center screen) — i.e., our own coordinate-perception overlay occludes
+tags precisely when a cog is centered ahead at mid-distance. The YOLO
+training labels came from template matching, which only ever labeled fully
+visible tags, so the model never learned partial-occlusion detection.
+**Diagnosis CONFIRMED (2026-07-22, recording 20260722-025914):** the run ends
+in a collision. Frame + telemetry cross-reference (see annotated/ export,
+rec_15924593 vs rec_15924687) shows: as the fatal cog closes dead-center, its
+tag rises into the F1 info bubble (the full thought-bubble graphic, ~x390-635
+y60-260 — far larger than the OCR text ROI, which is why the analyzer's naive
+0% panel-adjacency was misleading) and detection flickers, then dies ~1s
+before battle. The avoider has no memory, so each flicker instantly released
+the forward-block (-35° collapsing to -5° in a tick; block toggled 4x during
+the approach). Additionally, off-screen indicator tags (inset ~4-13% from
+frame edges, not pinned at the margin) leak through the edge filter as noise
+threats.
+**Fixes LANDED (2026-07-22), validated by --rerun on the same recording:**
+ghost-threats (decaying threat memory, 0.9 s, latches the block through
+flicker), blind-spot pessimism (track vanishing into the bubble zone while
+growing → blocking ghost at the zone, 1.5 s), indicator-filter
+(side_band_fraction 0.05 — removed all 64 indicator detections in the
+collision window at the cost of 3 genuine right-edge boxes, max threat 0.12).
+Rerun result: the recorded run's six flickering block fragments become two
+clean holds, continuous from the fatal approach through the battle blackout.
+Analyzer FM-2 headline vs the full bubble zone: 42% of dropouts adjacent
+(11/26). Status: MITIGATED in logic — pending live confirmation on a fresh
+danger-loop run. Detector retrain with bubble-composited synthetic occlusion
+remains the durable fix (open).
+**Gap-planner update (2026-07-24):** the ghost/blind-spot tracking layer is
+kept verbatim; ghosts now paint decaying wedges and a blocking ghost paints
+a hard veto wedge (forward stays blocked through flicker exactly as the
+latch did). The old escape-margin release is replaced by geometry: rotation
+carries the facing out of the wedge and forward returns.
+**Retrain addendum (2026-07-22):** the occlusion-augmented retrain (v1,
+models/nametag_yolo26n_ttc_occl.*) fixed occlusion itself (occluded val
+recall 0.445 → 0.818) but exposed a second, previously invisible root
+cause: the detector is SIZE-LOCKED. Template-matching labels were all
+~105×50 px, and controlled paste experiments show both models miss fully
+visible tags at ≥~120 px width — exactly what close cogs render (130–150
+px) in fatal approaches. This, not occlusion, dominates two of the three
+fatal windows. v2 retrain adds zoom-crop scale augmentation (tags 1.25–2.1×,
+half bubble-composited). Also confirmed: some window frames are unwinnable
+under the current edge filter (genuine tags at x1 ≥ 760 swallowed as
+indicators — same finding as FM-7's stationarity follow-up).
+**Ghost memory now opt-in (2026-07-24):** per user preference, the
+ghost-threat/blind-spot flicker mitigation above is now OFF by default
+(`CogAvoider(ghost_memory=False)`; enable with `--ghost-danger` on
+`ttbot/mission/navigate_street.py`/`ttbot/mission/navigate_mission.py`, or `tools/replay_recording.py
+--rerun --ghost-danger`) because the decaying "still there" assumption was
+causing more unwanted steering than the flicker it fixed. The FM-2 flicker
+mitigation described above is therefore inactive by default.
+
+## FM-1: heading frozen for long stretches in dry-run logs — CLOSED, not a bug
+
+**Seen:** 2026-07-21, dry run `--target "Shortle Cafe"` on `loopylane`:
+heading fixed at 183.5° for ~12 s while the x/y trace curved through turns.
+**Resolution (user):** expected and normal — the toon was sprinting, which
+moves without the heading changing. Bot-driven runs don't sprint, so this
+pattern in a driven run would still be suspicious; in manually-walked dry
+runs it is noise, not a heading-OCR fault.

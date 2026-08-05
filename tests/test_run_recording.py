@@ -15,9 +15,9 @@ from pathlib import Path
 import numpy as np
 import cv2 as cv
 
-from cog_avoidance import AvoidanceState, DetectionThreat
-from navigation import ControlCommand
-from replay_recording import (
+from ttbot.navigation.cog_avoidance import AvoidanceState, DetectionThreat
+from ttbot.navigation.navigation import ControlCommand
+from tools.replay_recording import (
     DEFAULT_PANEL_ROI,
     Track,
     analyze,
@@ -38,8 +38,8 @@ from replay_recording import (
     threat_episodes,
     wobble_metrics,
 )
-import street_runtime
-from street_runtime import (
+from ttbot.mission import street_runtime
+from ttbot.mission.street_runtime import (
     EVENT_SCHEMA_VERSION,
     CoordinateFix,
     RunRecorder,
@@ -1643,7 +1643,7 @@ class ExportTests(unittest.TestCase):
             )
             clock.advance(0.1)
         recorder.close()
-        from replay_recording import load_manifest
+        from tools.replay_recording import load_manifest
 
         self.manifest = load_manifest(self.directory)
         self.ticks = load_telemetry(self.directory)
@@ -1766,7 +1766,7 @@ class EndToEndTests(unittest.TestCase):
                 clock.advance(0.033)
             recorder.close()
 
-            from replay_recording import load_manifest
+            from tools.replay_recording import load_manifest
 
             manifest = load_manifest(directory)
             ticks = load_telemetry(directory)

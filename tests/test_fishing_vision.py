@@ -18,11 +18,13 @@ Two halves, and the second is the one that matters:
 """
 
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 
 import numpy as np
 
-REF = Path(__file__).resolve().parent / "reference_ui"
+REF = REFERENCE_UI
 FISHING = REF / "fishing"
 
 _HAVE_CV = True
@@ -32,9 +34,7 @@ except Exception:                                        # pragma: no cover
     _HAVE_CV = False
 
 if _HAVE_CV:
-    import fishing_vision as fv
-
-
+    from ttbot.fishing import fishing_vision as fv
 needs_refs = unittest.skipUnless(
     _HAVE_CV and FISHING.is_dir(), "reference captures / cv2 unavailable")
 

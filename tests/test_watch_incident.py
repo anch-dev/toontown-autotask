@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 
-import watch_incident as watch
+import tools.watch_incident as watch
 
 FRAME_SIZE = (64, 48)  # width, height
 
@@ -365,7 +365,7 @@ class RecordingCase(unittest.TestCase):
         }
 
     def load(self, directory: Path):
-        from replay_recording import load_manifest, load_telemetry
+        from tools.replay_recording import load_manifest, load_telemetry
 
         return (
             load_manifest(directory),

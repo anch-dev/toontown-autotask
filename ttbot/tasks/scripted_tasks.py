@@ -1,0 +1,274 @@
+"""Scripted task injection: a file-watching :class:`TaskProvider`.
+
+``ScriptedTaskProvider`` watches a JSON file on disk.  When the file appears
+(or its contents change), the tasks in it are parsed into
+:class:`~task_reader.Task` objects and handed to the runner one at a time
+through the :class:`~task_provider.TaskProvider` contract (``poll`` / ``ack``).
+This is how a human (or a test) injects a task without the game running: drop
+a JSON file at the watched path and the IDLE runner picks it up on its next
+poll.
+
+The JSON schema mirrors the ``Task`` / ``Location`` dataclasses.  ``task_to_json``
+and ``task_from_json`` are exact round-trip helpers, so a task read live off the
+End-key panel can be dumped to JSON and later re-injected verbatim (useful for
+capturing a hard case and replaying it offline).
+
+JSON schema
+-----------
+A file may hold any of:
+
+* a single task object ``{ ... }``
+* a list of task objects ``[ { ... }, ... ]``
+* ``{"tasks": [ { ... }, ... ]}``
+
+A task object (every field optional except ``kind``; omitted fields take the
+``Task`` dataclass defaults)::
+
+    {
+      "kind": "DEFEAT_COG",          # VISIT | DEFEAT_COG | RECOVER |
+                                     #   DEFEAT_BUILDING | COMPLETE
+      "npc": null,
+      "cog": "Bloodsucker",          # canonical cog / generic 'Cogs' / dept
+      "item": null,
+      "activity": null,           # RECOVER_ACTIVITY only ("Fishing")
+      "summary": null,
+      "count": 6,
+      "min_level": null,
+      "stories": null,
+      "dept": null,
+      "progress": [2, 6],            # [n, m] or null
+      "location": {                  # any subset; omitted -> defaults
+        "building": null,
+        "street": "Loopy Lane",
+        "playground": null,
+        "anywhere": false,
+        "any_street": false,
+        "any_neighborhood": false,
+        "toon_hq": false
+      },
+      "slot": 1,
+      "supported": true,
+      "confidence": 1.0,
+      "field_confidence": {},
+      "raw_lines": [],
+      "raw_fields": []               # list on disk; a set on the Task
+    }
+
+File lifecycle
+--------------
+* ``poll()`` (re)loads the file only when its mtime changes, then returns the
+  head task WITHOUT consuming it (idempotent: the same task keeps coming back
+  until acked, so a task is never lost while the runner is busy).
+* ``ack(task)`` drops the head.  When the queue drains, the backing file is
+  renamed to ``<path>.consumed`` (numbered if that already exists) so it is not
+  reloaded; dropping a fresh file at the same path (new mtime) is picked up.
+* A file that fails to parse is renamed to ``<path>.invalid`` and ``poll``
+  returns None (a bad drop never wedges the provider).
+* Rewriting the file (new mtime) while un-acked tasks remain REPLACES the
+  queue with the new contents.
+
+Import discipline: ``task_reader`` (which drags in cv2/PIL) is imported lazily
+inside the parsing helpers, so merely constructing the provider stays light and
+never touches paddle/torch.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import deque
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from ttbot.tasks.task_reader import Location, Task
+
+# Location boolean flags with a default of False (emitted only when True).
+_LOCATION_FLAGS = ("anywhere", "any_street", "any_neighborhood", "toon_hq")
+
+
+# ---------------------------------------------------------------------------
+# Round-trip serialisation
+# ---------------------------------------------------------------------------
+
+def location_to_json(loc: "Location") -> dict[str, Any]:
+    """Serialise a Location, omitting fields left at their default."""
+    out: dict[str, Any] = {}
+    for name in ("building", "street", "playground"):
+        value = getattr(loc, name)
+        if value is not None:
+            out[name] = value
+    for name in _LOCATION_FLAGS:
+        if getattr(loc, name):
+            out[name] = True
+    return out
+
+
+def location_from_json(data: dict[str, Any] | None) -> "Location":
+    from ttbot.tasks.task_reader import Location
+    data = data or {}
+    return Location(
+        building=data.get("building"),
+        street=data.get("street"),
+        playground=data.get("playground"),
+        anywhere=bool(data.get("anywhere", False)),
+        any_street=bool(data.get("any_street", False)),
+        any_neighborhood=bool(data.get("any_neighborhood", False)),
+        toon_hq=bool(data.get("toon_hq", False)),
+    )
+
+
+def task_to_json(task: "Task") -> dict[str, Any]:
+    """Serialise a Task to a JSON-safe dict, omitting None / default fields.
+
+    Round-trips exactly through :func:`task_from_json`.
+    """
+    out: dict[str, Any] = {"kind": task.kind}
+    for name in ("npc", "cog", "item", "activity", "summary", "count",
+                 "min_level", "stories", "dept", "slot"):
+        value = getattr(task, name)
+        if value is not None:
+            out[name] = value
+    if task.progress is not None:
+        out["progress"] = [int(task.progress[0]), int(task.progress[1])]
+    loc = location_to_json(task.location)
+    if loc:
+        out["location"] = loc
+    if not task.supported:
+        out["supported"] = False
+    if task.confidence:
+        out["confidence"] = float(task.confidence)
+    if task.field_confidence:
+        out["field_confidence"] = {k: float(v)
+                                   for k, v in task.field_confidence.items()}
+    if task.raw_lines:
+        out["raw_lines"] = list(task.raw_lines)
+    if task.raw_fields:
+        out["raw_fields"] = sorted(task.raw_fields)
+    return out
+
+
+def task_from_json(data: dict[str, Any]) -> "Task":
+    """Build a Task from a schema dict (see the module docstring)."""
+    from ttbot.tasks.task_reader import Task
+    if "kind" not in data:
+        raise ValueError("injected task is missing required field 'kind'")
+    progress = data.get("progress")
+    if progress is not None:
+        progress = (int(progress[0]), int(progress[1]))
+    return Task(
+        kind=str(data["kind"]),
+        npc=data.get("npc"),
+        cog=data.get("cog"),
+        item=data.get("item"),
+        activity=data.get("activity"),
+        summary=data.get("summary"),
+        count=data.get("count"),
+        min_level=data.get("min_level"),
+        stories=data.get("stories"),
+        dept=data.get("dept"),
+        progress=progress,
+        location=location_from_json(data.get("location")),
+        slot=data.get("slot"),
+        supported=bool(data.get("supported", True)),
+        confidence=float(data.get("confidence", 0.0)),
+        field_confidence=dict(data.get("field_confidence", {}) or {}),
+        raw_lines=list(data.get("raw_lines", []) or []),
+        raw_fields=set(data.get("raw_fields", []) or []),
+    )
+
+
+def tasks_from_document(doc: Any) -> "list[Task]":
+    """Parse a whole injection document (object / list / {'tasks': [...]})."""
+    if isinstance(doc, dict) and "tasks" in doc:
+        entries = doc["tasks"]
+    elif isinstance(doc, list):
+        entries = doc
+    else:
+        entries = [doc]
+    if not isinstance(entries, list):
+        raise ValueError("injection document 'tasks' must be a list")
+    return [task_from_json(entry) for entry in entries]
+
+
+# ---------------------------------------------------------------------------
+# File-watching provider
+# ---------------------------------------------------------------------------
+
+class ScriptedTaskProvider:
+    """A :class:`TaskProvider` that reads injected tasks from a JSON file.
+
+    See the module docstring for the file lifecycle and JSON schema.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._queue: "deque[Task]" = deque()
+        self._loaded_mtime_ns: int | None = None
+
+    # -- internal ----------------------------------------------------------
+    def _current_mtime_ns(self) -> int | None:
+        try:
+            return self.path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _reload(self) -> None:
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+            tasks = tasks_from_document(doc)
+        except (OSError, ValueError) as exc:
+            self._quarantine(".invalid", exc)
+            self._queue.clear()
+            self._loaded_mtime_ns = None
+            return
+        self._queue = deque(tasks)
+        self._loaded_mtime_ns = self._current_mtime_ns()
+
+    def _quarantine(self, suffix: str, reason: object | None = None) -> Path | None:
+        """Rename the backing file out of the way (consumed / invalid)."""
+        if not self.path.exists():
+            return None
+        target = self.path.with_name(self.path.name + suffix)
+        counter = 1
+        while target.exists():
+            target = self.path.with_name(f"{self.path.name}{suffix}.{counter}")
+            counter += 1
+        try:
+            self.path.replace(target)
+        except OSError:
+            return None
+        return target
+
+    # -- TaskProvider ------------------------------------------------------
+    def poll(self) -> "Optional[Task]":
+        mtime = self._current_mtime_ns()
+        if mtime is None:
+            # File not present: keep serving whatever is still queued (a file
+            # consumed down to a partial queue lives on in memory).
+            return self._queue[0] if self._queue else None
+        if mtime != self._loaded_mtime_ns:
+            self._reload()
+        return self._queue[0] if self._queue else None
+
+    def ack(self, task: "Task") -> None:
+        if not self._queue:
+            return
+        head = self._queue[0]
+        if head is task or head == task:
+            self._queue.popleft()
+            if not self._queue:
+                # Whole file consumed: retire it so it is not reloaded and a
+                # fresh drop at the same path is noticed on the next poll.
+                self._quarantine(".consumed")
+                self._loaded_mtime_ns = None
+
+    def pending(self) -> "list[Task]":
+        """Every un-acked task, without consuming any (dashboard listing).
+
+        ``poll`` only ever exposes the head; INIT needs the whole file so each
+        injected task can be offered in the dropdown.
+        """
+        return list(self._queue)
+
+    def __len__(self) -> int:
+        return len(self._queue)

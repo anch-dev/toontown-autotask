@@ -6,13 +6,13 @@ directives/snapshots -- no game, GPU or real MissionRunner needed.
 
 import unittest
 
-from battle_report import BattleReport
-from mission_contracts import HandlerResult
-from task_executor import ExecutorTick, ProgressReading, TaskExecutor
-import indoor_visit
-import npc_interaction
-from task_provider import StaticTaskProvider
-from task_resolver import COG, DOOR, CogSpec, ResolvedDestination
+from ttbot.combat.battle_report import BattleReport
+from ttbot.mission.mission_contracts import HandlerResult
+from ttbot.tasks.task_executor import ExecutorTick, ProgressReading, TaskExecutor
+from ttbot.indoor import indoor_visit
+from ttbot.indoor import npc_interaction
+from ttbot.tasks.task_provider import StaticTaskProvider
+from ttbot.tasks.task_resolver import COG, DOOR, CogSpec, ResolvedDestination
 
 
 # --- fakes -----------------------------------------------------------------
@@ -1586,8 +1586,7 @@ class OfferedPlanTests(unittest.TestCase):
     """
 
     def _plan(self):
-        import task_missions
-
+        from ttbot.mission import task_missions
         return task_missions.build_task_mission(_cog_dest(3), current_graph="ttc")
 
     def test_an_offered_plan_is_adopted_without_reloading(self) -> None:

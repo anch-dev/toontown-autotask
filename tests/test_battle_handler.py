@@ -9,16 +9,18 @@ done -> ACQUIRING/replan) -- all with injected fakes, no game and no GPU.
 from __future__ import annotations
 
 import unittest
+
+from ttbot.paths import ASSETS
 from types import SimpleNamespace
 
-from mission_contracts import (
+from ttbot.mission.mission_contracts import (
     BATTLE,
     DRIVING,
     AnomalyKind,
     HandlerResult,
     TickSnapshot,
 )
-from battle_handler import BattleEnteredDetector, BattleHandler, _RunTrackingPolicy
+from ttbot.combat.battle_handler import BattleEnteredDetector, BattleHandler, _RunTrackingPolicy
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +379,7 @@ class BattleHandlerTests(unittest.TestCase):
 
 class BattleFsmEndToEndTests(unittest.TestCase):
     def _runner(self, detector, handler):
-        from navigate_mission import (
+        from ttbot.mission.navigate_mission import (
             AdjacentTarget,
             Leg,
             Mission,
@@ -398,7 +400,7 @@ class BattleFsmEndToEndTests(unittest.TestCase):
         )
 
     def _obs_snap(self, now, *, ready=True):
-        from navigate_mission import MissionRunner, Observation
+        from ttbot.mission.navigate_mission import MissionRunner, Observation
 
         observation = Observation(now=now, coordinates_ready=ready)
         snapshot = TickSnapshot(
@@ -412,7 +414,7 @@ class BattleFsmEndToEndTests(unittest.TestCase):
         return observation, snapshot
 
     def test_detected_battle_fights_then_resumes_leg(self) -> None:
-        from navigate_mission import MissionRunner
+        from ttbot.mission.navigate_mission import MissionRunner
 
         gate = CountingGate(True)
         detector = BattleEnteredDetector(
@@ -455,7 +457,7 @@ class BattleFsmEndToEndTests(unittest.TestCase):
             now=3.0, state=MissionRunner.BATTLE, leg_index=0,
             leg_description="leg", frame=_SENTINEL_FRAME,
         )
-        from navigate_mission import Observation
+        from ttbot.mission.navigate_mission import Observation
         directive = runner.update(Observation(now=3.0), battle_snap)
         self.assertEqual(runner.state, MissionRunner.ACQUIRING)
         self.assertTrue(directive.needs_replan)
@@ -471,7 +473,7 @@ class BattleFsmEndToEndTests(unittest.TestCase):
         # instantly fails "no coordinate lock within 15s" before the smoother
         # can read a single fresh sample, and coordinate detection never
         # resumes.
-        from navigate_mission import MissionRunner, Observation
+        from ttbot.mission.navigate_mission import MissionRunner, Observation
 
         gate = CountingGate(True)
         detector = BattleEnteredDetector(
@@ -530,7 +532,7 @@ class BattleFsmEndToEndTests(unittest.TestCase):
         self.assertIsNone(directive.failure)
 
     def test_run_away_escalates_to_reset_chain(self) -> None:
-        from navigate_mission import MissionRunner, Observation
+        from ttbot.mission.navigate_mission import MissionRunner, Observation
 
         gate = CountingGate(True)
         detector = BattleEnteredDetector(
@@ -766,7 +768,7 @@ class DebugStateTests(unittest.TestCase):
     """run_battle publishes a BattleDebugState the handler exposes."""
 
     def test_debug_sink_updates_handler_attribute(self) -> None:
-        from combat_controller import BattleDebugState
+        from ttbot.combat.combat_controller import BattleDebugState
 
         def run(*a, **k):
             sink = k["debug_sink"]
@@ -799,7 +801,7 @@ class TickBasedBattleTests(unittest.TestCase):
             self.i = 0
 
         def analyze(self, _frame):
-            from combat_vision import BattleState
+            from ttbot.combat.combat_vision import BattleState
             phase = self.phases[min(self.i, len(self.phases) - 1)]
             self.i += 1
             return BattleState(phase=phase)
@@ -814,7 +816,7 @@ class TickBasedBattleTests(unittest.TestCase):
             pass
 
     def test_step_advances_one_cycle_and_stays_busy_until_exit(self) -> None:
-        from combat_vision import IN_BATTLE_WAITING, NOT_IN_BATTLE
+        from ttbot.combat.combat_vision import IN_BATTLE_WAITING, NOT_IN_BATTLE
 
         coords = {"n": 0}
 
@@ -849,7 +851,7 @@ class TickBasedBattleTests(unittest.TestCase):
         self.assertIsNotNone(h.debug_state)
 
     def test_early_repeated_step_is_a_busy_noop(self) -> None:
-        from combat_vision import IN_BATTLE_WAITING
+        from ttbot.combat.combat_vision import IN_BATTLE_WAITING
 
         shots = {"n": 0}
 
@@ -896,9 +898,9 @@ class ToonPanelGoldenTests(unittest.TestCase):
         import cv2
         from pathlib import Path
 
-        frame = cv2.imread(str(Path(__file__).parent / path))
+        frame = cv2.imread(str(ASSETS / path))
         self.assertIsNotNone(frame, f"missing reference image {path}")
-        from combat_vision import toon_panels_present
+        from ttbot.combat.combat_vision import toon_panels_present
 
         return toon_panels_present(frame)
 
@@ -947,7 +949,7 @@ class RealGateReferenceTests(unittest.TestCase):
         import cv2
         from pathlib import Path
 
-        frame = cv2.imread(str(Path(__file__).parent / path))
+        frame = cv2.imread(str(ASSETS / path))
         self.assertIsNotNone(frame, f"missing reference image {path}")
         return BattleEnteredDetector()._battle_ui_present(frame)
 

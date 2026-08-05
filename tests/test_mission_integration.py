@@ -11,10 +11,12 @@ guard proving detectors stay dormant without a snapshot.
 from __future__ import annotations
 
 import unittest
+
+from ttbot.paths import GRAPHS_JSON
 from unittest import mock
 
-from navigation import ControlCommand
-from mission_contracts import (
+from ttbot.navigation.navigation import ControlCommand
+from ttbot.mission.mission_contracts import (
     AnomalyEvent,
     AnomalyKind,
     ANOMALY_TARGET_STATE,
@@ -26,9 +28,9 @@ from mission_contracts import (
     TickSnapshot,
     summarize_task,
 )
-from task_provider import NullTaskProvider, StaticTaskProvider
-from task_reader import Task
-from navigate_mission import (
+from ttbot.tasks.task_provider import NullTaskProvider, StaticTaskProvider
+from ttbot.tasks.task_reader import Task
+from ttbot.mission.navigate_mission import (
     Leg,
     LabelTarget,
     AdjacentTarget,
@@ -37,7 +39,7 @@ from navigate_mission import (
     Observation,
     loopylane_loop,
 )
-from street_runtime import KeyController
+from ttbot.mission.street_runtime import KeyController
 
 
 def obs(
@@ -410,8 +412,7 @@ class DeferredRecoveryTests(unittest.TestCase):
         # No handler_outcome and no reset event: every budget keyed on those
         # (max_resets, the executor's reset accounting) must be untouched by a
         # recovery that never ran.
-        import navigate_mission as nm
-
+        from ttbot.mission import navigate_mission as nm
         events: list = []
         original = nm.emit_event
         nm.emit_event = lambda name, data=None: events.append((name, data))
@@ -723,10 +724,10 @@ class PlaygroundResetLocalizationTests(unittest.TestCase):
         # the playground graph the reset swaps to.
         from pathlib import Path
 
-        from graph_io import load_graph
-        from navigation import GraphPlanner
+        from ttbot.navigation.graph_io import load_graph
+        from ttbot.navigation.navigation import GraphPlanner
 
-        graphs_path = Path(__file__).resolve().parent / "graphs.json"
+        graphs_path = GRAPHS_JSON
         ttc = load_graph(graphs_path, "ttc")
         street = load_graph(graphs_path, "loopylane")
         ttc_node = next(iter(ttc.nodes))
@@ -900,7 +901,7 @@ class BotStatusTests(unittest.TestCase):
 
 class KeyControllerGatingTests(unittest.TestCase):
     def test_set_enabled_releases_on_disable(self) -> None:
-        with mock.patch("street_runtime.pg") as pg:
+        with mock.patch("ttbot.mission.street_runtime.pg") as pg:
             controller = KeyController(enabled=True)
             controller.apply(
                 ControlCommand(

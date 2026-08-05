@@ -1,12 +1,14 @@
 import unittest
+
+from ttbot.paths import GRAPHS_JSON
 from dataclasses import replace
 from pathlib import Path
 
 import networkx as nx
 
-from cog_avoidance import AvoidanceState
-from door_avoidance import DoorGuard
-from navigate_street import (
+from ttbot.navigation.cog_avoidance import AvoidanceState
+from ttbot.navigation.door_avoidance import DoorGuard
+from ttbot.mission.navigate_street import (
     DEFAULT_TARGET,
     EmergencyStop,
     GlobalHotkeys,
@@ -17,13 +19,13 @@ from navigate_street import (
     load_graph,
     resolve_target_node,
 )
-from navigation import GraphPlanner, PathFollower, advance_simulation
+from ttbot.navigation.navigation import GraphPlanner, PathFollower, advance_simulation
 
 
 class StreetNavigationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.graph = load_graph(Path("graphs.json"))
+        cls.graph = load_graph(GRAPHS_JSON)
 
     def labelled(self, label: str) -> tuple[float, float]:
         return next(

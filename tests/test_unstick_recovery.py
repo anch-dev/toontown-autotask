@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import unittest
 
-from mission_contracts import (
+from ttbot.mission.mission_contracts import (
     DRIVING,
     RECOVER_STUCK,
     AnomalyEvent,
@@ -24,7 +24,7 @@ from mission_contracts import (
     HandlerResult,
     TickSnapshot,
 )
-from unstick_recovery import SURGE, TURN, UnstickRecovery
+from ttbot.recovery.unstick_recovery import SURGE, TURN, UnstickRecovery
 
 
 def snap(
@@ -234,7 +234,7 @@ class _OneShotStall:
 
 class StuckFlowTests(unittest.TestCase):
     def _runner(self, handler_for=None):
-        from navigate_mission import (
+        from ttbot.mission.navigate_mission import (
             LabelTarget,
             Leg,
             Mission,
@@ -262,7 +262,7 @@ class StuckFlowTests(unittest.TestCase):
         )
 
     def test_the_state_is_dispatched_and_has_a_status_line(self) -> None:
-        from navigate_mission import MissionRunner
+        from ttbot.mission.navigate_mission import MissionRunner
 
         self.assertIn(MissionRunner.RECOVER_STUCK, MissionRunner.HANDLER_STATES)
         self.assertIn(MissionRunner.RECOVER_STUCK, MissionRunner.STATUS)
@@ -334,8 +334,7 @@ class _FakePg:
 
 class JumpKeyTests(unittest.TestCase):
     def setUp(self) -> None:
-        import street_runtime
-
+        from ttbot.mission import street_runtime
         self.module = street_runtime
         self.pg = _FakePg()
         self._real_pg = street_runtime.pg
@@ -368,7 +367,7 @@ class JumpKeyTests(unittest.TestCase):
         self.assertEqual(self.pg.events, [])   # gated off, nothing sent
 
     def test_steering_does_not_touch_the_jump_key(self) -> None:
-        from navigation import ControlCommand
+        from ttbot.navigation.navigation import ControlCommand
 
         self.controller.apply(
             ControlCommand(

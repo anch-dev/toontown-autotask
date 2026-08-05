@@ -14,10 +14,10 @@ import numpy as np
 
 def make_perception(capture, f1_settle):
     """Build a Perception with the OCR stack stubbed out."""
-    with patch("street_runtime.CoordinateReader"), patch(
-        "street_runtime.CoordinateSmoother"
+    with patch("ttbot.mission.street_runtime.CoordinateReader"), patch(
+        "ttbot.mission.street_runtime.CoordinateSmoother"
     ):
-        from street_runtime import Perception
+        from ttbot.mission.street_runtime import Perception
 
         perception = Perception(capture, f1_settle=f1_settle)
     perception.reader = Mock()
@@ -31,19 +31,19 @@ def make_perception(capture, f1_settle):
 
 class ParseF1SettleTests(unittest.TestCase):
     def test_auto_is_recognised_case_insensitively(self):
-        from street_runtime import parse_f1_settle
+        from ttbot.mission.street_runtime import parse_f1_settle
 
         self.assertEqual(parse_f1_settle("auto"), "auto")
         self.assertEqual(parse_f1_settle(" AUTO "), "auto")
 
     def test_numbers_stay_floats(self):
-        from street_runtime import parse_f1_settle
+        from ttbot.mission.street_runtime import parse_f1_settle
 
         self.assertEqual(parse_f1_settle("0.02"), 0.02)
         self.assertEqual(parse_f1_settle("0"), 0.0)
 
     def test_garbage_raises_like_a_float_would(self):
-        from street_runtime import parse_f1_settle
+        from ttbot.mission.street_runtime import parse_f1_settle
 
         with self.assertRaises(ValueError):
             parse_f1_settle("fast")
@@ -58,7 +58,7 @@ class PerceptionSettleTests(unittest.TestCase):
         perception = make_perception(capture, f1_settle="auto")
         self.assertTrue(perception.f1_sync)
 
-        with patch("street_runtime.pg") as pg:
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             perception.read()
 
         pg.press.assert_called_once_with("f1")
@@ -76,7 +76,7 @@ class PerceptionSettleTests(unittest.TestCase):
 
         self.assertFalse(perception.f1_sync)
         self.assertEqual(perception.f1_settle, 0.0)
-        with patch("street_runtime.pg"):
+        with patch("ttbot.mission.street_runtime.pg"):
             perception.read()    # must not try the missing handshake
 
     def test_numeric_settle_still_sleeps(self):
@@ -86,8 +86,8 @@ class PerceptionSettleTests(unittest.TestCase):
         )
         perception = make_perception(capture, f1_settle=0.02)
 
-        with patch("street_runtime.pg"), patch(
-            "street_runtime.time.sleep"
+        with patch("ttbot.mission.street_runtime.pg"), patch(
+            "ttbot.mission.street_runtime.time.sleep"
         ) as sleep:
             perception.read()
 
@@ -101,8 +101,8 @@ class PerceptionSettleTests(unittest.TestCase):
         )
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("street_runtime.pg"), patch(
-            "street_runtime.time.sleep"
+        with patch("ttbot.mission.street_runtime.pg"), patch(
+            "ttbot.mission.street_runtime.time.sleep"
         ) as sleep:
             perception.read()
 
@@ -123,7 +123,7 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.is_foreground.return_value = False
         perception = make_perception(capture, f1_settle="auto")
 
-        with patch("street_runtime.pg") as pg:
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             perception.read()
 
         pg.press.assert_not_called()
@@ -136,7 +136,7 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.is_foreground.return_value = True
         perception = make_perception(capture, f1_settle="auto")
 
-        with patch("street_runtime.pg") as pg:
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             perception.read()
 
         pg.press.assert_called_once_with("f1")
@@ -147,7 +147,7 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("street_runtime.pg") as pg:
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             perception.read()
 
         pg.press.assert_called_once_with("f1")
@@ -158,7 +158,7 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         perception = make_perception(capture, f1_settle=0.0)
         perception.foreground_only = False
 
-        with patch("street_runtime.pg") as pg:
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             perception.read()
 
         pg.press.assert_called_once_with("f1")
@@ -179,8 +179,7 @@ class FailSafeTests(unittest.TestCase):
         pass
 
     def setUp(self):
-        import street_runtime
-
+        from ttbot.mission import street_runtime
         street_runtime._failsafe_noted = False
 
     def _pg(self, exc):
@@ -189,23 +188,20 @@ class FailSafeTests(unittest.TestCase):
         return pg
 
     def test_a_refused_press_reports_false_instead_of_raising(self):
-        import street_runtime
-
-        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+        from ttbot.mission import street_runtime
+        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
             self.assertFalse(street_runtime.press_key("f1"))
 
     def test_a_normal_press_reports_true(self):
-        import street_runtime
-
-        with patch("street_runtime.pg") as pg:
+        from ttbot.mission import street_runtime
+        with patch("ttbot.mission.street_runtime.pg") as pg:
             self.assertTrue(street_runtime.press_key("f1"))
         pg.press.assert_called_once_with("f1")
 
     def test_any_other_error_still_propagates(self):
         """Only the fail-safe is tolerated; a real fault must still be loud."""
-        import street_runtime
-
-        with patch("street_runtime.pg", self._pg(RuntimeError("boom"))):
+        from ttbot.mission import street_runtime
+        with patch("ttbot.mission.street_runtime.pg", self._pg(RuntimeError("boom"))):
             with self.assertRaises(RuntimeError):
                 street_runtime.press_key("f1")
 
@@ -215,16 +211,15 @@ class FailSafeTests(unittest.TestCase):
         capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
             state = perception.read()
 
         self.assertIsNotNone(state.frame)
 
     def test_tap_key_reports_how_many_actually_went_out(self):
         """A short camera cycle must be visible, not assumed to have landed."""
-        import street_runtime
-
-        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+        from ttbot.mission import street_runtime
+        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
             self.assertEqual(street_runtime.tap_key("tab", 5, interval=0.0), 0)
 
 

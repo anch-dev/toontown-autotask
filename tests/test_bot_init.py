@@ -5,9 +5,9 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-import bot_init
-import task_resolver
-from bot_init import (
+from ttbot.tasks import bot_init
+from ttbot.tasks import task_resolver
+from ttbot.tasks.bot_init import (
     HQ_OPTION_KEY,
     SOURCE_HQ,
     SOURCE_JSON,
@@ -354,7 +354,7 @@ class InitRunnerDelayTests(unittest.TestCase):
     """The settle pause is taken on the WORKER, not on the caller's thread."""
 
     def test_delay_is_slept_before_the_survey_and_off_the_caller(self):
-        from bot_init import InitRunner
+        from ttbot.tasks.bot_init import InitRunner
 
         order = []
         runner = InitRunner()
@@ -370,7 +370,7 @@ class InitRunnerDelayTests(unittest.TestCase):
         self.assertEqual(order, [("sleep", 0.5), ("run",)])
 
     def test_no_delay_by_default(self):
-        from bot_init import InitRunner
+        from ttbot.tasks.bot_init import InitRunner
 
         runner = InitRunner()
         with mock.patch.object(bot_init.time, "sleep") as sleep, \

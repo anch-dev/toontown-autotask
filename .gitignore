@@ -12,11 +12,11 @@ datasets/
 runs/
 # Raw run recordings (frames + telemetry): gigabytes, regenerated per run.
 recordings/
-# Classifier-eval contact sheets / scratch outputs (evaluate_nametag_classifier.py).
+# Classifier-eval contact sheets / scratch outputs (tools/evaluate_nametag_classifier.py).
 eval_out/
 # Detector debug stills (cog_detector.SAVE_DIR): hundreds of MB, regenerated per run.
 debug_frames/
-# Nametag labelling tool output (label_nametags.py --out): crops + annotated sheets.
+# Nametag labelling tool output (tools/label_nametags.py --out): crops + annotated sheets.
 labels_out/
 # Scratch capture dumps.
 debug.bmp

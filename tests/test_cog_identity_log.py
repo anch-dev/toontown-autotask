@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from cog_identity_log import CogIdentityLog, RememberedIdentity
+from ttbot.perception.cog_identity_log import CogIdentityLog, RememberedIdentity
 
 
 FRAME = np.zeros((600, 800, 3), np.uint8)
@@ -227,7 +227,7 @@ class AvoiderHandoffTests(unittest.TestCase):
     """The identities the log returns must be what CogAvoider expects."""
 
     def test_named_identities_reach_the_threats(self) -> None:
-        from cog_avoidance import CogAvoider
+        from ttbot.navigation.cog_avoidance import CogAvoider
 
         classifier = Classifier(FakeIdentity(name="Flunky", level=3))
         log = CogIdentityLog()
@@ -243,7 +243,7 @@ class AvoiderHandoffTests(unittest.TestCase):
         self.assertEqual(state.threats[0].level, 3)
 
     def test_abstentions_arrive_as_none(self) -> None:
-        from cog_avoidance import CogAvoider
+        from ttbot.navigation.cog_avoidance import CogAvoider
 
         classifier = Classifier(FakeIdentity(name=None, score=0.3))
         log = CogIdentityLog()

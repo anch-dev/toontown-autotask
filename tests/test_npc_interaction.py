@@ -11,9 +11,7 @@ standing down instead of looping.
 
 import unittest
 
-import npc_interaction as npc
-
-
+from ttbot.indoor import npc_interaction as npc
 class _Dialogue:
     def __init__(self, point=(600, 150), kind="FORWARD"):
         self.click_point = point

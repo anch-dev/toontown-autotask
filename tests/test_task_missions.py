@@ -6,20 +6,22 @@ import json
 import math
 import tempfile
 import unittest
+
+from ttbot.paths import GRAPHS_JSON
 from pathlib import Path
 from typing import NamedTuple
 
-from door_avoidance import DoorGuard, apply_door_guard
-from graph_io import load_graph
-from navigate_mission import AdjacentTarget, HomeTarget, NodeTarget
-from navigation import (  # noqa: F401  (game_heading_to_math ensures import graph)
+from ttbot.navigation.door_avoidance import DoorGuard, apply_door_guard
+from ttbot.navigation.graph_io import load_graph
+from ttbot.mission.navigate_mission import AdjacentTarget, HomeTarget, NodeTarget
+from ttbot.navigation.navigation import (  # noqa: F401  (game_heading_to_math ensures import graph)
     GraphPlanner,
     NodeArea,
     PathFollower,
     game_heading_to_math,
 )
-import task_missions as tm
-from task_missions import (
+from ttbot.mission import task_missions as tm
+from ttbot.mission.task_missions import (
     UnsupportedTaskError,
     _return_leg,
     build_approach_mission,
@@ -29,10 +31,8 @@ from task_missions import (
     street_playgrounds,
     supported_streets,
 )
-from task_resolver import COG, DOOR, NONE, CogSpec, ResolvedDestination
-import task_vocab as vocab
-
-
+from ttbot.tasks.task_resolver import COG, DOOR, NONE, CogSpec, ResolvedDestination
+from ttbot.tasks import task_vocab as vocab
 # --- synthetic graphs.json fixtures ----------------------------------------
 # Real graphs.json cannot express the shapes the refusals are about (a
 # one-tunnel street, an ungraphed neighbour), so build them.
@@ -105,14 +105,14 @@ class VisitMissionTests(unittest.TestCase):
         self.assertEqual(plan.mission.legs[0].target.node, 32)
 
     def test_door_leg_target_resolves_to_the_door_node(self) -> None:
-        graph = load_graph(Path("graphs.json"), "loopylane")
+        graph = load_graph(GRAPHS_JSON, "loopylane")
         plan = build_task_mission(_visit_dest(), start_on_street=True)
         self.assertEqual(plan.mission.legs[0].target.resolve(graph), 32)
 
     def test_target_door_is_whitelisted_by_the_guard(self) -> None:
         # The value the live loop feeds DoorGuard.assess(target_door=) is the
         # resolved door node; prove the guard never treats it as a threat.
-        graph = load_graph(Path("graphs.json"), "loopylane")
+        graph = load_graph(GRAPHS_JSON, "loopylane")
         door_pos = tuple(graph.nodes[32]["pos"])
         guard = DoorGuard()
         # Stand right on the doormat, facing it: without whitelisting this would
@@ -244,7 +244,7 @@ class HomingChainTests(unittest.TestCase):
     COG = ((420.0, 200.0, 500.0, 242.0), 0.9)   # right of centre, near
 
     def _arm(self, dest):
-        from cog_avoidance import CogAvoider
+        from ttbot.navigation.cog_avoidance import CogAvoider
 
         home = build_task_mission(dest, start_on_street=True).home_target
         avoider = CogAvoider(home_lock_frames=2)
@@ -326,7 +326,7 @@ class ShuttleLabelTests(unittest.TestCase):
 
     def test_labels_resolve_to_real_waypoints_on_their_own_graph(self) -> None:
         for street in sorted(supported_streets()):
-            graph = load_graph(Path("graphs.json"), street)
+            graph = load_graph(GRAPHS_JSON, street)
             nodes = [
                 AdjacentTarget(label).resolve(graph)
                 for label in shuttle_labels(street)
@@ -509,7 +509,7 @@ class CurrentGraphApproachTests(unittest.TestCase):
     def test_the_return_leg_resolves_on_both_label_conventions(self) -> None:
         """Silly Street labels the tunnel 'ttc', Loopy Lane 'ttc-tunnel'."""
         for street, expected in (("sillystreet", 34), ("loopylane", 0)):
-            graph = load_graph(Path("graphs.json"), street)
+            graph = load_graph(GRAPHS_JSON, street)
             leg = _return_leg(street, "ttc")
             self.assertEqual(leg.target.resolve(graph), expected, street)
 
@@ -566,7 +566,7 @@ class BookTeleportShortcutTests(unittest.TestCase):
         # drives it exactly as it did before.
         self.assertTrue(legs[0].drive_through)
         self.assertEqual(
-            legs[0].target.resolve(load_graph(Path("graphs.json"), "loopylane")),
+            legs[0].target.resolve(load_graph(GRAPHS_JSON, "loopylane")),
             0,
         )
 
@@ -782,13 +782,13 @@ class ShippedInteriorDriveTests(unittest.TestCase):
     def test_every_graphed_interior_drives_in_and_out(self) -> None:
         interiors = [
             key for key, entry in json.loads(
-                Path("graphs.json").read_text()
+                GRAPHS_JSON.read_text()
             ).items()
             if not tm.interior_problems_for(entry)
         ]
         self.assertTrue(interiors, "no graphed interiors found at all")
         for key in interiors:
-            graph = load_graph(Path("graphs.json"), key)
+            graph = load_graph(GRAPHS_JSON, key)
             planner = GraphPlanner(graph)
             npc = _labelled(graph, "npc")
             door = _labelled(graph, "exit")

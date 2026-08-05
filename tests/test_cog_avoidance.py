@@ -1,16 +1,18 @@
 import unittest
+
+from ttbot.paths import MODELS
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
 
-from cog_avoidance import CogAvoider, info_bubble_zone
-from cog_tracker import is_edge_indicator
-from gap_planner import GapPlanner, SteeringContext
-from navigation import ControlCommand, PathFollower
-from street_runtime import apply_heading_bias
-import navigation_visualizer as viz
-from navigation_visualizer import GraphVisualizer
+from ttbot.navigation.cog_avoidance import CogAvoider, info_bubble_zone
+from ttbot.perception.cog_tracker import is_edge_indicator
+from ttbot.navigation.gap_planner import GapPlanner, SteeringContext
+from ttbot.navigation.navigation import ControlCommand, PathFollower
+from ttbot.mission.street_runtime import apply_heading_bias
+from ttbot.dashboard import navigation_visualizer as viz
+from ttbot.dashboard.navigation_visualizer import GraphVisualizer
 
 
 def plain_context(route_heading_error: float) -> SteeringContext:
@@ -307,7 +309,7 @@ class GapSteeringMergeTests(unittest.TestCase):
         # (left=right=False) while a small heading error remains. apply_
         # heading_bias must still re-derive the keys from the avoidance bias,
         # so a gated follower tick can never swallow an avoidance turn.
-        from cog_avoidance import AvoidanceState
+        from ttbot.navigation.cog_avoidance import AvoidanceState
 
         suppressed = ControlCommand(
             forward=True,
@@ -765,7 +767,7 @@ class CogPanelRenderTests(unittest.TestCase):
     def test_cog_panel_renders_legacy_states_without_gap_data(self) -> None:
         # Hand-built / recorded pre-planner states carry no gaps: the strip
         # is skipped and the panel still renders.
-        from cog_avoidance import AvoidanceState
+        from ttbot.navigation.cog_avoidance import AvoidanceState
 
         legacy = AvoidanceState(
             heading_bias=-12.0,
@@ -834,7 +836,7 @@ class CogLogPanelTests(unittest.TestCase):
 
     @staticmethod
     def _sightings(*names):
-        from cog_identity_log import CogSighting
+        from ttbot.perception.cog_identity_log import CogSighting
 
         return tuple(
             CogSighting(
@@ -895,7 +897,7 @@ class CogLogPanelTests(unittest.TestCase):
 
 
 def _tracker_runtime_available() -> bool:
-    if not Path("models/nametag_yolo26n_ttc.onnx").exists():
+    if not (MODELS / "nametag_yolo26n_ttc.onnx").exists():
         return False
     try:
         import onnxruntime  # noqa: F401
@@ -915,7 +917,7 @@ class CogTrackerSmokeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from cog_tracker import CogTracker
+        from ttbot.perception.cog_tracker import CogTracker
 
         cls.tracker = CogTracker()
 
@@ -991,7 +993,7 @@ class HomingTests(unittest.TestCase):
         self.assertIsNone(state.homing_target_bearing)
         # Hand-built AvoidanceState (tooling/tests) still constructs without
         # the homing fields.
-        from cog_avoidance import AvoidanceState
+        from ttbot.navigation.cog_avoidance import AvoidanceState
 
         bare = AvoidanceState(
             heading_bias=0.0,

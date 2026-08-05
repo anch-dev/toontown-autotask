@@ -15,16 +15,40 @@ No memory reading or injection, ever.
   `enable_mkldnn=False` — its oneDNN path cannot run PP-OCRv5 detection and
   fails to *empty text*, not to an error. Nothing on the driving path needs
   paddle at all.
-- Tests: **no pytest installed** — use unittest:
-  `.\venv\Scripts\python.exe -m unittest discover -p "test_*.py"`
-  (~2 265 tests; a handful skip without GPU/model files. Four failures are
+- Tests: **no pytest installed** — use unittest, from the repo root:
+  `.\venv\Scripts\python.exe -m unittest discover -s tests -t . -p "test_*.py"`
+  (2 452 tests, 16 skipped without GPU/model files. Four failures are
   KNOWN-BROKEN inherited state, not regressions: `test_corridor_steering`
   imports `corridor_geometry`, which only exists on the `corridor-field`
   branch; `test_navigation_visualizer` imports `FRAME_TOON_ANCHOR`, removed
   from the visualizer; and two `test_navigate_street` graph assertions
   predate graph edits in `graphs.json`).
 - Live runs need the game + GPU and are done by the user. Claude verifies
-  offline via recordings: `replay_recording.py <dir> [--rerun|--view|--export-annotated]`.
+  offline via recordings: `python -m tools.replay_recording <dir>
+  [--rerun|--view|--export-annotated]`.
+- **Repo layout** (2026-08-05). Everything the bot runs lives in the `ttbot`
+  package, one folder per feature — `capture`, `perception`, `navigation`,
+  `mission`, `recovery`, `combat`, `tasks`, `indoor`, `fishing`, `dashboard`.
+  Imports are absolute (`from ttbot.navigation.gap_planner import GapPlanner`),
+  and **every `__init__.py` is a docstring and nothing else**: importing a
+  subpackage must not drag in a module, or the torch-before-paddle order above
+  stops being something the entry point controls.
+  Beside it: `tests/`, `tools/` (one-off studios / evaluators / probes; run
+  them as `python -m tools.<name>` from the root), `docs/`, `scenarios/`
+  (`--inject-task` JSON), `eval/` (hand-read ground truth), `assets/`
+  (`reference_ui/`, `fonts/`, `models/`, the template dirs), `data/`
+  (`graphs.json`, `street_cog_spawns.json`, `filters.json`), `legacy/` (the
+  pre-vision minimap bot; nothing imports it).
+- **Nothing works out where the repo is on its own** — `ttbot/paths.py` holds
+  every anchor (`REPO_ROOT`, `ASSETS`, `REFERENCE_UI`, `FONTS`, `MODELS`,
+  `GRAPHS_JSON`, …) and modules import from it. A `Path(__file__).parent` in a
+  reader silently means "wherever this file happens to live", so moving the
+  file changes which templates it loads with no import error to say so; the
+  cwd-relative `Path("graphs.json")` defaults had the same shape one level up.
+- The three drivers keep working as `python navigate_mission.py [args]`:
+  the root `navigate_*.py` are **shims** onto `ttbot.mission.*`, which is where
+  the real 5 900-line module lives. `python -m ttbot.mission.navigate_mission`
+  is the same thing.
 - `recordings/`, `debug_frames/`, `eval_out/` are local-only — never commit.
 - Do not commit anything unless asked.
 
@@ -32,8 +56,8 @@ No memory reading or injection, ever.
 
 Perception → planning → keys, one tick at a time:
 
-- **Capture / perception**: `dxcam_capture.py`, `window_capture.py`;
-  `coordinate_detector.py` (OCR of the F1 panel → position + heading —
+- **Capture / perception**: `ttbot/capture/dxcam_capture.py`, `ttbot/capture/window_capture.py`;
+  `ttbot/perception/coordinate_detector.py` (OCR of the F1 panel → position + heading —
   works indoors too, in the interior's own coordinate frame. **The sign is
   CLASSIFIED, never pattern-matched, and an unclassifiable sign rejects the
   row** — FM-42, fixed 2026-07-29: X's minus is the only one drawn beside the
@@ -54,8 +78,8 @@ Perception → planning → keys, one tick at a time:
   down the ROI edge and the indoor layout parks the panel ~7 px left, neither
   of which may cost the read), and without that proof, glyph-sized border ink
   in the row's band abstains the row. FM-42 has the measured evidence);
-  `cog_tracker.py` + `cog_detector.py` (ONNX YOLO on cog nametags);
-  `dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
+  `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
+  `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
   instead of reporting it lost. **It also REFUSES fixes**: the smoother's own
   `_plausible` judges a sample only against the previous one and drops that
@@ -75,7 +99,7 @@ Perception → planning → keys, one tick at a time:
   `Perception._bridge`, which substitutes a `ready`/un-`lost` `CoordinateFix`
   so the follower, gap planner, door guard and FSM keep driving without knowing
   the bridge exists. The motion model is measured AND scored against the local
-  recordings by `evaluate_dead_reckoning.py` — 20.5 units/s, 91 deg/s, ~2.9
+  recordings by `tools/evaluate_dead_reckoning.py` — 20.5 units/s, 91 deg/s, ~2.9
   units of drift after a full 3 blind seconds of real driving. **Two consumers
   must see through it and both are wired explicitly**: `fix.real_ready` ("the
   screen reported a pose") gates the battle detector — a fight IS a coordinate
@@ -85,26 +109,26 @@ Perception → planning → keys, one tick at a time:
   counting a reckoned pose as progress, because a toon wedged on geometry
   reckons forward at a full 20 units/s and would re-arm the very watchdog meant
   to catch it);
-  `nametag_classifier.py` (**recalibrated 2026-07-27** against
-  `nametag_ground_truth.json`, 144 hand-read real detections — the first
+  `ttbot/perception/nametag_classifier.py` (**recalibrated 2026-07-27** against
+  `eval/nametag_ground_truth.json`, 144 hand-read real detections — the first
   independent ground truth it has ever had: 64% recall / 0 wrong / 0 false
   IDs at 0.9 ms, up from 28% / 15 wrong at 1.65 ms. The old "0
   misclassifications" claim came from `labels_out/crops`, whose labels are
   produced by the same matcher — **never trust that set for accuracy**. The
   cog vocabulary is now DERIVED from `COGS` × `level_range`, not hand-typed;
   the hand-typed one silently omitted Bloodsucker, a third of all cogs seen.
-  See NAMETAG_YOLO.md "In-the-wild classifier evaluation"); `cog_identity_log.py` (pure — decides WHEN to
+  See docs/NAMETAG_YOLO.md "In-the-wild classifier evaluation"); `ttbot/perception/cog_identity_log.py` (pure — decides WHEN to
   spend a ~2.3 ms classification and remembers the verdict per track, so the
   dashboard can name cogs for ~0.03-0.09 ms/tick amortised; feeds
   `AvoidanceState.threats[i].name/.level` and the COG LOG panel);
-  `laff_reader.py` (overworld laff dial, ~2.2 ms, ~1 Hz — read by the LOW_LAFF
+  `ttbot/perception/laff_reader.py` (overworld laff dial, ~2.2 ms, ~1 Hz — read by the LOW_LAFF
   watchdog on DRIVING ticks, by `laff_recovery` while healing and by the loop
   itself while parked in IDLE, since a toon that stopped driving is exactly the
   one whose number is changing; `live_laff` takes the NEWEST of them.
   **Rewritten 2026-07-29 (FM-39)**, having spent a live session reporting
   `laff=41 / 18` for a toon at 18/18 — 100 of 100 frames, confidence 0.26,
   used anyway. It now has its own hand-read ground truth,
-  `laff_ground_truth.json` (100 frames, `evaluate_laff_reader.py`), on which it
+  `eval/laff_ground_truth.json` (100 frames, `tools/evaluate_laff_reader.py`), on which it
   went **59/81 legible with 22 wrong → 79/81 with 0 wrong**. Four things,
   each of which the module's docstring states as a rule. The eye is a
   **REGION, not a rectangle**: the white ovals are hole-filled (flood from a
@@ -130,19 +154,19 @@ Perception → planning → keys, one tick at a time:
   of 81 frames with nobody checking. Every caller already treats `None` as
   "keep the last reading", so abstaining costs a second and a wrong number
   costs the run).
-- **Navigation**: `graphs.json` + `graph_io.py` (streets graphed so far:
+- **Navigation**: `graphs.json` + `ttbot/navigation/graph_io.py` (streets graphed so far:
   loopylane, sillystreet, punchlineplace, ttc, altoavenue, seaweedstreet;
-  schema in GRAPH_SCHEMA.md);
-  `navigation.py` (GraphPlanner routes — incl. virtual attachment of
+  schema in docs/GRAPH_SCHEMA.md);
+  `ttbot/navigation/navigation.py` (GraphPlanner routes — incl. virtual attachment of
   edgeless door targets to their corridor; PathFollower steers, incl. the
   cruise progress gate).
-- **Cog avoidance + homing (VFH)**: `gap_planner.py` — pure module; cogs,
+- **Cog avoidance + homing (VFH)**: `ttbot/navigation/gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
   steering targets the free gap nearest the route pull. A locked homing target
   gets a lane cleared of **every** painter (`_clear_home_lane`), not just its
   own cog wedge — the graphed corridor is a narrow band and cogs wander the
   whole street, so walls and doors otherwise cover the cog the bot is trying to
-  walk into (FM-14, second half). `cog_avoidance.py`
+  walk into (FM-14, second half). `ttbot/navigation/cog_avoidance.py`
   keeps threat assessment, the opt-in ghost memory (`--ghost-danger`), and
   the homing mode (`set_home_target` — locked target's wedge un-painted,
   its bearing becomes the pull; `--home-cog` on navigate_street). A homing spec
@@ -158,13 +182,13 @@ Perception → planning → keys, one tick at a time:
   track every frame and drops it the moment a READ contradicts it (FM-18, the
   live "homes into a level 2 while hunting 3+"). A regression to *unread*
   contradicts nothing and keeps the lock; that asymmetry is the whole design.
-  `door_avoidance.py` is the key-level door veto, with a `target_door`
+  `ttbot/navigation/door_avoidance.py` is the key-level door veto, with a `target_door`
   whitelist for deliberate entry (`navigate_street --target-door <id>`).
-- **Mission FSM / integration seams**: `mission_contracts.py`
+- **Mission FSM / integration seams**: `ttbot/mission/mission_contracts.py`
   (AnomalyDetector/StateHandler protocols, TickSnapshot, HandlerResult,
   PlanFailure, the `wiggle_pulse`/`wiggle_sweep` motor primitives,
   BotStatus, AnomalyKind→state map) — the contract layer, documented in
-  **INTEGRATION.md** (read it before touching the FSM). `navigate_mission.py`
+  **docs/INTEGRATION.md** (read it before touching the FSM). `ttbot/mission/navigate_mission.py`
   owns the MissionRunner FSM: ACQUIRING/DRIVING/ENTERING_TUNNEL/TRANSITION
   + IDLE/BATTLE/RECOVER_DOOR/RECOVER_LOCALIZATION/RECOVER_LAFF/RECOVER_STUCK/RESET/RETURNING; recovery
   modules register detectors + handlers ONLY in the marked
@@ -190,11 +214,11 @@ Perception → planning → keys, one tick at a time:
   book already open over the F1 panel must HOLD, or the run drives blind.
 - **The live loop's own state** is `NavigationResources` (graphs / planners /
   per-leg targets) and `DrivingState` (the route, the pose, the per-tick door
-  readout, a one-tick-old `plan_failure`) — in `navigate_mission.py`, and the
+  readout, a one-tick-old `plan_failure`) — in `ttbot/mission/navigate_mission.py`, and the
   reason the tick body's steering is module-level `apply_directive_keys` /
   `drive_tick` / `plan_leg` / `steer_leg` / `tunnel_tick` instead of 150 lines
   of `main()` reading a dozen closure locals. They are unit-tested
-  (`test_drive_tick.py`) — `main()` itself still is not, so anything moved out
+  (`tests/test_drive_tick.py`) — `main()` itself still is not, so anything moved out
   of it gains coverage it cannot otherwise have. `DrivingState`'s three
   invalidation rules are methods (`invalidate_route` / `clear_perception` /
   `begin_tick`) precisely because they were scattered assignments that went out
@@ -212,7 +236,7 @@ Perception → planning → keys, one tick at a time:
   `task_missions.build_task_mission(dest, current_graph=...)` keys the
   approach legs off it (already there / walk out of the playground / walk off
   the wrong street first), so every leg plans in the frame it runs in.
-- **Recovery modules** (all default-ON flags): `battle_handler.py`
+- **Recovery modules** (all default-ON flags): `ttbot/combat/battle_handler.py`
   (bump-a-cog → fight via combat stack, 2+ cogs → run away → reset chain;
   real clicks gated behind `--battle-live`, default OFF. **An UNRESOLVED fight
   with the battle UI still on screen re-enters the fight loop rather than
@@ -222,8 +246,8 @@ Perception → planning → keys, one tick at a time:
   the runner cannot come back to it. `max_attempts` (3) is what still
   guarantees an exit; the separate exit-unconfirmed retry keeps its own
   deliberate "once", since that path says the fight reported a win the screen
-  has not caught up with, which one fresh look settles); `door_recovery.py`
-  (wrong shop door → 180° turn → walk out → reacquire); `watchdogs.py`
+  has not caught up with, which one fresh look settles); `ttbot/recovery/door_recovery.py`
+  (wrong shop door → 180° turn → walk out → reacquire); `ttbot/recovery/watchdogs.py`
   (coords-lost → RESET, laff-floor-10 → RECOVER_LAFF, stall → RECOVER_STUCK.
   `StallDetector` may
   only count evidence the toon really is or is not getting anywhere, and net
@@ -235,7 +259,7 @@ Perception → planning → keys, one tick at a time:
   the hard threshold takes the same *spread* escape the soft one always had, at
   `hard_spread_units` 30, which a homing excursion inside a single leg clears
   and a cog standoff shuffling in 8 units does not);
-  `unstick_recovery.py` (2026-08-02 — the toon is wedged on street geometry, so
+  `ttbot/recovery/unstick_recovery.py` (2026-08-02 — the toon is wedged on street geometry, so
   **jump and drive out of it** before the book teleport gets its turn. STALLED
   used to map straight to RESET, and that is a minute of the run to fix
   something a hop and a turn usually fix in three seconds; now it lands in
@@ -260,12 +284,12 @@ Perception → planning → keys, one tick at a time:
   next turn size up rather than re-trying the nudge that already failed, and the
   episode ends in the reset after `max_rounds` instead of looping the 15 s stall
   window forever — only a quiet minute, or the escalation itself, clears it);
-  `localization_recovery.py` (the planner refused the position as off-graph →
+  `ttbot/recovery/localization_recovery.py` (the planner refused the position as off-graph →
   wiggle → re-plan → escalate after 2 attempts, FM-21. The cheap explanation is
   an **OCR misread**, so it is tested before the expensive one; verification is
   the runner's own retry, not a second planner, which is why the module needs
   no graph, planner or capture and is pure state over a clock);
-  `laff_recovery.py` (below the laff floor → **stand still and heal**, then
+  `ttbot/recovery/laff_recovery.py` (below the laff floor → **stand still and heal**, then
   resume the leg on its own — no START button, which is what `--auto` needs.
   LOW_LAFF used to map straight to RESET and that LOOPS (FM-34): a book teleport
   heals nobody, so it parked the toon in the playground, the executor resumed
@@ -285,10 +309,10 @@ Perception → planning → keys, one tick at a time:
   stand the whole run down for a condition that was always going to clear. Its
   `heal_budget_s` is the honest end for the case nothing here fixes: a toon
   parked on a STREET between tasks, where nothing drives it home);
-  `book_reset.py`
+  `ttbot/recovery/book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
-  BOOK_RESET.md. **The location is TEMPLATE-MATCHED first, OCR only as
+  docs/BOOK_RESET.md. **The location is TEMPLATE-MATCHED first, OCR only as
   fallback** — 2026-08-02: the box is a closed vocabulary in the rendered GUI
   font, so `read_location_by_template` reads it in ~10 ms with
   `task_reader.RenderedLineReader` where PaddleOCR cost seconds plus an
@@ -304,7 +328,7 @@ Perception → planning → keys, one tick at a time:
   builds the paddle engine — a reset tolerates an unresolved location (it
   parks unlocalized, FM-10, what a paddle-less install always did), and the
   estate re-read after Go Home names no playground BY DESIGN, so OCR there
-  was seconds of pure waste. BOOK_RESET.md has the measured scores). **In a playground that button is not drawn** — there is
+  was seconds of pure waste. docs/BOOK_RESET.md has the measured scores). **In a playground that button is not drawn** — there is
   nowhere to go back to — so the click lands on empty page and the reset that a
   stall watchdog just fired does nothing at all (FM-31). A narrow band over the
   button alone (`BookState.has_back_to_playground`, 0.575 on a street vs exactly
@@ -388,19 +412,19 @@ Perception → planning → keys, one tick at a time:
   safe to trust the signal there because `is_battle_frame` gates on the RED gag
   panel and a book page is cream.
 - **Combat (recalibrated on real TTR captures 2026-07-24)**:
-  `combat_vision.py` (BattleState: phase, gag grid, per-cog level plates +
+  `ttbot/combat/combat_vision.py` (BattleState: phase, gag grid, per-cog level plates +
   health bars, laff, timer, total gags; `read_cog_info_panel`,
   `detect_run_confirmation`). **The health bar is the only entry point into a
   cog plate** — level text, `plate_bbox` and health all derive from its bbox, so
   losing the bar loses the whole cog. `find_health_bars` therefore returns the
   WHOLE bar (fill + depleted remainder) and keys on the bar's invariant HEIGHT;
   gating on the coloured fill's width read an empty roster for every damaged cog
-  and was the "blind from round 2" bug fixed 2026-07-27 (COMBAT.md TODO 2).
+  and was the "blind from round 2" bug fixed 2026-07-27 (docs/COMBAT.md TODO 2).
   Every reference capture shows a cog at FULL health — never assume a reader
-  that passes them handles a damaged one; `combat_policy.py` (`ThrowSquirtPolicy` —
-  level-matched throw→squirt for one cog, RUN for 2+); `combat_actions.py`
+  that passes them handles a damaged one; `ttbot/combat/combat_policy.py` (`ThrowSquirtPolicy` —
+  level-matched throw→squirt for one cog, RUN for 2+); `ttbot/combat/combat_actions.py`
   (fraction-calibrated clicks incl. `run_away`, dry-run-able);
-  `combat_controller.py` (`run_battle`; **the battle EXIT asks whether the F1
+  `ttbot/combat/combat_controller.py` (`run_battle`; **the battle EXIT asks whether the F1
   panel is on screen, not whether the bot has a position** —
   `coordinate_panel_readable`, three of the four numeric rows whichever three,
   with the old x-and-y test kept as an OR so nothing that fires today can
@@ -424,17 +448,17 @@ Perception → planning → keys, one tick at a time:
   drawn bubble in the ROI for ~5 s mid-fight parsing exactly one row (z or h),
   which at ≥1 runs the debounce to 12 of 8 — a live false exit; at ≥2 the
   worst in-fight run stays the old rule's 7, measured over 21 747 BATTLE-state
-  frames across the 19 recordings of 2026-08-02. FAILURE_MODES.md FM-45 has
-  the table). COMBAT.md has remaining
+  frames across the 19 recordings of 2026-08-02. docs/FAILURE_MODES.md FM-45 has
+  the table). docs/COMBAT.md has remaining
   coverage gaps (target-selection UI, non-green bars, sad state, reward
   screen).
-- **The combat→task seam**: `battle_report.py` (pure — stdlib + `gag_stock`,
+- **The combat→task seam**: `ttbot/combat/battle_report.py` (pure — stdlib + `gag_stock`,
   everything else duck-typed, so it tests with no cv2 and no game). Every
   resolved fight publishes a `BattleReport` on
   `BattleHandler.last_battle_report`, and `battles_resolved` is the
   once-per-fight edge callers diff against. It carries **what was fought** (the
   last parsed roster's levels; `cog_names` is in the shape and always None until
-  the info-panel click lands, COMBAT.md TODO 1b) and **what it cost** (the gag
+  the info-panel click lands, docs/COMBAT.md TODO 1b) and **what it cost** (the gag
   bag). Two consumers: `task_executor._defeat_counts` runs it through
   `hunt_verdict` against the plan's `HomeTarget` so a cog READ below the task's
   level floor no longer banks a defeat (FM-20), and the live loop folds
@@ -472,8 +496,8 @@ Perception → planning → keys, one tick at a time:
   gag ABOVE the exit branch, which returns, or the killing blow goes unbilled;
   and `TOTAL_GAGS_BOX` was tightened off the caption above it, taking the note
   from 144 of 1 916 recorded panel frames to 416 with the same 42 disagreements.
-- **Tasks**: `task_reader.py` + `task_vocab.py` (book ToonTasks page → `Task`;
-  TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict. Two
+- **Tasks**: `ttbot/tasks/task_reader.py` + `ttbot/tasks/task_vocab.py` (book ToonTasks page → `Task`;
+  docs/TASK_READER.md; must run torch-free — PaddleOCR/torch cuDNN conflict. Two
   page-level primitives, both fixed 2026-07-27: `detect_task_cards` takes the
   pale-GREEN poster of a *completed* task as well as the cream one, and
   "am I on the tasks page?" is `page_title_score` matching the rendered
@@ -546,7 +570,7 @@ Perception → planning → keys, one tick at a time:
   ToontownCentral" — a name that snaps to nothing, i.e. a GENERIC hunt.
   `_reaches_middle` drops them: every line the layout puts on a card is centred
   or spans the text column);
-  `task_executor.py` (task → legs → **verify** → ack; **always constructed**,
+  `ttbot/tasks/task_executor.py` (task → legs → **verify** → ack; **always constructed**,
   dormant with no task — it is what turns a terminal DONE/FAILED into "park in
   IDLE", and without it those states break the live loop and the process exits;
   a completed RESET resumes the task from the playground rather than failing it.
@@ -619,13 +643,13 @@ Perception → planning → keys, one tick at a time:
   looped a parked failure through ACQUIRING forever (FM-22). Per-task, not a
   latch: `auto_next` still chains into a different queued task, and a deliberate
   re-run comes through `offer_plan`, which `_activate` honours first);
-  `task_provider.py` (protocol) + `live_task_reader.py` (presses End) +
-  `scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
-  task↔JSON) + `task_resolver.py` (Task → ResolvedDestination via
+  `ttbot/tasks/task_provider.py` (protocol) + `ttbot/tasks/live_task_reader.py` (presses End) +
+  `ttbot/tasks/scripted_tasks.py` (JSON injection, `--inject-task`, round-trip
+  task↔JSON) + `ttbot/tasks/task_resolver.py` (Task → ResolvedDestination via
   graphs.json doors + `street_cog_spawns.json` suit splits; a **COMPLETE**
   task is not a dead end — it resolves to its turn-in, the named building or
   the playground's `Toon HQ` door, and runs as an ordinary DOOR mission).
-- **Doors the user walks back out of**: `building_exit.py`
+- **Doors the user walks back out of**: `ttbot/indoor/building_exit.py`
   (`BuildingExitWatcher`) — shared by the gag-shop detour and task visits.
   Counts door **blackouts and nothing else**: one in, one out, parity seeded
   by `arm()` (called mid-entry-blackout) or `arm_inside()` (the toon is already
@@ -639,7 +663,7 @@ Perception → planning → keys, one tick at a time:
   UI stays the user's**. There is no new FSM state: an interior is just another
   graph, so the indoor half is two ordinary missions
   (`task_missions.build_approach_mission` / `build_exit_mission`) loaded over
-  the visit's own, which ends on the DOORMAT. `indoor_visit.py` is the pure
+  the visit's own, which ends on the DOORMAT. `ttbot/indoor/indoor_visit.py` is the pure
   state machine that sequences it, shared by `TaskExecutor`'s INSIDE phase and
   `preflight.RestockTrip`, and it emits ACTIONS (camera, approach, leave,
   camera, done) that the caller performs — it never presses a key or loads a
@@ -672,11 +696,11 @@ Perception → planning → keys, one tick at a time:
   no action, and a bot that stops driving without a reason reads as a hang.
   Interiors a door NAMES are kept out of the unnamed pool:
   the gag shop's doormat is 2.6 units from indoor0's spawn. It is all graph data
-  (`graph_io.interior_candidates` / `interior_problems`, GRAPH_SCHEMA.md
+  (`graph_io.interior_candidates` / `interior_problems`, docs/GRAPH_SCHEMA.md
   "Interior graphs"), so graphing a building's inside enables it with no code
   change, and a half-graphed one is refused with a reason rather than driven.
   **How "the conversation is over" is known: the UI is READ** (2026-07-29,
-  `npc_interaction.py`). It used to be the F1 coordinate panel — every NPC UI
+  `ttbot/indoor/npc_interaction.py`). It used to be the F1 coordinate panel — every NPC UI
   covers the readout, so the readout returning IS the close — and that claim was
   **wrong for two of the three screens**. The task panel is anchored at x 5..300
   and the coord ROI is x 411..537 (`filters.json` `coord-detector`), so it never
@@ -757,7 +781,7 @@ Perception → planning → keys, one tick at a time:
   `adopt_area(outside_graph)` on the confirmed exit, or the next mission plans
   believing the toon is still in the shop.
 - **The indoor UI itself** (2026-07-28, dialogue + the click loop 2026-07-29):
-  `indoor_ui.py` reads the NPC's screen and `indoor_ui_actions.py`
+  `ttbot/indoor/indoor_ui.py` reads the NPC's screen and `ttbot/indoor/indoor_ui_actions.py`
   clicks it — the `combat_vision`/`combat_actions` split again, so both test
   against stills with no game. Three UIs are calibrated from
   `reference_ui/indoor_ui/` (800x600): the **gag shop** (7 tracks × 7 levels,
@@ -900,7 +924,7 @@ Perception → planning → keys, one tick at a time:
   which ends the retry loop rather than extending it. Card *parsing* is
   `task_reader.parse_card` on this module's crops (imported lazily, torch-free
   discipline as in `live_task_reader`).
-- **Working the NPC's screen**: `npc_interaction.py` is the pure decision layer
+- **Working the NPC's screen**: `ttbot/indoor/npc_interaction.py` is the pure decision layer
   (stdlib only, the reading is handed in duck-typed, so it tests with no cv2) and
   `indoor_ui_actions.NpcUiSession` is the live loop's side — a throttled
   `read()` and a `perform()`. Actions are RELAYED, never taken by the state
@@ -928,15 +952,15 @@ Perception → planning → keys, one tick at a time:
   screen to expect (`expectation_for`: COMPLETE → panel first then dialogue,
   VISIT/DELIVER → dialogue only, a shop trip → the counter), and as everywhere
   else that is a detector-ordering hint that never decides.
-- **Fishing** (2026-08-03, FISHING.md): a `by: Fishing` card used to be read
+- **Fishing** (2026-08-03, docs/FISHING.md): a `by: Fishing` card used to be read
   purely in order to REFUSE it, and now routes. It is the indoor half of a
   visit one storey down and needed no new FSM state either: a `DOCK`
   destination (`task_resolver`), a leg that ends STANDING on the dock, and two
   executor phases — FISHING (`fishing_session.FishingSession` parked with the
   controls off) and SELLING (`SellStop` at the fisherman) — with the walks
   between them built on demand (`task_missions.build_dock_mission` /
-  `build_fisherman_mission`). `fishing_vision.py` reads, `fishing_actions.py`
-  clicks, `fishing_session.py` decides and touches neither, and the loop
+  `build_fisherman_mission`). `ttbot/fishing/fishing_vision.py` reads, `ttbot/fishing/fishing_actions.py`
+  clicks, `ttbot/fishing/fishing_session.py` decides and touches neither, and the loop
   performs the relayed action because it owns the mouse: the same three-way
   split as `indoor_ui` / `indoor_ui_actions` / `npc_interaction`, so the
   session tests against a list of scripted readings.
@@ -973,7 +997,7 @@ Perception → planning → keys, one tick at a time:
   but it is NOT yet justified, because the direct test is confounded (a
   caught fish leaves the pond, so "distance to the nearest fish when the lure
   landed" measures 64 px on the casts that WON). Per-cast catch attribution
-  in the telemetry has to come before any leading code; FISHING.md "The aim,
+  in the telemetry has to come before any leading code; docs/FISHING.md "The aim,
   measured" has the reasoning.
   Four rules carry the session and each is an existing lesson re-applied.
   **One click per APPEARANCE** (the catch card stays up for ticks after its
@@ -995,7 +1019,7 @@ Perception → planning → keys, one tick at a time:
   costs a cast, never stopping costs the session. Every give-up ESCALATEs with
   a sentence into the same book reset the indoor pipeline uses, and **latches**,
   so it can never decay into the DONE that walks off to sell an empty bucket.
-  The pond is **graph data** (GRAPH_SCHEMA.md "Fishing"): a playground node
+  The pond is **graph data** (docs/GRAPH_SCHEMA.md "Fishing"): a playground node
   labelled `fishing*` (the shipped TTC one is `fishing-pod-1`, which is why the
   prefix is the bare word rather than a spelling of "dock") and one labelled
   `fisherman`, both `waypoint`, both approached at `STAND_ARRIVAL_RADIUS` 2.5
@@ -1007,7 +1031,7 @@ Perception → planning → keys, one tick at a time:
   countless hunt, because it is the expected answer every lap rather than a
   disagreement and six laps is not a bug; `max_fishing_rounds` (12) bounds the
   loop instead, and a lap survives a reset or the budget is not a bound.
-- **START gate + restock**: `gag_stock.py` (the sufficiency rule: both attack
+- **START gate + restock**: `ttbot/tasks/gag_stock.py` (the sufficiency rule: both attack
   tracks at or below 1 — **at a level that is per-track and depends on the
   toon**, `stock_level_for` = highest unlocked capped at `fight_level` 3, fixed
   2026-07-29. A flat level 3 is right for a developed toon and wrong for every
@@ -1120,8 +1144,8 @@ Perception → planning → keys, one tick at a time:
   Reading such a cell rather than abstaining needs `laff_reader`'s
   grey-aligned matching plus a capture of a real 6/9 badge, which none shows
   yet — FM-50 "still open")
-  + `gag_reader.py` (book → GAG tab) +
-  `preflight.py` (`evaluate` → GO / GAG_SHOP / HEAL / REFUSE — HEAL is a
+  + `ttbot/perception/gag_reader.py` (book → GAG tab) +
+  `ttbot/tasks/preflight.py` (`evaluate` → GO / GAG_SHOP / HEAL / REFUSE — HEAL is a
   refusal that TIME fixes and callers must not treat as a failed attempt,
   FM-34 — `plan_gag_shop`,
   and the whole gag-shop detour as pure state: `RestockTrip` + `restock_tick`,
@@ -1129,7 +1153,7 @@ Perception → planning → keys, one tick at a time:
   The detour drives a mission that is NOT the task's, so it **holds** the
   executor (`TaskExecutor.hold`) and disables the loop's terminal-state
   break; skipping either is how a low-gag START drove to the task anyway /
-  exited the process at the shop door (DASHBOARD.md, MILESTONE.md M5).
+  exited the process at the shop door (docs/DASHBOARD.md, docs/MILESTONE.md M5).
   The trip drives the indoor half through the shared `indoor_visit` machine
   (above) rather than parking on the doormat, so `AT_DOOR` now spans the whole
   visit and `restock_tick` RELAYS that machine's actions to the loop. Two
@@ -1158,7 +1182,7 @@ Perception → planning → keys, one tick at a time:
   flee-loop converge: fled fight → in-place reset (FM-48) → resume in the
   playground → shop → hunt on. An unroutable shop denies once per battle
   (`midrun_restock_denied`), not once per tick.
-- **Unattended: `--auto`** (2026-07-29) — `auto_pilot.py`, pure state over an
+- **Unattended: `--auto`** (2026-07-29) — `ttbot/mission/auto_pilot.py`, pure state over an
   injected clock, decides one of SURVEY / REFRESH / START / PARK per tick and
   the live loop performs each with **the closure the matching dashboard button
   already called** (`start_init_survey` / `start_task_refresh` /
@@ -1188,25 +1212,25 @@ Perception → planning → keys, one tick at a time:
   on the panel; none ends the run. Two fixes fell out of it that the manual
   flow wanted too: START gates on `live_laff()` rather than INIT's minutes-old
   reading, and a gag-shop detour that will not route no longer leaves a
-  `RestockTrip` behind for a trip nobody set off on. DASHBOARD.md `--auto`.
-- **Dashboard / tooling**: `navigation_visualizer.py` renders the view (gap
+  `RestockTrip` behind for a trip nobody set off on. docs/DASHBOARD.md `--auto`.
+- **Dashboard / tooling**: `ttbot/dashboard/navigation_visualizer.py` renders the view (gap
   strip, coordinate crop, cog/battle panel, and the rightmost COG LOG column —
   the last 5 cogs and how the classifier named them) as a BGR ndarray and knows
-  nothing about windows. The **shell** is picked by `--dashboard-backend`: `dashboard_cv.py`
+  nothing about windows. The **shell** is picked by `--dashboard-backend`: `ttbot/dashboard/dashboard_cv.py`
   (`CvBotWindow`, the **default** — control panel drawn as a composited column,
-  `cv.imshow` + `setMouseCallback`) or `dashboard_ui.py` (`BotWindow`, Tk). They
+  `cv.imshow` + `setMouseCallback`) or `ttbot/dashboard/dashboard_ui.py` (`BotWindow`, Tk). They
   share one interface, so navigate_mission swaps a class name and nothing else.
   **cv is the default because Tk measured slower live**: 20 fps on a street vs
   30 with `--no-visualization` (2026-07-27). Nothing is drawn over the graph on
   either — `render(bot_status=None)`, readouts live in the panel column.
-  DASHBOARD.md has the `--idle --inject-task` two-stage confirm workflow.
-  `graph_studio.py` (GRAPH_STUDIO.md); `replay_recording.py`.
+  docs/DASHBOARD.md has the `--idle --inject-task` two-stage confirm workflow.
+  `tools/graph_studio.py` (docs/GRAPH_STUDIO.md); `tools/replay_recording.py`.
 
-Docs index: MILESTONE.md (**the goal tracker — keep it updated**),
-INTEGRATION.md (FSM contracts + file ownership), FAILURE_MODES.md,
-RECORDING.md, COMBAT.md, TASK_READER.md, BOOK_RESET.md, DASHBOARD.md,
-GRAPH_STUDIO.md, GRAPH_SCHEMA.md, NAMETAG_YOLO.md, COORDINATE_DETECTOR.md,
-FISHING.md, WATCHING.md (`watch_incident.py` — incident timeline + filmstrip
+Docs index: docs/MILESTONE.md (**the goal tracker — keep it updated**),
+docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
+docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
+docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md, docs/COORDINATE_DETECTOR.md,
+docs/FISHING.md, docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
 sheets an AI agent can read off any recording).
 
 ## Load-bearing conventions
@@ -1228,9 +1252,9 @@ sheets an AI agent can read off any recording).
   (2026-07-24, `reference_ui/combat/ttr_screenshot_accurate.png` is the
   authority). Remaining risk everywhere is coverage: UI states no
   reference ever showed.
-- navigate_mission.py FSM internals belong to the contracts layer — new
+- ttbot/mission/navigate_mission.py FSM internals belong to the contracts layer — new
   recovery features plug in via `mission_contracts` protocols at the
-  marked seam; see INTEGRATION.md's ownership map.
+  marked seam; see docs/INTEGRATION.md's ownership map.
 - Regression recordings for the fatal failure modes: 20260722-025914
   (FM-2), 20260722-034922 (FM-4), 20260722-042637 (FM-7) — rerun after
   avoidance changes; "target-outside-gap violations" must stay 0.
@@ -1240,11 +1264,11 @@ sheets an AI agent can read off any recording).
 The dashboard workflow runs live end to end: INIT → pick a task → START →
 drive → fight → re-read progress. A VISIT task has been completed unattended
 (Silly Street, The Laughin' Place) and a WANTED cog hunt banks defeats. Two
-live sessions and nine fixed bugs are logged in **MILESTONE.md** — read that
+live sessions and nine fixed bugs are logged in **docs/MILESTONE.md** — read that
 before starting a new live run; it also carries the measured loop budget.
 
 `--auto` (2026-07-29) chains that workflow into itself and is now what a bare
-`navigate_mission.py` does. **Never run live**: the lap it drives is four
+`ttbot/mission/navigate_mission.py` does. **Never run live**: the lap it drives is four
 button presses that have each run live, but the chaining has not, so the first
 session wants watching — every `auto:` console line is one decision, and a
 stand-down prints its reason and leaves the buttons live.
@@ -1252,7 +1276,7 @@ stand-down prints its reason and leaves the buttons live.
 Next, in order:
 
 1. **Unstick recovery — landed offline 2026-08-02, WANTS A LIVE READ.**
-   `unstick_recovery.py` above: STALLED → RECOVER_STUCK → jump + forward +
+   `ttbot/recovery/unstick_recovery.py` above: STALLED → RECOVER_STUCK → jump + forward +
    growing alternating turns → escalate to the same reset as before. What no
    offline test can settle is the part that touches the game: whether the
    client hops on a HELD Ctrl or only on its rising edge (the handler pulses,
@@ -1264,7 +1288,7 @@ Next, in order:
    anyway prints the give-up reason. `--no-unstick` restores the old
    straight-to-reset behaviour if it makes things worse.
 1b. **Dead reckoning wants a live read** (landed offline 2026-07-28,
-   MILESTONE.md). Watch `reckon %` in the perf line on a real street leg: it
+   docs/MILESTONE.md). Watch `reckon %` in the perf line on a real street leg: it
    says what share of ticks the bridge covered, and next to `coord-lock` it
    separates "the OCR is missing ticks" from "the bot noticed".
 2. **The live lag was the Tk shell — largely RESOLVED 2026-07-27.** The
@@ -1272,7 +1296,7 @@ Next, in order:
    dashboard, 26 in a playground, **30 with the dashboard off** — and 30 was
    what the pre-tkinter OpenCV dashboard gave. So the dashboard *was* the
    regression, and the offline harness simply never modelled Tk's live repaint
-   cost under a saturated DWM (PERF_HANDOFF.md §1). The fix is `dashboard_cv.py`,
+   cost under a saturated DWM (docs/PERF_HANDOFF.md §1). The fix is `ttbot/dashboard/dashboard_cv.py`,
    now the default backend. **Verify the fps on a live street leg** — the render
    itself (~7 ms with live args) is still on the loop thread and has grown since
    `0e985dc`; if it lands under 30, `--dashboard-fps 15` is the knob. Still
@@ -1326,7 +1350,7 @@ VERIFY phase still backstops the rest by trusting the book's count over its own.
 What is left needs the click: `combat_vision.read_cog_info_panel` is
 TTR-verified already, so the missing pieces are the click itself and a hook at
 the first CHOOSING phase; landing them fills `BattleReport.cog_names` and no
-call site changes, COMBAT.md TODO 1b) and a **successful
+call site changes, docs/COMBAT.md TODO 1b) and a **successful
 RUN escalating into a full playground reset** (FM-17).
 A **door forward-block freezing the toon** where a cog would make it turn was
 fixed 2026-07-28 (FM-19): a forward-vetoed tick now always holds a rotation key,
@@ -1335,7 +1359,7 @@ nothing, and `apply_door_guard` when its own veto takes the last key. Measured
 offline over 3960 forward-vetoed door geometries: 116 key-free ticks before, 0
 after, and all 116 came from the guard's veto rather than the deadband, because
 its ±60° cone is far wider than the door wedge that vetoed forward.
-Nametag classification was fixed 2026-07-27 (NAMETAG_YOLO.md);
+Nametag classification was fixed 2026-07-27 (docs/NAMETAG_YOLO.md);
 what remains there is recall on tags the F1 info bubble covers — the bot's own
 coordinate readout eats a third of the remaining abstentions — and the
 detector's own false positives on street geometry, which is a YOLO issue, not

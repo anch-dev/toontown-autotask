@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import unittest
 
-from dashboard_ui import (
+from ttbot.paths import GRAPHS_JSON
+
+from ttbot.dashboard.dashboard_ui import (
     ACCENT,
     place_beside,
     DANGER,
@@ -21,8 +23,8 @@ from dashboard_ui import (
     progress_line,
     state_line,
 )
-from gag_stock import stock_from_pairs
-from mission_contracts import BotStatus
+from ttbot.tasks.gag_stock import stock_from_pairs
+from ttbot.mission.mission_contracts import BotStatus
 
 
 def _has_display() -> bool:
@@ -136,7 +138,7 @@ class StateAndAreaLineTests(unittest.TestCase):
 @unittest.skipUnless(HAS_DISPLAY, "no display available for Tk")
 class BotWindowTests(unittest.TestCase):
     def setUp(self):
-        from dashboard_ui import BotWindow
+        from ttbot.dashboard.dashboard_ui import BotWindow
 
         self.events = []
         # view_width=0 -> the view follows the pane, which is the live default.
@@ -150,8 +152,7 @@ class BotWindowTests(unittest.TestCase):
         self.addCleanup(self.window.destroy)
 
     def _options(self):
-        import bot_init
-
+        from ttbot.tasks import bot_init
         return bot_init.build_task_options(
             slots=[type("S", (), {"slot": 0, "occupied": False, "task": None})()],
             playground_graph="ttc", playground_name="Toontown Central",
@@ -165,10 +166,9 @@ class BotWindowTests(unittest.TestCase):
 
     def test_select_option_moves_the_dropdown_like_a_user(self):
         """--auto's pick has to BE the dropdown's pick; START reads it back."""
-        import bot_init
-
+        from ttbot.tasks import bot_init
         options = self._options()
-        extra = bot_init.hq_pickup_option(None, "graphs.json")
+        extra = bot_init.hq_pickup_option(None, str(GRAPHS_JSON))
         options = options + [extra]
         self.window.set_options(options)
         self.assertTrue(self.window.select_option(options[-1]))
@@ -287,7 +287,7 @@ class BotWindowTests(unittest.TestCase):
         self.assertGreater(large[0], small[0])
 
     def test_a_pinned_view_width_ignores_the_pane(self):
-        from dashboard_ui import BotWindow
+        from ttbot.dashboard.dashboard_ui import BotWindow
 
         pinned = BotWindow(title="pinned", view_width=640)
         self.addCleanup(pinned.destroy)
@@ -320,8 +320,7 @@ class BotWindowTests(unittest.TestCase):
         self.assertIn("Toontown Central", self.window.rows["area"].value["text"])
 
     def test_unresolvable_selection_explains_itself(self):
-        import bot_init
-
+        from ttbot.tasks import bot_init
         option = bot_init.hq_pickup_option(None)
         self.window.set_options([option])
         self.assertIn("cannot run", self.window.message["text"])

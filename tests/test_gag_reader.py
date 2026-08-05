@@ -8,12 +8,14 @@ unlocked in either track, and the sticky note agrees (13 + 12 = 25 = "25 / 25").
 from __future__ import annotations
 
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 
-import gag_reader
-from gag_stock import SQUIRT, THROW
+from ttbot.perception import gag_reader
+from ttbot.tasks.gag_stock import SQUIRT, THROW
 
-_REF_DIR = Path(__file__).with_name("reference_ui")
+_REF_DIR = REFERENCE_UI
 REFERENCE = _REF_DIR / "gag_page_schticker_book.png"
 REFERENCE_2 = _REF_DIR / "return_to_pg" / "map_button_highlighted.png"
 MAP_PAGE = (
@@ -202,8 +204,7 @@ class GagPageDetectionTests(unittest.TestCase):
         self.assertFalse(gag_reader.is_gag_page(np.zeros((600, 800, 3), np.uint8)))
 
     def test_the_gag_tab_is_the_fourth_in_the_strip(self):
-        import book_reset
-
+        from ttbot.recovery import book_reset
         self.assertEqual(gag_reader.GAG_TAB_FRAC, book_reset._tab_frac(4))
 
 
@@ -212,8 +213,7 @@ class SufficiencyIntegrationTests(unittest.TestCase):
     """The reader feeding the real preflight gate."""
 
     def test_preflight_lets_this_toon_start(self):
-        import preflight
-
+        from ttbot.tasks import preflight
         stock = gag_reader.read_gag_stock_from_frame(_load())
         option = type("O", (), {"runnable": True, "destination": None})()
         laff = type("L", (), {"current": 42, "maximum": 45})()
@@ -222,7 +222,7 @@ class SufficiencyIntegrationTests(unittest.TestCase):
 
     def test_one_unread_cell_still_degrades_toward_restocking(self):
         """A cell that cannot be read counts as 0, i.e. 'low', never 'fine'."""
-        from gag_stock import GagStock
+        from ttbot.tasks.gag_stock import GagStock
 
         stock = GagStock(counts={THROW: {1: 5, 3: 0}, SQUIRT: {1: 5, 3: 0}})
         self.assertFalse(stock.sufficient)
@@ -237,7 +237,7 @@ class SufficiencyIntegrationTests(unittest.TestCase):
         pouch far more often than an empty one -- and calling it low sends a
         stocked toon shopping in a loop.
         """
-        from gag_stock import GagStock
+        from ttbot.tasks.gag_stock import GagStock
 
         stock = GagStock(counts={THROW: {}, SQUIRT: {}})
         self.assertTrue(stock.sufficient)
@@ -303,7 +303,7 @@ class PerDigitMatchingTests(unittest.TestCase):
         It scores 0.52 per digit against 0.37 as a whole number, which is the
         difference between reading a freshly unlocked level and losing it.
         """
-        from laff_reader import _Atlas
+        from ttbot.perception.laff_reader import _Atlas
 
         frame = _load(TEN_GAGS)
         if frame is None:
@@ -398,8 +398,7 @@ class TwoDigitCountTests(unittest.TestCase):
                 self.assertGreaterEqual(score, gag_reader.MIN_DIGIT_CONFIDENCE)
 
     def test_this_toon_is_not_sent_to_the_gag_shop(self):
-        import preflight
-
+        from ttbot.tasks import preflight
         stock = gag_reader.read_gag_stock_from_frame(self.frame)
         option = type("O", (), {"runnable": True, "destination": None})()
         laff = type("L", (), {"current": 42, "maximum": 45})()
@@ -468,8 +467,7 @@ class EmptyBagTests(unittest.TestCase):
 
     def test_the_preflight_sends_this_toon_to_the_gag_shop(self):
         """The end of the chain, and the thing the user actually saw fail."""
-        import preflight
-
+        from ttbot.tasks import preflight
         option = type("O", (), {"runnable": True, "destination": None})()
         laff = type("L", (), {"current": 42, "maximum": 45})()
         result = preflight.evaluate(option=option, laff=laff, gags=self.stock)
@@ -523,7 +521,7 @@ class FreshlyUnlockedLevelTests(unittest.TestCase):
         """
         glyphs = _badge_glyphs(self.frame, gag_reader.TRACK_ROWS.index(SQUIRT), 2)
         self.assertEqual(len(glyphs), 1)
-        from laff_reader import _Atlas
+        from ttbot.perception.laff_reader import _Atlas
         _char, score = _Atlas.get().match_digit(glyphs[0])
         self.assertLess(score, gag_reader.MIN_DIGIT_CONFIDENCE)
 
@@ -534,8 +532,7 @@ class FreshlyUnlockedLevelTests(unittest.TestCase):
         self.assertEqual(self.stock.unread_tracks, [])
 
     def test_the_preflight_sends_this_toon_to_the_gag_shop(self):
-        import preflight
-
+        from ttbot.tasks import preflight
         option = type("O", (), {"runnable": True, "destination": None})()
         laff = type("L", (), {"current": 42, "maximum": 45})()
         result = preflight.evaluate(option=option, laff=laff, gags=self.stock)
@@ -606,8 +603,7 @@ class NearTieAbstainsTests(unittest.TestCase):
         """The deciding cells are unread, so preflight WARNS (FM-35)."""
         self.assertEqual(self.stock.unread_tracks, [THROW, SQUIRT])
         self.assertEqual(self.stock.describe(), "T3:? S3:?")
-        import preflight
-
+        from ttbot.tasks import preflight
         option = type("O", (), {"runnable": True, "destination": None})()
         laff = type("L", (), {"current": 26, "maximum": 26})()
         result = preflight.evaluate(option=option, laff=laff, gags=self.stock)

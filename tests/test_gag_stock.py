@@ -11,8 +11,8 @@ shop had every level-3 cell greyed out, and the trip went round again.  Live,
 
 import unittest
 
-import indoor_ui_actions as actions
-from gag_stock import SQUIRT, THROW, GagStock, stock_from_pairs
+from ttbot.indoor import indoor_ui_actions as actions
+from ttbot.tasks.gag_stock import SQUIRT, THROW, GagStock, stock_from_pairs
 
 
 class StockLevelTests(unittest.TestCase):

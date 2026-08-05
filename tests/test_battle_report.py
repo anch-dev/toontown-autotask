@@ -9,7 +9,7 @@ dependency it was written to avoid.
 
 import unittest
 
-from battle_report import (
+from ttbot.combat.battle_report import (
     CONF_CONTRADICTED,
     CONF_CORROBORATED,
     CONF_UNCHECKED,

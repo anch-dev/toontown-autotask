@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from graph_io import load_graph
-from graph_studio_state import StudioState
+from ttbot.navigation.graph_io import load_graph
+from tools.graph_studio_state import StudioState
 
 
 def write_fixture_file(path: Path) -> None:

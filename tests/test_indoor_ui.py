@@ -19,14 +19,15 @@ cover by checking the card boxes land where the cards are.
 """
 
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 
 import numpy as np
 
-import indoor_ui as ui
-import indoor_ui_actions as actions
-
-REF = Path(__file__).resolve().parent / "reference_ui"
+from ttbot.indoor import indoor_ui as ui
+from ttbot.indoor import indoor_ui_actions as actions
+REF = REFERENCE_UI
 INDOOR = REF / "indoor_ui"
 
 _HAVE_CV = True
@@ -763,13 +764,13 @@ class RestockOrderTests(unittest.TestCase):
         self.assertEqual(sum(restock.values()), 10)
 
     def test_a_stock_is_topped_up_not_refilled(self) -> None:
-        from gag_stock import stock_from_pairs
+        from ttbot.tasks.gag_stock import stock_from_pairs
         stock = stock_from_pairs(throw={3: 4}, squirt={3: 0})
         self.assertEqual(actions.restock_order(stock, target=5),
                          {("THROW", 3): 1, ("SQUIRT", 3): 5})
 
     def test_a_full_track_is_left_out_entirely(self) -> None:
-        from gag_stock import stock_from_pairs
+        from ttbot.tasks.gag_stock import stock_from_pairs
         stock = stock_from_pairs(throw={3: 9}, squirt={3: 5})
         self.assertEqual(actions.restock_order(stock, target=5), {})
 

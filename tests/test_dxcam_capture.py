@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from dxcam_capture import DXCamCapture
+from ttbot.capture.dxcam_capture import DXCamCapture
 
 
 class DXCamCaptureTests(unittest.TestCase):

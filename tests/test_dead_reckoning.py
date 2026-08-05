@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import unittest
 
-from dead_reckoning import (
+from ttbot.perception.dead_reckoning import (
     MAX_BLIND_SECONDS,
     TELEPORT_SLACK_UNITS,
     TELEPORT_SPEED_UNITS_S,
@@ -305,7 +305,7 @@ class KeyControllerMotionTests(unittest.TestCase):
     """``motion`` is what the reckoner believes; ``state`` is only intent."""
 
     def controller(self, *, enabled: bool):
-        from street_runtime import KeyController
+        from ttbot.mission.street_runtime import KeyController
 
         controller = KeyController(enabled=enabled)
         controller.state.update({"up": True, "left": True, "right": False})
@@ -334,7 +334,7 @@ class PerceptionBridgeTests(unittest.TestCase):
     """``Perception._bridge`` substitutes a reckoned pose for a lost fix."""
 
     def setUp(self):
-        from street_runtime import CoordinateFix, Perception
+        from ttbot.mission.street_runtime import CoordinateFix, Perception
 
         from unittest.mock import Mock
 
@@ -498,7 +498,7 @@ class FixRecordTests(unittest.TestCase):
     """Telemetry stays additive: new keys, no changed ones."""
 
     def test_record_carries_the_reckoning_flags(self):
-        from street_runtime import CoordinateFix, fix_record
+        from ttbot.mission.street_runtime import CoordinateFix, fix_record
 
         record = fix_record(
             CoordinateFix(

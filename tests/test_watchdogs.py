@@ -14,7 +14,7 @@ from __future__ import annotations
 import types
 import unittest
 
-from mission_contracts import (
+from ttbot.mission.mission_contracts import (
     ACQUIRING,
     ANOMALY_TARGET_STATE,
     DRIVING,
@@ -27,7 +27,7 @@ from mission_contracts import (
     HandlerResult,
     TickSnapshot,
 )
-from watchdogs import CoordsLostDetector, LowLaffDetector, StallDetector
+from ttbot.recovery.watchdogs import CoordsLostDetector, LowLaffDetector, StallDetector
 
 
 def snap(
@@ -452,7 +452,7 @@ class _FakeResetHandler(BaseStateHandler):
 
 class LowLaffResetEndToEndTests(unittest.TestCase):
     def _runner(self, handler, detector):
-        from navigate_mission import (
+        from ttbot.mission.navigate_mission import (
             Leg,
             LabelTarget,
             Mission,
@@ -512,8 +512,7 @@ class ArgparseTests(unittest.TestCase):
         import io
         from unittest import mock
 
-        import navigate_mission
-
+        from ttbot.mission import navigate_mission
         buf = io.StringIO()
         with mock.patch("sys.argv", ["navigate_mission.py", "--help"]):
             with contextlib.redirect_stdout(buf):

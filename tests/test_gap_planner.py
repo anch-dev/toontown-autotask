@@ -2,8 +2,8 @@ import random
 import unittest
 from dataclasses import dataclass
 
-from gap_planner import GapDecision, GapPlanner, SteeringContext
-from navigation import CorridorArea, NodeArea
+from ttbot.navigation.gap_planner import GapDecision, GapPlanner, SteeringContext
+from ttbot.navigation.navigation import CorridorArea, NodeArea
 
 
 @dataclass(frozen=True)

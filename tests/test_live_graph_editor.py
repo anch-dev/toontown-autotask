@@ -6,8 +6,8 @@ from pathlib import Path
 import cv2 as cv
 import networkx as nx
 
-from live_graph_editor import LiveGraphEditor
-from navigation_visualizer import GraphVisualizer
+from ttbot.navigation.live_graph_editor import LiveGraphEditor
+from ttbot.dashboard.navigation_visualizer import GraphVisualizer
 
 
 class LiveGraphEditorTests(unittest.TestCase):

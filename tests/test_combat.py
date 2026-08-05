@@ -20,30 +20,30 @@ import inspect
 import os
 import unittest
 
+from ttbot.paths import REFERENCE_UI
+
 import numpy as np
 
-import combat_vision as cv_mod
-from combat_vision import (
+from ttbot.combat import combat_vision as cv_mod
+from ttbot.combat.combat_vision import (
     BattleState, ButtonsState, CogState, SlotState, TrackState,
     CombatVision, CHOOSING, IN_BATTLE_WAITING, NOT_IN_BATTLE, TRACKS,
     read_cog_info_panel, detect_run_confirmation, read_total_gags,
 )
-from combat_actions import CombatActions
-from combat_policy import (
+from ttbot.combat.combat_actions import CombatActions
+from ttbot.combat.combat_policy import (
     CombatAction, SimpleTTCPolicy, ThrowSquirtPolicy,
     TOON_UP, THROW, SQUIRT, SOUND, DROP,
     ABSENT, EMPTY, STOCKED, UNKNOWN,
     attack_stock, cog_max_hit, plausible_laff, track_stock,
     MAX_PLAUSIBLE_MAX_LAFF, MIN_PLAUSIBLE_MAX_LAFF, UNKNOWN_COG_MAX_HIT,
 )
-from combat_controller import (
+from ttbot.combat.combat_controller import (
     BattleMachine, PhaseTracker, run_battle,
     EXIT_COORD_ROWS, coordinate_panel_readable,
 )
-import battle_report
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-REF = os.path.join(HERE, "reference_ui", "combat")
+from ttbot.combat import battle_report
+REF = os.path.join(str(REFERENCE_UI), "combat")
 
 TTR = os.path.join(REF, "ttr_screenshot_accurate.png")
 COG_INFO = os.path.join(REF, "cog_info_panel.png")
@@ -1422,7 +1422,7 @@ class SpentGagBookkeepingTests(unittest.TestCase):
         showed still says five -- exactly the staleness the decrement exists
         for, and exactly why only the spend AFTER the snapshot may be taken off.
         """
-        from battle_report import report_from_summary
+        from ttbot.combat.battle_report import report_from_summary
 
         report = report_from_summary(self._run(self.TWO_ROUNDS))
         self.assertTrue(report.won)
@@ -1624,7 +1624,7 @@ class WaitingForToonsTests(unittest.TestCase):
     CHOOSING is what made the controller re-click a gag it had already picked
     (live, 2026-07-26)."""
 
-    REF = os.path.join("reference_ui", "combat",
+    REF = os.path.join(str(REFERENCE_UI), "combat",
                        "ttr_waiting_for_other_toons.png")
 
     @unittest.skipUnless(os.path.exists(REF), "reference capture missing")
@@ -1642,13 +1642,13 @@ class WaitingForToonsTests(unittest.TestCase):
         self.assertIsNone(state.panel_bbox)
 
     @unittest.skipUnless(
-        os.path.exists(os.path.join("reference_ui", "combat",
+        os.path.exists(os.path.join(str(REFERENCE_UI), "combat",
                                     "ttr_screenshot_accurate.png")),
         "reference capture missing")
     def test_the_real_gag_panel_is_untouched(self):
         import cv2
 
-        frame = cv2.imread(os.path.join("reference_ui", "combat",
+        frame = cv2.imread(os.path.join(str(REFERENCE_UI), "combat",
                                         "ttr_screenshot_accurate.png"))
         bbox = cv_mod.find_panel(frame)
         self.assertFalse(cv_mod.is_waiting_panel(frame, bbox))
@@ -1838,7 +1838,7 @@ class RecordedBattleExitTests(unittest.TestCase):
 
     def _readings(self, stamps):
         import cv2 as cv2_mod
-        from street_runtime import CoordinateReader
+        from ttbot.mission.street_runtime import CoordinateReader
         reader = CoordinateReader()
         for stamp in stamps:
             path = os.path.join(self.RECORDING, f"rec_{stamp}.png")

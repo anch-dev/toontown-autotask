@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import scripted_tasks as st
-from task_reader import Location, Task
+from ttbot.tasks import scripted_tasks as st
+from ttbot.tasks.task_reader import Location, Task
 
 
 def _write(path: Path, obj, mtime_ns: int) -> None:
@@ -55,8 +55,8 @@ class TestRoundTrip(unittest.TestCase):
             st.task_from_json({"cog": "Flunky"})
 
     def test_example_file_parses(self):
-        doc = json.loads((Path(__file__).with_name(
-            "example_injected_task.json")).read_text())
+        doc = json.loads((Path(__file__).resolve().parent.parent / "scenarios"
+                          / "example_injected_task.json").read_text())
         tasks = st.tasks_from_document(doc)
         self.assertEqual(len(tasks), 2)
         self.assertEqual(tasks[0].kind, "DEFEAT_COG")

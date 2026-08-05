@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import unittest
 
-import preflight
-from gag_stock import SQUIRT, THROW, GagStock, stock_from_pairs
-from preflight import (
+from ttbot.paths import GRAPHS_JSON
+
+from ttbot.tasks import preflight
+from ttbot.tasks.gag_stock import SQUIRT, THROW, GagStock, stock_from_pairs
+from ttbot.tasks.preflight import (
     GAG_SHOP,
     GO,
     HEAL,
@@ -203,13 +205,13 @@ class EvaluateTests(unittest.TestCase):
 
 class PlanGagShopTests(unittest.TestCase):
     def test_unknown_playground_is_unavailable(self):
-        plan = plan_gag_shop(None, "graphs.json")
+        plan = plan_gag_shop(None, str(GRAPHS_JSON))
         self.assertFalse(plan.available)
         self.assertIn("unknown", plan.reason)
 
     def test_ttc_gag_shop_is_routable(self):
         """The TTC playground graph now carries a 'Gag Shop' door."""
-        plan = plan_gag_shop("ttc", "graphs.json")
+        plan = plan_gag_shop("ttc", str(GRAPHS_JSON))
         self.assertTrue(plan.available, plan.reason)
         self.assertEqual(plan.graph_key, "ttc")
         self.assertEqual(plan.building, "Gag Shop")
@@ -217,12 +219,12 @@ class PlanGagShopTests(unittest.TestCase):
 
     def test_a_graph_without_the_door_explains_how_to_fix_it(self):
         """Street graphs have no gag shop; the reason must be actionable."""
-        plan = plan_gag_shop("loopylane", "graphs.json")
+        plan = plan_gag_shop("loopylane", str(GRAPHS_JSON))
         self.assertFalse(plan.available)
         self.assertIn("Graph Studio", plan.reason)
 
     def test_finds_a_graphed_door_by_building_name(self):
-        plan = plan_gag_shop("ttc", "graphs.json", building="Toon HQ")
+        plan = plan_gag_shop("ttc", str(GRAPHS_JSON), building="Toon HQ")
         self.assertTrue(plan.available)
         self.assertEqual(plan.door_node, 11)
 
@@ -594,7 +596,7 @@ class UnreadableGagBagTests(unittest.TestCase):
     """
 
     def _stock(self, throw, squirt):
-        from gag_stock import stock_from_pairs
+        from ttbot.tasks.gag_stock import stock_from_pairs
         return stock_from_pairs(throw=throw, squirt=squirt)
 
     def test_an_unreadable_bag_starts_the_task(self) -> None:

@@ -1,15 +1,17 @@
 import unittest
+
+from ttbot.paths import GRAPHS_JSON
 from pathlib import Path
 
 import cv2 as cv
 import networkx as nx
 import numpy as np
 
-from cog_avoidance import AvoidanceState
-from door_avoidance import DoorGuard
-from graph_io import load_graph
-from navigation import ControlCommand, PathFollower
-from navigate_mission import (
+from ttbot.navigation.cog_avoidance import AvoidanceState
+from ttbot.navigation.door_avoidance import DoorGuard
+from ttbot.navigation.graph_io import load_graph
+from ttbot.navigation.navigation import ControlCommand, PathFollower
+from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     BookProgressProbe,
     DEFAULT_MISSION,
@@ -32,7 +34,7 @@ from navigate_mission import (
     slot_progress,
     task_on_page,
 )
-from street_runtime import (
+from ttbot.mission.street_runtime import (
     CogPipeline,
     CoordinateSmoother,
     bias_and_guard,
@@ -91,8 +93,8 @@ class BlackScreenTests(unittest.TestCase):
 class AdjacentWaypointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.loopylane = load_graph(Path("graphs.json"), "loopylane")
-        cls.ttc = load_graph(Path("graphs.json"), "ttc")
+        cls.loopylane = load_graph(GRAPHS_JSON, "loopylane")
+        cls.ttc = load_graph(GRAPHS_JSON, "ttc")
 
     def assert_is_street_waypoint_beside(self, graph, label: str) -> None:
         node = adjacent_waypoint(graph, label)
@@ -170,7 +172,7 @@ class MissionDefinitionTests(unittest.TestCase):
     def test_loopylane_loop_targets_resolve_against_real_graphs(self) -> None:
         mission = loopylane_loop()
         graphs = {
-            name: load_graph(Path("graphs.json"), name)
+            name: load_graph(GRAPHS_JSON, name)
             for name in {leg.graph_name for leg in mission.legs}
         }
         for leg in mission.legs:
@@ -216,7 +218,7 @@ class MissionDefinitionTests(unittest.TestCase):
 
     def test_loopylane_shuttle_targets_resolve_against_real_graphs(self) -> None:
         mission = loopylane_shuttle()
-        graph = load_graph(Path("graphs.json"), "loopylane")
+        graph = load_graph(GRAPHS_JSON, "loopylane")
         for leg in mission.legs:
             node = leg.target.resolve(graph)
             # Street legs must never target the tunnel itself: touching it
@@ -877,14 +879,14 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        from test_coordinate_detector import coordinate_panel, displaced_panel
+        from tests.test_coordinate_detector import coordinate_panel, displaced_panel
 
         self.displaced = displaced_panel()
         self.normal = coordinate_panel(in_frame=True)[0]
         self.now = 0.0
 
     def reader(self, **kwargs):
-        from street_runtime import CoordinateReader
+        from ttbot.mission.street_runtime import CoordinateReader
 
         return CoordinateReader(clock=lambda: self.now, **kwargs)
 
@@ -968,7 +970,7 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         can tell. The bubble really is up there and the search really does find
         it; refusing to key it is the only honest answer.
         """
-        from test_coordinate_detector import displaced_panel
+        from tests.test_coordinate_detector import displaced_panel
 
         # oy=-14 with font_size 14: the x row spans y -15..-1 and is gone
         # entirely, the y row starts at 0, and the paper's top is off-frame --
@@ -982,7 +984,7 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
 
     def test_a_panel_clear_of_the_top_is_still_adopted(self) -> None:
         """The control for the rule above: one row lower and it reads."""
-        from test_coordinate_detector import displaced_panel
+        from tests.test_coordinate_detector import displaced_panel
 
         low = displaced_panel(origin=(406, 30))
         reader = self.reader()
@@ -1400,8 +1402,8 @@ class DoorGuardIntegrationTests(unittest.TestCase):
         # A blocking cog dead ahead with a door ahead-LEFT: the planner's
         # door wedge removes the left gap, so the escape goes right — the
         # behavior escape-side shaping used to bolt on at the seam.
-        from cog_avoidance import CogAvoider
-        from street_runtime import build_steering_context
+        from ttbot.navigation.cog_avoidance import CogAvoider
+        from ttbot.mission.street_runtime import build_steering_context
 
         graph = self.door_graph()
         graph.nodes[2]["pos"] = (38.0, 6.0)  # door ahead-left of the toon
@@ -1457,7 +1459,7 @@ class DoorGuardIntegrationTests(unittest.TestCase):
         # OCR heading is frozen at 172.1 while the toon drives straight at
         # door 25 ("Sidesplitter's Mending"). The exempted leg target is
         # the real one (waypoint beside mml-tunnel).
-        graph = load_graph(Path("graphs.json"), "loopylane-danger")
+        graph = load_graph(GRAPHS_JSON, "loopylane-danger")
         target = adjacent_waypoint(graph, "mml-tunnel")
         guard = DoorGuard()
         state = None
@@ -1547,7 +1549,7 @@ class RuntimeMissionSwapTests(unittest.TestCase):
         return runner
 
     def test_load_mission_resets_to_acquiring_leg_zero(self) -> None:
-        from navigate_mission import HomeTarget, Leg, LabelTarget, Mission
+        from ttbot.mission.navigate_mission import HomeTarget, Leg, LabelTarget, Mission
 
         runner = self._driving_runner()
         runner.leg_index = 1
@@ -1590,7 +1592,7 @@ class RuntimeMissionSwapTests(unittest.TestCase):
 
 class LegHomeTargetTests(unittest.TestCase):
     def test_home_target_defaults_none_and_is_additive(self) -> None:
-        from navigate_mission import HomeTarget, Leg, NodeTarget
+        from ttbot.mission.navigate_mission import HomeTarget, Leg, NodeTarget
 
         plain = Leg("loopylane", NodeTarget(32, "Bottled Cans"))
         self.assertIsNone(plain.home_target)
@@ -1943,7 +1945,9 @@ class PerfCounterClosureTests(unittest.TestCase):
     def test_every_perf_counter_render_tick_writes_is_nonlocal(self) -> None:
         import ast
 
-        tree = ast.parse(Path("navigate_mission.py").read_text())
+        from ttbot.mission import navigate_mission
+
+        tree = ast.parse(Path(navigate_mission.__file__).read_text())
         main = next(
             node for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == "main"

@@ -21,15 +21,15 @@ from __future__ import annotations
 
 import unittest
 
-import street_runtime
-from mission_contracts import (
+from ttbot.mission import street_runtime
+from ttbot.mission.mission_contracts import (
     AnomalyEvent,
     AnomalyKind,
     BaseStateHandler,
     HandlerResult,
     TickSnapshot,
 )
-from navigate_mission import (
+from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     Leg,
     Mission,

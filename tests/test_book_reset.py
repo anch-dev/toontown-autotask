@@ -8,21 +8,23 @@ end-to-end OCR golden is skipped when PaddleOCR is unavailable.
 
 import os
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from unittest import mock
 
 import numpy as np
 
-import book_reset as br
-from mission_contracts import (
+from ttbot.recovery import book_reset as br
+from ttbot.mission.mission_contracts import (
     BaseStateHandler, HandlerResult, StateHandler, TickSnapshot,
 )
 
-REF_DIR = os.path.join(os.path.dirname(__file__), "reference_ui", "return_to_pg")
+REF_DIR = os.path.join(str(REFERENCE_UI), "return_to_pg")
 MAP_IMG = os.path.join(REF_DIR, "ttr-screenshot-Fri-Jul-24-06-16-40-2026-26467.png")
 STREET_IMG = os.path.join(REF_DIR, "ttr-screenshot-Thu-Jul-16-23-27-35-2026-136370.png")
 # Two captures of the book open on the GAG page -- the page the discriminator
 # used to mistake for the map page (see GagPageIsNotTheMapPage below).
-GAG_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+GAG_IMG = os.path.join(str(REFERENCE_UI),
                        "gag_page_schticker_book.png")
 GAG_IMG_2 = os.path.join(REF_DIR, "map_button_highlighted.png")
 # The map page as seen FROM the playground: only "Go Home" is drawn, because
@@ -37,18 +39,18 @@ BATTLE_WAIT_IMG = os.path.join(REF_DIR, "battle_wait_options_in_corner.png")
 # dismissal clicks is panel chrome shared by all of them: the GAMEPLAY capture
 # the template was harvested from, and an AUDIO-tab frame recorded live
 # (recordings/20260731-080415).
-SETTINGS_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+SETTINGS_IMG = os.path.join(str(REFERENCE_UI),
                             "settings_page.png")
 SETTINGS_AUDIO_IMG = os.path.join(REF_DIR, "settings_page_audio_tab.png")
 # The book icon in both corner states (template sources), and the estate
 # frame whose low-contrast icon (green book on green grass) the old unmasked
 # matcher scored 0.35 -- the live "failed to read the shticker book" case the
 # masked matcher exists for.
-SHTICKER_CLOSED_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+SHTICKER_CLOSED_IMG = os.path.join(str(REFERENCE_UI),
                                    "shticker_closed.png")
-SHTICKER_HOVER_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+SHTICKER_HOVER_IMG = os.path.join(str(REFERENCE_UI),
                                   "shticker_mouse_hovering.png")
-SHTICKER_ESTATE_IMG = os.path.join(os.path.dirname(__file__), "reference_ui",
+SHTICKER_ESTATE_IMG = os.path.join(str(REFERENCE_UI),
                                    "bot_failed_read_shticker.png")
 
 try:
@@ -315,8 +317,7 @@ class TestLocationOcrSharesTaskReaderEngine(unittest.TestCase):
     startup warm-up only covers the shared engine."""
 
     def test_read_lines_routes_through_shared_predict(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         fake_results = [{
             "rec_texts": ["Punchline Place", "You are in: Toontown Central"],
             "rec_scores": [0.9, 0.9],
@@ -332,8 +333,7 @@ class TestLocationOcrSharesTaskReaderEngine(unittest.TestCase):
                                  "Punchline Place"])
 
     def test_get_engine_delegates_to_task_reader(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         sentinel = object()
         with mock.patch.object(tr.PaddleOcrReader, "_get_engine",
                                return_value=sentinel), \

@@ -18,8 +18,8 @@ import unittest
 
 import networkx as nx
 
-from localization_recovery import LocalizationRecovery, PlanFailedDetector
-from mission_contracts import (
+from ttbot.recovery.localization_recovery import LocalizationRecovery, PlanFailedDetector
+from ttbot.mission.mission_contracts import (
     AnomalyEvent,
     AnomalyKind,
     ANOMALY_TARGET_STATE,
@@ -30,8 +30,8 @@ from mission_contracts import (
     wiggle_pulse,
     wiggle_sweep,
 )
-from navigation import GraphPlanner, OffGraphError
-from navigate_mission import (
+from ttbot.navigation.navigation import GraphPlanner, OffGraphError
+from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     Leg,
     Mission,

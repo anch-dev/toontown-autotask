@@ -17,13 +17,14 @@ offline test can check.
 """
 
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 
 import numpy as np
 
-import fishing_aim as fa
-
-REF = Path(__file__).resolve().parent / "reference_ui"
+from ttbot.fishing import fishing_aim as fa
+REF = REFERENCE_UI
 FISHING = REF / "fishing"
 
 _HAVE_CV = True
@@ -207,7 +208,7 @@ class CalibrationTests(unittest.TestCase):
         from pathlib import Path
 
         casts = json.loads(
-            (Path(fa.__file__).resolve().parent / "reference_ui" / "fishing"
+            (REFERENCE_UI / "fishing"
              / "live_casts_20260805.json").read_text())["casts"]
         origin = np.array(fa.CAST_CENTER_REF, float)
         release = np.array([c["release"] for c in casts], float) - origin

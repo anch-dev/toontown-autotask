@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-import building_exit
-from building_exit import BuildingExitWatcher
+from ttbot.indoor import building_exit
+from ttbot.indoor.building_exit import BuildingExitWatcher
 
 
 class BuildingExitWatcherTests(unittest.TestCase):

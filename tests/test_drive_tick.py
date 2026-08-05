@@ -19,9 +19,9 @@ import unittest
 
 import networkx as nx
 
-from mission_contracts import PlanFailure
-from navigation import ControlCommand, GraphPlanner
-from navigate_mission import (
+from ttbot.mission.mission_contracts import PlanFailure
+from ttbot.navigation.navigation import ControlCommand, GraphPlanner
+from ttbot.mission.navigate_mission import (
     Directive,
     DoorEntry,
     DrivingState,

@@ -17,7 +17,7 @@ import unittest
 import networkx as nx
 import numpy as np
 
-from navigation_visualizer import GraphVisualizer
+from ttbot.dashboard.navigation_visualizer import GraphVisualizer
 
 
 def _visualizer(**kwargs) -> GraphVisualizer:

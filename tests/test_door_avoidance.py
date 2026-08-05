@@ -2,8 +2,8 @@ import unittest
 
 import networkx as nx
 
-from door_avoidance import DoorGuard, DoorGuardState, apply_door_guard
-from navigation import ControlCommand, PathFollower
+from ttbot.navigation.door_avoidance import DoorGuard, DoorGuardState, apply_door_guard
+from ttbot.navigation.navigation import ControlCommand, PathFollower
 
 
 # Game heading 270 faces math 0 degrees (+X); see game_heading_to_math.
@@ -363,7 +363,7 @@ class DoorWedgeSeamTests(unittest.TestCase):
     """
 
     def test_steering_context_carries_the_guarded_door_positions(self) -> None:
-        from street_runtime import build_steering_context
+        from ttbot.mission.street_runtime import build_steering_context
 
         graph = street_graph()
         position = (30.0, 0.0)
@@ -379,7 +379,7 @@ class DoorWedgeSeamTests(unittest.TestCase):
         self.assertEqual(context.route_heading_error, base.heading_error)
 
     def test_missing_guard_state_yields_no_door_wedges(self) -> None:
-        from street_runtime import build_steering_context
+        from ttbot.mission.street_runtime import build_steering_context
 
         follower = PathFollower(((0.0, 0.0), (60.0, 0.0)))
         base = follower.update((30.0, 0.0), FACING_PLUS_X)

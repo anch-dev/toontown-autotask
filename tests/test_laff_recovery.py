@@ -11,8 +11,8 @@ from __future__ import annotations
 import types
 import unittest
 
-from laff_recovery import LaffRecovery, LaffWatch, heals_at
-from mission_contracts import (
+from ttbot.recovery.laff_recovery import LaffRecovery, LaffWatch, heals_at
+from ttbot.mission.mission_contracts import (
     DRIVING,
     RECOVER_LAFF,
     AnomalyEvent,
@@ -85,8 +85,7 @@ class HealsAtTests(unittest.TestCase):
         """HEALING_GRAPHS mirrors task_missions.PLAYGROUND_GRAPHS by hand
         (this module stays stdlib-only), so a new playground must not silently
         become a place the bot believes it cannot heal."""
-        import task_missions
-
+        from ttbot.mission import task_missions
         for key in task_missions.PLAYGROUND_GRAPHS:
             self.assertIs(heals_at(key), True, key)
 
@@ -262,7 +261,7 @@ class _OneShotLowLaff:
 
 class HealingFlowTests(unittest.TestCase):
     def _runner(self, dial):
-        from navigate_mission import (
+        from ttbot.mission.navigate_mission import (
             LabelTarget,
             Leg,
             Mission,
@@ -283,7 +282,7 @@ class HealingFlowTests(unittest.TestCase):
         return runner, MissionRunner, Observation
 
     def test_the_state_is_dispatched_and_has_a_status_line(self) -> None:
-        from navigate_mission import MissionRunner
+        from ttbot.mission.navigate_mission import MissionRunner
 
         self.assertIn(MissionRunner.RECOVER_LAFF, MissionRunner.HANDLER_STATES)
         self.assertIn(MissionRunner.RECOVER_LAFF, MissionRunner.STATUS)

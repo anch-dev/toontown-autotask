@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mission_contracts import (
+from ttbot.mission.mission_contracts import (
     AnomalyEvent,
     AnomalyKind,
     BaseStateHandler,
@@ -27,7 +27,7 @@ from mission_contracts import (
     HandlerResult,
     TickSnapshot,
 )
-from navigate_mission import (
+from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     CurrentArea,
     Leg,
@@ -38,7 +38,7 @@ from navigate_mission import (
     dashboard_graph_key,
     loopylane_loop,
 )
-from navigation_visualizer import area_status_text
+from ttbot.dashboard.navigation_visualizer import area_status_text
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +302,7 @@ class StatusExposureTests(unittest.TestCase):
 
 class TelemetryTests(unittest.TestCase):
     def test_current_area_round_trips_in_telemetry(self) -> None:
-        from street_runtime import RunRecorder
+        from ttbot.mission.street_runtime import RunRecorder
 
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "rec"
@@ -392,7 +392,7 @@ class ObservationsOutrankGuesses(unittest.TestCase):
         self.assertEqual(r.current_area.source, CurrentArea.SOURCE_RESET)
 
     def test_the_dashboard_row_keeps_the_sub_location(self):
-        from dashboard_ui import area_line
+        from ttbot.dashboard.dashboard_ui import area_line
 
         r = self.observed(self.runner())
         r.load_mission(self.mission(["loopylane"]))

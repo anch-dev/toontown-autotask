@@ -13,7 +13,7 @@ import unittest.mock
 import cv2 as cv
 import numpy as np
 
-from dashboard_cv import (
+from ttbot.dashboard.dashboard_cv import (
     MAX_TASK_ROWS,
     PANEL_WIDTH,
     CvBotWindow,
@@ -24,7 +24,7 @@ from dashboard_cv import (
     hit_test,
     panel_layout,
 )
-from dashboard_ui import ACCENT, FG, MUTED
+from ttbot.dashboard.dashboard_ui import ACCENT, FG, MUTED
 
 
 class Option:

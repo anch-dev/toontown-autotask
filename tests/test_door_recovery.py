@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from mission_contracts import (
+from ttbot.mission.mission_contracts import (
     ACQUIRING,
     DRIVING,
     ENTERING_TUNNEL,
@@ -17,7 +17,7 @@ from mission_contracts import (
     HandlerResult,
     TickSnapshot,
 )
-from door_recovery import DoorRecoveryHandler, WrongInteriorDetector
+from ttbot.recovery.door_recovery import DoorRecoveryHandler, WrongInteriorDetector
 
 
 def snap(

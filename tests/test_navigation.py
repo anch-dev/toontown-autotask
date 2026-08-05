@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import patch
 
-from navigate_ttc import HeadingCache, KeyController, load_graph
-from coordinate_detector import CoordinateDetector
-from navigation import (
+from ttbot.mission.navigate_ttc import HeadingCache, KeyController, load_graph
+from ttbot.perception.coordinate_detector import CoordinateDetector
+from ttbot.navigation.navigation import (
     ControlCommand,
     CorridorArea,
     GraphPlanner,
@@ -11,8 +11,8 @@ from navigation import (
     PathFollower,
     advance_simulation,
 )
-from navigation_visualizer import GraphVisualizer
-from test_coordinate_detector import coordinate_panel
+from ttbot.dashboard.navigation_visualizer import GraphVisualizer
+from tests.test_coordinate_detector import coordinate_panel
 
 
 class TTCNavigationTests(unittest.TestCase):
@@ -180,7 +180,7 @@ class TTCNavigationTests(unittest.TestCase):
         command = follower.update((94.0, 0.0), 270.0)
         self.assertTrue(command.arrived)
 
-    @patch("navigate_ttc.pg.keyDown")
+    @patch("ttbot.mission.navigate_ttc.pg.keyDown")
     def test_controller_reasserts_a_held_key(self, key_down) -> None:
         controller = KeyController(enabled=True)
         command = ControlCommand(
@@ -211,8 +211,8 @@ class TTCNavigationTests(unittest.TestCase):
                 segment_index=0,
             )
 
-        with patch("navigate_ttc.pg.keyDown") as key_down, patch(
-            "navigate_ttc.pg.keyUp"
+        with patch("ttbot.mission.navigate_ttc.pg.keyDown") as key_down, patch(
+            "ttbot.mission.navigate_ttc.pg.keyUp"
         ) as key_up:
             controller = KeyController(enabled=True)
             controller.apply(command(True))
@@ -362,9 +362,9 @@ class TTCNavigationTests(unittest.TestCase):
 
 import networkx as nx
 
-from navigation import GraphPlanner as _GraphPlanner  # noqa: E402
-from navigation import distance as _distance  # noqa: E402
-from navigation import door_standoff as _door_standoff  # noqa: E402
+from ttbot.navigation.navigation import GraphPlanner as _GraphPlanner  # noqa: E402
+from ttbot.navigation.navigation import distance as _distance  # noqa: E402
+from ttbot.navigation.navigation import door_standoff as _door_standoff  # noqa: E402
 
 
 def _door_street_graph() -> nx.Graph:

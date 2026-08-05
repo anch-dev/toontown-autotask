@@ -67,9 +67,11 @@ task-kind independent.
 from __future__ import annotations
 
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 
-_BOOK_DIR = Path(__file__).with_name("reference_ui") / "tasks_book"
+_BOOK_DIR = REFERENCE_UI / "tasks_book"
 REFERENCE = _BOOK_DIR / "toontasks_1_visit.png"
 SECOND_VISIT_REFERENCE = _BOOK_DIR / "toontasks_1_visit_2.png"
 COMPLETE_REFERENCE = _BOOK_DIR / "toontasks_1_complete.png"
@@ -100,13 +102,11 @@ class DetectTaskCardsTests(unittest.TestCase):
         self.assertIsNotNone(self.frame)
 
     def test_finds_exactly_the_one_card(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         self.assertEqual(len(tr.detect_task_cards(self.frame)), 1)
 
     def test_card_box_matches_the_measured_poster(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         (x0, y0, x1, y1) = tr.detect_task_cards(self.frame)[0]
         self.assertAlmostEqual(x0, 142, delta=8)
         self.assertAlmostEqual(y0, 105, delta=8)
@@ -115,15 +115,13 @@ class DetectTaskCardsTests(unittest.TestCase):
 
     def test_the_old_red_badge_locator_finds_nothing_here(self):
         """Why this module exists: a VISIT card carries no quantity badge."""
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         self.assertEqual(len(tr.detect_slot_markers(self.frame)), 0)
 
     def test_empty_and_none_frames_are_safe(self):
         import numpy as np
 
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         self.assertEqual(tr.detect_task_cards(None), [])
         self.assertEqual(
             tr.detect_task_cards(np.zeros((600, 800, 3), np.uint8)), []
@@ -133,10 +131,9 @@ class DetectTaskCardsTests(unittest.TestCase):
         """The map page is a picture, not posters."""
         import cv2 as cv
 
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         other = (
-            Path(__file__).with_name("reference_ui") / "return_to_pg"
+            REFERENCE_UI / "return_to_pg"
             / "map_page_in_playground.png"
         )
         if not other.exists():
@@ -150,8 +147,7 @@ class ReadTaskPageTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.slots = tr.read_task_page(_load())
         except Exception as exc:                # no OCR backend installed
@@ -199,8 +195,7 @@ class PostOfficeVisitTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.slots = tr.read_task_page(_load(POST_OFFICE_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -222,8 +217,7 @@ class PostOfficeVisitTests(unittest.TestCase):
         self.assertEqual(task.location.playground, "Toontown Central")
 
     def test_resolves_to_the_loopylane_door(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.slots[0].task)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.street, "loopylane")
@@ -262,8 +256,7 @@ class SecondCaptureOfTheSameVisitTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.slots = tr.read_task_page(_load(SECOND_VISIT_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -278,8 +271,7 @@ class SecondCaptureOfTheSameVisitTests(unittest.TestCase):
         self.assertIsNone(task.cog)
 
     def test_parses_identically_to_the_first_capture(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         first = tr.read_task_page(_load(REFERENCE))[0].task
         second = self.slots[0].task
         for field in ("kind", "npc", "cog", "raw_lines"):
@@ -289,8 +281,7 @@ class SecondCaptureOfTheSameVisitTests(unittest.TestCase):
 
     def test_the_header_vote_is_no_longer_a_tie(self):
         """What actually broke: the margin, not the winner."""
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         classifier = tr.HeaderClassifier()
         card = tr.normalize_card(
             _load(SECOND_VISIT_REFERENCE)[105:277, 142:386])
@@ -321,9 +312,8 @@ class HeaderTemplateCoverageTests(unittest.TestCase):
     def test_the_defeat_fixture_needs_the_coverage_rule(self):
         import cv2 as cv
 
-        import task_reader as tr
-
-        webp = (Path(__file__).with_name("reference_ui") / "tasks"
+        from ttbot.tasks import task_reader as tr
+        webp = (REFERENCE_UI / "tasks"
                 / "25-10-11_toonnewshascompetition.webp")
         if not webp.is_file():
             self.skipTest("DEFEAT fixture missing")
@@ -342,9 +332,8 @@ class HeaderTemplateCoverageTests(unittest.TestCase):
         """No candidate spans `visit_blake_ice`; the width evidence is void."""
         import cv2 as cv
 
-        import task_reader as tr
-
-        webp = (Path(__file__).with_name("reference_ui") / "tasks"
+        from ttbot.tasks import task_reader as tr
+        webp = (REFERENCE_UI / "tasks"
                 / "25-10-11_toonnewshascompetition.webp")
         if not webp.is_file():
             self.skipTest("VISIT fixture missing")
@@ -371,8 +360,7 @@ class CompletedTaskCardTests(unittest.TestCase):
         self.assertIsNotNone(self.frame)
 
     def test_the_green_poster_is_found(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         boxes = tr.detect_task_cards(self.frame)
         self.assertEqual(len(boxes), 1)
         (x0, y0, x1, y1) = boxes[0]
@@ -382,13 +370,12 @@ class CompletedTaskCardTests(unittest.TestCase):
         self.assertAlmostEqual(y1 - y0, 172, delta=12)
 
     def test_the_page_is_recognised_as_the_tasks_page(self):
-        from live_task_reader import is_tasks_page
+        from ttbot.tasks.live_task_reader import is_tasks_page
 
         self.assertTrue(is_tasks_page(self.frame))
 
     def test_the_card_reads_as_a_completed_task(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             slots = tr.read_task_page(self.frame)
         except Exception as exc:                # no OCR backend installed
@@ -413,8 +400,7 @@ class GenericRecoverCardTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.slots = tr.read_task_page(_load(RECOVER_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -442,8 +428,7 @@ class GenericRecoverCardTests(unittest.TestCase):
         self.assertTrue(self.task.location.anywhere)
 
     def test_it_resolves_to_a_generic_hunt_on_a_graphed_street(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.task)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.target_kind, task_resolver.COG)
@@ -457,9 +442,8 @@ class GenericRecoverCardTests(unittest.TestCase):
 
     def test_the_plan_knows_its_count_is_not_evidence(self):
         """No count on the card: only the book may end the hunt."""
-        import task_missions
-        import task_resolver
-
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.task)
         plan = task_missions.build_task_mission(dest, start_on_street=False)
         self.assertFalse(plan.count_known)
@@ -480,8 +464,7 @@ class CompletedAtANamedBuildingTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             slots = tr.read_task_page(_load(COMPLETE_BUILDING_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -504,8 +487,7 @@ class CompletedAtANamedBuildingTests(unittest.TestCase):
         self.assertEqual(self.task.location.playground, "Toontown Central")
 
     def test_it_resolves_to_that_buildings_door(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.task)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.target_kind, task_resolver.DOOR)
@@ -514,9 +496,8 @@ class CompletedAtANamedBuildingTests(unittest.TestCase):
         self.assertIsNotNone(dest.door_node)
 
     def test_it_plans_a_drivable_door_mission(self):
-        import task_missions
-        import task_resolver
-
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
         plan = task_missions.build_task_mission(
             task_resolver.resolve(self.task),
             start_on_street=True, current_graph="loopylane",
@@ -542,8 +523,7 @@ class DeliverCardTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             slots = tr.read_task_page(_load(DELIVER_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -574,8 +554,7 @@ class DeliverCardTests(unittest.TestCase):
         self.assertEqual(len(self.task.raw_lines), 7)
 
     def test_it_resolves_to_that_buildings_door(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.task)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.target_kind, task_resolver.DOOR)
@@ -583,9 +562,8 @@ class DeliverCardTests(unittest.TestCase):
         self.assertEqual(dest.building, "Professor Wiggle's House of Giggles")
 
     def test_it_plans_the_same_door_mission_a_visit_would(self):
-        import task_missions
-        import task_resolver
-
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
         plan = task_missions.build_task_mission(
             task_resolver.resolve(self.task),
             start_on_street=True, current_graph="punchlineplace",
@@ -614,8 +592,7 @@ class TwoCardPageTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.slots = tr.read_task_page(_load(TWO_CARD_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -624,16 +601,14 @@ class TwoCardPageTests(unittest.TestCase):
             raise unittest.SkipTest("both cards did not read")
 
     def test_both_posters_are_found_top_to_bottom(self):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         boxes = tr.detect_task_cards(_load(TWO_CARD_REFERENCE))
         self.assertEqual(len(boxes), 2)
         self.assertLess(boxes[0][1], boxes[1][1])
 
     def test_the_grey_cog_portrait_is_detected_as_an_icon(self):
         """The root cause: a desaturated portrait is a HOLE in its square."""
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         frame = _load(TWO_CARD_REFERENCE)
         box = tr.detect_task_cards(frame)[1]
         card = tr.normalize_card(frame[box[1]:box[3], box[0]:box[2]])
@@ -657,8 +632,7 @@ class TwoCardPageTests(unittest.TestCase):
         self.assertIn("from:", self.slots[1].task.raw_lines)
 
     def test_it_hunts_cashbots_and_not_every_cog(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.slots[1].task)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.target_kind, task_resolver.COG)
@@ -672,9 +646,8 @@ class TwoCardPageTests(unittest.TestCase):
 
     def test_a_counted_recover_verifies_on_its_own_progress_bar(self):
         """Unlike the single-item one: this card prints "0 of 5 recovered"."""
-        import task_missions
-        import task_resolver
-
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
         plan = task_missions.build_task_mission(
             task_resolver.resolve(self.slots[1].task),
             start_on_street=True, current_graph="punchlineplace",
@@ -713,8 +686,7 @@ class PartlyFilledProgressBarTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             cls.pages = [
                 tr.read_task_page(_load(p)) for p in PART_FILLED_REFERENCES
@@ -749,8 +721,7 @@ class PartlyFilledProgressBarTests(unittest.TestCase):
             self.assertEqual(len(task.raw_lines), 4, task.raw_lines)
 
     def test_it_hunts_cashbots_and_not_every_cog(self):
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         for task in self.wanted:
             dest = task_resolver.resolve(task)
             self.assertTrue(dest.resolvable, dest.reason)
@@ -762,9 +733,8 @@ class PartlyFilledProgressBarTests(unittest.TestCase):
 
     def test_the_hunt_starts_from_what_the_card_already_banks(self):
         """The executor's tally is seeded from the bar, not from zero."""
-        import task_missions
-        import task_resolver
-
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
         for task, banked in zip(self.wanted, (1, 2)):
             plan = task_missions.build_task_mission(
                 task_resolver.resolve(task),
@@ -794,8 +764,7 @@ class RecoverByActivityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         try:
             slots = tr.read_task_page(_load(FISHING_REFERENCE))
         except Exception as exc:                # no OCR backend installed
@@ -819,9 +788,8 @@ class RecoverByActivityTests(unittest.TestCase):
         """
         import copy
 
-        import task_reader as tr
-        import task_resolver
-
+        from ttbot.tasks import task_reader as tr
+        from ttbot.tasks import task_resolver
         other = copy.deepcopy(self.task)
         other.activity = "Gardening"
         other.supported = other.activity in tr.vocab.SUPPORTED_ACTIVITIES
@@ -847,8 +815,7 @@ class RecoverByActivityTests(unittest.TestCase):
         two nodes, and a refusal names the label a human has to go and graph.
         Asserting only one of those would break the day the pond is graphed.
         """
-        import task_resolver
-
+        from ttbot.tasks import task_resolver
         dest = task_resolver.resolve(self.task)
         self.assertEqual(dest.target_kind, task_resolver.DOCK)
         if dest.resolvable:
@@ -859,8 +826,7 @@ class RecoverByActivityTests(unittest.TestCase):
             self.assertIn("Graph Studio", dest.reason)
 
     def test_it_round_trips_through_the_injection_schema(self):
-        import scripted_tasks
-
+        from ttbot.tasks import scripted_tasks
         back = scripted_tasks.task_from_json(
             scripted_tasks.task_to_json(self.task))
         self.assertEqual(back.kind, "RECOVER_ACTIVITY")
@@ -872,14 +838,14 @@ class TasksPagePredicateTests(unittest.TestCase):
     def test_is_tasks_page_is_false_on_a_blank_frame(self):
         import numpy as np
 
-        from live_task_reader import is_tasks_page
+        from ttbot.tasks.live_task_reader import is_tasks_page
 
         self.assertFalse(is_tasks_page(None))
         self.assertFalse(is_tasks_page(np.zeros((600, 800, 3), np.uint8)))
 
     @unittest.skipUnless(REFERENCE.exists(), "ToonTasks page capture missing")
     def test_is_tasks_page_is_true_on_the_real_page(self):
-        from live_task_reader import is_tasks_page
+        from ttbot.tasks.live_task_reader import is_tasks_page
 
         self.assertTrue(is_tasks_page(_load()))
 
@@ -887,9 +853,9 @@ class TasksPagePredicateTests(unittest.TestCase):
         """The predicate must not let _click_until stop on the wrong page."""
         import cv2 as cv
 
-        from live_task_reader import is_tasks_page
+        from ttbot.tasks.live_task_reader import is_tasks_page
 
-        ui = Path(__file__).with_name("reference_ui")
+        ui = REFERENCE_UI
         others = [
             ui / "gag_page_schticker_book.png",
             ui / "return_to_pg" / "map_page_in_playground.png",
@@ -917,8 +883,7 @@ class PosterColourTests(unittest.TestCase):
     """
 
     def _classify(self, path):
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         return [is_complete for _box, is_complete in
                 tr.classify_posters(_load(path))]
 
@@ -941,8 +906,7 @@ class PosterColourTests(unittest.TestCase):
     def test_empty_and_none_frames_are_safe(self):
         import numpy as np
 
-        import task_reader as tr
-
+        from ttbot.tasks import task_reader as tr
         self.assertEqual(tr.classify_posters(None), [])
         self.assertEqual(
             tr.classify_posters(np.zeros((600, 800, 3), np.uint8)), [])

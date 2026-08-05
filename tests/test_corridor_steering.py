@@ -1,8 +1,8 @@
 import unittest
 
-from cog_avoidance import DetectionThreat
+from ttbot.navigation.cog_avoidance import DetectionThreat
 from corridor_geometry import CorridorNodeSquare, CorridorSegment, StreetCorridor
-from corridor_steering import CorridorSteeringPolicy, advance_route_region
+from ttbot.navigation.corridor_steering import CorridorSteeringPolicy, advance_route_region
 
 
 def threat(*, offset=0.0, strength=1.0, blocking=False):

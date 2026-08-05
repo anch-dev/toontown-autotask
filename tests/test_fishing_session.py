@@ -13,9 +13,7 @@ import unittest
 from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
 
-import fishing_session as fs
-
-
+from ttbot.fishing import fishing_session as fs
 @dataclass(frozen=True)
 class Blob:
     center: Tuple[int, int]
@@ -424,8 +422,7 @@ class SellStopTests(unittest.TestCase):
 class VocabularyTests(unittest.TestCase):
     def test_the_two_mouse_actions_are_namespaced_for_the_relay(self):
         """`navigate_mission` routes on membership, so they must not collide."""
-        import npc_interaction
-
+        from ttbot.indoor import npc_interaction
         self.assertEqual(set(fs.UI_ACTIONS), {fs.CAST, fs.CLICK})
         overlap = set(fs.UI_ACTIONS) & {
             npc_interaction.ADVANCE_DIALOGUE,

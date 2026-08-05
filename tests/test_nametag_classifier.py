@@ -12,8 +12,8 @@ import cv2 as cv
 import numpy as np
 from PIL import Image
 
-from generate_nametags import COGS, render_nametag
-from nametag_classifier import (
+from ttbot.perception.generate_nametags import COGS, render_nametag
+from ttbot.perception.nametag_classifier import (
     TTC_COG_NAMES,
     TTCNametagClassifier,
     cog_levels,

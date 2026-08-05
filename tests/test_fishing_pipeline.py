@@ -21,12 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-import fishing_session as fs
-import task_missions
-import task_resolver as tres
-from task_executor import TaskExecutor
-from task_provider import StaticTaskProvider
-from task_reader import Location, Task
+from ttbot.fishing import fishing_session as fs
+from ttbot.mission import task_missions
+from ttbot.tasks import task_resolver as tres
+from ttbot.tasks.task_executor import TaskExecutor
+from ttbot.tasks.task_provider import StaticTaskProvider
+from ttbot.tasks.task_reader import Location, Task
 
 
 # --- synthetic graphs ------------------------------------------------------
@@ -743,8 +743,7 @@ class FishingActionsTests(unittest.TestCase):
     """
 
     def _actions(self, **kwargs):
-        import fishing_actions
-
+        from ttbot.fishing import fishing_actions
         self.moves: list = []
         self.buttons: list = []
         self.clicks: list = []
@@ -797,8 +796,7 @@ class FishingActionsTests(unittest.TestCase):
         self.assertEqual((self.moves, self.buttons, self.clicks), ([], [], []))
 
     def test_the_session_relays_a_cast_and_a_click(self):
-        import fishing_actions
-
+        from ttbot.fishing import fishing_actions
         actions = self._actions()
         session = fishing_actions.FishingUiSession(
             actions, vision=object(), log=lambda *a: None)
@@ -811,8 +809,7 @@ class FishingActionsTests(unittest.TestCase):
         self.assertIn("no drag", session.perform(fs.CAST, (1, 1), None))
 
     def test_the_read_is_throttled_and_a_skipped_tick_returns_none(self):
-        import fishing_actions
-
+        from ttbot.fishing import fishing_actions
         clock = [0.0]
         reads: list = []
 
@@ -835,7 +832,7 @@ class FishingActionsTests(unittest.TestCase):
 
 
 def _pending(still_there):
-    from task_executor import ProgressReading
+    from ttbot.tasks.task_executor import ProgressReading
 
     return ProgressReading(progress=None, pending=still_there)
 

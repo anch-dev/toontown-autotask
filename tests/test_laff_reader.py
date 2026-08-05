@@ -21,6 +21,8 @@ what went wrong):
 from __future__ import annotations
 
 import json
+
+from ttbot.paths import ASSETS
 import unittest
 from pathlib import Path
 
@@ -28,16 +30,16 @@ import numpy as np
 
 try:
     import cv2  # noqa: F401
-    import laff_reader
+    from ttbot.perception import laff_reader
     _HAVE = laff_reader.FONT_PATH.exists()
 except Exception:  # pragma: no cover - environment guard
     _HAVE = False
 
-_ROOT = Path(__file__).resolve().parent
+_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load(rel: str):
-    path = _ROOT / rel
+    path = ASSETS / rel
     if not path.exists():
         return None
     return laff_reader._load_frame(str(path))
@@ -267,7 +269,7 @@ class HarnessTests(unittest.TestCase):
     """`evaluate_laff_reader.summarise` -- the scoring, with no frames needed."""
 
     def test_outcomes_are_counted_and_reads_high_is_broken_out(self) -> None:
-        import evaluate_laff_reader as harness
+        import tools.evaluate_laff_reader as harness
 
         rows = [
             {"id": 0, "current": 18, "maximum": 18, "got_current": 18,
@@ -293,7 +295,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(result["false_read"], 1)
 
     def test_impossible_pairs_are_flagged_however_they_are_scored(self) -> None:
-        import evaluate_laff_reader as harness
+        import tools.evaluate_laff_reader as harness
 
         result = harness.summarise([
             {"id": 0, "current": 18, "maximum": 18, "got_current": 41,
@@ -302,7 +304,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(result["impossible"], 1)
 
 
-_GT_PATH = _ROOT / "laff_ground_truth.json"
+_GT_PATH = _ROOT / "eval" / "laff_ground_truth.json"
 
 
 def _ground_truth_available() -> bool:
@@ -327,7 +329,7 @@ class GroundTruthTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        import evaluate_laff_reader as harness
+        import tools.evaluate_laff_reader as harness
 
         cls.result = harness.evaluate(harness.load_ground_truth(_GT_PATH),
                                       laff_reader.read_laff)

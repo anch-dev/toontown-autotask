@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import sys
 import unittest
+
+from ttbot.paths import REFERENCE_UI
 from pathlib import Path
 from unittest import mock
 
 import cv2 as cv
 import numpy as np
 
-import task_reader as tr
-import task_vocab as vocab
-
-TASKS = Path(__file__).resolve().parent / 'reference_ui' / 'tasks'
+from ttbot.tasks import task_reader as tr
+from ttbot.tasks import task_vocab as vocab
+TASKS = REFERENCE_UI / 'tasks'
 FIXTURE_4SLOT = TASKS / 'ttrealms-screenshot-2026-07-22-00-10-48-75326.png'
 FIXTURE_1SLOT = TASKS / 'ttrealms-screenshot-2026-07-22-00-38-56-179579.png'
 

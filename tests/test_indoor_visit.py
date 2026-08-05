@@ -6,9 +6,9 @@ stream: no game, no cv2, no graphs.
 
 import unittest
 
-import indoor_visit
-import npc_interaction
-from indoor_visit import (
+from ttbot.indoor import indoor_visit
+from ttbot.indoor import npc_interaction
+from ttbot.indoor.indoor_visit import (
     APPROACH,
     CAMERA_IN,
     CAMERA_OUT,

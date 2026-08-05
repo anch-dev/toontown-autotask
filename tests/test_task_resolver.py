@@ -6,8 +6,8 @@ import functools
 import unittest
 from pathlib import Path
 
-import task_resolver as tres
-from task_reader import Location, Task
+from ttbot.tasks import task_resolver as tres
+from ttbot.tasks.task_reader import Location, Task
 
 # Frozen snapshot of graphs.json (loopylane/altoavenue/seaweedstreet + the
 # labelled TTC playground). The live graphs.json is the user's working data --
@@ -229,7 +229,7 @@ class TestHomingSpec(unittest.TestCase):
 
     def test_the_names_it_emits_are_what_a_classifier_can_return(self):
         # The whole point: every allow-listed name must be a real cog name.
-        from task_vocab import COG_NAMES
+        from ttbot.tasks.task_vocab import COG_NAMES
 
         for dept in ("Sellbot", "Cashbot", "Lawbot", "Bossbot"):
             for name in tres.homing_spec(dept)[1]:

@@ -1,11 +1,13 @@
 import json
 import tempfile
 import unittest
+
+from ttbot.paths import GRAPHS_JSON
 from pathlib import Path
 
 import networkx as nx
 
-from graph_io import (
+from ttbot.navigation.graph_io import (
     find_building,
     hazard_nodes,
     interior_candidates,
@@ -15,9 +17,9 @@ from graph_io import (
     resolve_interior,
     save_graph,
 )
-from live_graph_editor import LiveGraphEditor
-from navigation import GraphPlanner
-from navigation_visualizer import GraphVisualizer
+from ttbot.navigation.live_graph_editor import LiveGraphEditor
+from ttbot.navigation.navigation import GraphPlanner
+from ttbot.dashboard.navigation_visualizer import GraphVisualizer
 
 
 def street_fixture() -> nx.Graph:
@@ -408,7 +410,7 @@ class ShippedInteriorTests(unittest.TestCase):
     """The interiors in graphs.json obey the contract this all rests on."""
 
     def setUp(self) -> None:
-        self.path = Path("graphs.json")
+        self.path = GRAPHS_JSON
         self.graphs = json.loads(self.path.read_text())
 
     def test_the_playground_doors_name_their_interiors(self) -> None:
@@ -472,8 +474,7 @@ class ShippedInteriorTests(unittest.TestCase):
         guessing.  If a newly graphed layout lands on top of another, this
         fails here rather than driving the toon through the wrong room.
         """
-        import indoor_visit
-
+        from ttbot.indoor import indoor_visit
         street = load_graph(self.path, "sillystreet")
         door = next(
             node for node, data in street.nodes(data=True)

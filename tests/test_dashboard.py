@@ -15,8 +15,8 @@ import unittest
 import cv2 as cv
 import numpy as np
 
-import navigation_visualizer as viz
-from mission_contracts import (
+from ttbot.dashboard import navigation_visualizer as viz
+from ttbot.mission.mission_contracts import (
     BATTLE,
     DONE,
     DRIVING,
@@ -279,7 +279,7 @@ class RouteLayerCacheTests(unittest.TestCase):
 
     def _route_and_visualizer(self):
         import networkx as nx
-        from navigation import GraphPlanner
+        from ttbot.navigation.navigation import GraphPlanner
 
         graph = nx.Graph()
         graph.add_node(0, pos=(0.0, 0.0))
@@ -331,8 +331,8 @@ class RouteLayerCacheTests(unittest.TestCase):
 
 def _full_debug_state():
     """A fully-parsed BattleDebugState: grid, one cog, laff/timer/gags."""
-    from combat_controller import BattleDebugState
-    from combat_vision import (
+    from ttbot.combat.combat_controller import BattleDebugState
+    from ttbot.combat.combat_vision import (
         BattleState,
         CHOOSING,
         CogState,
@@ -404,8 +404,8 @@ class BattlePerceptionPanelTests(unittest.TestCase):
     def test_partial_no_cogs_grid_unreadable(self) -> None:
         # A snapshot mid-glitch: no cogs parsed and every track slot-less
         # (unreadable grid). Must render without error and still paint pixels.
-        from combat_controller import BattleDebugState
-        from combat_vision import BattleState, TrackState
+        from ttbot.combat.combat_controller import BattleDebugState
+        from ttbot.combat.combat_vision import BattleState, TrackState
 
         state = BattleState(
             phase="CHOOSING",
@@ -433,7 +433,7 @@ class BattlePerceptionPanelTests(unittest.TestCase):
         self.assertGreater(int(image[:, self.LEFT:].max()), 0)
 
     def test_no_last_state_renders(self) -> None:
-        from combat_controller import BattleDebugState
+        from ttbot.combat.combat_controller import BattleDebugState
 
         image = self._draw(
             debug=BattleDebugState(phase="NOT_IN_BATTLE", last_state=None),
@@ -445,8 +445,8 @@ class BattlePerceptionPanelTests(unittest.TestCase):
         # Issue 2: the live tick parsed no cogs (attack movie), but the debug
         # snapshot carries a sticky last-known roster -> the panel renders it
         # (dimmed, with a staleness cue) instead of only "none parsed".
-        from combat_controller import BattleDebugState
-        from combat_vision import BattleState, CogState
+        from ttbot.combat.combat_controller import BattleDebugState
+        from ttbot.combat.combat_vision import BattleState, CogState
 
         remembered = BattleState(
             phase="IN_BATTLE_WAITING",
@@ -463,8 +463,8 @@ class BattlePerceptionPanelTests(unittest.TestCase):
         self.assertGreater(int(image[:, self.LEFT:].max()), 0)
 
     def test_sticky_roster_helper_logic(self) -> None:
-        from combat_controller import BattleDebugState
-        from combat_vision import BattleState, CogState
+        from ttbot.combat.combat_controller import BattleDebugState
+        from ttbot.combat.combat_vision import BattleState, CogState
 
         live_cog = CogState(index=0, level=2, health_color="green",
                             health_fraction=1.0)
@@ -537,7 +537,7 @@ class BattlePerceptionPanelTests(unittest.TestCase):
 
 class MissionStatusTests(unittest.TestCase):
     def _runner(self, **kwargs):
-        from navigate_mission import (
+        from ttbot.mission.navigate_mission import (
             AdjacentTarget,
             Leg,
             Mission,
@@ -569,7 +569,7 @@ class MissionStatusTests(unittest.TestCase):
             def step(self, snapshot):  # pragma: no cover - not exercised
                 raise NotImplementedError
 
-        from navigate_mission import MissionRunner
+        from ttbot.mission.navigate_mission import MissionRunner
 
         runner = self._runner(handlers={MissionRunner.BATTLE: FakeBattleHandler()})
         # Not in battle yet: summary surfaces as a "last:" prefix.

@@ -3,7 +3,7 @@ import unittest
 import networkx as nx
 import numpy as np
 
-from navigation_visualizer import (
+from ttbot.dashboard.navigation_visualizer import (
     FRAME_TOON_ANCHOR,
     GraphVisualizer,
     SteeringCandidateVisual,

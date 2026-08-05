@@ -6,8 +6,8 @@ ticks and notifications: no game, no dashboard, no book.
 
 import unittest
 
-import auto_pilot
-from auto_pilot import PARK, REFRESH, START, SURVEY, AutoPilot
+from ttbot.mission import auto_pilot
+from ttbot.mission.auto_pilot import PARK, REFRESH, START, SURVEY, AutoPilot
 
 
 class FakeClock:
@@ -439,7 +439,7 @@ class AutoRequestedTests(unittest.TestCase):
     def requested(self, **kwargs) -> bool:
         # Imported here: navigate_mission pulls in torch/cv2 at module scope
         # and nothing else in this file needs it.
-        from navigate_mission import auto_requested
+        from ttbot.mission.navigate_mission import auto_requested
 
         return auto_requested(self.Args(**kwargs))
 
