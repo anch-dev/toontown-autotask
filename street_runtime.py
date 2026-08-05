@@ -353,6 +353,49 @@ class KeyController:
 
 
 
+def press_key(key: str) -> bool:
+    """One synthetic key press; False if pyautogui's fail-safe refused it.
+
+    **A run must not die because the USER's mouse is in a screen corner.**
+    pyautogui checks `FAILSAFE_POINTS` -- all four corners -- at the start of
+    every call including keyboard ones, and raises `FailSafeException` if the
+    cursor is sitting on one.  That is its abort channel, and it is a good one
+    for a script somebody is watching; here it is a hazard, because the F1
+    refresh runs 30x a second on the loop thread with nothing above it to
+    catch anything.  Live 2026-08-05 the game window sat flush against the
+    screen's top-left, so its OWN top-left corner IS `(0, 0)` -- a user
+    reaching for the game with the mouse ends the run, which is what happened:
+    the fishing click and its pointer park both completed and printed, and the
+    next tick's F1 press raised.
+
+    Nothing is disabled globally.  This bot already has a deliberate abort
+    (Escape, `escape_pressed`), so the corner is redundant as a stop; what it
+    must not be is a crash.  A refused press degrades to exactly the path the
+    not-foreground case already takes -- the panel goes stale rather than
+    absent -- which is a designed, tested behaviour rather than a new one.
+    """
+    try:
+        pg.press(key)
+        return True
+    except Exception as exc:                 # pragma: no cover - live only
+        if type(exc).__name__ != "FailSafeException":
+            raise
+        global _failsafe_noted
+        if not _failsafe_noted:
+            _failsafe_noted = True
+            print(
+                "note: the pointer is in a screen corner, so pyautogui is "
+                "refusing synthetic input -- the coordinate panel will go "
+                "stale until it moves. Press Escape to stop the bot."
+            )
+        return False
+
+
+# Printed once per run: a corner the user is resting the mouse in would
+# otherwise say it every tick.
+_failsafe_noted = False
+
+
 def tap_key(
     key: str, times: int = 1, *, interval: float = 0.06, dry_run: bool = False
 ) -> int:
@@ -370,11 +413,18 @@ def tap_key(
     """
     if dry_run or times <= 0:
         return 0
+    sent = 0
     for index in range(times):
         if index:
             time.sleep(interval)
-        pg.press(key)
-    return times
+        # Same fail-safe guard as the F1 refresh, and it matters more here:
+        # the camera taps come in a cycle of 5 and then 3, so a run that
+        # sends some of a cycle and dies leaves the camera at an angle the
+        # exit's Tab x3 cannot correct. Reporting the count lets the caller
+        # see a short cycle instead of assuming it landed.
+        if press_key(key):
+            sent += 1
+    return sent
 
 
 class HeadingCache:
@@ -509,6 +559,34 @@ class CoordinateReader:
     @classmethod
     def _rows(cls, result: DetectionResult) -> int:
         return sum(1 for key in cls._KEYS if key in result.coordinates)
+
+    def reset_roi(self) -> None:
+        """Forget an adopted ROI: the world it was measured in has gone.
+
+        A relocated ROI is a measurement of where the bubble was rendering,
+        and every reason the bot has to relocate is a fact about the CAMERA
+        (the dock's low angle, an indoor tab-around) or the toon's position.
+        A zone transition, a teleport or a completed book reset invalidates
+        all of that at once, and nothing else in the reader notices: the box
+        simply stops parsing and it takes ``RELOCATE_AFTER`` misses plus a
+        search per second to find its way home -- which is FM-59's ten blind
+        seconds in ACQUIRING, i.e. the `no coordinate lock within 15s` that
+        failed a run into the reset chain, and the dock's tall box carrying
+        on into DRIVING after the toon has left the boards.
+
+        Going back to the CALIBRATED ROI rather than searching is deliberate:
+        it is where the bubble renders in the ordinary case, so the common
+        path costs nothing, and if the new world puts it elsewhere the
+        ordinary miss-then-search runs exactly as it does today.
+        """
+        if self.roi != self.default_roi:
+            previous, self.roi = self.roi, self.default_roi
+            if self.on_relocate is not None:
+                self.on_relocate(previous, self.default_roi)
+        self._misses = 0
+        # A world change is also the one moment a search is worth paying for
+        # immediately, so it does not inherit the last one's rate limit.
+        self._last_search = float("-inf")
 
     def read(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         coordinate_frame = frame
@@ -839,8 +917,13 @@ class Perception:
         The reckoner goes with it: the coordinate frame just changed, so its
         remembered pose is not stale, it is meaningless (the same reason
         ``DrivingState.clear_perception`` drops the pose).
+
+        So does an adopted panel ROI, and for the same reason one step out:
+        the box is a measurement of where the bubble RENDERED in the world
+        that has just gone (FM-59) -- see :meth:`CoordinateReader.reset_roi`.
         """
         self.smoother.reset()
+        self.reader.reset_roi()
         if self.dead_reckoning is not None:
             self.dead_reckoning.reset()
 
@@ -933,11 +1016,11 @@ class Perception:
         refresh = self.f1_refresh and focused
         if refresh:
             pressed_at = time.perf_counter()
-            pg.press("f1")
-            if self.f1_sync:
-                self.capture.wait_for_frame_after(pressed_at)
-            elif self.f1_settle > 0:
-                time.sleep(self.f1_settle)
+            if press_key("f1"):
+                if self.f1_sync:
+                    self.capture.wait_for_frame_after(pressed_at)
+                elif self.f1_settle > 0:
+                    time.sleep(self.f1_settle)
         frame = self.capture.get_screenshot()
         coordinate_frame, result = self.reader.read(frame)
         now = time.monotonic()

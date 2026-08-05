@@ -95,20 +95,270 @@ green but for the four documented inherited failures. **Wants a live read** —
 what no offline test can settle is the real rate of icon false negatives and
 whether the churn stays as quiet on a live street as it does in the fixtures.
 
-## FM-59: a coordinate panel clipped by the FRAME EDGE row-shifts, and its ROI lock outlives the teleport — OPEN 2026-08-05
+## FM-62: the user reaches for the game with the mouse and the run dies — MITIGATED 2026-08-05
+
+**Seen:** 2026-08-05, run 4 of the fishing session, mid-lap:
+
+```
+fishing: clicked catch card at (482, 265)
+CRASHED: pyautogui.FailSafeException: PyAutoGUI fail-safe triggered from
+         mouse moving to a corner of the screen.
+```
+
+pyautogui checks `FAILSAFE_POINTS` at the start of **every** call — including
+keyboard ones — and raises if the cursor is sitting on one. Measured on this
+machine those points are all four screen corners:
+`[(0,0), (0,1599), (2559,0), (2559,1599)]`.
+
+**And the Toontown window sits flush against the screen's top-left**, measured
+`0,0 .. 548,437`. So the game's OWN top-left corner *is* the fail-safe point
+`(0, 0)`, and a user reaching for the game window with the mouse kills the
+bot. That is not a hypothetical: three earlier runs the same night were fine,
+and this one died while the user was at the machine.
+
+It was not the bot's own pointer. The log shows the catch-card click and the
+pointer park that follows it both completing and printing — the park goes to
+frame `(16, 588)`, screen `(27, 633)`, nowhere near a corner. What died is the
+**next tick's `pg.press("f1")`**, which runs 30 times a second on the loop
+thread with nothing above it to catch anything. Every mouse path in the bot is
+already wrapped by its session layer and returns a sentence; the F1 refresh
+was the one unguarded synthetic-input call in the run, and it is also by far
+the most frequent.
+
+**Fixed** with `street_runtime.press_key`: a refused press returns False and
+the tick carries on, degrading to *exactly* the path the not-foreground case
+already takes — the panel goes stale rather than absent, which is designed and
+tested behaviour rather than a new one. `tap_key` uses it too and now returns
+how many presses actually went out, because the indoor camera cycle is 5 taps
+then 3 and a half-sent cycle leaves the camera somewhere the exit cannot
+correct. The three deferred `pyautogui.click` sites (`book_reset`,
+`combat_actions`, `indoor_ui_actions`) take the same guard inline, no import,
+treating a refusal as a click that did not land — which each of their callers
+already retries.
+
+**Nothing is disabled globally, deliberately.** `pyautogui.FAILSAFE` stays on.
+The corner is redundant here as a stop — this bot has Escape wired as a global
+emergency stop, checked every tick, and closing the dashboard window ends a
+run cleanly (which is how run 3 ended) — but it is not this agent's call to
+switch off a safety on software that drives someone else's mouse. What it must
+not be is a crash. It says so once per run, on the console, naming Escape.
+
+**Worth telling the user:** moving the game window off the screen corner
+removes the hazard at the source.
+
+## FM-61: the cast map was wrong on both axes in opposite directions — and the one knob for it is a scalar — MITIGATED 2026-08-05
+
+**Seen:** every fishing session so far. 36% of casts landed a fish over 75
+casts, and sweeping `--fishing-drag-gain` across sessions never converged.
+The suspicion on the list was "the gain wants another nudge".
+
+**It was not the gain, and no value of it would have been.** `fishing_aim`'s
+calibration had to infer the drag from the gold power arrow, because a
+Windows screen grab does not composite the cursor — three capture pairs, and
+a scalar `DRAG_GAIN` standing in for the unmeasurable distance from the
+arrow's centroid out to the pointer. A LIVE run has no such problem: the bot
+*commands* the release point, and `fishing_aim.find_lure` sees where the lure
+came down. So `(release → landing)` is directly measurable, and 40 of them
+were taken off `recordings/20260805-003040-flight` (a cast contributes once
+two consecutive recorded frames agree to within 6 px, i.e. once the lure has
+stopped arcing; `find_lure` reads recorded JPEGs fine — 267 of 368 dock
+frames).
+
+| model | m | RMS | median |
+| --- | --- | --- | --- |
+| shipped (`DRAG_TO_LANDING` / 1.9) | (-4.3064, -2.5272) | 52.8 px | 36.8 px |
+| best single scalar gain (1.84) | (-4.4468, -2.6100) | 52.2 px | — |
+| **live diagonal refit** | **(-3.4525, -2.8373)** | **10.2 px** | **7.3 px** |
+
+The x factor was 20% too long and the y factor 12% too short — `gain_x` 2.37
+against `gain_y` 1.69. That is the one shape a single multiplier cannot
+produce, which is exactly why turning it never worked: it moves both axes
+together. A fish shadow is 37-53 px wide, so the shipped map missed by about
+one whole fish and the refit misses by a fifth of one.
+
+Two richer models were fitted and both REJECTED on the same grounds the
+original three-pair fit rejected a full 2x2: adding an offset took RMS
+33.1 → 32.0 on the unfiltered set and a full 2x2 took it to 32.3, neither
+worth two parameters.
+
+**Fixed** by measuring rather than tuning. `POINTER_TO_LANDING` is the live
+fit and is what `landing_for_drag` / `plan_cast` use; `DRAG_TO_LANDING` and
+`landing_for_arrow_centroid` are untouched, because they are the arrow fit
+and still mean it. `DRAG_GAIN` survives as a **trim** with a default of
+**1.0**, so `--fishing-drag-gain` still says "throw further" and now starts
+from a measurement. The 40 casts are kept in
+`reference_ui/fishing/live_casts_20260805.json` and `fishing_aim._fit_live`
+re-derives the constant from them, with a test that fails if the two drift
+apart. A second test pins the comparison above, so the refit cannot be
+quietly undone.
+
+One side effect worth knowing: the y map is steeper, so the same gesture
+reaches further and **nothing castable clamps any more** — the deepest
+800x600 drag now lands at y 20 against the old map's y 66, past the far bank
+at y 60.
+
+**Confirmed live on the next runs, against data it was not fitted on:** median
+prediction error **8.1 px** over 38 casts, and flat across the throw range —
+7.1 / 7.5 / 10.8 px near to far, correlation with distance **−0.07** — so the
+map is not out at the edges either. Over 214 casts across six laps with exact
+per-cast attribution the catch rate is **36% → 47%** overall and **53%** on
+the casts that had a fish to aim at (35% on blind lobs into open water; 36% of
+casts have no fish on the reading at all). Coordinate health improved with it,
+because a fishing lap no longer ends in the reset chain: DRIVING real-lock
+53.5% → 65.3%, RESET ticks 1141 → 0.
+
+Two live measurements are now recorded automatically so this never has to be
+reconstructed from a console log again: `fishing_actions` emits a
+`fishing_cast` event per cast (drag, predicted landing, the fish aimed at,
+every fish on the reading) and a `fishing_catch` event per dismissed card.
+The second is what makes per-cast attribution exact — dismissing a card also
+reels the line in, so a catch belongs to the most recent cast before it —
+and it exists because the loose alternative (did the executor's bucket line
+change between two casts) produced a slice where blind lobs out-caught aimed
+ones, contradicting the same run's totals.
+
+**Do NOT chase far casts as a calibration bug.** The first 38 aimed casts of
+that session read 67% / 58% / 43% near-to-far, which is exactly the shape a
+residual non-linearity in the length would make, and is the same shape the
+2026-08-04 session reported. At 70 casts it is **57% / 48% / 50%** — flat
+within noise — and the prediction error above, which does not depend on
+catching anything, was flat all along. The small-sample version is convincing
+and wrong, and it has now looked convincing twice.
+
+**Still open, but smaller than it looks:** the residual does have some shape —
+signed radial error correlates with drag length at -0.55 on the fitting set,
+short casts landing long — which is what a linear *screen-space* map does when
+the thing it models is a 3D landing on a water plane in perspective. At 10 px
+(a fifth of a fish) it costs nothing measurable; the fix if it ever matters is
+to rectify the pond rather than to add terms.
+
+## FM-60: the bot walks to the fisherman with an empty bucket and hangs there — MITIGATED 2026-08-05
+
+**Seen:** 2026-08-05, `recordings/20260805-003040-flight`, twice in one run —
+`selling stuck (the fisherman's panel never appeared in 20s - is the toon up
+against him?)` at 28890656 and again at 29310109. The second one reset into
+`book reset failed: could not reach map page` and parked the run.
+
+`rec_28875578.jpg` shows what the fisherman actually does about an empty
+bucket: he says **"Come back here to sell fish to the Pet Shop for
+jellybeans"** in an ordinary speech balloon and opens no panel at all. So
+`SellStop` waits out its whole `appear_timeout_s`, escalates, and spends a
+book reset on a sale that was never going to happen.
+
+Why the toon was there with nothing to sell is the interesting half, and the
+code had already diagnosed it correctly one line before doing the wrong thing.
+FM-57's branch fires when the dock serves no UI *and* the toon has been moved
+off the spot it arrived on, and its own comment says it: *"Stepping off and
+walking back on cannot free a spot somebody else is occupying, so the lap sold
+an empty bucket and went round."* It then called `_begin_selling` anyway — the
+other branch's cure. The run's log has the whole thing in three lines:
+
+```
+executor: fishing -- stuck on the dock - the fishing UI never appeared in 15s
+executor: the dock will not fish and the toon is 3.9 units from where the leg
+          left it -- it was pushed off the spot (another toon on the pod?),
+          which stepping off and back on cannot fix
+executor: off the dock (the dock would not serve a UI) -- walking to the fisherman
+```
+
+**Fixed in two places, because there are two faults.**
+
+*The remedy now follows the diagnosis.* A displaced toon goes round the reset
+chain instead of to the fisherman: a pod somebody else is standing on is freed
+by TIME, and the reset is the only thing here that spends any — it teleports
+to the playground and re-drives the whole approach, by which point the other
+player has usually wandered off.
+
+*And nothing waits at the fisherman with an empty bucket.* The walk is still
+made — it is also FM-54's step-off-and-back-on, the only way to re-ask a dock
+the toon is already standing on for a UI — but no `SellStop` is built, so
+arriving goes straight back to the dock. What is skipped is the WAIT, not the
+walk.
+
+"Empty" is judged the way this stack judges every reader, and the asymmetry is
+deliberate: only POSITIVE evidence counts as fish — a catch card the executor
+watched land, or a bucket counter actually read above zero — so an unread
+counter never says "empty" (FM-40's rule, one module over). And it is a
+**high-water mark** taken every tick, not the session's last reading: the
+readings that end a bucket are taken while the UI is going away and routinely
+come back `0/20`, which is precisely the reading that would strand a full
+bucket. A needless walk to the fisherman costs a walk; a skipped sale costs
+the bucket.
+
+## FM-59: a coordinate panel loses a row and every row below it changes meaning — MITIGATED 2026-08-05
+
+*Was OPEN with two faults; a third and worse one turned up on the next run
+and is (3) below. All three are the same underlying fact: **the four numeric
+rows are keyed top-down by POSITION**, so a row that is missing does not
+abstain, it renames every row under it.*
+
+### (3) A row the reader cannot key at all is DROPPED, and the rows below slide up
+
+**Seen:** 2026-08-05, `recordings/20260805-003040-flight/rec_28875578.jpg`.
+Another toon's speech balloon overlapped the coordinate bubble from the left
+and its black outline merged with the `2` of the `2.503` row. That row came
+back with a decimal anchor and no usable digit slots, and
+`_numeric_row_slots`'s caller dropped it with a bare `continue`:
+
+```
+frame shows   (-70.507   2.503   1.975)   H: 171.146
+old reader    lines=('-70.507', '1.975', '171.146')   parsed=x,y,z
+```
+
+So `z` was read as **y**, `H` was read as **z**, and the heading — the row the
+mission's lock actually needs — vanished. A plausible-looking pose with no
+heading in it, which is the shape of `no coordinate lock`. Sliced by state
+over that run, ACQUIRING had a **0.0% real-lock rate over 278 ticks** and its
+single commonest reading was exactly this.
+
+It is FM-42's fault through a door FM-42 does not cover. That guard keeps a
+row whose SIGN or GLYPHS are refused in its x/y/z/h slot precisely so the rows
+below cannot shift; it simply was never applied to a row that fails EARLIER,
+on its digit slots.
+
+**Fixed** by identifying a row by its **decimal anchor** rather than by its
+baseline, and by holding the slot: a baseline with an anchor and no usable
+digits now registers as an empty row, exactly as a refused one does. The
+anchor is what makes that safe — `int.ddd` three deep is the shape of a
+coordinate row and of nothing else in the bubble, so an anchor is evidence a
+row is THERE even when its value is unreadable. The dedupe is the other half:
+a row split by an overlap yields two baselines (41 and 53 on that frame)
+resolving to the same anchor, and registering both would shift the rows below
+DOWN a key — the same fault mirrored.
+
+```
+new reader    lines=('-70.507', '', '1.975', '171.146')   parsed=x,z,h
+```
+
+**Measured, old against new, on identical recorded frames** (the recordings'
+own `coords` telemetry is *not* a usable baseline — it was written from the
+lossless live frame, and the recorded JPEG reads a digit differently often
+enough to drown the signal). Each disagreement was judged against an
+independent witness: the nearest frame within 1.5 s that both readers agree
+on with all four rows parsed, with the tolerance set by the measured walk
+speed and turn rate.
+
+| | |
+| --- | --- |
+| frames compared | 4 129 |
+| identical | 3 819 |
+| NEW-BETTER | 18 |
+| **NEW-WORSE** | **0** |
+| tie (placeholder rows only, no values) | 67 |
+| no witness | 225 |
+
+### (1) A panel clipped by the FRAME EDGE row-shifts
+
+**Seen:** 2026-08-05, `recordings/20260804-231841-flight`, in the per-tick
+`coords` telemetry added the same day.
 
 *First written up with a fabricated cause ("the ROI was adopted from the
 Shticker book"). It was not, and `parsed=xyz` should have killed that on
 sight: a book page has no x/y/z rows. Corrected here from the frame.*
 
-**Seen:** 2026-08-05, `recordings/20260804-231841-flight`, in the per-tick
-`coords` telemetry added the same day. Two distinct faults, one window.
-
-**(1) A clipped panel row-shifts.** The F1 readout is a thought bubble over
-the toon's head, so it MOVES; on `rec_24220312.jpg` the toon is mid-jump and
-the bubble has ridden up until the frame edge cuts its first numeric row off.
-The tracker follows it there — correctly, the bubble really is at the top —
-and reads:
+On `rec_24220312.jpg` the toon is mid-jump and the bubble has ridden up until
+the frame edge cuts its first numeric row off. The tracker follows it there —
+correctly, the bubble really is at the top — and reads:
 
 ```
 24220312  lines=['93.104','0.525','28.292','']        parsed=x,y,z
@@ -118,17 +368,27 @@ and reads:
 
 On the frame, `93.104` is the **y** row, `0.525)` is **z**, and `28.292` is
 the row drawn as **`H:`**. So x←y, y←z, z←H: every row read one key too high,
-and the assignment changes tick to tick. This is FM-42/FM-33's shift, arriving
-by a route those guards do not cover — they abstain a row whose GLYPH is weak
-or whose sign is unreadable, keeping it in its slot, but here the row is not
-in the image at all, so there is nothing to abstain on and the rows below
-simply slide up.
+and the assignment changes tick to tick. Unlike (3) there is nothing to
+abstain on — the row is not in the image at all.
 
-It did no damage this time: `position` never moved across the whole window,
+It did no damage that time: `position` never moved across the whole window,
 so the reckoner's teleport refusal rejected every one of them. That is the
 net catching it, not the reader being right.
 
-**(2) The lock outlives what it was locked to.**
+**Fixed** in `find_panel_candidates`: a blob whose paper runs off the TOP of
+the frame is not offered as a candidate, because it is unkeyable. The other
+three edges are deliberately left alone and the asymmetry is the point — the
+search band's own bottom is at 0.85 of the frame, so a blob reaching it is
+truncated by the BAND and only loses trailing rows (`h`), which is the
+ordinary three-row read; and a left/right clip loses digits *inside* a row,
+which is what FM-42's border-ink abstention already refuses.
+
+Swept over 5 288 recorded frames the rule costs **37 adoptable clipped
+boxes** (0.7%) — frames that now read nothing instead of a shifted pose —
+and it fires on `rec_24220312.jpg` itself, with the same box and the same
+parse the report names.
+
+### (2) The lock outlives what it was locked to
 
 ```
 24220312  RESET      roi=(409,   0, 602, 129)  parsed=xyz
@@ -141,29 +401,32 @@ the ROI locked to the old one parses **nothing** for ten seconds — which is
 exactly the `no coordinate lock within 15s on leg 1/1` that failed run 4 of
 2026-08-04 and sent it round the reset chain. The same shape appears with the
 dock's tall ROI `(409, 82, 617, 263)` carrying on into DRIVING and IDLE after
-the toon has left the boards. Nothing invalidates an ROI when the world it was
-measured in goes away.
+the toon has left the boards. Nothing invalidated an ROI when the world it
+was measured in went away.
 
-Note what neither fault is: the value refusals are **zero** on these ticks.
-Nothing is being misread glyph-by-glyph — the box is in the wrong place, or
-the panel is short a row. That distinction is only visible because `lines`,
-`rows_found` and `parsed` are now recorded separately.
+**Fixed:** `CoordinateReader.reset_roi()` hands the box back to the
+calibrated one, and `Perception.reset()` calls it — which is already the
+seam every world change runs through (`directive.reset_coordinates`, set by a
+zone transition, a mission load and a completed recovery alike). Going back
+to the calibrated ROI rather than searching is deliberate: it is where the
+bubble renders in the ordinary case, so the common path costs nothing, and if
+the new world puts it elsewhere the ordinary miss-then-search runs exactly as
+before. Confirmed live on the next run — the dock ROI `[406,184,576,350]` is
+handed back and the following lap relocates *from* the calibrated box, which
+it could only do having returned to it.
 
-**Not fixed. What the evidence supports, for each half:**
+Note what none of the three faults is: the value refusals are **zero** on
+these ticks. Nothing is being misread glyph-by-glyph — the box is in the
+wrong place, or the panel is short a row. That distinction is only visible
+because `lines`, `rows_found` and `parsed` are recorded separately.
 
-*The shift* wants the panel's own geometry checked before its rows are keyed:
-a bubble whose box touches a frame edge is short a row BY CONSTRUCTION, and
-should either be refused outright or keyed from the bottom (the `H:` row is
-labelled and the closing `)` marks z, so the assignment is recoverable from
-the bottom up in a way it is not from the top down). `indoor_ui` already
-refuses a dialogue balloon that touches a frame edge, for the same reason and
-with the measurement to back it.
-
-*The stale lock* wants **invalidating on a world change** — a zone transition,
-a teleport, a completed reset — rather than waiting for `RELOCATE_AFTER` (10)
-misses plus a search per second to notice. Raising `ADOPT_MIN_ROWS` from 3 to
-4 is NOT the fix: it would reject the legitimate dock relocation, where `h` is
+**What is still open.** Raising `ADOPT_MIN_ROWS` from 3 to 4 is NOT a fix
+worth trying: it would reject the legitimate dock relocation, where `h` is
 the row that fails, which is the very thing a correct ROI is needed to fix.
+And (3) restores the row's KEY, not its value — on the frame above the bot
+gets `x`, `z` and `h` and still no `y`, so a lock that needs all of `x,y,h`
+still waits. What it no longer does is drive on a pose whose meaning has
+silently changed.
 
 Measured cost of the stale lock, sliced by state over that run — ACQUIRING is
 the column that matters, because it is the bot trying to get a lock in order

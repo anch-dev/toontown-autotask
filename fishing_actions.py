@@ -281,6 +281,94 @@ class FishingUiSession:
         self.last_reading = self.vision.read_fishing(frame)
         return self.last_reading
 
+    def _emit_cast(self, press: Point, release: Point) -> None:
+        """Record the cast that is about to go out, so the aim can be graded.
+
+        ``DRAG_GAIN`` is the one number in the whole fishing stack that no
+        offline capture can settle -- the pointer is not composited into a
+        Windows screen grab, so the calibration had to be read off the gold
+        power arrow and the pointer's real distance out is an inference
+        (`fishing_aim`'s docstring).  A live run CAN settle it, because
+        `fishing_aim.find_lure` sees where the lure actually came down: the
+        drag is known, the landing is observable, and the ratio between the
+        predicted landing and the real one IS the gain error.
+
+        None of that is measurable after the fact unless the drag is written
+        down at the moment it is made -- the console line is not parseable back
+        to a tick, and the pond has moved on by the next reading.  So this
+        emits one event per cast carrying everything the fit needs: the drag,
+        the landing the current calibration predicts for it, the target the
+        session aimed at (the fish it picked, or open water), and how many fish
+        were on the reading it chose from.
+
+        Best-effort in every direction.  The recorder is imported lazily and a
+        failure is swallowed, because a run must not die over telemetry, and
+        `emit_event` is a no-op when nothing is recording.
+        """
+        try:
+            from street_runtime import emit_event
+        except Exception:                   # pragma: no cover - defensive
+            return
+        target = None
+        landing = None
+        fish = None
+        try:
+            import fishing_aim
+
+            centre = (float(press[0]), float(press[1]))
+            landing = [int(v) for v in
+                       fishing_aim.landing_for_drag(centre, release)]
+            reading = self.last_reading
+            blobs = tuple(getattr(reading, "fish", ()) or ())
+            fish = [[int(b.center[0]), int(b.center[1]), int(b.area)]
+                    for b in blobs if getattr(b, "center", None) is not None]
+            # The session aims at the largest blob when there is one and lobs
+            # into open water when there is not; recording which lets a later
+            # fit drop the lobs, whose "target" is not a fish at all.
+            target = fish[0][:2] if fish else None
+        except Exception:                   # pragma: no cover - defensive
+            pass
+        try:
+            emit_event("fishing_cast", {
+                "press": [int(press[0]), int(press[1])],
+                "release": [int(release[0]), int(release[1])],
+                "predicted_landing": landing,
+                "target": target,
+                "fish": fish,
+                "gain": getattr(
+                    __import__("fishing_aim"), "DRAG_GAIN", None),
+            })
+        except Exception:                   # pragma: no cover - defensive
+            pass
+
+    def _emit_catch(self, point: Point) -> None:
+        """Record that a fish landed, so a cast can be graded ON ITS OWN.
+
+        Catch cards are the only per-cast outcome the run can see, and without
+        this the nearest thing to attribution is "did the executor's bucket
+        line change between two casts" -- which is loose enough to have
+        produced a slice where blind lobs out-caught aimed ones, contradicting
+        the same run's totals (FISHING.md, "The aim, measured").
+
+        Attribution is by TIME rather than by any identifier: a card belongs
+        to the most recent `fishing_cast` before it, because a dismissed card
+        also reels the line in, so there is never more than one cast in
+        flight. Nothing is computed here -- the pairing is the reader's job,
+        and doing it in the analysis is what keeps this a fact rather than a
+        conclusion.
+        """
+        try:
+            from street_runtime import emit_event
+
+            reading = self.last_reading
+            bucket = getattr(reading, "bucket", None)
+            emit_event("fishing_catch", {
+                "card": [int(point[0]), int(point[1])],
+                "bucket": list(bucket) if bucket is not None else None,
+            })
+        except Exception:                   # pragma: no cover - defensive
+            pass
+
     def perform(
         self,
         action: str,
@@ -304,11 +392,14 @@ class FishingUiSession:
         if action == fishing_session.CAST:
             if point is None or second_point is None:
                 return "fishing: no drag to make"
+            self._emit_cast(point, second_point)
             self.actions.cast_drag(point, second_point)
             return f"fishing: cast {tuple(point)} -> {tuple(second_point)}"
         if action == fishing_session.CLICK:
             if point is None:
                 return "fishing: nothing to click"
+            if label == fishing_session.CATCH_CARD:
+                self._emit_catch(point)
             self.actions.click_point(point, label or "fishing UI")
             return f"fishing: clicked {label or 'the UI'} at {tuple(point)}"
         return f"fishing: unknown action {action!r}"

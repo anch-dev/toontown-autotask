@@ -164,5 +164,69 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         pg.press.assert_called_once_with("f1")
 
 
+class FailSafeTests(unittest.TestCase):
+    """A pointer in a screen CORNER must not end the run.
+
+    pyautogui checks its four corner `FAILSAFE_POINTS` at the start of every
+    call, keyboard ones included, and the game window sat flush against the
+    screen's top-left live on 2026-08-05 -- so the game's own corner IS
+    `(0, 0)` and a user reaching for it with the mouse killed a fishing run
+    mid-lap. Nothing is disabled globally; the press just degrades to the
+    stale-panel path the not-foreground case already takes.
+    """
+
+    class FailSafeException(Exception):
+        pass
+
+    def setUp(self):
+        import street_runtime
+
+        street_runtime._failsafe_noted = False
+
+    def _pg(self, exc):
+        pg = Mock()
+        pg.press.side_effect = exc
+        return pg
+
+    def test_a_refused_press_reports_false_instead_of_raising(self):
+        import street_runtime
+
+        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+            self.assertFalse(street_runtime.press_key("f1"))
+
+    def test_a_normal_press_reports_true(self):
+        import street_runtime
+
+        with patch("street_runtime.pg") as pg:
+            self.assertTrue(street_runtime.press_key("f1"))
+        pg.press.assert_called_once_with("f1")
+
+    def test_any_other_error_still_propagates(self):
+        """Only the fail-safe is tolerated; a real fault must still be loud."""
+        import street_runtime
+
+        with patch("street_runtime.pg", self._pg(RuntimeError("boom"))):
+            with self.assertRaises(RuntimeError):
+                street_runtime.press_key("f1")
+
+    def test_a_read_survives_the_refusal_and_still_returns_a_frame(self):
+        capture = Mock(spec=["get_screenshot", "is_foreground"])
+        capture.is_foreground.return_value = True
+        capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
+        perception = make_perception(capture, f1_settle=0.0)
+
+        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+            state = perception.read()
+
+        self.assertIsNotNone(state.frame)
+
+    def test_tap_key_reports_how_many_actually_went_out(self):
+        """A short camera cycle must be visible, not assumed to have landed."""
+        import street_runtime
+
+        with patch("street_runtime.pg", self._pg(self.FailSafeException())):
+            self.assertEqual(street_runtime.tap_key("tab", 5, interval=0.0), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

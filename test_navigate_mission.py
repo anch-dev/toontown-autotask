@@ -960,6 +960,66 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         self.assertEqual(reader.relocations, 0)
         self.assertEqual(reader.roi, reader.default_roi)
 
+    def test_a_panel_cut_off_by_the_top_of_the_frame_is_never_adopted(self) -> None:
+        """FM-59 (1): a missing FIRST row shifts every row one key up.
+
+        The rows are keyed top-down, so an x row that is not in the image does
+        not abstain -- y is read as x, z as y, H as z, and nothing downstream
+        can tell. The bubble really is up there and the search really does find
+        it; refusing to key it is the only honest answer.
+        """
+        from test_coordinate_detector import displaced_panel
+
+        # oy=-14 with font_size 14: the x row spans y -15..-1 and is gone
+        # entirely, the y row starts at 0, and the paper's top is off-frame --
+        # which is the mid-jump geometry of `rec_24220312.jpg`.
+        clipped = displaced_panel(origin=(406, -14))
+        reader = self.reader()
+        result = self.pump(reader, clipped, reader.RELOCATE_AFTER + 5)
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+        self.assertEqual(result.coordinates, {})
+
+    def test_a_panel_clear_of_the_top_is_still_adopted(self) -> None:
+        """The control for the rule above: one row lower and it reads."""
+        from test_coordinate_detector import displaced_panel
+
+        low = displaced_panel(origin=(406, 30))
+        reader = self.reader()
+        result = self.pump(reader, low, reader.RELOCATE_AFTER + 1)
+        self.assertEqual(reader.relocations, 1)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+
+    def test_a_world_change_hands_the_roi_back(self) -> None:
+        """FM-59 (2): the box measures a world that has just gone.
+
+        Without this the reader keeps the dock's (or the pre-teleport) window
+        and needs RELOCATE_AFTER misses plus a search per second to notice --
+        measured at ten blind seconds in ACQUIRING, which is the `no
+        coordinate lock within 15s` that failed a run into the reset chain.
+        """
+        reader = self.reader()
+        self.pump(reader, self.displaced, reader.RELOCATE_AFTER)
+        self.assertNotEqual(reader.roi, reader.default_roi)
+        moved = []
+        reader.on_relocate = lambda previous, box: moved.append((previous, box))
+        reader.reset_roi()
+        self.assertEqual(reader.roi, reader.default_roi)
+        self.assertEqual(reader._misses, 0)
+        self.assertEqual(len(moved), 1, "the move is reported like any other")
+        # And the very next tick reads the calibrated window, with no streak
+        # of misses to serve first.
+        result = self.pump(reader, self.normal, 1)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+
+    def test_resetting_an_unmoved_roi_reports_nothing(self) -> None:
+        reader = self.reader()
+        moved = []
+        reader.on_relocate = lambda previous, box: moved.append((previous, box))
+        reader.reset_roi()
+        self.assertEqual(moved, [])
+        self.assertEqual(reader.roi, reader.default_roi)
+
 
 class CoordinateLossTimerTests(unittest.TestCase):
     """The stuck clock must not run while coordinate-blind (recording

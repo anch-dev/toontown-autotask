@@ -258,7 +258,19 @@ class IndoorUiActions:
             self._click_fn(sx, sy)
         else:
             import pyautogui              # deferred: game-only dependency
-            pyautogui.click(sx, sy)
+            try:
+                pyautogui.click(sx, sy)
+            except Exception as exc:
+                # A pointer resting in a screen CORNER makes pyautogui refuse every
+                # call, keyboard ones included -- and the game window sat flush
+                # against the screen's top-left live on 2026-08-05, so the game's
+                # own corner IS a fail-safe point and a user reaching for it ended
+                # a run. A refused click is treated as a click that did not land,
+                # which every caller here already retries; see
+                # `street_runtime.press_key` for the same guard on the F1 refresh.
+                if type(exc).__name__ != "FailSafeException":
+                    raise
+                self.log(f"click {label} REFUSED - the pointer is in a screen corner")
         if self.click_delay > 0:
             self.sleep_fn(self.click_delay)
 

@@ -3223,13 +3223,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="G",
-        help="how much longer the cast DRAG is than the power arrow the aim "
-        "was calibrated on (default 1.9). This is the one number in the "
-        "fishing aim that no offline capture can settle -- the mouse pointer "
-        "is not in a screen grab -- so it is set from watching the lure: "
-        "landing consistently SHORT of the fish wants a bigger gain, "
-        "overshooting wants a smaller one. It shipped at 1.0 and every cast "
-        "landed half way; see fishing_aim.py's docstring for the measurement",
+        help="trim on the cast map: >1 throws further, <1 shorter "
+        "(default 1.0, which is the measurement). The map itself is now "
+        "fitted on 40 LIVE casts -- commanded release against the lure "
+        "fishing_aim.find_lure saw come down -- so the default needs no "
+        "correction; it used to be 1.9 because it stood in for the distance "
+        "from the power arrow's centroid out to the pointer, which a screen "
+        "grab cannot show. Turn it only if a session watches the lure land "
+        "consistently short or long. Note it CANNOT fix a bearing error: the "
+        "two axes are separate numbers and a scalar moves both together, "
+        "which is why sweeping it never converged. fishing_aim.py's docstring "
+        "has the table",
     )
     parser.add_argument(
         "--fishing-live",

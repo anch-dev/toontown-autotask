@@ -336,8 +336,14 @@ class PerceptionBridgeTests(unittest.TestCase):
     def setUp(self):
         from street_runtime import CoordinateFix, Perception
 
+        from unittest.mock import Mock
+
         self.CoordinateFix = CoordinateFix
         self.perception = Perception.__new__(Perception)
+        # Only the bridge is under test here, so the object is built bare --
+        # but reset() also hands the panel ROI back (FM-59), so the reader has
+        # to exist even though nothing in these tests reads through it.
+        self.perception.reader = Mock()
         self.perception.dead_reckoning = DeadReckoner(model=INSTANT)
         self.keys = dict(FORWARD)
         self.perception.key_state = lambda: self.keys

@@ -89,14 +89,21 @@ class FeatureTests(unittest.TestCase):
                 self.assertLessEqual(abs(cy - want[1]), CENTROID_TOLERANCE)
 
     def test_the_arrow_centroid_is_its_midpoint_not_its_tip(self) -> None:
-        """Why :data:`fishing_aim.DRAG_GAIN` is ~1.9 and not 1.
+        """Why the arrow could never have measured the drag's LENGTH.
 
-        The evidence for the gain, taken off the captures rather than off the
-        live run that first exposed it.  Project the arrow onto its own drag
-        axis: it starts AT the button and the centroid lands mid-span, so the
-        pointer -- the far end -- is roughly twice as far out as the feature
-        the map is fitted against.  Fitting the centroid and then dragging to
-        it is what made every live cast land half way.
+        Project the arrow onto its own drag axis: it starts AT the button and
+        the centroid lands mid-span, so the pointer -- the far end -- is
+        roughly twice as far out as the feature the arrow map is fitted
+        against.  Fitting the centroid and then dragging to it is what made
+        the first live casts land half way.
+
+        This is no longer on the driving path: the pointer's real distance out
+        stopped being an inference the moment a live run measured
+        (release -> lure) directly (:data:`fishing_aim.POINTER_TO_LANDING`).
+        The geometry is still true and still worth pinning, so the assertion
+        now checks it against :data:`ARROW_TIP_OVER_CENTROID`, which is what
+        it was always measuring, rather than against ``DRAG_GAIN``, which has
+        become a trim on a different map.
         """
         ratios = []
         for name in ("arrow0", "arrow1", "arrow2"):
@@ -125,9 +132,10 @@ class FeatureTests(unittest.TestCase):
                 self.assertAlmostEqual((centroid - near) / (far - near), 0.5,
                                        delta=0.1)
             ratios.append(far / centroid)
-        # Measured 1.98, 1.69, 1.72 -- the neighbourhood DRAG_GAIN sits in.
+        # Measured 1.98, 1.69, 1.72.
         self.assertTrue(all(1.5 <= r <= 2.2 for r in ratios), ratios)
-        self.assertAlmostEqual(float(np.mean(ratios)), fa.DRAG_GAIN, delta=0.25)
+        self.assertAlmostEqual(float(np.mean(ratios)),
+                               fa.ARROW_TIP_OVER_CENTROID, delta=0.25)
 
     def test_no_power_arrow_when_the_mouse_is_not_held(self) -> None:
         for name in ("ui", "point0", "point1", "point2", "caught",
@@ -156,12 +164,15 @@ class CalibrationTests(unittest.TestCase):
                 self.assertLessEqual(err, WORST_RESIDUAL_PX,
                                      f"pair {tag}: {got} vs {landing}")
 
-    def test_the_pointer_and_the_centroid_are_not_the_same_drag(self) -> None:
-        """The distinction the gain exists to carry, pinned so it stays.
+    def test_the_pointer_map_and_the_arrow_map_are_different_maps(self) -> None:
+        """The two entry points answer different questions and must not be swapped.
 
-        A pointer taken to the arrow's centroid casts 1.9x short -- which is
-        precisely the live bug -- so the two entry points must disagree by the
-        gain and never be used interchangeably.
+        `landing_for_arrow_centroid` takes a feature measured in a capture;
+        `landing_for_drag` takes the point the bot hands pyautogui.  They were
+        once the same map with a scalar between them, and are now two separate
+        fits with separate evidence -- so the thing worth pinning is that
+        feeding a centroid to the pointer map still under-throws badly, which
+        is the mistake the split exists to prevent.
         """
         centroid = fa.CALIBRATION[0][1]
         raw = fa.landing_for_arrow_centroid(fa.CAST_CENTER_REF, centroid)
@@ -169,14 +180,45 @@ class CalibrationTests(unittest.TestCase):
         origin = np.array(fa.CAST_CENTER_REF)
         far = np.linalg.norm(np.array(raw, float) - origin)
         near = np.linalg.norm(np.array(as_pointer, float) - origin)
-        self.assertAlmostEqual(far / near, fa.DRAG_GAIN, delta=0.05)
-        # ...and going out to the real pointer recovers the measured landing.
-        pointer = origin + (np.array(centroid, float) - origin) * fa.DRAG_GAIN
-        recovered = fa.landing_for_drag(fa.CAST_CENTER_REF, pointer)
-        want = fa.CALIBRATION[0][2]
-        self.assertLessEqual(
-            float(np.hypot(recovered[0] - want[0], recovered[1] - want[1])),
-            WORST_RESIDUAL_PX)
+        self.assertGreater(far / near, 1.4)
+
+    def test_the_live_fit_reproduces_the_shipped_pointer_map(self) -> None:
+        """:data:`POINTER_TO_LANDING` is re-derivable from its own evidence.
+
+        The constant is 40 measured casts, not a choice, so the JSON and the
+        module must not drift apart -- and a later session adding a second
+        run's casts finds out here rather than live.
+        """
+        m, kept, total, rms = fa._fit_live()
+        self.assertEqual(total, 40)
+        self.assertGreaterEqual(kept, 30)
+        self.assertLess(rms, 15.0)
+        for got, shipped in zip(m, fa.POINTER_TO_LANDING):
+            self.assertAlmostEqual(got, shipped, places=3)
+
+    def test_the_live_map_beats_the_arrow_map_on_the_live_casts(self) -> None:
+        """The reason for the refit, as a number rather than a claim.
+
+        The old map is the arrow fit divided by the old 1.9 gain.  On the 40
+        casts where both ends were observed it is out by about a fish; the
+        shipped map is out by a fifth of one.
+        """
+        import json
+        from pathlib import Path
+
+        casts = json.loads(
+            (Path(fa.__file__).resolve().parent / "reference_ui" / "fishing"
+             / "live_casts_20260805.json").read_text())["casts"]
+        origin = np.array(fa.CAST_CENTER_REF, float)
+        release = np.array([c["release"] for c in casts], float) - origin
+        landing = np.array([c["landing"] for c in casts], float) - origin
+        old = np.array(fa.DRAG_TO_LANDING, float) / 1.9
+        new = np.array(fa.POINTER_TO_LANDING, float)
+        old_err = np.median(np.hypot(*(landing - release * old).T))
+        new_err = np.median(np.hypot(*(landing - release * new).T))
+        self.assertGreater(old_err, 25.0)
+        self.assertLess(new_err, 12.0)
+        self.assertLess(new_err * 3, old_err)
 
     def test_refitting_from_the_captures_agrees_with_the_shipped_map(self) -> None:
         """The finders still measure what the constants were fitted on."""
@@ -257,8 +299,8 @@ class ModelTests(unittest.TestCase):
         # not a different drag: same direction, smaller length.  (It is the
         # DRAG that must stay parallel, not the landing offset -- the map is
         # anisotropic, so the two are never parallel to each other.)
-        want = np.array([(200 - self.C[0]) / fa.DRAG_TO_LANDING[0],
-                         (-400 - self.C[1]) / fa.DRAG_TO_LANDING[1]])
+        want = np.array([(200 - self.C[0]) / fa.POINTER_TO_LANDING[0],
+                         (-400 - self.C[1]) / fa.POINTER_TO_LANDING[1]])
         got = np.array([release[0] - self.C[0], release[1] - self.C[1]],
                        float)
         self.assertLess(np.linalg.norm(got), np.linalg.norm(want))
@@ -307,16 +349,18 @@ class ModelTests(unittest.TestCase):
         finally:
             fa.DRAG_GAIN = original
 
-    def test_the_gain_is_the_measured_one_not_the_shipped_assumption(self) -> None:
-        """1.0 -- "the pointer sits on the arrow's centroid" -- was wrong.
+    def test_the_gain_ships_neutral_because_the_map_is_measured(self) -> None:
+        """1.0 means "cast exactly what the live fit says".
 
-        The arrow runs from the button to the pointer and its centroid is its
-        midpoint, so the real gesture is ~1.9x the fitted drag; at 1.0 every
-        live cast landed about half way.  `test_the_arrow_centroid_is_its_
-        midpoint` measures that off the captures; this pins the constant.
+        The gain used to be 1.9 because it stood in for the unmeasurable
+        distance from the gold arrow's centroid out to the pointer.  Once a
+        live run measured (release -> lure) directly that distance is inside
+        :data:`POINTER_TO_LANDING`, and a default of anything but 1.0 would be
+        a deliberate detune of a measurement.  It stays as the knob
+        ``--fishing-drag-gain`` turns.
         """
-        self.assertAlmostEqual(fa.DRAG_GAIN, 1.9, places=6)
-        self.assertAlmostEqual(fa.DEFAULT_DRAG_GAIN, 1.9, places=6)
+        self.assertAlmostEqual(fa.DRAG_GAIN, 1.0, places=6)
+        self.assertAlmostEqual(fa.DEFAULT_DRAG_GAIN, 1.0, places=6)
 
     def test_a_gain_that_would_kill_every_cast_is_refused(self) -> None:
         original = fa.DRAG_GAIN
@@ -352,18 +396,21 @@ class ModelTests(unittest.TestCase):
                         self.QUANTISATION_PX)
 
     def test_the_far_bank_is_the_screens_limit_and_costs_almost_nothing(self):
-        """Past y~66 the drag would leave the window, not the bound.
+        """The deepest cast an 800x600 client can make lands at y ~20.
 
-        The deepest cast an 800x600 client can make ends its drag at y 588 and
-        lands at y 66; a fish drawn at y 60 is reached 6 px short, which is
-        under half the height of the smallest measured shadow (15 px).  So the
-        limit is real, bounded, and not worth chasing -- but it IS reported,
-        because a silently shortened cast is the failure this whole change is
-        about.
+        The bottom bound puts the drag's end at y 588 and the live map turns
+        that into a landing at y 20 -- past the far bank (y 60 on the
+        references) and past the top of the pond, so nothing castable clamps
+        at all.  It moved: the arrow-derived map bottomed out at y 66, and the
+        live one is steeper along y (-2.84 against -2.53), so the same gesture
+        reaches further.  Below y 20 the clamp still bites, and it still says
+        so, because a silently shortened cast is the failure this reporting
+        exists for.
         """
-        plan = fa.plan_cast(self.C, (400, 60), (800, 600))
+        self.assertFalse(fa.plan_cast(self.C, (400, 60), (800, 600)).clamped)
+        plan = fa.plan_cast(self.C, (400, 0), (800, 600))
         self.assertTrue(plan.clamped)
-        self.assertLessEqual(abs(plan.landing[1] - 60), 12)
+        self.assertLessEqual(abs(plan.landing[1] - 20), 12)
         self.assertGreater(plan.reach_fraction, 0.95)
 
     def test_a_clamped_cast_says_so_rather_than_silently_landing_short(self) -> None:

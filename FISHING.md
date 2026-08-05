@@ -297,11 +297,8 @@ list that follows):
 - **1, the drag — IT WORKS.** 50 casts, 50 arrows, no gesture read as a click
   in place. The 8-step / 0.4 s walk with holds either side is not disproved as
   *necessary*, but it is proved sufficient, and nothing here needs changing.
-- **2, the aim.** 17 of 50 casts caught a fish (34%). Hit rate falls with pull
-  length — 46% under 100 px, 33% at 100-120, 29% at 120-140 — which is the
-  shape a `DRAG_GAIN` slightly too small would make, but 35 measured casts is
-  too thin to retune on and the bands overlap. Left alone; `--fishing-drag-gain`
-  is still the knob and a longer session is what should move it.
+- **2, the aim — SETTLED 2026-08-05, and not the way this entry expected.**
+  It was never the gain. See "The aim, measured" below.
 - **3, the sell panel opens on PROXIMITY** — no click needed to open it, as
   `SellStop` assumed. What the assumption missed is that proximity means it
   opens *before* the leg arrives, and that it covers the F1 readout: **FM-52**.
@@ -324,24 +321,10 @@ not mid-bucket, so the question is untouched), **5**, **6**, and the aim.
    needs that much, less, or a different shape entirely (a pause *before* the
    press?) is unmeasured. Watch for the arrow graphic in
    `reference_ui/fishing/arrow0-2.png` actually appearing.
-2. **Where the lure lands relative to the drag — `DRAG_GAIN`, and the first
-   live session already moved it once.** The aim shipped at a gain of 1.0,
-   meaning "the pointer sits where the gold power arrow's centroid is", and
-   every live cast came back on the right *bearing* and about **half way**.
-   Measuring the arrow properly says why: projected onto its own drag axis it
-   starts at the Cast button and its centroid sits at 0.47–0.55 of its span,
-   so the arrow is drawn *button → pointer* and the pointer is at the far end,
-   1.69–1.98× out. Refitting on that tip is worse (RMS 14.2 px against the
-   centroid's 3.87 — it is a foreshortened 3D arrowhead, not a ruler), so the
-   centroid keeps the fit and the length is one explicit number, now **1.9**.
-
-   That is the centre of the evidence, not a measurement of the game, so it is
-   still the knob to turn: **`--fishing-drag-gain G`** sets it with no code
-   edit. Landing short wants a bigger G, overshooting a smaller one. If far
-   casts stay short at a G that suits mid-pond, the map is not linear in the
-   length and wants a second calibration pair taken at a long pull —
-   everything measured sits at ~50 px of centroid (~90 px of real gesture) and
-   a far cast now asks for ~150 px.
+2. **Where the lure lands relative to the drag — CLOSED 2026-08-05.** See
+   "The aim, measured", below. Short version: the map was wrong on both axes
+   in opposite directions, `DRAG_GAIN` is a scalar, and a scalar cannot fix
+   that — which is why sweeping it across sessions never converged. FM-61.
 
    `python fishing_aim.py` re-derives and prints the whole table, gain
    included. Note also that `fishing_session._default_aim` calls
@@ -402,3 +385,146 @@ learns the trip is over from the book, which it reads after selling. It exists
 because the dock has exactly one clean way off it, and a caller that learns
 mid-bucket must be able to take it rather than abandon a UI that pins the toon
 in place.
+
+---
+
+## The aim, measured (2026-08-05)
+
+The three questions above — the gain, the linearity, the far bank — were all
+asked of a model that could not see its own output. They are answered here in
+one go, because a live run CAN see it: the bot commands the release point, and
+`fishing_aim.find_lure` reads where the lure came down, off recorded frames,
+on 267 of 368 dock frames of the first recording tried. So `(release →
+landing)` is directly measurable and the arrow, the centroid and the gain all
+drop out of the loop.
+
+Forty such pairs were taken off `recordings/20260805-003040-flight` and are
+kept in `reference_ui/fishing/live_casts_20260805.json`. A cast contributes
+one pair once two consecutive recorded readings agree to within 6 px — i.e.
+once the lure has stopped arcing; caught mid-flight it reads high, and the
+recordings' ~1 fps sampling shows the arc plainly (`(604,83) → (612,176) →
+(611,179) → (611,179)`).
+
+**The map was wrong, and no gain could have fixed it.**
+
+| model | m | RMS | median |
+| --- | --- | --- | --- |
+| shipped (arrow fit / 1.9) | (-4.3064, -2.5272) | 52.8 px | 36.8 px |
+| best single scalar gain (1.84) | (-4.4468, -2.6100) | 52.2 px | — |
+| **live diagonal refit** | **(-3.4525, -2.8373)** | **10.2 px** | **7.3 px** |
+
+x was 20% too long and y 12% too short — `gain_x` 2.37 against `gain_y` 1.69.
+A scalar moves both axes together, so no value of it sits near both. That is
+the whole reason `--fishing-drag-gain` never converged over 75 live casts, and
+it is invisible without an observed landing: a bearing error and a length
+error look identical when all you can see is "it missed".
+
+An offset term and a full 2×2 were both fitted and both rejected — 33.1 → 32.0
+and → 32.3 RMS for two extra parameters each — on exactly the grounds the
+original three-pair fit rejected a 2×2.
+
+`POINTER_TO_LANDING` is now what the bot casts with. `DRAG_TO_LANDING` and
+`landing_for_arrow_centroid` are untouched: they are the arrow fit and still
+mean it. `DRAG_GAIN` survives as a **trim**, default **1.0**, so
+`--fishing-drag-gain` still says "throw further" and now starts from a
+measurement. `fishing_aim._fit_live()` re-derives the constant from the JSON
+and a test fails if the two drift apart.
+
+**Confirmed live on the next run, against data it was not fitted on:** median
+prediction error **8.1 px** over 38 casts (p25 7, p75 46; the tail is stale
+lure reads where a previous cast's lure was still in the water, not aim).
+Catch rate went **36% → 55%** on the first 20 casts of that run.
+
+### Per-cast, with exact attribution
+
+A `fishing_catch` event is a dismissed catch card, and dismissing one also
+reels the line in — so there is never more than one cast in flight and a catch
+belongs to the most recent `fishing_cast` before it. That is the attribution
+the loose "did the bucket line change" test could not give. Over 214 casts —
+six laps across `recordings/20260805-012025-flight` and
+`recordings/20260805-015251-flight`:
+
+| | |
+| --- | --- |
+| overall | **100/214 = 47%** (was 36% over 75 casts) |
+| aimed at a fish | 73/137 = **53%** |
+| blind lob into open water | 27/77 = 35% |
+| casts with no fish on the reading | 77/214 |
+
+**The hit rate does NOT fall with distance, and two separate sessions said it
+did.** The first 38 aimed casts read 67% / 58% / 43% near-to-far, which is
+exactly the shape a residual non-linearity in the length would make, and is
+the same shape the 2026-08-04 session reported off its own 35 casts. Over all
+137 it is **56% / 47% / 57%** — flat. Recorded because the small-sample
+version is convincing and wrong, and it has now looked convincing twice.
+
+The independent measurement agrees and is the one to trust, because it does
+not depend on catching anything: the *prediction* error over the same casts
+is flat, median 7.1 / 7.5 / 10.8 px across the three distance bands, with a
+correlation against throw distance of **−0.07**. The lure goes where it is
+aimed at every range. **Do not chase far casts as a calibration bug.**
+
+What genuinely does vary with distance is the TARGET rather than the aim: a
+far fish's shadow is smaller on screen, so the same 8 px covers less of it.
+That is geometry, and aiming at the centre is already the best answer.
+
+### What the residual is now, and it is not the map
+
+Half the *aimed* casts land within 30 px of the fish while the map itself is
+good to 8 px, so the rest is the fish having MOVED between the reading and the
+splash. Measured over 505 associated blob pairs across two recordings, fish
+shadows travel a median **9.7 px/s** (p75 32, p90 51). The gesture alone is
+press-hold + 8 drag steps + release-hold ≈ 0.56 s, plus flight.
+
+So for the median fish the drift is ~10 px — inside a 37-53 px shadow, not
+worth correcting. For the fast quarter it is 30-50 px, which is a clean miss.
+That makes **leading the target** the obvious next lever, and it is a build
+rather than a constant: `find_fish` returns per-frame blobs with no identity,
+so it needs association across readings plus a flight-time estimate.
+
+**It is NOT yet justified, and the obvious way to justify it does not work.**
+The direct test — at the frame where the lure settles, how far is the nearest
+fish, split by whether the cast caught — comes out confounded, and the
+confound is structural: a fish that was caught is no longer in the pond, so
+on a successful cast "the nearest fish" is a *different* fish. It duly
+measures 64 px median on catches, wider than a shadow, which cannot be a miss
+distance. Blind lobs also scored a higher catch rate than aimed casts in that
+same slice (7/26 against 8/36), which contradicts the run-level numbers and
+says the per-cast catch attribution — the executor's bucket line between two
+casts — is too loose to carry the question.
+
+So the honest state is: fish drift is real and bounded, and whether closing it
+is worth a tracker is **unmeasured**. What would settle it is per-cast
+attribution the bot emits itself — the bucket count read on the tick the catch
+card appears, tied to the cast that produced it — which is a small addition to
+the `fishing_cast` telemetry and should come before any leading code.
+
+### The other half of a blind cast — and it is the POND, not the reader
+
+35-39% of casts go out with no fish on the reading, and the session lobs into
+open water when it has no target (which is right — a line already in the water
+catches what swims past). That is the single biggest remaining loss, so it is
+worth knowing which half of it is the detector.
+
+No hand labels exist, so the test is continuity: a fish does not teleport, so
+an empty frame with the same fish visible in the frames either side is a MISS.
+Over 462 dock frames, 180 of them empty, exactly **9 are bracketed dropouts —
+5%**. And the shape agrees: empty runs have a median length of 2 frames and a
+maximum of 30, with 18 runs of three or more. A flaky detector makes
+single-frame gaps; a pond with nothing in it makes long runs.
+
+So `find_fish` recall is not the problem and tuning `FISH_MIN_DEPTH` would buy
+almost nothing. The pond is simply empty a third of the time.
+
+The F1 coordinate bubble does punch a hole
+in `pond_mask` — it is white paper, so the chrome subtraction removes it — but
+measured over 755 dock frames that hole is **2.7% of the visible water**. Real,
+and small enough that hiding the bubble is not worth the F1 bookkeeping.
+
+### Every cast is now recorded
+
+`fishing_actions.FishingUiSession` emits a `fishing_cast` event carrying the
+drag, the landing the calibration predicts for it, the fish aimed at and every
+fish on the reading. None of the above was reconstructible from the console
+log; all of it is now a query. `--fishing-drag-gain` is recorded with it, so a
+run that detuned the map says so in its own telemetry.

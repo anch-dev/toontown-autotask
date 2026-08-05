@@ -103,9 +103,67 @@ tests allow it rather than treating it as slop.
      bucket plaque, which standard drag semantics say is delivered to the
      Cast disc that captured the press.
 
+The live refit, 2026-08-05 -- and it retires the gain
+-----------------------------------------------------
+Everything above is an inference chain built to work around one fact: the
+pointer is not in the captures.  A LIVE run does not have that problem.  The
+bot commands the release point, and :func:`find_lure` -- which reads recorded
+frames perfectly well, 267 of 368 dock frames on the first recording tried --
+sees where the lure came down.  So ``(release -> landing)`` is a *directly
+measured* pair with the arrow, the centroid and the gain all removed from the
+loop, and 40 of them were taken off
+``recordings/20260805-003040-flight`` (kept in
+``reference_ui/fishing/live_casts_20260805.json``; a cast contributes only
+once two consecutive recorded readings agree to within 6 px, i.e. once the
+lure has stopped arcing).
+
+What they say is that **the map was wrong, and no value of the gain could
+have fixed it**:
+
+======================  ==========================  ==========  ==========
+model                   m                           RMS         median
+======================  ==========================  ==========  ==========
+shipped (M / 1.9)       (-4.3064, -2.5272)          52.8 px     36.8 px
+best single scalar      (-4.4468, -2.6100)          52.2 px     --
+**live diagonal refit** **(-3.4525, -2.8373)**      **10.2 px**  **7.3 px**
+======================  ==========================  ==========  ==========
+
+The two axes needed corrections in OPPOSITE directions -- x was 20% too long
+and y 12% too short, i.e. ``gain_x`` 2.37 against ``gain_y`` 1.69 -- which is
+exactly the shape a single multiplier cannot produce, and why sweeping
+``--fishing-drag-gain`` never converged over 75 live casts.  A fish shadow is
+37-53 px wide, so the shipped map's median error was about one whole fish and
+the refit's is a fifth of one.
+
+Read against the docstring above, the arrow was never the problem: the
+CENTROID's direction fit was good (RMS 3.7 px over its three pairs).  What it
+could not know was the length, the scalar was the patch for that, and a
+scalar cannot carry an anisotropic error.  So the live map is now what
+:func:`landing_for_drag` and :func:`plan_cast` use
+(:data:`POINTER_TO_LANDING`), :data:`DRAG_TO_LANDING` stays exactly as it was
+because it is the arrow fit and :func:`landing_for_arrow_centroid` and
+:func:`calibration_report` still mean it, and :data:`DRAG_GAIN` survives as a
+TRIM on the measured map with a default of **1.0** -- so
+``--fishing-drag-gain`` still means "throw further" and now starts from a
+measurement rather than from an estimate.
+
+Two things the refit did NOT buy, and both were tested rather than assumed:
+adding an offset term (4 params) took RMS 33.1 -> 32.0 on the unfiltered set,
+and a full 2x2 took it to 32.3 -- neither earns its parameters, which is the
+same verdict, on the same grounds, that the original three-pair fit reached.
+
+What is still open is the residual's own shape.  The signed radial error
+correlates with the drag length at -0.55: short casts land LONG and long ones
+land slightly short, which is what a linear screen-space map should do when
+the thing it is really modelling is a 3D landing on a water plane seen in
+perspective.  10 px is a fifth of a fish, so it is not worth a model change
+yet; if a later session wants the last of it, the fix is to rectify the pond
+rather than to add terms.
+
 Running ``python fishing_aim.py`` re-derives the whole table from the captures
 and prints it -- measured C, D, L, the fitted M, the prediction and the
-residual for each pair, plus the tip-based fit it rejects.
+residual for each pair, plus the tip-based fit it rejects, plus the live refit
+above re-run from its own JSON.
 """
 
 from __future__ import annotations
@@ -137,25 +195,68 @@ CALIBRATION: Tuple[Tuple[str, Tuple[float, float], Tuple[float, float]], ...] = 
 # negative because the cast is a slingshot.
 DRAG_TO_LANDING: Tuple[float, float] = (-8.18213, -4.80170)
 
-# How much longer the real gesture is than the arrow centroid the fit is
-# measured against.  1.0 would mean "the pointer sits on the centroid", which
-# is what shipped first and what made every live cast land about half way.
-#
-# 1.9 is where three independent estimates meet: the arrow's own geometry
-# (tip/centroid = 1.98, 1.69, 1.72 over the three pairs -- see the module
-# docstring), the same measurement folded back through the fit (the tip refit's
-# M is smaller by 1.95 across and 1.80 along), and the live session that
-# reported "the right direction, about half the distance".
-#
-# It is a SCALAR because it is a property of how the arrow is drawn -- half as
-# long as the drag -- not of the direction it points, so the small x/y spread
-# above is fit noise and not anisotropy.  Still the number here most likely to
-# want another nudge, which is why `--fishing-drag-gain` sets it from the
-# command line and no code edit is needed to try 1.8 or 2.0.
-DRAG_GAIN: float = 1.9
+# The map the bot actually casts with: POINTER in, landing out, no arrow and
+# no gain in between.  Least-squares diagonal over the 40 live casts in
+# `reference_ui/fishing/live_casts_20260805.json`, iterated twice against a
+# 2.5x-median outlier cut that drops 5 of them (four extremes of the drag
+# range and one 176 px miss that is a bad lure read).  RMS 10.2 px on the
+# kept casts, median 7.3 px over all 40.  See the module docstring for what
+# this replaced and why a scalar could not.
+POINTER_TO_LANDING: Tuple[float, float] = (-3.45250, -2.83730)
+
+# A TRIM on the map above, not a model term: 1.0 is the measurement.  It
+# survives the refit because "throw a bit further / shorter" is still the
+# thing a live session wants to be able to say without a code edit, and
+# `--fishing-drag-gain` still sets it.  It was 1.9 when it stood in for the
+# unmeasurable distance between the gold arrow's centroid and the pointer;
+# that job is done and the number that did it is preserved in
+# :data:`ARROW_TIP_OVER_CENTROID` rather than in the model.
+DRAG_GAIN: float = 1.0
+
+# What the gain used to be, and what it was measuring: the gold power arrow is
+# drawn from the button to the pointer, so its centroid is the drag's MIDPOINT
+# and its tip is roughly the pointer.  Measured 1.98, 1.69, 1.72 over the three
+# calibration pairs.  Kept because `calibration_report` and the tests still
+# check the arrow geometry -- it is simply no longer on the driving path.
+ARROW_TIP_OVER_CENTROID: float = 1.8
 # The shipped value, kept so a run that overrides it can say what it moved
 # away from (and so a test can restore it without hard-coding a number).
 DEFAULT_DRAG_GAIN: float = DRAG_GAIN
+
+
+def _fit_live(path: Optional[str] = None
+              ) -> Tuple[Tuple[float, float], int, int, float]:
+    """Re-derive :data:`POINTER_TO_LANDING` from the recorded live casts.
+
+    Returns ``(m, kept, total, rms)``.  Exists so the shipped constant is
+    reproducible from its evidence rather than asserted -- the same role
+    :func:`calibration_report` plays for the arrow fit -- and so a later
+    session can drop a second run's casts into the JSON and see what moves.
+    """
+    import json
+    from pathlib import Path
+
+    root = (Path(path) if path
+            else Path(__file__).resolve().parent / "reference_ui" / "fishing"
+            / "live_casts_20260805.json")
+    casts = json.loads(root.read_text())["casts"]
+    centre = np.array(CAST_CENTER_REF, float)
+    release = np.array([c["release"] for c in casts], float) - centre
+    landing = np.array([c["landing"] for c in casts], float) - centre
+
+    def diagonal(r, l):
+        return np.array([float((r[:, i] * l[:, i]).sum() / (r[:, i] ** 2).sum())
+                         for i in (0, 1)])
+
+    m = diagonal(release, landing)
+    keep = np.ones(len(casts), bool)
+    for _ in range(6):
+        error = np.hypot(*(landing - release * m).T)
+        keep = error <= max(25.0, 2.5 * float(np.median(error)))
+        m = diagonal(release[keep], landing[keep])
+    error = np.hypot(*(landing - release * m).T)
+    return ((float(m[0]), float(m[1])), int(keep.sum()), len(casts),
+            float(np.sqrt(np.mean(error[keep] ** 2))))
 
 
 def set_drag_gain(value: float) -> float:
@@ -250,19 +351,28 @@ def landing_for_drag(cast_center: Sequence[float],
     """Where the lure lands for a drag from ``cast_center`` to ``drag_end``.
 
     ``drag_end`` is where the POINTER goes -- the release point the bot hands
-    pyautogui -- not the arrow centroid the map was fitted on; the gain is
-    what converts between them (see
-    :func:`landing_for_arrow_centroid`).
+    pyautogui.  This is the LIVE-measured map (:data:`POINTER_TO_LANDING`),
+    fitted on 40 real casts where both ends were observed, and it is what the
+    bot casts with.  :func:`landing_for_arrow_centroid` is the older
+    arrow-based fit and no longer feeds this; the two are related only by
+    history (module docstring, "The live refit").
+
+    ``DRAG_GAIN`` divides here and multiplies in :func:`plan_cast`, so it
+    lengthens the GESTURE without moving the landing the caller asked for --
+    which is what makes it a trim a live session can turn rather than a term
+    in the model.
 
     The forward model, so a test can round-trip it against
     :func:`drag_for_target` and a live run can check one known drag against
     one observed landing.
     """
     cx, cy = float(cast_center[0]), float(cast_center[1])
-    return landing_for_arrow_centroid(
-        cast_center,
-        (cx + (float(drag_end[0]) - cx) / DRAG_GAIN,
-         cy + (float(drag_end[1]) - cy) / DRAG_GAIN))
+    return (
+        int(round(cx + POINTER_TO_LANDING[0] * (float(drag_end[0]) - cx)
+                  / DRAG_GAIN)),
+        int(round(cy + POINTER_TO_LANDING[1] * (float(drag_end[1]) - cy)
+                  / DRAG_GAIN)),
+    )
 
 
 class CastPlan(NamedTuple):
@@ -313,8 +423,8 @@ def plan_cast(cast_center: Sequence[float],
         width = max(1, int(round(cx / (CAST_CENTER_REF[0] / REF_W))))
         height = max(1, int(round(cy / (CAST_CENTER_REF[1] / REF_H))))
 
-    want_x = (float(target[0]) - cx) / DRAG_TO_LANDING[0]
-    want_y = (float(target[1]) - cy) / DRAG_TO_LANDING[1]
+    want_x = (float(target[0]) - cx) / POINTER_TO_LANDING[0]
+    want_y = (float(target[1]) - cy) / POINTER_TO_LANDING[1]
     vx, vy = want_x * DRAG_GAIN, want_y * DRAG_GAIN
 
     bx0 = RELEASE_BOUNDS_FRAC[0] * width

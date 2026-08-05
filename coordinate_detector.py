@@ -64,6 +64,21 @@ def find_panel_candidates(
     ``int.ddd`` come out, which is the same trick ``indoor_ui.detect_dialogue``
     uses in reverse to reject the coordinate bubble.  Nothing but the real
     panel produces those rows.
+
+    One blob IS rejected here, and it is geometry rather than classification:
+    a bubble whose paper runs off the TOP of the frame.  The rows are keyed
+    top-down -- first numeric row is x, then y, z, h -- so a first row that is
+    not in the image at all does not abstain, it shifts every row below it one
+    key up, and the reader has nothing to notice with (FM-59: a mid-jump toon
+    put the bubble at y=0 and `93.104` -- the y row -- was read as x).  FM-42's
+    and FM-4's guards cannot cover this: they abstain a row whose glyph or sign
+    is unreadable, which KEEPS it in its slot; here there is no row to abstain
+    on.  A bubble cut off at the top is unkeyable, so it is not offered.  The
+    other three edges are safe by construction: the band's own bottom is at
+    0.85 of the frame, so a blob that reaches it is truncated by the BAND and
+    only loses trailing rows (h), which is the ordinary 3-row read; and a
+    left/right clip loses digits inside a row, which is exactly what FM-42's
+    border-ink abstention already refuses.
     """
     if image is None or image.size == 0:
         return []
@@ -87,6 +102,9 @@ def find_panel_candidates(
         if w < PANEL_MIN_WIDTH or h < PANEL_MIN_HEIGHT:
             continue
         if w > width * PANEL_MAX_WIDTH_FRAC or h > height * PANEL_MAX_HEIGHT_FRAC:
+            continue
+        if y + top <= 0:
+            # Runs off the top of the frame: unkeyable, see the docstring.
             continue
         box = (
             max(0, x - pad),
@@ -656,14 +674,60 @@ class CoordinateDetector:
         row_left_counts: list[int] = []
         decimal_anchors: list[tuple[int, int, int, int]] = []
         selected_baselines: list[int] = []
+        # A row is identified by its DECIMAL ANCHOR, not by its baseline, and
+        # a row whose anchor is there but whose digits are not still occupies
+        # its slot.  Both halves are FM-59 (3), measured on
+        # `recordings/20260805-003040-flight/rec_28875578.jpg`: another toon's
+        # speech balloon overlapped the bubble from the left, its black
+        # outline merged with the `2` of the `2.503` row, and that row came
+        # back with a decimal anchor and no usable digits.  The old `continue`
+        # dropped it -- and the rows are keyed top-down by POSITION, so `z`
+        # became `y` and `H` became `z`, which reads as a plausible pose with
+        # no heading in it.  Fifteen seconds of `COORDINATES LOST` on a leg
+        # that had the numbers plainly on screen followed.
+        #
+        # This is the same rule FM-42 already applies one stage later (a row
+        # whose sign or glyphs are refused emits "" and keeps its key); it was
+        # simply not applied to a row that fails EARLIER, on its digit slots.
+        # The decimal is what makes that safe: `int.ddd` three-deep is the
+        # shape of a coordinate row and of nothing else in the bubble, so an
+        # anchor is evidence a row is THERE even when its value is unreadable.
+        #
+        # The dedupe is the second half.  A row split by an overlap yields two
+        # baselines (41 and 53 on that frame) resolving to the SAME anchor,
+        # and registering both would shift the rows below down a key -- the
+        # very fault this is fixing, mirrored.
+        rows: list[tuple[int, list, bool | None, tuple]] = []
+        anchor_at: dict[tuple[int, int, int, int, int], int] = {}
         for baseline in baselines:
             slots, minus, decimal = self._numeric_row_slots(
                 components, baseline, typical_height, tuple(border_glyphs)
             )
-            # Coordinate rows always contain an integer part, one decimal
-            # anchor, and exactly three fractional digits. This rejects bubble
-            # labels/background components and lets the rows move vertically.
-            if not slots or decimal is None:
+            if decimal is None:
+                continue
+            previous = anchor_at.get(decimal)
+            if previous is not None:
+                # Same row, seen twice. Prefer the reading that has digits.
+                if slots and not rows[previous][1]:
+                    rows[previous] = (baseline, slots, minus, decimal)
+                continue
+            anchor_at[decimal] = len(rows)
+            rows.append((baseline, slots, minus, decimal))
+            if len(rows) == 4:
+                break
+
+        for baseline, slots, minus, decimal in rows:
+            if not slots:
+                # Structure found, value unreadable: hold the slot and emit
+                # nothing, so the rows below keep their keys.
+                row_indices.append([])
+                row_signs.append(minus)
+                row_left_counts.append(0)
+                selected_baselines.append(baseline)
+                decimal_anchors.append(
+                    (decimal[0] + offset_x, decimal[1] + offset_y,
+                     decimal[2], decimal[3])
+                )
                 continue
             indices: list[int] = []
             left_count = 0
@@ -688,8 +752,6 @@ class CoordinateDetector:
                         decimal[3],
                     )
                 )
-            if len(row_indices) == 4:
-                break
 
         local_matches = self._recognise_digit_batch(pending_glyphs)
         all_matches = [

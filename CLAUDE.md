@@ -950,6 +950,31 @@ Perception → planning → keys, one tick at a time:
   clicking. The pointer is parked bottom-left after every click AND every
   release, FM-46 with a bigger stake: the hand left on the Cast button covers
   the one landmark every reading needs and every later cast is aimed from.
+  **Where the lure lands is MEASURED, not inferred** (2026-08-05, FM-61): the
+  aim was calibrated against the gold power arrow, because a Windows screen
+  grab does not composite the cursor, with a scalar `DRAG_GAIN` standing in
+  for the unmeasurable distance from the arrow's centroid out to the pointer
+  — and it was wrong on both axes in OPPOSITE directions (x 20% long, y 12%
+  short, i.e. `gain_x` 2.37 against `gain_y` 1.69), which is the one shape a
+  scalar cannot correct and the reason sweeping `--fishing-drag-gain` never
+  converged over 75 live casts. A live run has no such problem: the bot
+  COMMANDS the release and `fishing_aim.find_lure` sees the lure come down,
+  so `(release → landing)` is directly observable. `POINTER_TO_LANDING` is
+  fitted on 40 such pairs (`reference_ui/fishing/live_casts_20260805.json`,
+  re-derived by `_fit_live` under test) — median error **36.8 px → 7.3 px**,
+  about one fish shadow's width down to a fifth of one, and confirmed at
+  8.1 px on a later run's data it was not fitted on. `DRAG_TO_LANDING` and
+  `landing_for_arrow_centroid` are untouched, being the arrow fit;
+  `DRAG_GAIN` survives as a TRIM, default 1.0. Every cast now emits a
+  `fishing_cast` event (drag, predicted landing, the fish aimed at, the whole
+  reading), because none of that measurement was reconstructible from a
+  console log. What is left is not the map: fish shadows drift a median
+  9.7 px/s (p75 32), so **leading the target** is the obvious next lever —
+  but it is NOT yet justified, because the direct test is confounded (a
+  caught fish leaves the pond, so "distance to the nearest fish when the lure
+  landed" measures 64 px on the casts that WON). Per-cast catch attribution
+  in the telemetry has to come before any leading code; FISHING.md "The aim,
+  measured" has the reasoning.
   Four rules carry the session and each is an existing lesson re-applied.
   **One click per APPEARANCE** (the catch card stays up for ticks after its
   blue check lands, and a second click dismisses the NEXT card unseen) — with

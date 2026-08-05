@@ -633,10 +633,52 @@ class ExecutorFishingTests(GraphFixture):
         Live 2026-08-04: arrived 0.694 units off the node, ejected to 2.892 in
         a single 16 ms tick by another player on the one graphed pod, and the
         give-up blamed the toon for standing on a dock it had been shoved off.
+
+        And it must ACT on that, which it did not until FM-60: it named the
+        occupied pod and then took the step-off-and-back-on cure anyway, which
+        cannot free a spot somebody else is standing on.  A displaced toon now
+        goes round the reset -- the only thing here that spends the time the
+        other player needs to wander off -- rather than to the fisherman.
         """
-        _runner, ex, said = self._dock_wait_from((0.0, 0.0), (3.0, 0.0))
-        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        runner, ex, said = self._dock_wait_from((0.0, 0.0), (3.0, 0.0))
         self.assertTrue(any("pushed off the spot" in m for m in said), said)
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+        self.assertTrue(runner.reset_requests)
+        self.assertIn("pod is occupied", runner.reset_requests[0])
+
+    def test_a_dock_that_caught_nothing_does_not_wait_at_the_fisherman(self):
+        """FM-60: an empty bucket buys the greeting line, never the panel.
+
+        The walk is still made -- it is FM-54's step-off-and-back-on, the only
+        way to re-ask a dock the toon is standing on for a UI -- but there is
+        no `SellStop`, so nothing waits out `appear_timeout_s` and nothing
+        escalates into a reset for a sale that was never going to happen.
+        Arriving goes straight back to the dock.
+        """
+        _runner, ex, said = self._dock_wait_from((0.0, 0.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertIsNone(ex._sell)
+        self.assertTrue(any("nothing in the bucket" in m for m in said), said)
+        ex.post_update(Directive("DONE"), Snap(61.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.RUN)
+        self.assertEqual(ex._loaded[-1].name, "fishing-dock-10")
+
+    def test_a_bucket_that_read_above_zero_is_still_sold(self):
+        """The other half: only a POSITIVE reading may say "empty".
+
+        An unread counter is not evidence of an empty bucket, and the counter
+        the trip is decided on is a high-water mark -- the readings that end a
+        bucket are taken while the UI is going away and often read 0/20.
+        """
+        runner, ex = self._start(readings=[
+            Reading(bucket=(7, 20)),
+            Reading(ui_present=False), Reading(ui_present=False),
+        ])
+        ex.post_update(Directive("DONE"), Snap(1.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(3.0), (0.0, 0.0))
+        ex.post_update(Directive("DONE"), Snap(64.0), (0.0, 0.0))
+        self.assertEqual(ex.phase, TaskExecutor.SELLING)
+        self.assertIsNotNone(ex._sell)
 
     def test_a_toon_that_never_moved_still_reads_as_FM_54(self):
         """The original diagnosis has to survive: same symptom, other cause."""

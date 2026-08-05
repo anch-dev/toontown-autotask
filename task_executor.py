@@ -457,6 +457,11 @@ class TaskExecutor:
         self._sell: Optional[fishing_session.SellStop] = None
         self._at_fisherman = False
         self.fishing_rounds = 0
+        # Fish this executor has watched land and not yet seen sold. The one
+        # thing that may say the bucket is EMPTY, so a lap that caught nothing
+        # does not walk to the fisherman and wait out a panel he will not open
+        # (FM-60). Strict by design: an unread counter never sets it.
+        self._unsold_catches = 0
         # One walk-off-and-back-on per lap, to re-trigger the dock (FM-54).
         self._dock_reentry_tried = False
         # Where the dock leg left the toon, for FM-57's displacement test.
@@ -618,6 +623,7 @@ class TaskExecutor:
         self._sell = None
         self._at_fisherman = False
         self.fishing_rounds = 0
+        self._unsold_catches = 0
         self._dock_reentry_tried = False
         self._dock_arrival_pos = None
         self.resets = 0
@@ -1734,6 +1740,7 @@ class TaskExecutor:
             return self._parked()
 
         action = session.update(now, self._fishing_reading())
+        self._note_bucket(session)
         self.phase_text = session.describe()
         if session.phase_changed:
             self.log(f"executor: fishing -- {session.describe()}")
@@ -1769,12 +1776,33 @@ class TaskExecutor:
                 # since arrival is something the game did to the toon.
                 drift = _moved(self._dock_arrival_pos, _xy(position))
                 if drift is not None and drift >= self.DOCK_DISPLACED_UNITS:
+                    # ...and the remedy has to follow the diagnosis, which it
+                    # did not until 2026-08-05 (FM-60).  This branch named the
+                    # cause correctly and then took the OTHER branch's cure
+                    # anyway: it walked to the fisherman, where an empty bucket
+                    # buys the greeting line instead of the sell panel, hung
+                    # for `appear_timeout_s`, and reset -- twice in one run.
+                    # A spot somebody else is standing on is freed by time, and
+                    # the reset chain is the only thing here that spends any:
+                    # it teleports to the playground and re-drives the whole
+                    # approach, by which point the other player has usually
+                    # moved.
                     self.log(
                         f"executor: the dock will not fish and the toon is "
                         f"{drift:.1f} units from where the leg left it -- it "
                         f"was pushed off the spot (another toon on the pod?), "
-                        f"which stepping off and back on cannot fix"
+                        f"so re-approaching rather than stepping off"
                     )
+                    self._dock_reentry_tried = True
+                    if self._return_to_playground(
+                        "the pod is occupied - re-approaching the dock",
+                        snapshot,
+                    ):
+                        self._fishing = None
+                        self.phase = self.RUN
+                        self.phase_text = "returning to the playground"
+                        return ExecutorTick(handled=True, release_keys=True)
+                    return self._parked()
                 else:
                     self.log(
                         "executor: the dock will not fish -- stepping off it "
@@ -1825,11 +1853,39 @@ class TaskExecutor:
         self._at_fisherman = False
 
     def _begin_selling(self, why: str) -> ExecutorTick:
-        """The bucket is done: walk to the fisherman and sell it."""
+        """The bucket is done: walk to the fisherman and sell it.
+
+        Unless there is nothing in it.  The fisherman answers an EMPTY bucket
+        with his greeting line -- "Come back here to sell fish to the Pet Shop
+        for jellybeans" -- and no panel, so `SellStop` waits out its whole
+        `appear_timeout_s` and escalates into a reset for a trip that was never
+        going to sell anything (FM-60, twice in one run).  The walk itself is
+        still made: it is also FM-54's step-off-and-back-on, which is the only
+        way to ask a dock the toon is already standing on for a UI again.
+        What is skipped is the WAIT.
+
+        "Nothing in it" is judged the strict way the rest of this stack judges
+        a reader.  Two things count as fish and BOTH are positive readings: a
+        catch card this executor watched land, and a bucket counter actually
+        read above zero.  An unread counter is not evidence of an empty bucket
+        any more than an unread gag badge is evidence of an empty pouch
+        (FM-40), so it says nothing and the trip goes ahead.  The asymmetry is
+        cheap in one direction and not the other: a needless walk to the
+        fisherman costs a walk, a skipped sale costs the whole bucket.
+        """
+        self._note_bucket(self._fishing)
         self.log(f"executor: off the dock ({why}) -- walking to the fisherman")
         self._fishing = None
         self.phase = self.SELLING
-        self._sell = fishing_session.SellStop()
+        self._sell = (
+            fishing_session.SellStop() if self._unsold_catches
+            else None
+        )
+        if self._sell is None:
+            self.log(
+                "executor: nothing in the bucket -- walking to the fisherman "
+                "to step off the dock, but not waiting for a sell panel"
+            )
         self._at_fisherman = False
         self.phase_text = "walking to the fisherman"
         plan = self.plan
@@ -1842,6 +1898,23 @@ class TaskExecutor:
             "walk to the fisherman",
         )
         return self._parked()
+
+    def _note_bucket(self, session: Any) -> None:
+        """Remember, as a HIGH-WATER MARK, that there is something to sell.
+
+        Every tick of the lap rather than once at the end, because the
+        session's ``bucket`` is the LAST reading and the readings that end a
+        bucket are taken while the UI is going away -- so by the time the
+        trip is decided the counter has often gone stale or come back 0/20.
+        A maximum cannot be undone by that, and it is the right shape anyway:
+        fish do not leave the bucket except by being sold.
+        """
+        if session is None:
+            return
+        caught = int(getattr(session, "catches", 0) or 0)
+        bucket = getattr(session, "bucket", None)
+        counted = int(bucket[0]) if bucket is not None else 0
+        self._unsold_catches = max(self._unsold_catches, caught, counted)
 
     def _abandon_sell(self) -> None:
         """The walk to the fisherman would not build.
@@ -1899,11 +1972,24 @@ class TaskExecutor:
             if state != _DONE and getattr(reading, "sell_dialogue", None) is None:
                 return ExecutorTick(handled=False)      # the loop is driving
             self._at_fisherman = True
-            self.log("executor: at the fisherman -- selling the bucket")
+            self.log(
+                "executor: at the fisherman -- selling the bucket"
+                if self._sell is not None else
+                "executor: at the fisherman -- nothing to sell, back to the dock"
+            )
 
         sell = self._sell
         now = getattr(snapshot, "now", None)
-        if sell is None or now is None:
+        if sell is None:
+            # An empty-bucket trip: the walk WAS the errand (see
+            # `_begin_selling`).  Arriving finishes it, and the dock is where
+            # the lap goes on -- never `_begin_verify`, which would ask the
+            # book about a bucket that was never fished.
+            self._at_fisherman = False
+            self._resume_run()
+            self._back_to_the_dock()
+            return self._parked()
+        if now is None:
             return self._parked()
         action = sell.update(now, reading)
         self.phase_text = sell.describe()
@@ -1925,6 +2011,7 @@ class TaskExecutor:
             )
         if action == fishing_session.DONE:
             self._sell = None
+            self._unsold_catches = 0
             self.log("executor: bucket sold -- asking the book")
             return self._begin_verify(snapshot, position)
         return self._parked()
