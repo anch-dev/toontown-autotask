@@ -163,6 +163,18 @@ class PostedInput:
     #: with no dwell reads as a glitch to a client sampling once a frame.
     CLICK_DWELL = 0.06
 
+    #: Gap between a press's key-down and key-up.
+    #:
+    #: **Zero, and it has to be**: :func:`press_key` sends the F1 coordinate
+    #: refresh on the LOOP THREAD roughly 30 times a second, so any dwell here
+    #: is paid every tick.  A 20 ms one cost 20 ms of a 33 ms budget and took
+    #: the live loop from 27 fps to 21 (measured 2026-08-06: tick 47.1 ms
+    #: posted against 36.2 ms through pyautogui, which has no dwell once
+    #: PAUSE is 0).  Nothing needs the gap: the two messages are queued in
+    #: order, Panda3D drains them in order, and Toontown acts on the key-DOWN
+    #: -- a keyboard's own repeat cycle is shorter than one frame anyway.
+    PRESS_DWELL = 0.0
+
     #: How long to hold key output back after a click.
     #:
     #: **A POSTED KEY CANCELS A POSTED CLICK**, and this is the single hardest
@@ -278,8 +290,8 @@ class PostedInput:
             if self._in_click_quiet():
                 return False
             self.key_down(key)
-            if not self.dry_run:
-                time.sleep(0.02)
+            if not self.dry_run and self.PRESS_DWELL > 0:
+                time.sleep(self.PRESS_DWELL)
             self.key_up(key)
         return True
 
