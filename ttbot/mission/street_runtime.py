@@ -42,7 +42,12 @@ from ttbot.input import backends as input_backends
 from ttbot.navigation.cog_avoidance import AvoidanceState, CogAvoider
 from ttbot.perception.cog_identity_log import CogIdentityLog
 from ttbot.perception.cog_tracker import CogTracker, CogTrackerError
-from ttbot.perception.coordinate_detector import DetectionResult, find_panel_candidates
+from ttbot.perception.coordinate_detector import (
+    DEFAULT_COORD_PROFILE,
+    DetectionResult,
+    detector_for_profile,
+    find_panel_candidates,
+)
 from ttbot.perception.dead_reckoning import DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuardState, apply_door_guard
 from ttbot.navigation.gap_planner import SteeringContext
@@ -531,8 +536,22 @@ class CoordinateReader:
     ADOPT_MIN_ROWS = 3
     _KEYS = ("x", "y", "z", "h")
 
-    def __init__(self, *, relocate: bool = True, clock=time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        relocate: bool = True,
+        clock=time.monotonic,
+        profile: str = DEFAULT_COORD_PROFILE,
+    ) -> None:
         self.filter = FilterApplier("coord-detector").filters[0]
+        # `CoordDetectorOCR` builds the shipped detector for itself, which is
+        # what every non-mission caller (indoor_ui, the filter studio) wants.
+        # A run that asked for another profile swaps it here, in ONE place, so
+        # the relocation search below and the fast path cannot end up asking
+        # different detectors the same question.
+        self.profile = profile
+        if profile != DEFAULT_COORD_PROFILE:
+            self.filter.detector = detector_for_profile(profile)
         crops = self.filter.config["crops"]
         self.default_roi = (
             min(crop["top_left"][0] for crop in crops),
@@ -895,6 +914,7 @@ class Perception:
         key_state=None,
         foreground_only: bool = True,
         relocate_panel: bool = True,
+        coord_profile: str = DEFAULT_COORD_PROFILE,
     ) -> None:
         self.capture = capture
         self.f1_refresh = f1_refresh
@@ -917,7 +937,9 @@ class Perception:
             capture, "wait_for_frame_after"
         )
         self.f1_settle = 0.0 if f1_settle == "auto" else float(f1_settle)
-        self.reader = CoordinateReader(relocate=relocate_panel)
+        self.reader = CoordinateReader(
+            relocate=relocate_panel, profile=coord_profile
+        )
         self.reader.on_relocate = _note_panel_relocated
         self.smoother = CoordinateSmoother()
 

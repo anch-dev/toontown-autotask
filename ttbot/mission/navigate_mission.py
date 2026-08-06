@@ -4259,6 +4259,9 @@ def main() -> None:
         },
         mission=mission.name,
         panel_roi=perception.reader.roi,
+        # WHICH reader produced the coordinates is already on disk: the
+        # manifest records `argv`, so `--coord-detector v2` is in it verbatim.
+        # `build_recorder` takes a fixed keyword set, not **kwargs.
         # Flight recording is ON unless --record asked for full frames or
         # --no-flight-record turned it off.  `build_recorder` also publishes
         # the result via `street_runtime.set_active_recorder`, which is how

@@ -28,6 +28,122 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-77: a decimal point that rasterised 4x2 DROPPED its row, and every row below moved up a key — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+
+`recordings/20260805-150731-flight/rec_81075765.jpg` (eval tag **A00**) reads
+`(-106.507 / -27.247 / -1.422) H: 200.519` in crisp 15-px ink. The shipped
+reader publishes **`x = -27.247`** — which is the Y value — with `-1.422` in y
+and no heading at all.
+
+**Mechanism.** A row is registered by its DECIMAL ANCHOR, and the anchor is the
+rightmost small blob whose aspect is 0.45..1.8. On this frame the x row's dot
+came out **4 px by 2** — aspect 2.0, one pixel outside the band — so
+`_numeric_row_slots` returned `decimal=None` and `detect` did `continue`. The
+rows are keyed **top-down by position**, so a row that is not registered is not
+abstained, it is *deleted*, and everything below it slides up one key.
+
+That is the failure class this whole module is built to avoid: not a refusal,
+not a lost tick, but a **complete and physically plausible pose that is wrong**.
+Nothing downstream can catch it — the smoother's `_plausible` and the
+reckoner's `_is_teleport` both compare against the last accepted pose, and on a
+toon standing still the shifted read is stable, so it is bridged rather than
+refused (FM-33's mirror).
+
+**Fix.** `DECIMAL_ASPECT_TOLERANT` (0.40..2.4), selected by
+`--coord-detector v2`. Widening is safe for a reason that has nothing to do
+with the aspect: the anchor is the **rightmost** small blob and everything the
+wider band admits — a minus bar, the H row's colon — is drawn to the LEFT of
+the digits. A row offering nothing but a minus registers with no digit slots,
+which holds its key and emits nothing: FM-59's rule, and the outcome that was
+wanted anyway.
+
+**Scale.** Over 555 random recorded frames, 70 have a row the reader drops; 69
+of those are the panel's own `Zone:` / `Ver:` / `District:` lines, which SHOULD
+be dropped. The rest are this. Rare — and one of them is worth more than a
+hundred refusals, because a refusal stops the bot and this drives it somewhere
+else. `tests/test_glyph_matcher.py::DroppedRowTests` pins the frame, and
+attributes the fix to the anchor alone (the shipped glyph matcher reads every
+digit on it correctly once the row is registered at all).
+
+## FM-76: a plainly legible row refused on a 0.008 margin — for 284 ticks, then the run teleported home — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+
+**The user's report: "coordinates lost while I can clearly see them in the
+dashboard, along with their detection outlines."** That is exactly what this
+is, and it is why it stayed invisible: the row is THERE, the glyph boxes are
+drawn, the relocation search is satisfied (FM-70 counts `baselines`, which this
+does not touch), and the panel looks perfect. Only the *value* is refused.
+
+**Mechanism.** The shipped matcher normalises a THRESHOLDED glyph onto a 40x40
+canvas and blends four features — correlation+IoU (0.60), aspect (0.17), fill
+(0.08), hole count (0.15). For the ring digits 0, 6 and 9 the last three are
+identical, so only the binary correlation separates them, and binarising is the
+step that destroys the one-pixel tail that separates them. Measured on
+`recordings/20260806-135008/rec_162986515.png`, a crisp `(-390.741`:
+
+    9: total 0.8462  visual 0.7777  aspect 0.9163  fill 0.9226  topo 1.0
+    0: total 0.8381  visual 0.7576  aspect 0.9163  fill 0.9718  topo 1.0
+    6: total 0.8317  visual 0.7503  aspect 0.9163  fill 0.9469  topo 1.0
+
+The right answer wins by **0.0082** against `minimum_margin` 0.015, so the row
+is refused — correctly by the rule (FM-4: a hair-thin win emits a plausible
+wrong coordinate). The visual margin is 0.020 and the blend divides it by five
+before the gate sees it.
+
+**What it cost.** In that recording the x row was refused on **284 of the 300
+ticks** before the run entered RESET and teleported to the playground mid-leg.
+Across all recordings, on DRIVING/ACQUIRING ticks where the reader found at
+least three baselines, **17.6% have x or y blank** (`blank:x` alone is 11.1%) —
+i.e. the panel was on screen and the pose was not published. 141 838 recorded
+ticks report COORDINATES LOST with three or more baselines found.
+
+**And it is not only refusals.** The same weakness emits wrong digits at
+smaller panel sizes: `recordings/20260806-122554-flight/rec_157888375.jpg`
+plainly reads `(-77.520 / 46.980` and the shipped matcher publishes
+`-77.620 / 48.980`, two confidently wrong digits at margins 0.062 and 0.079.
+
+**Fix.** `ttbot/perception/glyph_matcher.py` — grey, paper-aware,
+sub-pixel-aligned matching, three lessons this codebase already learned in
+`laff_reader` (FM-39): correlate the **anti-aliased ink** rather than a
+threshold; **slide** the template and score it at its best offset; and compare
+the **paper around** the glyph too, which is what a narrow template cannot fake
+and what replaces the old aspect prior with evidence. One matrix multiply per
+glyph against a cached bank of pre-placed candidates: **2.1 ms -> 2.9 ms** per
+detect.
+
+**Measured, on two axes, because either alone is misleading.**
+`eval/coordinate_ground_truth.json` — 53 recorded frames, 206 legible rows,
+every value read BY EYE off the very ROI the run used, stratified so the
+recovery case, the disagreement case and the control are all represented:
+
+|                | rows read correctly | **WRONG** | abstained |
+|----------------|--------------------:|----------:|----------:|
+| shipped        | 157                 | **24**    | 25        |
+| `v2`           | 203                 | **1**     | 2         |
+
+and on 2 500 random recorded frames replayed at the run's own ROI, frames where
+x, y and h all arrive — the condition `CoordinateSmoother` turns into
+COORDINATES LOST a quarter-second after it fails — go **67.8% -> 78.1%**. On
+the control stratum (both readers agree on every row) `v2` is 72/72, unchanged.
+
+The one remaining error is a **2-degree heading** (`168.191` read for `166.191`,
+a 6-vs-8 at 12 px of ink). `MIN_MARGIN` 0.012 is where that was left and the
+whole sweep is in the module docstring: 0.030 buys that last error for 67
+pose-complete frames in 933, and the thing being replaced is wrong on **11.7%
+of the rows it reads** against 0.5% here.
+
+**Hole counting was measured as a way to settle 6-vs-8 and REJECTED**: over all
+1 025 hand-read glyphs the enclosed-counter count disagrees with the true
+digit's on 23, and **17 of those are `6`s counted as TWO holes** — the stem
+closes against the bowl at HUD sizes. A quarter of all sixes is not a
+tie-break. (The shipped matcher blends that same count in at weight 0.15, which
+is where its own 6/8 confusions come from.)
+
+**Off by default.** `--coord-detector v2` opts a run in; `shipped` is what
+every recording on disk was made with and stays the default until the A/B has
+been watched live. `tools/ab_coordinate_detector.py` runs all of the above
+offline (`truth`, `replay`, `calibrate`, and `--isolate` to move one knob at a
+time). **Nothing here has run live.**
+
 ## FM-75: the CLIENT froze, and the escape from a frozen client is the one thing a frozen client hides — MITIGATED 2026-08-06
 
 **3.98 hours in one sitting.** `recordings/20260805-084029-flight`: **411 073 of

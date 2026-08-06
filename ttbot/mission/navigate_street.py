@@ -34,6 +34,10 @@ from ttbot.paths import GRAPHS_JSON
 import cv2 as cv
 import networkx as nx
 
+from ttbot.perception.coordinate_detector import (
+    COORD_DETECTOR_PROFILES,
+    DEFAULT_COORD_PROFILE,
+)
 from ttbot.perception.dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuard
 from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
@@ -231,6 +235,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--countdown", type=int, default=3)
+    parser.add_argument(
+        "--coord-detector",
+        choices=sorted(COORD_DETECTOR_PROFILES),
+        default=DEFAULT_COORD_PROFILE,
+        help="which F1-panel reader to run ('v2' is the grey glyph matcher; "
+        "see navigate_mission --help and tools/ab_coordinate_detector.py)",
+    )
     add_record_arguments(parser)
     return parser
 
@@ -305,6 +316,7 @@ def main() -> None:
         capture,
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
+        coord_profile=args.coord_detector,
         dead_reckoning=(
             None
             if args.dead_reckoning <= 0

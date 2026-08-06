@@ -263,7 +263,60 @@ Perception → planning → keys, one tick at a time:
   which is FM-42's mirrored toon and worse than abstaining, so nothing was
   shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
   camera pulled back) before anyone chooses between rendering the digit bank
-  down to 9 px and upscaling behind a margin test);
+  down to 9 px and upscaling behind a margin test.
+  **THE READER HAS A SECOND IMPLEMENTATION AND IT IS OFF BY DEFAULT** —
+  `--coord-detector v2`, 2026-08-06, `ttbot/perception/glyph_matcher.py`,
+  docs/COORDINATE_DETECTOR.md "Two readers". Only step 6 differs (*which digit
+  is this*); the ROI, the thresholding, the baselines, the anchors, FM-42's
+  sign window, FM-69's descent rule and FM-59's keying are one code path.
+  **The user's report was "coordinates lost while I can clearly see them in
+  the dashboard, along with their detection outlines", and that is exactly
+  what FM-76 is**: the shipped matcher normalises a THRESHOLDED glyph onto a
+  40x40 canvas and blends correlation+IoU (0.60) with aspect (0.17), fill
+  (0.08) and hole count (0.15) — and for the ring digits **0, 6 and 9 the last
+  three are identical**, so only the binary correlation separates them and
+  thresholding is the step that destroys the one-pixel tail that does. A crisp
+  `(-390.741` scores 9:0.8462 / 0:0.8381 / 6:0.8317, i.e. the right answer by
+  **0.0082** against `minimum_margin` 0.015, so the whole x row is refused —
+  with the panel plainly on screen, the glyph boxes drawn, and the FM-70
+  relocation search satisfied because it counts `baselines` and the structure
+  was never in doubt. Nothing looks wrong anywhere. That row stayed refused
+  for **284 of the 300 ticks** before the run entered RESET and teleported to
+  the playground mid-street; across all recordings, **17.6% of driving ticks
+  that found the panel have x or y blank** (`blank:x` alone 11.1%) and 141 838
+  ticks report COORDINATES LOST with three or more baselines found. It is not
+  only refusals either — at 12 px of ink the same weakness publishes
+  `-77.620 / 48.980` for a frame that plainly reads `-77.520 / 46.980`.
+  The replacement is three lessons `laff_reader` already learned (FM-39):
+  correlate the **anti-aliased ink** instead of a threshold, **slide** the
+  template and score its best offset, and compare **the paper around** the
+  glyph too — which is what a narrow template cannot fake and what replaces
+  the old aspect prior with evidence. One matrix multiply per glyph against a
+  bank of pre-placed candidates: 2.1 -> 2.9 ms a detect.
+  **Its sibling FM-77 is worse and is the other half of `v2`**: a decimal
+  point that rasterised **4x2** fell outside the anchor's 0.45..1.8 aspect
+  band, so its row never REGISTERED — and rows are keyed top-down, so the row
+  was deleted rather than abstained and every row below moved up a key,
+  publishing `x = -27.247` for a panel reading `(-106.507`. A complete,
+  plausible, WRONG pose, which the smoother and the reckoner both bridge
+  rather than refuse. `DECIMAL_ASPECT_TOLERANT` (0.40..2.4) is safe for a
+  reason that has nothing to do with the aspect: the anchor is the RIGHTMOST
+  small blob and everything the wider band admits — a minus bar, H's colon —
+  is drawn LEFT of the digits.
+  **Measured on two axes and neither means anything alone.**
+  `eval/coordinate_ground_truth.json` is 53 recorded frames read BY EYE off
+  the run's own ROI (stratified — recovery / disagreement / control — so read
+  the per-stratum counts, never a pooled percentage): 206 legible rows,
+  shipped **157 correct with 24 WRONG**, v2 **203 with 1**, and 72/72 both on
+  the control. Over 2 500 random recorded frames, frames delivering x AND y
+  AND h — what `CoordinateSmoother` turns into COORDINATES LOST a quarter
+  second later — go **67.8% -> 78.1%**. `tools/ab_coordinate_detector.py`
+  runs all of it (`truth` / `replay` / `calibrate`, `--isolate` to move one
+  knob at a time). **Hole counting was measured as a 6-vs-8 tie-break and
+  REJECTED**: 17 of 68 real `6`s count TWO holes at HUD sizes, the stem
+  closing against the bowl — which is also where the shipped blend's own 6/8
+  confusions come from. **NOTHING HERE HAS RUN LIVE**, which is why `shipped`
+  is still the default);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -1754,7 +1807,10 @@ flow field, the one-method seam onto cog avoidance, and the offline validation
 tools; read it before touching steering),
 docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
 docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
-docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md, docs/COORDINATE_DETECTOR.md,
+docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md,
+docs/COORDINATE_DETECTOR.md (**the two panel readers and how to A/B them** —
+`--coord-detector v2`, FM-76/FM-77, and what the hand-read set can and cannot
+tell you),
 docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
 table; the extracted world vs the hand graph),
 docs/CROSS_TOONTOWN.md (**the remaining work to drive a hood other than TTC** —
@@ -1809,6 +1865,21 @@ session wants watching — every `auto:` console line is one decision, and a
 stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
+
+000. **`--coord-detector v2` wants ONE watched live run, and that is all that
+   is between it and being the default** (2026-08-06, FM-76/FM-77,
+   docs/COORDINATE_DETECTOR.md). Offline it is not close: 24 wrong rows -> 1
+   over 206 hand-read ones, and pose-complete frames 67.8% -> 78.1% over 2 500
+   recorded ones. But every measurement is over frames that already exist, and
+   the two things a recording cannot show are the ones to watch. **Cost on the
+   loop thread**: +0.8 ms a detect offline, and the real question is what the
+   perf line's fps and `coord-lock` do on a street leg — this is the same
+   thread that lost 6 fps to a 20 ms key dwell. **And a panel the recordings
+   never contain**: the bank is built per canvas shape, so a camera angle no
+   run has taken pays a one-off build the offline replay has always already
+   amortised. Run a normal task with `--coord-detector v2 --record` and
+   compare `rows_refused` in `tools/replay_recording.py` against a `shipped`
+   run of the same leg. Nothing about the default changes until that happens.
 
 00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
    2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot

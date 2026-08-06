@@ -31,6 +31,67 @@ DEFAULT_FONT = FONTS / "impress-bt.ttf"
 TEMPLATE_CHARACTERS = "0123456789"
 NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
+# Which recogniser answers "which digit is this".  The GEOMETRY is shared --
+# rows, baselines, decimal anchors, FM-42's sign window, FM-69's descent rule
+# -- and only the per-glyph classification differs.
+#
+#   "binary"  the shipped one: threshold, normalise the mask onto a 40x40
+#             canvas, blend correlation/IoU with aspect, fill and hole count.
+#   "grey"    ttbot.perception.glyph_matcher: correlate the ANTI-ALIASED ink
+#             and the paper around it against renderings slid over the crop.
+#
+# "binary" stays the default until the A/B has been run live
+# (tools/ab_coordinate_detector.py replays recordings; --coord-matcher grey
+# selects the new one for a run).  See the glyph_matcher docstring for why the
+# blend cannot separate 0/6/9 and what that costs.
+GLYPH_MATCHERS = ("binary", "grey")
+DEFAULT_GLYPH_MATCHER = "binary"
+
+# How square the rightmost small blob on a row must be to be believed as its
+# DECIMAL POINT, as (min, max) of width over height.
+#
+# This is not a cosmetic tolerance: the decimal is what REGISTERS a row, and
+# the rows are keyed top-down, so a row whose dot is not recognised is not
+# abstained -- it is DROPPED, and every row below it moves up a key.  `x` then
+# reports `y`'s number and the pose is plausible, complete and wrong, which is
+# the failure class this whole module is built to avoid.  Measured on
+# `recordings/20260805-150731-flight/rec_81075765.jpg` (eval tag A00, a
+# perfectly crisp `(-106.507`): that row's dot rasterised **4 x 2** -- aspect
+# 2.0, outside the shipped band -- and the frame read `x = -27.247`, which is
+# the y row, with H's 200.519 landing in z.
+#
+# The wider band is safe for a reason that has nothing to do with the aspect:
+# the anchor is the RIGHTMOST small blob on the row, and everything a wider
+# band lets in -- a minus bar, a colon's dots -- is drawn to the LEFT of the
+# digits.  A row that offers nothing but a minus registers with no digit slots,
+# which holds its key and emits nothing: exactly FM-59's rule and the outcome
+# that was wanted anyway.
+DECIMAL_ASPECT = (0.45, 1.8)
+DECIMAL_ASPECT_TOLERANT = (0.40, 2.4)
+
+# The two knobs above are independent on purpose -- tools/ab_coordinate_detector.py
+# can move one at a time -- but a RUN wants one switch, so the profiles below
+# are what `--coord-detector` selects.  "shipped" must stay byte-for-byte the
+# behaviour of every recording on disk; it is the default until the A/B has
+# been watched live.
+COORD_DETECTOR_PROFILES = {
+    "shipped": {"matcher": "binary", "decimal_aspect": DECIMAL_ASPECT},
+    "v2": {"matcher": "grey", "decimal_aspect": DECIMAL_ASPECT_TOLERANT},
+}
+DEFAULT_COORD_PROFILE = "shipped"
+
+
+def detector_for_profile(name: str, **overrides) -> "CoordinateDetector":
+    """Build the detector a ``--coord-detector`` value names."""
+    if name not in COORD_DETECTOR_PROFILES:
+        raise ValueError(
+            f"unknown coordinate detector profile {name!r}; expected one of "
+            f"{sorted(COORD_DETECTOR_PROFILES)}"
+        )
+    settings = dict(COORD_DETECTOR_PROFILES[name])
+    settings.update(overrides)
+    return CoordinateDetector(**settings)
+
 # How far below its row's baseline a component may hang and still be offered
 # as a digit slot, as a fraction of the ROI's typical glyph height.  Digits sit
 # ON the baseline; X's `(` and z's `)` hang ~4 px (0.27 of a 15 px glyph)
@@ -155,15 +216,47 @@ class CoordinateDetector:
         font_path: str | Path = DEFAULT_FONT,
         *,
         dark_threshold: int = 120,
-        minimum_score: float = 0.28,
-        minimum_margin: float = 0.015,
+        minimum_score: float | None = None,
+        minimum_margin: float | None = None,
+        matcher: str = DEFAULT_GLYPH_MATCHER,
+        decimal_aspect: tuple[float, float] = DECIMAL_ASPECT,
     ) -> None:
         self.font_path = Path(font_path)
         if not self.font_path.is_file():
             raise FileNotFoundError(f"Impress BT font not found: {self.font_path}")
+        if matcher not in GLYPH_MATCHERS:
+            raise ValueError(
+                f"unknown glyph matcher {matcher!r}; expected one of "
+                f"{GLYPH_MATCHERS}"
+            )
         self.dark_threshold = dark_threshold
-        self.minimum_score = minimum_score
-        self.minimum_margin = minimum_margin
+        self.matcher = matcher
+        self.decimal_aspect = tuple(decimal_aspect)
+        # The two matchers score on different scales -- a blend of four
+        # features against a Pearson correlation -- so each brings its own
+        # floors and an explicit argument still overrides them.
+        if matcher == "grey":
+            from ttbot.perception.glyph_matcher import (
+                MIN_MARGIN,
+                MIN_SCORE,
+                GreyGlyphMatcher,
+            )
+
+            self.minimum_score = MIN_SCORE if minimum_score is None else minimum_score
+            self.minimum_margin = (
+                MIN_MARGIN if minimum_margin is None else minimum_margin
+            )
+            self._grey = GreyGlyphMatcher(
+                self.font_path,
+                minimum_score=self.minimum_score,
+                minimum_margin=self.minimum_margin,
+            )
+        else:
+            self.minimum_score = 0.28 if minimum_score is None else minimum_score
+            self.minimum_margin = (
+                0.015 if minimum_margin is None else minimum_margin
+            )
+            self._grey = None
         self._templates = self._make_templates()
         self._digit_bank_cache: dict[int, tuple[np.ndarray, ...]] = {}
 
@@ -411,12 +504,39 @@ class CoordinateDetector:
                 )
         return [result for result in results if result is not None]
 
+    def _recognise_grey_batch(
+        self,
+        glyphs: list[tuple[np.ndarray, tuple[int, int, int, int]]],
+        gray: np.ndarray,
+        labels: np.ndarray,
+        glyph_labels: list[int],
+    ) -> list[GlyphMatch]:
+        """Classify each glyph against grey renderings (see glyph_matcher).
+
+        A glyph the matcher cannot judge -- no rendering of any digit fits the
+        box, or the crop is flat paper -- comes back with score 0.0, which the
+        row-level gate refuses exactly as it refuses a weak binary match.
+        Abstaining is always the safe direction here: a rejected row is a
+        degraded tick, a wrong digit is a wrong pose.
+        """
+        matches: list[GlyphMatch] = []
+        for (_, bbox), label in zip(glyphs, glyph_labels):
+            result = self._grey.match_glyph(gray, labels, bbox, label)
+            if result is None:
+                matches.append(GlyphMatch("", 0.0, bbox, 0.0))
+                continue
+            matches.append(
+                GlyphMatch(result.character, result.score, bbox, result.margin)
+            )
+        return matches
+
     @staticmethod
     def _numeric_row_slots(
         components: list[tuple[int, int, int, int, int]],
         baseline: int,
         typical_height: float,
         border_glyphs: tuple[tuple[int, int, int, int], ...] = (),
+        decimal_aspect: tuple[float, float] = DECIMAL_ASPECT,
     ) -> tuple[
         list[tuple[int, int, int, int, int]],
         bool | None,
@@ -447,7 +567,9 @@ class CoordinateDetector:
             for component in row
             if component[2] <= 5
             and component[3] <= 5
-            and 0.45 <= component[2] / max(component[3], 1) <= 1.8
+            and decimal_aspect[0]
+            <= component[2] / max(component[3], 1)
+            <= decimal_aspect[1]
         ]
         if not dots:
             return [], False, None
@@ -694,6 +816,10 @@ class CoordinateDetector:
             float(np.median(major_heights)) if major_heights else 14.0
         )
         pending_glyphs: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+        # The component label behind each pending glyph.  The binary matcher
+        # has already baked it into the mask; the grey one needs it to know
+        # which ink in its padded crop is the glyph's own (glyph_matcher.crop).
+        pending_labels: list[int] = []
         row_indices: list[list[int]] = []
         row_signs: list[bool | None] = []
         row_left_counts: list[int] = []
@@ -726,7 +852,11 @@ class CoordinateDetector:
         anchor_at: dict[tuple[int, int, int, int, int], int] = {}
         for baseline in baselines:
             slots, minus, decimal = self._numeric_row_slots(
-                components, baseline, typical_height, tuple(border_glyphs)
+                components,
+                baseline,
+                typical_height,
+                tuple(border_glyphs),
+                self.decimal_aspect,
             )
             if decimal is None:
                 continue
@@ -762,6 +892,7 @@ class CoordinateDetector:
                 )
                 indices.append(len(pending_glyphs))
                 pending_glyphs.append((glyph, (x, y, w, h)))
+                pending_labels.append(label)
                 if decimal is not None and x < decimal[0]:
                     left_count += 1
             row_indices.append(indices)
@@ -778,7 +909,12 @@ class CoordinateDetector:
                     )
                 )
 
-        local_matches = self._recognise_digit_batch(pending_glyphs)
+        if self.matcher == "grey":
+            local_matches = self._recognise_grey_batch(
+                pending_glyphs, self._as_gray(working), labels, pending_labels
+            )
+        else:
+            local_matches = self._recognise_digit_batch(pending_glyphs)
         all_matches = [
             GlyphMatch(
                 match.character,

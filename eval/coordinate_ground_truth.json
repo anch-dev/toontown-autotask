@@ -1,0 +1,907 @@
+{
+ "about": "Hand-read ground truth for the F1 coordinate panel (perception/coordinate_detector.py). 53 recorded frames, each read BY EYE off a nearest-neighbour upscale of the very ROI the run used -- never from either detector's output, which is the mistake the nametag classifier's worthless '0 misclassifications' came from (CLAUDE.md). `values` is [x, y, z, h] with null for a row not legible in that crop (a panel clipped by the ROI shows only its lower rows). The sample is STRATIFIED so it can answer both halves of the question at once: A = the shipped binary matcher refuses a row the grey matcher reads (does the recovery read TRUE?), B = the two read the same row differently (which one is right?), C = both agree on every row (does the new one regress the easy case?). Strata are not population proportions -- do not read an overall accuracy off this file, read per-stratum counts.",
+ "date": "2026-08-06",
+ "frames": [
+  {
+   "tag": "A00",
+   "stratum": "A",
+   "frame": "recordings/20260805-150731-flight/rec_81075765.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -106.507,
+    -27.247,
+    -1.422,
+    200.519
+   ]
+  },
+  {
+   "tag": "A07",
+   "stratum": "A",
+   "frame": "recordings/20260806-033955/rec_126161593.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -137.69,
+    62.531,
+    -0.475,
+    142.334
+   ]
+  },
+  {
+   "tag": "A14",
+   "stratum": "A",
+   "frame": "recordings/20260806-131313/rec_160584765.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -304.97,
+    -36.546,
+    -0.475,
+    114.965
+   ]
+  },
+  {
+   "tag": "A21",
+   "stratum": "A",
+   "frame": "recordings/20260806-030821/rec_124252312.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -107.662,
+    8.661,
+    -1.718,
+    63.599
+   ]
+  },
+  {
+   "tag": "A28",
+   "stratum": "A",
+   "frame": "recordings/20260806-032216/rec_125145781.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -46.875,
+    43.68,
+    -1.009,
+    124.0
+   ]
+  },
+  {
+   "tag": "A35",
+   "stratum": "A",
+   "frame": "recordings/20260806-132758/rec_161428390.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -394.353,
+    -83.245,
+    -0.475,
+    204.315
+   ]
+  },
+  {
+   "tag": "A36",
+   "stratum": "A",
+   "frame": "recordings/ab_model/rec_123327703.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -27.203,
+    -14.415,
+    0.026,
+    190.002
+   ]
+  },
+  {
+   "tag": "A43",
+   "stratum": "A",
+   "frame": "recordings/20260806-050852/rec_131515921.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -193.559,
+    50.194,
+    -0.475,
+    106.969
+   ]
+  },
+  {
+   "tag": "A50",
+   "stratum": "A",
+   "frame": "recordings/20260806-034602/rec_126508515.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -39.258,
+    -48.033,
+    0.025,
+    73.699
+   ]
+  },
+  {
+   "tag": "A57",
+   "stratum": "A",
+   "frame": "recordings/20260806-135659/rec_163479156.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -123.119,
+    71.154,
+    -0.475,
+    165.887
+   ]
+  },
+  {
+   "tag": "A64",
+   "stratum": "A",
+   "frame": "recordings/20260806-034602/rec_126509703.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -44.389,
+    -46.532,
+    -0.05,
+    73.699
+   ]
+  },
+  {
+   "tag": "A71",
+   "stratum": "A",
+   "frame": "recordings/20260806-032216/rec_125136125.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -46.875,
+    43.68,
+    -1.009,
+    124.0
+   ]
+  },
+  {
+   "tag": "A72",
+   "stratum": "A",
+   "frame": "recordings/20260806-134945/rec_162730031.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -489.431,
+    43.257,
+    0.025,
+    181.549
+   ]
+  },
+  {
+   "tag": "A79",
+   "stratum": "A",
+   "frame": "recordings/20260805-075733-flight/rec_55242500.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -1.0,
+    -30.0,
+    -0.109,
+    183.0
+   ]
+  },
+  {
+   "tag": "A86",
+   "stratum": "A",
+   "frame": "recordings/20260806-040022/rec_127426078.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -386.631,
+    44.797,
+    -0.475,
+    111.296
+   ]
+  },
+  {
+   "tag": "A93",
+   "stratum": "A",
+   "frame": "recordings/20260805-010322-flight/rec_30754000.jpg",
+   "roi": [
+    409,
+    191,
+    581,
+    360
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "A100",
+   "stratum": "A",
+   "frame": "recordings/20260805-014130-flight/rec_32690562.jpg",
+   "roi": [
+    406,
+    190,
+    561,
+    354
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    166.191
+   ]
+  },
+  {
+   "tag": "A107",
+   "stratum": "A",
+   "frame": "recordings/20260806-135659/rec_163823375.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -459.312,
+    -155.96,
+    -0.475,
+    6.587
+   ]
+  },
+  {
+   "tag": "B108",
+   "stratum": "B",
+   "frame": "recordings/20260806-031912/rec_124912171.png",
+   "roi": [
+    616,
+    189,
+    755,
+    325
+   ],
+   "values": [
+    -77.403,
+    90.032,
+    0.076,
+    90.0
+   ]
+  },
+  {
+   "tag": "B115",
+   "stratum": "B",
+   "frame": "recordings/20260806-122554-flight/rec_157895781.jpg",
+   "roi": [
+    406,
+    194,
+    561,
+    346
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B122",
+   "stratum": "B",
+   "frame": "recordings/20260806-122554-flight/rec_158026265.jpg",
+   "roi": [
+    408,
+    165,
+    584,
+    338
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B129",
+   "stratum": "B",
+   "frame": "recordings/20260806-124633-flight/rec_158987187.jpg",
+   "roi": [
+    408,
+    154,
+    586,
+    330
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B136",
+   "stratum": "B",
+   "frame": "recordings/20260806-124633-flight/rec_158977796.jpg",
+   "roi": [
+    408,
+    154,
+    586,
+    330
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B143",
+   "stratum": "B",
+   "frame": "recordings/20260805-082630-flight/rec_57619031.jpg",
+   "roi": [
+    362,
+    57,
+    542,
+    234
+   ],
+   "values": [
+    -25.303,
+    -57.697,
+    0.025,
+    45.0
+   ]
+  },
+  {
+   "tag": "B144",
+   "stratum": "B",
+   "frame": "recordings/ab2_model/rec_138022703.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    30.603,
+    104.343,
+    2.525,
+    172.462
+   ]
+  },
+  {
+   "tag": "B151",
+   "stratum": "B",
+   "frame": "recordings/ab2_model/rec_138017156.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    30.603,
+    104.343,
+    2.525,
+    172.462
+   ]
+  },
+  {
+   "tag": "B158",
+   "stratum": "B",
+   "frame": "recordings/20260806-033654/rec_126013156.png",
+   "roi": [
+    429,
+    134,
+    687,
+    387
+   ],
+   "values": [
+    null,
+    null,
+    null,
+    204.18
+   ]
+  },
+  {
+   "tag": "B165",
+   "stratum": "B",
+   "frame": "recordings/ab2_model/rec_138017656.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    30.603,
+    104.343,
+    2.525,
+    172.462
+   ]
+  },
+  {
+   "tag": "B172",
+   "stratum": "B",
+   "frame": "recordings/20260806-033654/rec_126047734.png",
+   "roi": [
+    429,
+    134,
+    687,
+    387
+   ],
+   "values": [
+    null,
+    null,
+    null,
+    287.651
+   ]
+  },
+  {
+   "tag": "B179",
+   "stratum": "B",
+   "frame": "recordings/20260806-124633-flight/rec_158993046.jpg",
+   "roi": [
+    408,
+    154,
+    586,
+    330
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B180",
+   "stratum": "B",
+   "frame": "recordings/20260806-122818-flight/rec_157881390.jpg",
+   "roi": [
+    407,
+    201,
+    566,
+    358
+   ],
+   "values": [
+    -77.52,
+    46.98,
+    -3.28,
+    180.0
+   ]
+  },
+  {
+   "tag": "B187",
+   "stratum": "B",
+   "frame": "recordings/ab2_model/rec_138023203.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    30.603,
+    104.343,
+    2.525,
+    172.462
+   ]
+  },
+  {
+   "tag": "B194",
+   "stratum": "B",
+   "frame": "recordings/20260805-034718-flight/rec_40470625.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -53.185,
+    -14.343,
+    -1.926,
+    350.526
+   ]
+  },
+  {
+   "tag": "B201",
+   "stratum": "B",
+   "frame": "recordings/20260805-082630-flight/rec_57576093.jpg",
+   "roi": [
+    362,
+    57,
+    542,
+    234
+   ],
+   "values": [
+    -25.303,
+    -57.697,
+    0.025,
+    45.0
+   ]
+  },
+  {
+   "tag": "B208",
+   "stratum": "B",
+   "frame": "recordings/20260806-060440/rec_134975500.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -129.802,
+    -217.718,
+    -0.475,
+    257.664
+   ]
+  },
+  {
+   "tag": "C210",
+   "stratum": "C",
+   "frame": "recordings/20260806-032824/rec_125585937.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -224.212,
+    44.302,
+    0.025,
+    141.711
+   ]
+  },
+  {
+   "tag": "C217",
+   "stratum": "C",
+   "frame": "recordings/20260806-035055/rec_126831937.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -260.026,
+    3.794,
+    0.025,
+    164.53
+   ]
+  },
+  {
+   "tag": "C224",
+   "stratum": "C",
+   "frame": "recordings/20260806-040022/rec_127384109.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -94.798,
+    -35.628,
+    -3.208,
+    90.979
+   ]
+  },
+  {
+   "tag": "C231",
+   "stratum": "C",
+   "frame": "recordings/20260806-132853/rec_161482125.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -478.74,
+    -62.383,
+    0.025,
+    14.65
+   ]
+  },
+  {
+   "tag": "C238",
+   "stratum": "C",
+   "frame": "recordings/20260806-031539/rec_124749656.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -25.303,
+    -57.697,
+    0.025,
+    45.0
+   ]
+  },
+  {
+   "tag": "C245",
+   "stratum": "C",
+   "frame": "recordings/20260806-093316/rec_147423109.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    23.573,
+    23.947,
+    4.025,
+    328.212
+   ]
+  },
+  {
+   "tag": "C246",
+   "stratum": "C",
+   "frame": "recordings/ab1_model/rec_137695875.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -78.301,
+    77.522,
+    0.025,
+    109.277
+   ]
+  },
+  {
+   "tag": "C253",
+   "stratum": "C",
+   "frame": "recordings/20260806-094810/rec_148243796.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    17.334,
+    -7.483,
+    4.025,
+    327.169
+   ]
+  },
+  {
+   "tag": "C260",
+   "stratum": "C",
+   "frame": "recordings/20260805-134555-flight/rec_76283562.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    386.127,
+    57.741,
+    0.025,
+    206.757
+   ]
+  },
+  {
+   "tag": "C267",
+   "stratum": "C",
+   "frame": "recordings/20260806-120355-flight/rec_156401296.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    34.0,
+    -105.0,
+    2.525,
+    45.0
+   ]
+  },
+  {
+   "tag": "C274",
+   "stratum": "C",
+   "frame": "recordings/20260806-031539/rec_124834750.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -25.303,
+    -57.697,
+    0.025,
+    45.0
+   ]
+  },
+  {
+   "tag": "C281",
+   "stratum": "C",
+   "frame": "recordings/20260805-124538-flight/rec_72492312.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    8.144,
+    11.12,
+    -4.975,
+    234.529
+   ]
+  },
+  {
+   "tag": "C282",
+   "stratum": "C",
+   "frame": "recordings/20260806-130458/rec_160044921.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -139.67,
+    5.505,
+    0.525,
+    270.0
+   ]
+  },
+  {
+   "tag": "C289",
+   "stratum": "C",
+   "frame": "recordings/20260805-153354-flight/rec_82615812.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    18.638,
+    28.882,
+    4.025,
+    221.634
+   ]
+  },
+  {
+   "tag": "C296",
+   "stratum": "C",
+   "frame": "recordings/20260806-130458/rec_160042921.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -139.67,
+    5.505,
+    0.525,
+    270.0
+   ]
+  },
+  {
+   "tag": "C303",
+   "stratum": "C",
+   "frame": "recordings/20260806-093316/rec_147386953.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    23.573,
+    23.947,
+    4.025,
+    328.212
+   ]
+  },
+  {
+   "tag": "C310",
+   "stratum": "C",
+   "frame": "recordings/20260806-061228/rec_135543171.png",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -167.702,
+    -144.71,
+    0.025,
+    303.298
+   ]
+  },
+  {
+   "tag": "C317",
+   "stratum": "C",
+   "frame": "recordings/20260805-074427-flight/rec_54551984.jpg",
+   "roi": [
+    411,
+    78,
+    537,
+    175
+   ],
+   "values": [
+    -0.5,
+    -90.0,
+    -0.007,
+    182.0
+   ]
+  }
+ ]
+}

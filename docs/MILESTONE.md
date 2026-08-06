@@ -3138,3 +3138,23 @@ Three pieces landed together, all offline, full suite green:
 - [ ] tools/replay_recording.py --view/--rerun cannot consume flight recordings
       (they assume a frame per tick); watch_incident is the reader for
       those. Extend --rerun to keyframe+pin windows if tuning ever needs it.
+- [ ] **`--coord-detector v2` — offline-complete 2026-08-06, ONE watched live
+      run outstanding** (FM-76 / FM-77, docs/COORDINATE_DETECTOR.md). The
+      user's report — "coordinates lost while I can clearly see them in the
+      dashboard, along with their detection outlines" — turned out to be two
+      bugs in the F1 reader, both invisible by construction: a legible row
+      REFUSED on a 0.008 glyph margin (the shipped matcher cannot tell 0 from 6
+      from 9), and a row DROPPED for a decimal point one pixel out of aspect,
+      which shifts every row below it up a key and publishes `x = y`.
+      - Offline, against `eval/coordinate_ground_truth.json` (53 recorded
+        frames, 206 rows, hand-read off the run's own ROI): **157 correct /
+        24 wrong -> 203 / 1**. Over 2 500 random recorded frames, frames that
+        deliver x AND y AND h: **67.8% -> 78.1%**.
+      - Both are behind one flag and OFF by default; `tools/ab_coordinate_detector.py`
+        is the harness (`truth` / `replay` / `calibrate` / `--isolate`).
+      - What a recording cannot answer, and what the live run is for: the
+        **+0.8 ms on the loop thread** (this is the thread that lost 6 fps to a
+        20 ms key dwell), and the **one-off bank build for a camera angle no
+        recording contains**, which offline replay has always already
+        amortised. Run one task `--coord-detector v2 --record` and compare
+        `rows_refused` against a `shipped` run of the same leg.
