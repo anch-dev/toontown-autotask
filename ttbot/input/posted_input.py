@@ -67,6 +67,8 @@ from __future__ import annotations
 
 import ctypes
 import time
+from contextlib import contextmanager
+from threading import RLock
 
 import win32api
 import win32con
@@ -161,10 +163,63 @@ class PostedInput:
     #: with no dwell reads as a glitch to a client sampling once a frame.
     CLICK_DWELL = 0.06
 
+    #: How long to hold key output back after a click.
+    #:
+    #: **A POSTED KEY CANCELS A POSTED CLICK**, and this is the single hardest
+    #: thing about this backend.  Measured live 2026-08-06, clicking the
+    #: Shticker book toggle and sampling ``detect_book_state`` every 250 ms:
+    #:
+    #:     no key traffic                   . O O O O O O O   (opens)
+    #:     F1 posted at 30 Hz               . . . . . . . .   (never opens)
+    #:     F2 posted at 30 Hz               . . . . . . . .   (never opens)
+    #:     F1 at 2 Hz                       . . . . . . . .   (never opens)
+    #:     F1 at 30 Hz, paused 0.4s/1.2s    O O O O O O O O   (opens)
+    #:
+    #: So it is not F1, and it is not message INTERLEAVING either -- a mutex
+    #: making the click atomic did not help, and 2 Hz is far too slow to land
+    #: inside a 140 ms gesture.  A key arriving up to about a second AFTER the
+    #: release undoes the button.  Real input never showed this because the OS
+    #: input queue serialises device events with the click that produced them.
+    #:
+    #: Holding keys back is safe because the caller already handles it: a
+    #: refused ``press`` is the designed "the panel goes stale rather than
+    #: absent" path (``street_runtime.press_key`` returns False), which is what
+    #: the not-foreground case has always done.  A book interaction covers the
+    #: F1 panel anyway, which is what ``panel_blocked`` is about.
+    KEY_QUIET_AFTER_CLICK = 1.0
+
     def __init__(self, hwnd: int, *, dry_run: bool = False) -> None:
         self.hwnd = int(hwnd)
         self.dry_run = dry_run
         self._pointer = (0, 0)
+        # A CLICK IS ATOMIC. See `gesture`.
+        self._gesture_lock = RLock()
+        self._last_click_at = float("-inf")
+
+    @contextmanager
+    def gesture(self):
+        """Hold the window's message queue for one indivisible gesture.
+
+        **This is the difference between posted input working and not**, and it
+        has no analogue in the pyautogui backend because the OS input queue
+        serialises real input for free.  Posted messages do not: the mission
+        loop sends the F1 coordinate refresh ~30 times a second on its own
+        thread while book reads run on a WORKER thread, so a keypress lands
+        between a click's ``WM_LBUTTONDOWN`` and its ``WM_LBUTTONUP`` and the
+        button never fires.
+
+        Measured live 2026-08-06, the same posted click on the Shticker book
+        toggle, sampling ``detect_book_state`` every 250 ms for 3 s:
+
+            no F1 spam            . O O O O O O O O O O O   (opens, stays open)
+            F1 posted at 30 Hz    . . . . . . . . . . . .   (never opens)
+
+        Every gesture takes this, and so does every key, so a press waits the
+        ~140 ms a click costs rather than corrupting it.  Clicks are rare; a
+        dropped one costs a retry loop or a whole recovery.
+        """
+        with self._gesture_lock:
+            yield
 
     # ------------------------------------------------------------------ keys
     def _post(self, message: int, wparam: int, lparam: int) -> None:
@@ -183,13 +238,31 @@ class PostedInput:
                 "ttbot.input.posted_input.KEY_CODES"
             ) from None
 
+    def _in_click_quiet(self) -> bool:
+        """True while a recent click must not be disturbed by a key."""
+        return (time.perf_counter() - self._last_click_at
+                < self.KEY_QUIET_AFTER_CLICK)
+
     def key_down(self, key: str, *, repeat: bool = False) -> None:
         vk = self.code_for(key)
-        self._post(_WM_KEYDOWN, vk, _lparam(vk, up=False, repeat=repeat))
+        with self._gesture_lock:
+            if self._in_click_quiet():
+                # Skipping a re-assert is free: the game is already holding the
+                # key. Skipping a fresh press costs one tick of steering, and
+                # clicking is not something the bot does while driving.
+                return
+            self._post(_WM_KEYDOWN, vk, _lparam(vk, up=False, repeat=repeat))
 
     def key_up(self, key: str) -> None:
+        """Always sent, quiet window or not.
+
+        The asymmetry is the point: a skipped key-DOWN is a key the game is
+        already holding, while a skipped key-UP is a movement key stuck down
+        and a toon that runs away on its own.
+        """
         vk = self.code_for(key)
-        self._post(_WM_KEYUP, vk, _lparam(vk, up=True))
+        with self._gesture_lock:
+            self._post(_WM_KEYUP, vk, _lparam(vk, up=True))
 
     def press(self, key: str) -> bool:
         """Press and release once.  Always True -- there is no fail-safe here.
@@ -199,10 +272,13 @@ class PostedInput:
         top-left); posting has no such abort channel, so this cannot fail for
         a reason the caller has to handle.
         """
-        self.key_down(key)
-        if not self.dry_run:
-            time.sleep(0.02)
-        self.key_up(key)
+        with self.gesture():
+            if self._in_click_quiet():
+                return False
+            self.key_down(key)
+            if not self.dry_run:
+                time.sleep(0.02)
+            self.key_up(key)
         return True
 
     # ----------------------------------------------------------------- mouse
@@ -237,15 +313,17 @@ class PostedInput:
         """
         cx, cy = self._client_point(x, y)
         self._pointer = (cx, cy)
-        for _ in range(self.MOVES_BEFORE_CLICK):
-            self._post_move(cx, cy)
+        with self.gesture():
+            for _ in range(self.MOVES_BEFORE_CLICK):
+                self._post_move(cx, cy)
+                if not self.dry_run:
+                    time.sleep(0.02)
+            self._post(_WM_LBUTTONDOWN, _MK_LBUTTON,
+                       ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
             if not self.dry_run:
-                time.sleep(0.02)
-        self._post(_WM_LBUTTONDOWN, _MK_LBUTTON,
-                   ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
-        if not self.dry_run:
-            time.sleep(self.CLICK_DWELL)
-        self._post(_WM_LBUTTONUP, 0, ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+                time.sleep(self.CLICK_DWELL)
+            self._post(_WM_LBUTTONUP, 0, ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+            self._last_click_at = time.perf_counter()
         return True
 
     def mouse_down(self) -> None:

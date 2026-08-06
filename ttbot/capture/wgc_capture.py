@@ -283,6 +283,7 @@ class WgcCapture:
                 frame, stamp = self._frame, self._stamp
             if frame is not None:
                 self._frame_age_ms = (time.perf_counter() - stamp) * 1000.0
+                self._check_session_alive()
                 self._note_if_starved()
                 return frame
             if time.perf_counter() >= deadline:
@@ -293,8 +294,33 @@ class WgcCapture:
                 )
             time.sleep(0.002)
 
+    def _check_session_alive(self) -> None:
+        """Refuse to serve a frozen frame from a session that has ENDED.
+
+        Live 2026-08-06, and it is the failure this backend can have that
+        duplication cannot.  The client restarted mid-run; the capture item
+        died with its HWND, ``on_closed`` fired, and ``get_screenshot`` went on
+        handing out the last frame it ever received -- so the bot drove for
+        minutes on a still image, its position frozen at one value, the reset
+        it escalated into unable to find a book icon that was not in that
+        picture.  Nothing said anything, because the window was not minimised
+        and the frame was perfectly valid, just old.
+
+        Raising is the right answer rather than warning: the supervisor's whole
+        job is restarting a bot whose client went away, and there is nothing
+        this process can do about a dead capture item -- the HWND it was bound
+        to no longer exists.
+        """
+        if not self._closed:
+            return
+        raise RuntimeError(
+            "the Windows.Graphics.Capture session has closed -- the game "
+            "window went away (client restarted or crashed). Every frame from "
+            "here would be the last one captured, so the run stops instead."
+        )
+
     def _note_if_starved(self) -> None:
-        """Say once that a minimised window is why the frame stopped moving.
+        """Say once that the frame has stopped moving, and why if it is known.
 
         The failure is otherwise silent and looks exactly like an OCR problem:
         the newest frame is served forever, coordinates read the same values,
@@ -309,6 +335,16 @@ class WgcCapture:
         except Exception:                      # pragma: no cover - defensive
             return
         if not iconic:
+            # Starving for some other reason -- a hung client, a session that
+            # is about to report itself closed. Say so once anyway: silence
+            # here is what turned a dead client into ten minutes of driving on
+            # a still image.
+            self._iconic_noted = True
+            print(
+                f"note: no new frame for {self._frame_age_ms / 1000.0:.1f}s "
+                "and the game window is not minimised -- the client may be "
+                "hung. The bot is acting on a frozen screen."
+            )
             return
         self._iconic_noted = True
         print(

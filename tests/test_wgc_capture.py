@@ -166,9 +166,10 @@ class MinimisedWindowTests(unittest.TestCase):
         self.assertEqual(printed.call_count, 1)
         self.assertIn("MINIMISED", printed.call_args[0][0])
 
-    def test_a_stale_frame_on_a_visible_window_says_nothing(self):
-        """Staleness alone is not the minimise failure -- the game pauses for
-        loading screens and teleports too, and a warning there is noise."""
+    def test_a_stale_frame_on_a_visible_window_also_says_so(self):
+        """Live 2026-08-06: silence here is what let a client that had gone
+        away become minutes of driving on a still image. The window was not
+        minimised and the frame was perfectly valid, only old."""
         capture = make_capture()
         capture._crop_shape = (60, 20, 4)
         capture._on_frame(frame_of(), Mock())
@@ -179,8 +180,25 @@ class MinimisedWindowTests(unittest.TestCase):
                    return_value=False), \
                 patch("builtins.print") as printed:
             capture.get_screenshot()
+            capture.get_screenshot()
 
-        printed.assert_not_called()
+        self.assertEqual(printed.call_count, 1)
+        self.assertIn("not minimised", printed.call_args[0][0])
+
+    def test_a_closed_session_raises_rather_than_serving_the_last_frame(self):
+        """The capture item dies with its HWND, so a client restart leaves the
+        session closed and every later frame identical. Raising hands it to the
+        supervisor, which exists to restart exactly this."""
+        capture = make_capture()
+        capture._crop_shape = (60, 20, 4)
+        capture._on_frame(frame_of(), Mock())
+        self.assertIsNotNone(capture.get_screenshot())      # fine while open
+
+        capture._on_closed()
+
+        with self.assertRaises(RuntimeError) as caught:
+            capture.get_screenshot()
+        self.assertIn("closed", str(caught.exception))
 
     def test_no_frame_at_all_raises_rather_than_hanging(self):
         """A window that never delivers must fail with a sentence naming the
