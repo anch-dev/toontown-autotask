@@ -509,6 +509,43 @@ def _prefix(
     return (_return_leg(current_graph, home), _playground_leg(street, graphs_path))
 
 
+def _refuse_unverified_cast() -> None:
+    """Refuse a fishing task while input is POSTED.
+
+    The cast is the only DRAG in the bot and it is the one gesture that has
+    never been seen to land.  Measured live 2026-08-06, in order:
+
+      * posted moves with the real cursor parked away -- the game's pointer
+        never moves, so the drag collapses to a press and a release at one
+        point: a click on Cast, no pull, no cast.
+      * posted moves with the BUTTON HELD -- the same 0.000 no-op.
+      * the real cursor borrowed with ``SetCursorPos`` plus posted buttons --
+        the mouse visibly travels to the Cast button and no click lands,
+        because genuine pointer motion then interferes with the posted
+        messages.
+      * a real device drag (pyautogui) -- still no cast.
+
+    That last one matters for how this is labelled: a device drag is what the
+    bot did before posted input existed, so the cast may well never have
+    worked and this is NOT proof of a background-mode limitation.  It is
+    refused here rather than under ``--input-backend foreground`` only because
+    that is the configuration it has been observed failing in; whoever picks
+    this up should first run the foreground control on a focused window, which
+    separates "the branch broke it" from "it never worked".
+
+    Refusing beats driving: the toon otherwise walks to the pond, casts twelve
+    times at nothing and walks back, which reads as a working feature.
+    """
+    from ttbot.input import backends as input_backends
+
+    if input_backends.current().needs_foreground:
+        return
+    raise UnsupportedTaskError(
+        "fishing needs --input-backend foreground: the cast drag has not been "
+        "seen to land under posted input (docs/FISHING.md, the cast)"
+    )
+
+
 def build_task_mission(
     dest: "tr.ResolvedDestination", *, start_on_street: bool = False,
     current_graph: str | None = None,
@@ -526,6 +563,8 @@ def build_task_mission(
     """
     if not getattr(dest, "resolvable", False):
         raise UnsupportedTaskError(dest.reason or "task could not be resolved")
+    if dest.target_kind == tr.DOCK:
+        _refuse_unverified_cast()
     street = dest.street
 
     # A door in the playground itself (Toon HQ, later the gag shop): the toon is

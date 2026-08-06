@@ -195,6 +195,8 @@ class PostedInput:
         # A CLICK IS ATOMIC. See `gesture`.
         self._gesture_lock = RLock()
         self._last_click_at = float("-inf")
+        # Where the user's cursor was before a drag borrowed it.
+        self._borrowed_from = None
 
     @contextmanager
     def gesture(self):
@@ -326,6 +328,36 @@ class PostedInput:
             self._last_click_at = time.perf_counter()
         return True
 
+    @property
+    def _device(self):
+        """A real-input backend, for the one gesture posting cannot do.
+
+        **The cast drag is device-level and nothing else is.**  Measured, in
+        order, on the live client:
+
+          * posted moves alone (cursor parked away) -- the pointer never moves,
+            so the drag collapses to a press and release at one point: a click
+            on Cast, no pull, no cast.
+          * posted moves with the BUTTON HELD -- identical no-op, 0.000.
+          * borrowing the REAL cursor with SetCursorPos and posting the buttons
+            -- the mouse visibly moves to the Cast button and no click lands,
+            because genuine pointer motion now interleaves with the posted
+            messages, which is the interference documented at the top of this
+            module.
+
+        Real motion and a real button have to arrive together, and only the
+        device can do that.  So the drag borrows pyautogui and everything else
+        -- keys, held steering, every click -- stays posted and stays in the
+        background.
+        """
+        device = getattr(self, "_device_backend", None)
+        if device is None:
+            from ttbot.input.foreground_input import ForegroundInput
+
+            device = ForegroundInput(self.hwnd, dry_run=self.dry_run)
+            self._device_backend = device
+        return device
+
     def mouse_down(self) -> None:
         """Press the button at the last requested point, re-asserting it first.
 
@@ -337,25 +369,88 @@ class PostedInput:
         pointer happened to already be.  A button message carries its own
         position and always lands, so pressing IS the move.
         """
-        cx, cy = self._pointer
-        self._post_move(cx, cy)
-        self._post(_WM_LBUTTONDOWN, _MK_LBUTTON,
-                   ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+        with self._gesture_lock:
+            self._device.move_to(*self._pointer_screen())
+            self._device.mouse_down()
+            self._last_click_at = time.perf_counter()
+
+    def _borrow_cursor(self, screen_x: int, screen_y: int) -> None:
+        """Put the REAL cursor on a point, remembering where it was.
+
+        Only a drag needs this (see :meth:`drag_move`).  The first borrow of a
+        gesture records the user's position; :meth:`_restore_cursor` gives it
+        back when the button comes up.
+        """
+        if self.dry_run:
+            return
+        try:
+            if self._borrowed_from is None:
+                self._borrowed_from = win32api.GetCursorPos()
+            win32api.SetCursorPos((screen_x, screen_y))
+        except Exception:                      # pragma: no cover - defensive
+            pass
+
+    def _restore_cursor(self) -> None:
+        """Give the pointer back to the user."""
+        where, self._borrowed_from = self._borrowed_from, None
+        if where is None or self.dry_run:
+            return
+        try:
+            win32api.SetCursorPos(where)
+        except Exception:                      # pragma: no cover - defensive
+            pass
 
     def mouse_up(self) -> None:
-        cx, cy = self._pointer
-        self._post(_WM_LBUTTONUP, 0, ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+        with self._gesture_lock:
+            self._device.mouse_up()
+            self._last_click_at = time.perf_counter()
+            self._restore_cursor()
 
     def drag_move(self, x: int, y: int) -> None:
         """A move with the left button held -- the fishing cast's gesture.
 
-        Separate from :meth:`move_to` because the button state travels in
-        ``wParam``: a client that samples it would see a plain move as the
-        button having been released mid-drag.
+        **This is the one thing that cannot be done in the background**, and it
+        is measured rather than assumed.  Posting the pointer onto the Shticker
+        book icon and watching its hover art:
+
+            bare move, real cursor off the window       delta  0.000  no-op
+            move with the BUTTON HELD, cursor off       delta  0.000  no-op
+            bare move, real cursor on the window        delta 25.894  lands
+
+        A posted BUTTON carries its own position and always lands, which is why
+        clicks work; a posted MOVE does not, held button or not.  So a drag
+        made of posted moves is a press and a release at the same point -- a
+        click on the Cast button, no pull, no cast, and nothing on screen.  The
+        first live casts went out and did exactly that.
+
+        The only mechanism that moves the game's pointer is the REAL cursor
+        being inside the client area, so a drag moves it, and puts it back
+        where the user left it when the gesture ends
+        (:meth:`_restore_cursor`).  A cast is ~0.6 s, so that is 0.6 s of the
+        mouse not being yours -- the honest cost, and confined to the one
+        gesture in the bot that needs it.  Everything else -- keys, held
+        steering, clicks -- stays fully background.
         """
-        cx, cy = self._client_point(x, y)
-        self._pointer = (cx, cy)
-        self._post_move(cx, cy, buttons=_MK_LBUTTON)
+        self._pointer = self._client_point(x, y)
+        with self._gesture_lock:
+            if self._borrowed_from is None and not self.dry_run:
+                try:
+                    self._borrowed_from = win32api.GetCursorPos()
+                except Exception:              # pragma: no cover - defensive
+                    pass
+            self._device.move_to(int(x), int(y))
+            # Every step of a DRAG re-arms the quiet window too. The cast is a
+            # ~0.6 s gesture made of mouse_down + 8 moves + mouse_up, and a
+            # posted key anywhere inside it cancels the whole thing exactly as
+            # it cancels a click -- KEY_QUIET_AFTER_CLICK arming only on
+            # click() is why the first live casts went out and did nothing.
+            self._last_click_at = time.perf_counter()
+
+    def _pointer_screen(self) -> tuple[int, int]:
+        try:
+            return win32gui.ClientToScreen(self.hwnd, self._pointer)
+        except Exception:                      # pragma: no cover - defensive
+            return self._pointer
 
     def position(self) -> tuple[int, int]:
         """Where the POSTED pointer is, in screen coordinates.

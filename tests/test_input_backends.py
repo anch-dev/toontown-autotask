@@ -147,45 +147,43 @@ class PostedMouseTests(unittest.TestCase):
         self.assertEqual(down[2], MK_LBUTTON)
         self.assertEqual(up[2], 0)
 
-    def test_a_drag_move_carries_the_held_button(self):
-        """The fishing cast's gesture: a plain move mid-drag would read as a
-        release followed by a hover."""
-        with PostedRecorder() as rec:
-            backend = PostedInput(HWND)
-            backend.move_to(110, 220)
-            backend.drag_move(120, 230)
-        plain, dragged = rec.of(WM_MOUSEMOVE)
-        self.assertEqual(plain[2], 0)
-        self.assertEqual(dragged[2], MK_LBUTTON)
+    def test_the_drag_verbs_go_to_the_REAL_device(self):
+        """The cast drag is the one gesture posting cannot do.
 
-    def test_mouse_down_and_up_use_the_last_posted_point(self):
-        with PostedRecorder() as rec:
-            backend = PostedInput(HWND)
-            backend.move_to(110, 220)
-            backend.mouse_down()
-            backend.mouse_up()
-        down, = rec.of(WM_LBUTTONDOWN)
-        self.assertEqual((down[3] & 0xFFFF, (down[3] >> 16) & 0xFFFF), (100, 200))
-
-    def test_mouse_down_re_asserts_the_point_before_pressing(self):
-        """Load-bearing, not belt-and-braces.
-
-        Measured live: a bare posted move does NOT move the game's pointer
-        while the physical cursor is outside the window (hover delta 0.00
-        parked, 25.44 with the cursor inside), but a BUTTON message carries its
-        own position and always lands.  So ``move_to`` then ``mouse_down`` --
-        exactly how the fishing cast begins -- would press wherever the game's
-        pointer already was unless the press re-states the point.
+        Measured live in order: posted moves alone never move the game's
+        pointer; posted moves with the button held are the same 0.000 no-op;
+        and borrowing the real cursor while posting the buttons makes the mouse
+        visibly move to Cast with no click landing, because genuine motion then
+        interferes with the posted messages. Real motion and a real button have
+        to arrive together, which only the device can do.
         """
         with PostedRecorder() as rec:
             backend = PostedInput(HWND)
+            device = Mock()
+            backend._device_backend = device
             backend.move_to(110, 220)
             rec.posts.clear()
             backend.mouse_down()
-        kinds = [p[1] for p in rec.posts]
-        self.assertEqual(kinds, [WM_MOUSEMOVE, WM_LBUTTONDOWN])
-        move, down = rec.posts
-        self.assertEqual(move[3], down[3])
+            backend.drag_move(150, 260)
+            backend.mouse_up()
+
+        self.assertEqual(rec.posts, [], "the drag must not post messages")
+        device.mouse_down.assert_called_once()
+        device.mouse_up.assert_called_once()
+        device.move_to.assert_any_call(150, 260)
+
+    def test_a_drag_restores_the_users_cursor_when_the_button_comes_up(self):
+        """A cast is ~0.6 s of the mouse not being yours; it has to go back."""
+        with PostedRecorder() as rec,                 patch("ttbot.input.posted_input.win32api.GetCursorPos",
+                      return_value=(1234, 567)) as get_pos,                 patch("ttbot.input.posted_input.win32api.SetCursorPos") as set_pos:
+            backend = PostedInput(HWND)
+            backend._device_backend = Mock()
+            backend.drag_move(150, 260)
+            backend.drag_move(160, 270)
+            backend.mouse_up()
+
+        get_pos.assert_called_once()          # only the first borrow records it
+        set_pos.assert_called_once_with((1234, 567))
 
     def test_position_reports_the_posted_pointer_in_screen_space(self):
         """Not the physical cursor: this backend never moves that one, and the
@@ -326,3 +324,29 @@ class DefaultBackendReachabilityTests(unittest.TestCase):
         actions._click(BOOK_TOGGLE_FRAC, "open book")
 
         self.assertEqual([e[0] for e in backend.events], ["click"])
+
+
+class FishingGateTests(unittest.TestCase):
+    """A fishing task is refused while input is posted.
+
+    Refusing beats driving: the toon otherwise walks to the pond, casts twelve
+    times at nothing and walks back, which reads as a working feature.
+    """
+
+    def tearDown(self):
+        input_backends.reset()
+
+    def test_posted_input_refuses_a_dock_task(self):
+        from ttbot.mission.task_missions import (
+            UnsupportedTaskError, _refuse_unverified_cast)
+
+        input_backends.install(PostedInput(HWND))
+        with self.assertRaises(UnsupportedTaskError) as caught:
+            _refuse_unverified_cast()
+        self.assertIn("--input-backend foreground", str(caught.exception))
+
+    def test_the_foreground_backend_still_fishes(self):
+        from ttbot.mission.task_missions import _refuse_unverified_cast
+
+        input_backends.install(ForegroundInput())
+        self.assertIsNone(_refuse_unverified_cast())
