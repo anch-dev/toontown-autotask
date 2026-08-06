@@ -78,7 +78,8 @@ from ttbot.navigation.field_follower import (
     FieldFollower,
     FieldFollowerConfig,
 )
-from ttbot.navigation.field_planner import FieldUnreachable, hazard_cost
+from ttbot.navigation.field_planner import (
+    FieldUnreachable, hazard_cost, low_ground_cost)
 from ttbot.navigation.navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
@@ -762,6 +763,23 @@ def _hazard_cost_for(points, region):
                        radius=max(r for (_x, _y, r) in points))
 
 
+def _extra_cost_for(points, region):
+    """Everything the field should price up on this leg: hazards, then water.
+
+    Summed rather than chosen between -- a dock sits ON a pond, and the two
+    say different things about the same cells (do not go there at all / do
+    not walk through here).
+    """
+    grids = [g for g in (_hazard_cost_for(points, region), low_ground_cost(region))
+             if g is not None]
+    if not grids:
+        return None
+    total = grids[0]
+    for grid in grids[1:]:
+        total = total + grid
+    return total
+
+
 def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool:
     """Build a flow-field follower for this leg.  False = could not."""
     goal = _target_point(nav, leg, leg_index, region)
@@ -781,7 +799,7 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
     started = time.time()
     try:
         follower = FieldFollower(region, goal, config=config,
-                                 extra_cost=_hazard_cost_for(hazards, region))
+                                 extra_cost=_extra_cost_for(hazards, region))
     except (FieldUnreachable, ValueError) as error:
         log(f"model nav: {error}")
         return False
@@ -1252,11 +1270,24 @@ class NavigationResources:
     graphs: dict[str, nx.Graph]
     planners: dict[str, GraphPlanner]
     targets: list[Hashable]
-    # "graph" drives the hand-made polyline; "model" drives a flow field over
-    # the zone's real collision geometry (data/world/*.json).  Per-leg, not
-    # global: a zone with no extracted world silently keeps the graph, so a
-    # mission that crosses into one is driven, not refused.
-    mode: str = "graph"
+    # "model" drives a flow field over the zone's real collision geometry
+    # (data/world/*.json); "graph" drives the hand-made polyline.  Per-leg,
+    # not global: a zone with no extracted world silently keeps the graph, so
+    # a mission that crosses into one is driven, not refused -- which is also
+    # why this default is safe.
+    #
+    # MODEL IS THE DEFAULT since 2026-08-06.  Measured live over the same
+    # injected tour, restricted to Loopy Lane driving ticks so the zone mix is
+    # not a confound: a cog was on screen on 7.8% of the field's ticks against
+    # 22.0% of the graph's, a cog BLOCKED the way on 0.3% against 4.0%, and the
+    # nearest cog's p90 apparent size was 0.0566 against 0.0765 (0.045 is the
+    # calibrated "far" line, so bigger is closer).  Battles per 100 units --
+    # the metric this was meant to settle -- did NOT separate at that sample
+    # size (0 in 2311 units against 1 in 2143), and it would take dozens of
+    # runs to; the threat-exposure distributions are the same claim measured
+    # on thousands of ticks instead of one rare event.  ``--nav graph``
+    # restores the old behaviour whole.
+    mode: str = "model"
     regions: dict[str, object] = field(default_factory=dict)
     _keepout_cache: dict = field(default_factory=dict)
 
@@ -3467,15 +3498,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--nav",
         choices=("graph", "model"),
-        default="graph",
+        default="model",
         help=(
-            "Which navigator drives a leg. 'graph' follows the hand-made "
-            "polyline in graphs.json (the default). 'model' plans a flow "
+            "Which navigator drives a leg. 'model' (the default) plans a flow "
             "field over the zone's real collision geometry extracted from the "
             "game's own models (data/world/*.json, see tools.extract_world), "
             "which lets the toon use the whole street instead of a drawn "
-            "corridor. Falls back to 'graph' per leg for any zone with no "
-            "extracted world."
+            "corridor; it falls back to the graph per leg for any zone with "
+            "no extracted world, so nothing is refused for want of one. "
+            "'graph' follows the hand-made polyline in graphs.json and is the "
+            "escape hatch, not the default: measured live, the field spent a "
+            "third as long with a cog on screen and was blocked by one an "
+            "order of magnitude less often."
         ),
     )
     parser.add_argument(
@@ -3820,7 +3854,7 @@ def main() -> None:
         ).start()
 
     nav = NavigationResources(graphs={}, planners={}, targets=[],
-                              mode=getattr(args, "nav", "graph"))
+                              mode=getattr(args, "nav", "model"))
     for name in sorted({leg.graph_name for leg in mission.legs}):
         nav.graphs[name] = load_named_graph(args.graph, name)
         nav.planners[name] = GraphPlanner(nav.graphs[name])

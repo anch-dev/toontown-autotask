@@ -24,6 +24,28 @@ def _controller():
     return SimpleNamespace(stop=lambda: None)
 
 
+class DefaultNavigatorTests(unittest.TestCase):
+    """Model nav is what a bare run drives (2026-08-06).
+
+    Pinned in a test because the default lives in three places -- the argparse
+    option, ``NavigationResources.mode`` and the ``getattr`` fallback beside it
+    -- and a refactor that flips one silently changes what every unattended
+    run does.
+    """
+
+    def test_navigation_resources_default_is_model(self):
+        nav = nav_mission.NavigationResources(graphs={}, planners={}, targets=[])
+        self.assertEqual(nav.mode, "model")
+
+    def test_the_cli_default_is_model(self):
+        args = nav_mission.build_parser().parse_args([])
+        self.assertEqual(args.nav, "model")
+
+    def test_graph_is_still_reachable(self):
+        args = nav_mission.build_parser().parse_args(["--nav", "graph"])
+        self.assertEqual(args.nav, "graph")
+
+
 class PlanLegModeTests(unittest.TestCase):
     def setUp(self):
         if "sillystreet" not in available_zones():

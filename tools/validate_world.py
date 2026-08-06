@@ -23,6 +23,7 @@ import math
 import os
 import sys
 
+from shapely import make_valid
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
@@ -39,8 +40,13 @@ def _sibling_keys(key, world_dir=None):
 
 
 def region_of(world):
-    polys = [Polygon(p["exterior"], p["holes"]) for p in world["walkable"]]
-    return unary_union(polys)
+    # ``make_valid`` per ring: the serialised region is rounded to 2 decimals,
+    # and rounding can pull a vertex across its own edge -- a ring the union
+    # then refuses with "side location conflict", which is a reporting failure
+    # rather than a region one.
+    polys = [make_valid(Polygon(p["exterior"], p["holes"]))
+             for p in world["walkable"]]
+    return make_valid(unary_union(polys))
 
 
 def report(key, world_dir=None):

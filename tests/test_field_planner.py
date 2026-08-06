@@ -4,7 +4,8 @@ import math
 import unittest
 
 from ttbot.navigation.field_follower import FieldFollower, FieldFollowerConfig
-from ttbot.navigation.field_planner import FieldUnreachable, FlowField
+from ttbot.navigation.field_planner import (
+    FieldUnreachable, FlowField, low_ground_cost)
 from ttbot.navigation.navigation import advance_simulation
 from ttbot.navigation.world_region import WalkableRegion, available_zones, load_region
 
@@ -92,6 +93,75 @@ class ShapingTests(unittest.TestCase):
         field = FlowField(region, (30.0, 5.0), wall_weight=1.0)
         self.assertAlmostEqual(field.cost_at((30.0, 55.0)),
                                field.remaining((30.0, 55.0)), delta=1e-6)
+
+
+class LowGroundCostTests(unittest.TestCase):
+    """The pond is real floor, so only a COST keeps the route out of it."""
+
+    def pond_region(self, cell=1.0):
+        """A 100x100 yard with a pond down the middle and dry ground each side."""
+        poly = {"exterior": [[0, 0], [100, 0], [100, 100], [0, 100]], "holes": []}
+        pond = {"depth": -6.2,
+                "exterior": [[30, 20], [70, 20], [70, 80], [30, 80]], "holes": []}
+        return WalkableRegion(key="pond", polygons=[poly], bounds=[0, 0, 100, 100],
+                              cell=cell, low_ground=[pond])
+
+    def walk(self, region, extra):
+        follower = FieldFollower(region, (95.0, 50.0),
+                                 config=FieldFollowerConfig(arrival_radius=4.0),
+                                 extra_cost=extra)
+        position, heading = (5.0, 50.0), 0.0
+        wet = 0
+        for _step in range(600):
+            command = follower.update(position, heading)
+            if command.arrived:
+                return wet
+            position, heading = advance_simulation(position, heading, command)
+            if region.is_low_ground(position):
+                wet += 1
+        self.fail(f"never crossed the yard (ended {position})")
+
+    def test_the_field_routes_round_the_pond(self):
+        region = self.pond_region()
+        for extra, wanted_wet in ((None, True), (low_ground_cost(region), False)):
+            field = FlowField(region, (95.0, 50.0), extra_cost=extra)
+            path = field.trace((5.0, 50.0), step=2.0)
+            wet = sum(1 for point in path if region.is_low_ground(point))
+            self.assertEqual(bool(wet), wanted_wet, path[:6])
+
+    def test_the_follower_all_but_stops_wading(self):
+        """The route is dry; the follower may still clip a corner of it.
+
+        Its lookahead rounds the inside of the detour, which costs a couple of
+        cells of water at the pond's corner -- a toe in, not a crossing.
+        """
+        region = self.pond_region()
+        before = self.walk(region, None)
+        after = self.walk(region, low_ground_cost(region))
+        self.assertGreater(before, 0, "the straight line should cross the water")
+        self.assertLess(after, before * 0.25)
+
+    def test_a_zone_with_no_pond_gets_no_grid(self):
+        self.assertIsNone(low_ground_cost(open_region()))
+
+    def test_water_is_crossed_when_it_is_the_only_way(self):
+        """Never a hole: a leg whose only route is wet must still drive."""
+        left = {"exterior": [[0, 0], [40, 0], [40, 100], [0, 100]], "holes": []}
+        strait = {"exterior": [[40, 40], [60, 40], [60, 60], [40, 60]], "holes": []}
+        right = {"exterior": [[60, 0], [100, 0], [100, 100], [60, 100]], "holes": []}
+        region = WalkableRegion(
+            key="strait", polygons=[left, strait, right], bounds=[0, 0, 100, 100],
+            low_ground=[{"depth": -4.0, **strait}])
+        field = FlowField(region, (95.0, 50.0),
+                          extra_cost=low_ground_cost(region))
+        self.assertTrue(field.reachable((5.0, 50.0)))
+
+    def test_the_cost_is_finite(self):
+        """A big finite bump, not an infinity: infinity is a wall by another name."""
+        region = self.pond_region()
+        grid = low_ground_cost(region)
+        self.assertTrue(math.isfinite(float(grid.max())))
+        self.assertGreater(float(grid.max()), 0.0)
 
 
 class FollowerTests(unittest.TestCase):

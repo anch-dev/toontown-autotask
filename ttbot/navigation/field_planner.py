@@ -108,6 +108,34 @@ def hazard_cost(region, points, radius=14.0, weight=40.0):
     return grid
 
 
+# Step-cost bump per cell of pond crossed.  Smaller than a hazard's 40 on
+# purpose: walking into the water is undesirable, not dangerous -- nothing
+# opens, nothing is lost, the toon just wades.  A detour of up to ~WEIGHT
+# cells is preferred per water cell crossed.  Swept over 380 dry-to-dry TTC
+# routes (every tunnel, door and a grid of open ground): 18 crossed the pond
+# unpriced, and **0 at weight 4 or above**, so 12 sits well clear of the knee
+# without being a wall -- a leg whose only way through is wet must still be
+# driven rather than refused.
+WATER_WEIGHT = 12.0
+
+
+def low_ground_cost(region, weight=WATER_WEIGHT):
+    """Step-cost bump over the zone's ponds, or None when it has none.
+
+    The pond is real walkable floor -- the game's own collision says so, which
+    is exactly why the field routed through it and the toon waded across TTC
+    waist-deep at z=-6.16.  The extractor marks it (``low_ground``); this is
+    what makes the field go round.
+
+    A COST, for the same reason ``hazard_cost`` is one: a hole big enough to
+    cover a pond can sever a zone, and a severed zone is an unroutable leg.
+    """
+    mask = getattr(region, "low_mask", None)
+    if mask is None or not mask.any():
+        return None
+    return np.where(mask > 0, float(weight), 0.0)
+
+
 class FieldUnreachable(RuntimeError):
     """The goal cannot be reached from anywhere the toon might stand."""
 

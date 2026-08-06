@@ -28,6 +28,13 @@ radius costs 0.3% and is where the game actually stops the toon.
 *The toon radius is measured, not chosen.*  Sweeping it against 56k recorded
 positions, containment holds flat to ~1.2 and falls off a cliff by 1.5 --
 that cliff is the toon's collision sphere, and TOON_RADIUS sits just under it.
+
+*A floor is not automatically somewhere to walk.*  The ponds are floors like
+any other and the toon wades straight into them, so the extractor also carries
+each floor's HEIGHT and emits the ground whose top surface is underwater --
+``low_ground`` below, which the field prices up.  z is only ever read that
+way: it says nothing about hazard PROPS (the fishing dock is raised, the
+party gate sits at 2.6), which are named by the DNA instead.
 """
 
 from __future__ import annotations
@@ -69,8 +76,7 @@ WALL_DOT = 0.30
 DOOR_STANDOFF = 4.0
 
 ZONES = [
-    {"key": "ttc", "dna": "toontown_central_sz.xml", "hood": "TT", "kind": "playground",
-     "terrain": "phase_4/models/neighborhoods/toontown_central"},
+    {"key": "ttc", "dna": "toontown_central_sz.xml", "hood": "TT", "kind": "playground"},
     {"key": "sillystreet", "dna": "toontown_central_2100.xml", "hood": "TT", "kind": "street"},
     {"key": "loopylane", "dna": "toontown_central_2200.xml", "hood": "TT", "kind": "street"},
     {"key": "punchlineplace", "dna": "toontown_central_2300.xml", "hood": "TT", "kind": "street"},
@@ -217,11 +223,18 @@ def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
             if code:
                 missing.add(code)
             return
+        dz = float(pos[2]) if len(pos) > 2 else 0.0
         for kind, payload in collision_solids(node):
             if kind in ("floor",):
                 p = _poly(ttr_dna.place(payload, pos, heading))
                 if p is not None:
-                    floors.append(p)
+                    # ``place`` is a yaw and a translation, so z survives it
+                    # unrotated: the world height of a floor is its local z
+                    # plus the placement's own.  Kept per polygon because the
+                    # WALKING surface at a point is the topmost floor over it
+                    # and nothing else -- see ``low_ground``.
+                    zs = [q[2] + dz for q in payload]
+                    floors.append((sum(zs) / len(zs), p))
             elif kind == "wall":
                 world = ttr_dna.place(payload, pos, heading)
                 distinct = sorted(set(world))
@@ -236,15 +249,16 @@ def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
                 (c,) = ttr_dna.place([(cx, cy, 0)], pos, heading)
                 obstacles.append({"kind": "sphere", "c": c, "r": r})
 
-    if spec.get("terrain"):
-        terrain = load_model(spec["terrain"])
-        if terrain is not None:
-            for kind, payload in collision_solids(terrain):
-                if kind == "floor":
-                    p = _poly([(q[0], q[1]) for q in payload])
-                    if p is not None:
-                        floors.append(p)
-
+    # NO SEPARATE TERRAIN LOAD.  The playground's terrain model is a PROP in
+    # the DNA -- ``toontown_central`` at (0,0,0) heading -90 -- so the prop
+    # loop below already places it, correctly rotated.  Loading it again by
+    # path and adding its polygons unrotated (which is what this used to do)
+    # stamped a second copy of the whole playground 90 degrees out: 14,122
+    # square units of walkable ground, 18% of TTC's region, that not one of
+    # 87,484 recorded poses ever stood on, while removing it costs 0.2.  It
+    # also broke the height map, because the phantom has no floor under it and
+    # a cell with no floor reads as "infinitely low" -- which is how the pond
+    # test first came back claiming the toon lived in the water.
     for code, pos, heading, _zone in scene.streets:
         add_solids(code, pos, heading)
     for lm in scene.landmarks:
@@ -265,7 +279,7 @@ def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
         if width > 0:
             barriers.append(LineString(ttr_dna.place([(0, 0, 0), (width, 0, 0)], pos, heading)))
 
-    ground = unary_union([f for f in floors if f is not None])
+    ground = unary_union([p for _z, p in floors])
     # Capsules and spheres are barriers too, and on the playground they are
     # the ONLY collision some buildings have -- the Library, the Bank and
     # Toon Hall are capsules, not walls, so a region built from wall polygons
@@ -281,7 +295,7 @@ def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
 
     if verbose and missing:
         print(f"    unresolved codes: {sorted(missing)}")
-    return ground, barrier, obstacles
+    return ground, barrier, obstacles, floors
 
 
 # A pocket smaller than this is not somewhere a toon can be: the toon's own
@@ -318,6 +332,56 @@ def keep_reachable(ground, barrier, seeds, verbose=True):
         print(f"    components: {len(list(getattr(region, 'geoms', [region])))} "
               f"-> {len(frags)} after dropping sub-{MIN_FRAGMENT_AREA:g} fragments")
     return unary_union(frags) if frags else region
+
+
+# The waterline, read off the toon rather than chosen.  The F1 panel's third
+# number is the toon's own height, and over every recorded pose the extracted
+# floors predict it to a median 0.03 (p10 -0.07, p90 +0.12).  On that evidence:
+# the deepest DRY ground the toon has ever stood on is the road at -0.50, no
+# street pose has ever read below -1.0 at all, and the TTC pond runs to -6.2.
+# So -1.0 is not a guess, it is the gap between the two populations.
+WATER_Z = -1.0
+# Sliver floor.  Below this a "pond" is quantisation noise on a bank, not a
+# place a route could meaningfully cross.
+MIN_WATER_AREA = 16.0
+
+
+def low_ground(floors, region, threshold=WATER_Z):
+    """Walkable ground whose TOP surface is below ``threshold``: the ponds.
+
+    Every pond in Toontown Central is a horizontal ``CollisionPolygon`` like
+    any other floor, so the region derived from the game's own collision data
+    includes the water and a field planned over it will happily route a leg
+    straight through -- live, on an ordinary ``ttc -> loopylane`` drive, 828
+    ticks below z=-3 with the toon waist-deep at (-68.6, 24.5, **-6.158**).
+    The graph never had the problem because a drawn corridor simply did not go
+    there; the field plans the whole zone, so it has to be told.
+
+    **The surface at a point is the TOPMOST floor over it, never just "a floor
+    below the threshold".**  Floors stack -- a bridge over the pond, the bank
+    shelf under the lawn -- so testing polygons one at a time calls 29% of the
+    TTC playground water, including the ground the toon walks to the tunnels.
+    Subtracting the high floors from the low ones is what makes it the SURFACE,
+    and it takes the count to the pond and nothing else.
+
+    Returned as ``(depth, polygon)`` pairs; ``depth`` is the deepest
+    contributing floor, so a caller can price a pond by how deep it is.
+    """
+    low = [(z, p) for z, p in floors if z < threshold]
+    if not low:
+        return []
+    high = [p for z, p in floors if z >= threshold]
+    water = unary_union([p for _z, p in low])
+    if high:
+        water = water.difference(unary_union(high))
+    water = water.intersection(region)
+    out = []
+    for part in getattr(water, "geoms", [water]):
+        if part.geom_type != "Polygon" or part.area < MIN_WATER_AREA:
+            continue
+        depths = [z for z, p in low if p.intersects(part)]
+        out.append((min(depths) if depths else threshold, part))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -530,7 +594,8 @@ def extract_zone(spec, resolver, scene, verbose=True):
         print(f"  {spec['key']}: {len(scene.streets)} street tiles, "
               f"{len(scene.landmarks)} landmarks, {len(scene.flats)} flats, "
               f"{len(scene.props)} props, {len(scene.tunnels)} tunnels")
-    ground, barrier, obstacles = build_region(scene, spec, resolver, verbose=verbose)
+    ground, barrier, obstacles, floors = build_region(
+        scene, spec, resolver, verbose=verbose)
 
     doors = door_origins(scene, resolver)
     seeds = [Point(x, y) for (kind, x, y, _z, _b) in scene.suit_points.values()
@@ -543,6 +608,7 @@ def extract_zone(spec, resolver, scene, verbose=True):
     resolve_approaches(doors, region)
     tunnels = extract_tunnels(scene, resolver, region)
     hazards = extract_hazards(scene)
+    water = low_ground(floors, region)
     label_tunnels(tunnels, spec["key"])
 
     payload = {
@@ -551,10 +617,16 @@ def extract_zone(spec, resolver, scene, verbose=True):
         "kind": spec["kind"],
         "hood": spec["hood"],
         "source": {"dna": os.path.basename(scene.path), "tool": "tools/extract_world.py",
-                   "toon_radius": TOON_RADIUS, "door_standoff": DOOR_STANDOFF},
+                   "toon_radius": TOON_RADIUS, "door_standoff": DOOR_STANDOFF,
+                   "water_z": WATER_Z},
         "bounds": [round(v, 2) for v in region.bounds],
         "area": round(region.area, 1),
         "walkable": region_to_json(region),
+        # Walkable, and the toon should not choose to walk it: ponds.  A COST
+        # to the field, never a hole -- see world_region.WalkableRegion.
+        "low_ground": [dict(depth=round(depth, 2), **poly)
+                       for depth, part in water
+                       for poly in region_to_json(part)],
         "doors": doors,
         "tunnels": tunnels,
         "hazards": hazards,
@@ -572,6 +644,10 @@ def extract_zone(spec, resolver, scene, verbose=True):
         print(f"    walkable area {region.area:,.0f}  doors {len(doors)}  "
               f"tunnels {len(tunnels)}  obstacles {len(obstacles)}  "
               f"battle cells {len(scene.battle_cells)}")
+        if water:
+            print(f"    low ground (z < {WATER_Z}): {len(water)} pool(s), "
+                  f"{sum(p.area for _d, p in water):,.0f} sq units, "
+                  f"deepest {min(d for d, _p in water):.2f}")
         bad = [d for d in doors if not d["approach_walkable"]]
         if bad:
             print(f"    NOTE {len(bad)} door approach point(s) not on walkable ground: "
