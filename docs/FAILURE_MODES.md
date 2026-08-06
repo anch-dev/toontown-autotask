@@ -28,6 +28,164 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-80: an NPC serving ANOTHER toon left the visit parked on "MISSION COMPLETE" for ever — MITIGATED 2026-08-06
+
+**Reported by the user**, who watched it happen indoors: the bot walks in,
+walks up to the NPC, and nothing happens — the NPC is mid-conversation with
+another player and will not start a second one. The dashboard reads
+`MISSION COMPLETE` (the approach mission's own state text,
+`navigate_mission` `STATE_TEXT[DONE]`) and stays there.
+
+**Why the toon is stuck.** A toon talks to an NPC by *walking into it*, and an
+occupied NPC answers that bump with **nothing at all**: no balloon, no task
+panel, no occluded coordinate readout. That is every signal `indoor_visit` and
+`npc_interaction` have, so the visit sits in `AT_NPC` looking exactly like the
+wrong room. It is also indistinguishable from a healthy park to everything
+outside the process: the run prints no `auto: standing down`, no
+`Parking in IDLE:`, so `tools/run_bot_supervised.py`'s stand-down watchdog has
+no string to match on either.
+
+**Why "no recovery" was literally true.** The one escape was
+`indoor_visit.ESCALATE` — 30 s of a hopeless park, then the
+return-to-playground reset and the whole walk back. That escalation is
+**one-shot and latched** (`_escalated`), and `task_executor._return_to_playground`
+refuses when the reset budget is spent or the previous directive was already
+RESET. On that refusal the old code returned `_parked_inside()`: the machine
+had already spent its only ESCALATE, so the visit could never ask again. Park
+for ever, silently, with the task neither acked nor failed.
+
+**The fix is the cheap thing first, and it is the bump itself.**
+`indoor_visit.BACK_OFF` holds the back key for `back_off_s` (**1.5 s**, the
+user's number) and then raises the ordinary `APPROACH` again, up to
+`max_npc_retries` (3) times, ~5 s of patience before each. Only once those are
+spent does `_hopeless()` start the give-up clock, so the reset is still there
+and still last. It is the same escalation shape as `unstick_recovery` before
+the book reset, and the same *diagnosis* as FM-54/FM-57 one storey down (the
+fishing pod another player is standing on). **Both callers get it**: the gag
+shop has only two counters however many toons are in the room, so its
+shopkeeper is occupied exactly as often — `preflight.BACK_OFF` relays it for
+`RestockTrip` the way `APPROACH`/`LEAVE` already are.
+
+**Three bounds on the reverse, and the last two are not decoration.** The exit
+door sits **18.9–22.3 units behind the NPC** in the four small interiors
+(gagshop 18.9, indoor0 19.1, indoor1 19.5, indoor2 22.3; Toon HQ's room is
+39.9), the exit watcher runs in *every* phase, and a bot-driven blackout is
+indistinguishable from the user's own walk-out — i.e. reversing through the
+door would confirm a visit the toon never made and **ACK the task**. So the
+reverse ends at the first of: the 1.5 s clock, `back_off_units` (8.0) of
+*measured* displacement, and `doormat_keepout` (6.0) units from the interior's
+spawn point — which for a door that names its interior IS the doormat
+(`graph_io.interior_spawn` falls back to the exit node) and for an NPC layout
+is ~3.5 units off it. Spawn-to-NPC measures 15.8–18.9 across the small
+interiors, so the keepout leaves at least ~9.8 units to reverse into. Backwards walking is well under half the measured 20.5 units/s
+forward, so the clock alone should never reach any of it; the other two are
+there because that speed is not measured and a lagging client is not bounded
+by any constant here. An unknown pose (panel unreadable) silences both
+distance bounds, which is why the clock is short.
+
+**What suspends it.** Anything observed at all: a UI `indoor_ui` can name
+(`npc_ui.seen_any`) *or* the fallback watcher seeing the coordinate readout go
+away (`NpcInteractionWatcher` past `BEFORE`). The second clause matters —
+an NPC screen this bot cannot name still occludes the readout, and reversing
+out of one would abandon a conversation mid-line. A screen appearing *during*
+a reverse ends it on that tick, wherever it was decided.
+
+**And the forever-park is closed at the other end too.** A hopeless visit whose
+reset is refused now `_park_failed`s instead of parking mute — the task fails
+loudly, `--auto` gets its tick back, and the supervisor can see it. The toon is
+left indoors in that case, which is the honest cost of having nothing left to
+drive it with.
+
+**The key is held outside the KeyController.** `street_runtime.HeldKey`, the
+seam `tap_key` already occupies: the controller gates on "may the bot drive",
+which is deliberately OFF on every tick this fires. It is `"down"` (posted as
+`VK_DOWN`, an extended key), it is deliberately kept out of `KeyController.state`
+so dead reckoning's `motion` is untouched — the reckoner integrates up/left/right
+and has no model for reversing — and it releases itself after
+`max_hold_s` (3 s) in case a relay's `continue` ever skips the release.
+
+Tests: `tests/test_indoor_visit.py` `NpcRetryTests` (11 cases: the cycle, the
+per-arrival patience, the bounds, both suspensions, the escalation ordering),
+`tests/test_task_executor.py` `test_a_silent_npc_is_bumped_before_the_reset` +
+`test_a_hopeless_visit_with_no_reset_left_FAILS_rather_than_parks`,
+`tests/test_preflight.py` `test_a_counter_that_says_nothing_is_bumped_again`,
+`tests/test_held_key.py`. **Not yet live-tested** — the reverse distance is the
+thing to watch on the first watched run.
+
+## FM-78: the card crop carried six rows of the NEXT card, and the card below it lost its location — MITIGATED 2026-08-06
+
+Live, `recordings/20260806-142630` (pinned as
+`reference_ui/indoor_ui/task_panel_bossbots_sliver.png`). Toon HQ offered
+three cards, two marked just-for-fun and one ordinary hunt — **WANTED / 2
+Bossbots / Toontown Central** — and the bot refused all three:
+
+```
+task_panel: no task chosen: no offered card matched -- offered:
+  [0] JUST FOR FUN (skip);
+  [1] DEFEAT_COG cog=Bossbot Toontown Central x2;
+  [2] JUST FOR FUN (skip)
+refusal task_card: the reader read it but marked it unsupported
+  raw_lines=['WANTED', '2 Bossbot Toontown Central'], supported=False
+```
+
+The refusal itself is FM-71 working exactly as designed: the WANTED target
+vocabulary is CLOSED, `"Bossbot Toontown Central"` names no suit, so
+`_parse_target(strict=True)` marked the card unsupported rather than sending
+the toon out to hunt a cog that does not exist. What produced that string is
+the bug, and it is one line of ink two cards away.
+
+**Mechanism.** `indoor_ui._card_box` measures a fixed rectangle off each
+Choose button, and on the 3-card panel that rectangle is ~8 px taller than the
+cards are apart, so the crop for card N contains the first rows of card N+1.
+Here that was the top of the next `WANTED` heading: a band **6 normalized rows
+deep** at the very bottom of a 367-row crop, which is `BAND_H_MIN` exactly, and
+which spans the middle of the text column, so `_reaches_middle` — the filter
+that exists for precisely this class of junk — passed it as body text.
+
+Both body-layout rules read from the BOTTOM. The location scan walks plain
+lines bottom-up and stops at the first one that is not a location, *and
+everything above a failure is leftover by construction* — so the sliver, not
+"Toontown Central", was the bottom-most line, the real location line never got
+claimed, two lines landed in `leftover`, and `_read_wrapped_target` did what a
+2-line leftover means on a WANTED card: joined them. `_reaches_middle`'s own
+docstring describes the identical failure from a scroll-shadow blob; this is
+that lesson through a different piece of neighbouring ink.
+
+It bites the MIDDLE card specifically and marginally: measured over the four
+panels now pinned, only the slot-1 crop catches its neighbour's heading (slot 0
+catches ~2 px, below the band floor; slot 2 has nothing below it). So a hunt
+card is readable or not depending on which slot the NPC put it in.
+
+**Fix.** `task_reader._edge_sliver`: a band shorter than 0.6x the card's median
+body line AND hard against a crop edge is the neighbour's ink, not this card's
+text. Both clauses are needed — a clipped line is still a line, and a header
+can legitimately start at row 0.
+
+**Second bug, exposed by the first.** With the target line no longer buried in
+`leftover`, the location scan reached it — and `"2 Bossbots"` snapped onto the
+Cog HQ **`"Bossbot HQ"`** at 0.734, over `LOC_ACCEPT`, on an `ocr+snap`. The
+scan claimed it, `leftover` came back empty, the WANTED branch fell through to
+`plain[:1]` and read the SAME line again as the target, and the location fold —
+which applies bottom-up, so the higher line wins — published
+`playground='Bossbot HQ'` for a card that says Toontown Central. A line cannot
+be both, and the target question is the narrower one, so the fallback now drops
+that line's location claim.
+
+**Verified** on the pinned frame and on three further live panels captured the
+same afternoon (`task_panel_lawbots_and_catch.png`,
+`task_panel_pencil_pushers.png`, `task_panel_five_cogs.png`): 5 offered cards
+now read `Lawbot x5 / Toontown Central`, `Bossbot x2 / Toontown Central`,
+`Pencil Pusher x2 / Anywhere`, `Cogs x5 / Toontown Central`, and the CATCH card
+(`20 Fish`) stays `supported=False` and unroutable, which is FM-71 again. All
+four panels now select a card where the recorded one selected nothing.
+`tests/test_task_reader.py` `PanelCropTests` / `NpcPanelGoldenTests`; the
+crop-level test needs no OCR and runs everywhere.
+
+**Not fixed here:** the overlapping crop itself. Trimming `CARD_DY_FRAC` is a
+calibrated constant shared by the just-for-fun pixel count and the green
+poster fraction, and the reader has to survive a crop that carries junk
+regardless — a card at the panel's edge is clipped by the frame the same way.
+
 ## FM-79: the ROI's TOP edge ate the x row, and the pose shifted up a key for 56 straight ticks — FIXED 2026-08-06
 
 **Found LIVE**, in the first watched run of `--coord-detector v2`, driving into

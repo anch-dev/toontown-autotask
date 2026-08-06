@@ -10,6 +10,29 @@ destination, **model-based navigation over the game's own collision geometry**
 getting there, cog detection avoiding (or seeking) fights, and a state machine
 noticing when anything goes wrong.
 
+## A busy NPC is bumped again instead of ending the run (2026-08-06, FM-80)
+
+User-reported, watched live: an NPC already talking to another player answers
+the bot's bump with nothing at all, so the visit parked at it showing the
+approach mission's own `MISSION COMPLETE` — and, once the reset budget was
+spent, for ever, because `indoor_visit.ESCALATE` is one-shot and a refused
+`_return_to_playground` parked silently.
+
+`indoor_visit.BACK_OFF` now reverses out of a silent NPC for 1.5 s and walks
+back into it, three times, before the give-up clock is even started — the cheap
+answer before the expensive one, as `unstick_recovery` precedes the book reset.
+Both callers get it (the gag shop has two counters however many toons are in
+the room). The reverse is bounded by clock, 8 units of measured displacement
+and a 6-unit keep-out round the doormat, because the exit door is only
+18.9-22.3 units behind the NPC and reversing through it would confirm a
+walk-out that never happened. A hopeless visit with no reset left now FAILS
+loudly instead of parking mute.
+
+Offline only so far — 2 743 tests green (the four known-broken inherited ones
+aside). **The reverse distance is what to watch on the first live run**: real
+backwards speed is unmeasured, and if it is near 10 units/s the displacement
+bound will end the reverse around 0.8 s rather than the full 1.5.
+
 ## Navigation plans over the game's own geometry, and it is the DEFAULT (2026-08-06)
 
 **docs/NAVIGATION.md is the reference; this is the landing note.**

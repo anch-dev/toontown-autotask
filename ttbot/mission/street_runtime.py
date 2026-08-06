@@ -423,6 +423,80 @@ def tap_key(
     return sent
 
 
+class HeldKey:
+    """One key HELD while the :class:`KeyController`'s drive gate is off.
+
+    The same seam :func:`tap_key` occupies, and for the same reason: the
+    controller gates on "may the bot drive the toon", which is deliberately OFF
+    on exactly the ticks this is wanted -- parked at an NPC that has answered
+    the bump with nothing, reversing out of it to walk in again
+    (:data:`indoor_visit.BACK_OFF`).  A tap will not do there; the toon has to
+    walk, so the key is held across ticks.
+
+    ``set`` is called every tick with the caller's intent and does the edges
+    itself: press on the first True, re-assert on each subsequent one (an F1
+    refresh can clear the game's held-key state, and Panda3D drops every held
+    button on ``WM_KILLFOCUS`` -- the same two reasons ``KeyController._set``
+    re-presses), release on the first False.
+
+    **It also releases itself.**  A movement key stuck down is a toon that
+    walks away on its own, and the caller here is a relay in a loop with a
+    dozen ``continue``s in it -- so a hold that outlives ``max_hold_s`` is
+    released and stays released until the caller stops asking.  That is a
+    backstop, not the mechanism: the state machine bounds its own reverse
+    several times over.
+    """
+
+    DEFAULT_MAX_HOLD_S = 3.0
+
+    def __init__(
+        self, key: str, *, max_hold_s: float = DEFAULT_MAX_HOLD_S, input=None
+    ) -> None:
+        self.key = key
+        self.max_hold_s = max_hold_s
+        self.pressed = False
+        self._input = input
+        self._since: float | None = None
+        self._expired = False
+
+    @property
+    def input(self):
+        """Resolved late, exactly as :attr:`KeyController.input` is."""
+        return self._input if self._input is not None else input_backends.current()
+
+    def set(self, pressed: bool, *, now: float, dry_run: bool = False) -> bool:
+        """Feed this tick's intent; True if the key is being held after it."""
+        if not pressed:
+            self.release(dry_run=dry_run)
+            self._expired = False
+            return False
+        if self._expired:
+            return False
+        if self._since is None:
+            self._since = now
+        elif now - self._since >= self.max_hold_s:
+            self.release(dry_run=dry_run)
+            self._expired = True
+            return False
+        if dry_run:
+            # Intent only, exactly as `tap_key` suppresses its presses -- and
+            # the clock above still runs, so a dry run reports the same shape.
+            return True
+        repeat = self.pressed
+        self.pressed = True
+        self.input.key_down(self.key, repeat=repeat)
+        return True
+
+    def release(self, *, dry_run: bool = False) -> None:
+        """Let go.  Idempotent, and safe to call from a shutdown path."""
+        self._since = None
+        if not self.pressed:
+            return
+        self.pressed = False
+        if not dry_run:
+            self.input.key_up(self.key)
+
+
 class HeadingCache:
     """Persist the last observed heading while position OCR remains valid."""
 

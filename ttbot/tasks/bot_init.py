@@ -351,7 +351,13 @@ class InitReport:
         if self.gags is None:
             return "unknown"
         describe = getattr(self.gags, "describe", None)
-        return describe() if callable(describe) else str(self.gags)
+        text = describe() if callable(describe) else str(self.gags)
+        # The POUCH, when the sticky note read. It is the ceiling a shop order
+        # is trimmed against and it changes about five times in a toon's life,
+        # so seeing it on the INIT line is how a wrong one gets noticed at all
+        # -- nothing else in the run prints it.
+        pouch = getattr(self.gags, "pouch", None)
+        return text if pouch is None else f"{text} pouch:{pouch}"
 
     @property
     def area_where(self) -> Optional[str]:

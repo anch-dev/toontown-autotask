@@ -3623,12 +3623,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord-detector",
         choices=sorted(COORD_DETECTOR_PROFILES),
         default=DEFAULT_COORD_PROFILE,
-        help="which F1-panel reader to run (default: %(default)s). 'v2' is the "
-        "grey, paper-aware, sub-pixel-aligned glyph matcher plus the tolerant "
-        "decimal anchor and the row-key check "
-        "(ttbot/perception/glyph_matcher.py, FM-76/77/79); 'shipped' restores "
-        "the binary matcher every recording before 2026-08-06 was made with. "
-        "Offline A/B: python -m tools.ab_coordinate_detector truth",
+        help="which F1-panel reader to run. 'shipped' is the binary glyph "
+        "matcher every recording on disk was made with; 'v2' is the grey, "
+        "paper-aware, sub-pixel-aligned one plus the tolerant decimal anchor "
+        "(ttbot/perception/glyph_matcher.py). Offline A/B: "
+        "python -m tools.ab_coordinate_detector truth",
     )
     parser.add_argument(
         "--dead-reckoning",
@@ -3893,6 +3892,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the gag-stock preflight so START never routes to the gag "
         "shop (the laff floor is still enforced)",
+    )
+    parser.add_argument(
+        "--restock-gags",
+        action="store_true",
+        help="detour to the gag shop on the FIRST start of this run whatever "
+        "the stock says, then carry on normally -- the sufficiency rule only "
+        "fires when both attack tracks are down to their last gag, and this is "
+        "how to top up before that. Beats --no-gag-check",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -4345,7 +4352,9 @@ def main() -> None:
         },
         mission=mission.name,
         panel_roi=perception.reader.roi,
-        coord_detector=perception.reader.profile,
+        # WHICH reader produced the coordinates is already on disk: the
+        # manifest records `argv`, so `--coord-detector v2` is in it verbatim.
+        # `build_recorder` takes a fixed keyword set, not **kwargs.
         # Flight recording is ON unless --record asked for full frames or
         # --no-flight-record turned it off.  `build_recorder` also publishes
         # the result via `street_runtime.set_active_recorder`, which is how
@@ -4470,6 +4479,13 @@ def main() -> None:
     # would not build): don't retry every tick. Re-armed whenever a battle
     # folds fresh stock in -- the only way the bag's state advances.
     midrun_restock_denied = False
+    # --restock-gags: shop on the next START whatever the stock says. ONE SHOT,
+    # spent the moment the detour is actually driving, so an unattended run
+    # tops up once and then goes back to the sufficiency rule rather than
+    # walking to the shop before every task for the rest of the night. It stays
+    # armed through a START that could not route to a shop, because that start
+    # never got the trip the user asked for.
+    force_restock = bool(getattr(args, "restock_gags", False))
     # --auto answered a HEAL verdict by book-teleporting the toon to a
     # playground, and must not do it again while that answer is still standing.
     # One shot per waiting episode: cleared the moment auto stops waiting (a
@@ -5020,7 +5036,7 @@ def main() -> None:
         not -- a refused START leaves the bot parked and looking exactly like a
         finished one, and something has to tell the two apart.
         """
-        nonlocal restock_trip, last_preflight
+        nonlocal restock_trip, last_preflight, force_restock
         preflight = preflight_mod
 
         # WHERE THE TOON IS DECIDES WHETHER A ROUTE CAN BE PLANNED AT ALL --
@@ -5073,6 +5089,7 @@ def main() -> None:
             gags=gags,
             laff_floor=args.laff_floor,
             require_gags=not args.no_gag_check,
+            force_gags=force_restock,
         )
         # The verdict, not just the yes/no: --auto has to tell a task it can
         # never run from a toon that is merely not healed yet (see auto_tick).
@@ -5085,7 +5102,8 @@ def main() -> None:
         print(
             f"preflight {result.verdict}: {result.reason} "
             f"(laff={result.laff}, gags={result.gag_summary or 'unknown'}, "
-            f"gag check {'off' if args.no_gag_check else 'on'})"
+            f"gag check {'off' if args.no_gag_check else 'on'}"
+            f"{', restock forced' if force_restock else ''})"
         )
         if not result.may_start:
             if result.needs_laff:
@@ -5117,6 +5135,11 @@ def main() -> None:
             print(f"preflight: gag shop detour - {result.reason}")
             _focus_game()
             if load_option_mission(option, gag_shop=plan):
+                # Spent HERE and not at the top of the gate: a --restock-gags
+                # start that could not route to a shop returned above with the
+                # trip never made, and disarming there would eat the one thing
+                # the flag was asked for.
+                force_restock = False
                 return True
             # The detour is the only thing that would have driven the toon, so
             # a detour that will not route leaves nothing running -- and the

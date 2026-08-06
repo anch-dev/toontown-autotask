@@ -199,6 +199,66 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(result.verdict, HEAL)
 
 
+class ForcedRestockTests(unittest.TestCase):
+    """``--restock-gags``: shop now, whatever the rule thinks.
+
+    The sufficiency rule only fires when BOTH attack tracks are down to their
+    last gag, which is deliberately late; this is how a person watching the run
+    tops up before that.
+    """
+
+    def test_a_full_bag_is_still_sent_shopping(self):
+        result = evaluate(option=FakeOption(), laff=FakeLaff(42),
+                          gags=stock_from_pairs(throw={3: 5}, squirt={3: 5}),
+                          force_gags=True)
+        self.assertEqual(result.verdict, GAG_SHOP)
+        self.assertTrue(result.may_start)
+        self.assertTrue(result.needs_gags)
+        self.assertIn("--restock-gags", result.reason)
+
+    def test_it_beats_the_gag_check_being_off(self):
+        """"Do not apply the rule, but go anyway" is a coherent pair."""
+        result = evaluate(option=FakeOption(), laff=FakeLaff(42),
+                          gags=stock_from_pairs(throw={3: 5}, squirt={3: 5}),
+                          require_gags=False, force_gags=True)
+        self.assertEqual(result.verdict, GAG_SHOP)
+        # ...and it does not also print the "no detour will be planned" line,
+        # which would be the opposite of what just happened.
+        self.assertFalse(any("no gag-shop detour" in w
+                             for w in result.warnings))
+
+    def test_an_unreadable_bag_is_one_of_the_reasons_to_ask(self):
+        result = evaluate(option=FakeOption(), laff=FakeLaff(42), gags=None,
+                          force_gags=True)
+        self.assertEqual(result.verdict, GAG_SHOP)
+        self.assertIn("stock unknown", result.reason)
+
+    def test_the_laff_floor_still_comes_first(self):
+        """Heal, then shop: a dying toon has no business walking anywhere."""
+        result = evaluate(option=FakeOption(), laff=FakeLaff(3),
+                          gags=stock_from_pairs(throw={3: 5}, squirt={3: 5}),
+                          force_gags=True)
+        self.assertEqual(result.verdict, HEAL)
+
+    def test_an_unrunnable_task_still_refuses(self):
+        """There would be nothing to come back to."""
+        result = evaluate(option=FakeOption(False, "no route"),
+                          laff=FakeLaff(42), force_gags=True)
+        self.assertEqual(result.verdict, REFUSE)
+
+    def test_the_trip_ends_after_one_visit(self):
+        """A forced trip is one trip, not a loop.
+
+        `RestockTrip.restocked` asks ``sufficient``, which the healthy bag the
+        force overrode answers at once -- so the detour completes and the task
+        runs.
+        """
+        trip = preflight.RestockTrip(FakeOption(), _ShopPlan())
+        self.assertTrue(
+            trip.restocked(stock_from_pairs(throw={3: 5}, squirt={3: 5})))
+        self.assertEqual(trip.phase, preflight.READY)
+
+
 # ---------------------------------------------------------------------------
 # Gag-shop routing
 # ---------------------------------------------------------------------------
@@ -350,12 +410,35 @@ class RestockTripTests(unittest.TestCase):
         self.assertEqual(drive.trip.interior, "gagshop")
 
     def test_it_waits_at_the_counter_until_the_panel_closes(self):
+        """A counter that IS serving the toon is simply waited out.
+
+        The reading here never changes and the readout stays occluded, which
+        is what a shop panel does; the bumps below are for the other case.
+        """
         drive = _Trip()
         drive.enter()
         drive.locate()
         drive.arrive()
         for now in (12.0, 60.0, 300.0):
-            self.assertEqual(drive.tick(now), preflight.CONTINUE)
+            self.assertEqual(drive.tick(now, ready=False), preflight.CONTINUE)
+
+    def test_a_counter_that_says_nothing_is_bumped_again(self):
+        """There are only two counters however many toons are in the room, so
+        the shopkeeper is occupied exactly as often as any other NPC -- and a
+        trip that parks on it waits for a human who may not be there."""
+        drive = _Trip()
+        drive.enter()
+        drive.locate()
+        drive.arrive()
+        self.assertEqual(drive.tick(10.0, position=(0.3, 16.0)),
+                         preflight.CONTINUE)
+        # Five quiet seconds with the readout plainly visible: reverse out...
+        self.assertEqual(drive.tick(15.5, position=(0.3, 16.0)),
+                         preflight.BACK_OFF)
+        # ...and walk back into the counter.
+        self.assertEqual(drive.tick(17.1, position=(0.3, 14.0)),
+                         preflight.APPROACH)
+        self.assertEqual(drive.trip.indoor.npc_retries, 1)
 
     def test_the_watchers_keep_running_while_the_bot_drives(self):
         """Out here the runner is ACQUIRING/DRIVING, not DONE.

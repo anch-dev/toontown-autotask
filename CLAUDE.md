@@ -264,28 +264,11 @@ Perception → planning → keys, one tick at a time:
   shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
   camera pulled back) before anyone chooses between rendering the digit bank
   down to 9 px and upscaling behind a margin test.
-  **THE READER WAS REPLACED AND THE NEW ONE IS THE DEFAULT** (2026-08-06,
-  `ttbot/perception/glyph_matcher.py`, docs/COORDINATE_DETECTOR.md "Two
-  readers"; `--coord-detector shipped` restores the old one per run). Only the
-  *which digit is this* step differs; the ROI, the thresholding, the
-  baselines, the anchors, FM-42's sign window and FM-69's descent rule are one
-  code path.
-  **Two things deliberately do NOT follow the default and both are
-  load-bearing.** A bare `CoordinateDetector()` is still the SHIPPED reader,
-  because `indoor_ui.coordinate_panel_score` and the filter studio build one
-  for a different question (is this white blob the F1 bubble or a speech
-  balloon?) and were calibrated on its numbers — a profile is a property of a
-  RUN, and recalibrating someone else's detector from a flag it cannot see is
-  how one fix becomes two bugs. And `CoordinateReader` installs the run's
-  profile UNCONDITIONALLY rather than "only when it differs from the default":
-  the latter was harmless while the default matched what `CoordDetectorOCR`
-  builds for itself and would have become a silent lie the moment the default
-  moved — every run reading with the binary matcher while the flag, the
-  manifest and the console all said `v2`. Every test that names a profile
-  passes straight through that bug, which is why the regression test names the
-  DEFAULT. Which reader wrote a recording is now `coord_detector` in its
-  manifest; `argv` answered it only while the flag was the thing you passed to
-  opt IN.
+  **THE READER HAS A SECOND IMPLEMENTATION AND IT IS OFF BY DEFAULT** —
+  `--coord-detector v2`, 2026-08-06, `ttbot/perception/glyph_matcher.py`,
+  docs/COORDINATE_DETECTOR.md "Two readers". Only step 6 differs (*which digit
+  is this*); the ROI, the thresholding, the baselines, the anchors, FM-42's
+  sign window, FM-69's descent rule and FM-59's keying are one code path.
   **The user's report was "coordinates lost while I can clearly see them in
   the dashboard, along with their detection outlines", and that is exactly
   what FM-76 is**: the shipped matcher normalises a THRESHOLDED glyph onto a
@@ -365,12 +348,9 @@ Perception → planning → keys, one tick at a time:
   **32.9% -> 6.4%**, COORDINATES LOST with the panel on screen **6.7% -> 3.0%**,
   ticks on the dead-reckoning bridge **14.6% -> 7.2%**. **The cost did not
   surface**: 26-30 fps against the 30 cap and `bot` 6.8-10.3 ms, the same band
-  the shipped reader runs in. On that evidence it became the DEFAULT the same
-  day; what the session did NOT cover is the list to watch, and
-  `--coord-detector shipped` is the fallback for any of it — fishing (the
-  dock's low camera), an interior other than `indoor1`, a playground leg, and
-  the second cog defeat plus the book VERIFY trip that the server outage cut
-  short);
+  the shipped reader runs in. `shipped` is still the default — one session is
+  not fishing, is not an interior other than `indoor1`, and did not get a
+  second cog defeat);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -1075,7 +1055,29 @@ Perception → planning → keys, one tick at a time:
   the wrapped-target join then glued onto the target as "3 Cashbots
   ToontownCentral" — a name that snaps to nothing, i.e. a GENERIC hunt.
   `_reaches_middle` drops them: every line the layout puts on a card is centred
-  or spans the text column);
+  or spans the text column.
+  **Make that THREE, and the third is the NEXT CARD's ink** (FM-78, live
+  2026-08-06): `indoor_ui._card_box` is a fixed rectangle off each Choose
+  button and it is ~8 px taller than the panel's cards are apart, so the crop
+  for the MIDDLE card carries the top of the heading below it — a band **6
+  normalized rows** deep, `BAND_H_MIN` exactly, spanning the middle of the
+  column, so `_reaches_middle` passed it. It was then the bottom-most "body
+  line", the location scan stopped on it (and everything above a failure is
+  leftover by construction), and the wrapped-target join glued the card's real
+  location onto its target: `2 Bossbots` + `Toontown Central` -> "2 Bossbot
+  Toontown Central", which FM-71's strict rule correctly refused — so an
+  ordinary cog hunt was never offered, three trips to Toon HQ came back with
+  nothing, and `--auto` parked on the repeat guard. `_edge_sliver` drops a band
+  that is BOTH much shorter than the card's median line AND hard against a crop
+  edge; neither clause alone will do, since a clipped line is still a line and
+  a header may start at row 0. Which slot the card sits in decides whether it
+  reads at all, so this is intermittent by construction. **And a line cannot be
+  a location AND the target**: with the sliver gone the scan reached the target
+  line and `"2 Bossbots"` snapped onto the Cog HQ `"Bossbot HQ"` at 0.734, which
+  the fold then published as the card's playground — so the WANTED branch's
+  `plain[:1]` fallback (which fires exactly when the scan swallowed the target)
+  drops that line's location claim. Four live panels are pinned in
+  `reference_ui/indoor_ui/task_panel_*.png` as the goldens);
   `ttbot/tasks/task_executor.py` (task → legs → **verify** → ack; **always constructed**,
   dormant with no task — it is what turns a terminal DONE/FAILED into "park in
   IDLE", and without it those states break the live loop and the process exits;
@@ -1227,6 +1229,40 @@ Perception → planning → keys, one tick at a time:
   (`CoordinateFix.real_ready`), never the dead-reckoning bridge's: the bridge
   exists to report a pose while the panel is unreadable, which is the very thing
   it reads. That is still three consumers that must see through the bridge.
+  **An NPC that answers with NOTHING is bumped again, and that is a different
+  failure from every one below** (FM-80, 2026-08-06, reported live). A toon
+  talks to an NPC by walking INTO it, and an NPC already serving another
+  player produces no balloon, no panel and no occluded readout — every signal
+  this stack has, absent — so the visit parked in AT_NPC showing the approach
+  mission's own `MISSION COMPLETE` until the give-up clock spent a whole
+  return-to-playground reset on it, and, once `max_resets` was gone, for ever:
+  `ESCALATE` is one-shot and latched, so a refused `_return_to_playground`
+  used to park silently, printing none of the strings the supervisor's
+  stand-down watchdog matches on. `indoor_visit.BACK_OFF` holds the back key
+  for `back_off_s` (1.5 s) after ~5 quiet seconds and then raises the ordinary
+  `APPROACH` again, `max_npc_retries` (3) times, before `_hopeless()` will
+  start that clock at all — the cheap answer before the expensive one, exactly
+  as `unstick_recovery` precedes the book reset, and the same diagnosis as
+  FM-54/FM-57's occupied fishing pod. **The gag shop gets it too** (two
+  counters however many toons are in the room), relayed through
+  `preflight.BACK_OFF`. Two things are load-bearing. **The reverse is bounded
+  three ways**, because the exit door is only 18.9-22.3 units behind the NPC
+  and the exit watcher runs in EVERY phase: reversing through it is
+  indistinguishable from the user's own walk-out, i.e. it would ACK a task the
+  toon never did. Clock, 8 units of MEASURED displacement, and 6 units from
+  the interior's spawn (the doormat itself, for a door that names its
+  interior) — first one wins, and an unreadable pose silences the last two,
+  which is why the clock is short. And **anything observed at all suspends
+  it** — a named UI or the fallback watcher's occluded readout, since a screen
+  `indoor_ui` cannot NAME still covers the panel and reversing out of one
+  would abandon a real conversation mid-line. The key is held by
+  `street_runtime.HeldKey`, the seam `tap_key` occupies (the KeyController
+  gates on "may the bot drive", which is off on every tick this fires); it is
+  deliberately kept out of `KeyController.state` so dead reckoning — which
+  integrates up/left/right and has no model for reversing — is untouched, and
+  it releases itself after 3 s in case a relay's `continue` skips the release.
+  The other end is closed too: a hopeless visit whose reset is REFUSED now
+  fails the task loudly instead of parking mute.
   **Everything degrades to "park and wait for the user"** — an unidentifiable
   spawn, a panel that never comes back, a route that will not build, an indoor
   mission that FAILS, an NPC screen `indoor_ui` cannot name, every exhausted
@@ -1570,19 +1606,54 @@ Perception → planning → keys, one tick at a time:
   halfway leaves a toon that cannot fight. For a toon whose tracks stop at or
   below the fight level the reserve IS the top level and costs nothing; only a
   developed toon front-loads five level-3 gags ahead of its level-6 ones.
-  **Nothing here knows the carry limits or the pouch's capacity and it must
-  not pretend to**: neither is on any screen the bot reads (the shop shows the
-  CART, not what the toon owns, and the only "N / M" total anything can read
-  is the battle sticky note, which counts all seven tracks and never reaches a
-  `GagStock`). So the ask is deliberately generous and **the shop is the
-  authority** — a cell at its cap, a full pouch and an empty purse all grey
-  the cell out, which `buy` skips outright, or swallow the click, which
-  `_verify_cart` already reads as "the shop is refusing more". A refused click
-  costs no jellybeans, so over-asking costs time and under-asking costs a
-  second trip, the same way round as every other decision in that module. A
-  total budget belongs in `restock_order` and nowhere else, the day the pouch
-  total becomes readable. `fill=False` restores the single-cell order exactly.
-  Still ad hoc, knowingly so; the real version knows what it is about to fight.
+  **THE GREY-OUT IS HOW MANY FIT, and it is the only answer that exists**
+  (2026-08-06): the carry limits are printed nowhere, the shop's grid shows
+  the CART rather than what the toon owns, and the game greys a cell the toon
+  may not add another of — at its carry cap, with a full pouch or with an empty
+  purse. So the ask is deliberately generous and `buy` lets the screen stop it:
+  **one click per cell per PASS**, re-read between passes, a greyed cell is
+  finished (`BuyResult.full`, `describe()` says `maxed: T6`). One-per-pass is
+  also what turns `restock_order`'s interleaving into *alternating clicks*
+  rather than one track's whole column before the other's, so the two tracks
+  come out level however far down the order the pouch runs dry — THROW takes
+  the first click and every odd one. The cart badge is still read and still
+  under the old rule: it says how many clicks LANDED, so a dropped one is
+  clicked again, while an unread badge is credited with the clicks issued and
+  never earns extra ones. A badge motionless for TWO passes ends that cell too
+  (one motionless pass is what a dropped click looks like). `click_delay` is
+  **0.09**, halved with the fill, because tens of clicks make the dwell real
+  time.
+  **The POUCH itself is read, and only its right-hand number** —
+  `gag_reader.read_pouch_capacity`, off the gag page's "Total gags N / M"
+  sticky note, which the module docstring used to write off entirely. What
+  works is anchoring on the SLASH and asking a closed vocabulary:
+  `combat_vision.GlyphReader` (the game-font matcher that already reads this
+  same sentence off the battle panel) scores the rendered `"/ M"` for each M in
+  `POUCH_SIZES` — 20..80 by 5, because every pouch the game grants is a
+  multiple of five, the starter is 20 and open-toontown's
+  `ToontownGlobals.MaxCarryLimit` is 80. Over all **6** gag pages on disk the
+  truth wins 6/6 (20, 20, 25, 20, 25, 25) at 0.756-0.899 with margins
+  0.031-0.074, and stays 6/6 with 0 accepted-and-wrong under an ROI jitter of
+  ±3 rows / ±4 columns and ink heights 6-9. **The vocabulary is what makes it
+  work**: sweep every integer instead and `21` beats the truth on 3 of 5,
+  because a "1" is a two-pixel bar that hides in the antialiasing anywhere it
+  likes. **The carried total N is deliberately NOT read** — the mirror trick
+  (`"N /"` as a prefix) is wrong on 3 of 5 for a plain reason, a prefix
+  template matches the TAIL of a longer number, so "20 /" reads as "0 /".
+  0.35 s cold, 7 ms warm; `GagStock.pouch`, printed on the INIT line, and it
+  crosses `inherit_unlocked` with the occupancy map because only the book
+  prints it and a fight would otherwise throw it away.
+  What it buys is a **CEILING**, never a budget: real free room needs the
+  total carried across all seven tracks, which nothing reads, but
+  `pouch - stock.total` is an upper bound on it (the counted total is a lower
+  bound on what the toon carries), and spending the room level by level —
+  alternating tracks inside a level — trims the order's tail. Live effect on
+  the captures: the two FULL pouches on disk now order **0 clicks** where the
+  untrimmed fill asked for a hundred into cells that are all greyed, and a
+  toon with 4 gags of room orders 2 THROW and 2 SQUIRT rather than 4 and 0.
+  An unread pouch simply leaves the order unbounded, which is what it always
+  was. `fill=False` restores the single-cell order exactly. Still ad hoc,
+  knowingly so; the real version knows what it is about to fight.
   **Which levels the toon HAS is `GagStock.unlocked`, never the keys of
   `counts`** (FM-35, second half). `counts` holds the levels whose badge DIGIT
   parsed, so deriving occupancy from it means an unlocked level with an
@@ -1664,8 +1735,10 @@ Perception → planning → keys, one tick at a time:
   looser `MIN_BAR_CONFIDENCE` 0.30, which is a sanity check rather than a
   discrimination. All five captures now read **20 of 20** counts, none wrong and
   none abstained. The sticky note's "Total gags N / M" is still NOT a way round
-  any of this: same 6-7 px glyphs, dark on yellow, read wrong at 0.12-0.22 on
-  every threshold tried.
+  any of this — same 6-7 px glyphs, dark on yellow — but half of it turned out
+  readable after all: its right-hand number is the POUCH and is read against a
+  closed vocabulary (`read_pouch_capacity`, above); its left-hand one, the
+  total carried, is not, and that is the half a count could have used.
   **And the argmax now needs a MARGIN** (FM-50, 2026-08-03): at badge size the
   rendered "0", "6" and "9" are the same ring give or take a pixel, and the
   two badge windows sit one row-pitch apart, so their sub-pixel phase gives
@@ -1686,6 +1759,18 @@ Perception → planning → keys, one tick at a time:
   FM-34 — `plan_gag_shop`,
   and the whole gag-shop detour as pure state: `RestockTrip` + `restock_tick`,
   the per-tick decision the live loop applies).
+  **`--restock-gags` (`force_gags`) asks for the detour whatever the stock
+  says** (2026-08-06): the rule is deliberately late — BOTH attack tracks down
+  to their last gag — so this is how a watching user tops up before that, and
+  it covers the `gags=None` case the rule answers with a GO. It beats
+  `--no-gag-check` ("do not apply the rule, but go anyway") and still loses to
+  REFUSE and HEAL: nothing to come back to if the card will not resolve, and a
+  toon under the laff floor heals before it walks anywhere. **ONE SHOT**, and
+  where it is spent is the load-bearing part — `force_restock` is cleared only
+  once `load_option_mission` has the detour DRIVING, because a START that found
+  no shop to route to returns before that and disarming there would eat the one
+  trip the flag was asked for. A forced trip cannot loop: `restocked` asks
+  `sufficient`, which the healthy bag the force overrode answers at once.
   The detour drives a mission that is NOT the task's, so it **holds** the
   executor (`TaskExecutor.hold`) and disables the loop's terminal-state
   break; skipping either is how a low-gag START drove to the task anyway /
@@ -1920,19 +2005,18 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
-000. **`v2` is the coordinate reader now; what is left is COVERAGE, not doubt**
-   (2026-08-06, FM-76/77/79, docs/COORDINATE_DETECTOR.md). Live: three
-   door-to-door VISITs and a won cog battle with a gag-shop detour, x-or-y
-   blank on driving ticks **32.9% -> 6.4%**, LOST-with-the-panel-on-screen
-   **6.7% -> 3.0%**, and the cost never surfaced (26-30 fps, `bot`
-   6.8-10.3 ms — the shipped reader's own band). The session also FOUND a bug,
-   FM-79, now fixed and tested. Four things it did NOT exercise, each one
-   injected task, and `--coord-detector shipped` is the fallback if any of
-   them misbehaves: **fishing** (`--fishing-live`, where the panel is read
-   from the dock's low camera and the FM-70 small-bubble case lives),
-   **an interior other than `indoor1`**, a **playground** leg, and the
-   **second cog defeat plus the book VERIFY trip** that a TTR server outage
-   cut short.
+000. **`--coord-detector v2` has had its watched run and it held; what is left
+   is COVERAGE, not doubt** (2026-08-06, FM-76/77/79,
+   docs/COORDINATE_DETECTOR.md). Live: three door-to-door VISITs and a won cog
+   battle with a gag-shop detour, x-or-y blank on driving ticks **32.9% ->
+   6.4%**, LOST-with-the-panel-on-screen **6.7% -> 3.0%**, and the cost never
+   surfaced (26-30 fps, `bot` 6.8-10.3 ms — the shipped reader's own band).
+   The session also FOUND a bug, FM-79, which is now fixed and tested. What
+   the session did not cover is the list to work through before making it the
+   default: **fishing** (`--fishing-live`, where the panel is read from the
+   dock's low camera), **an interior other than `indoor1`**, a **second cog
+   defeat and the book VERIFY trip** (a TTR server outage ended the run first),
+   and any **playground** leg. Each is one injected task.
 
 00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
    2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot

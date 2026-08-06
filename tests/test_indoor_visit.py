@@ -10,6 +10,7 @@ from ttbot.indoor import indoor_visit
 from ttbot.indoor import npc_interaction
 from ttbot.indoor.indoor_visit import (
     APPROACH,
+    BACK_OFF,
     CAMERA_IN,
     CAMERA_OUT,
     DONE,
@@ -386,8 +387,12 @@ class GiveUpEscalationTests(unittest.TestCase):
     def test_no_ui_ever_seen_at_the_npc_escalates(self) -> None:
         """'Mission complete' but the expected UI never appeared -- the wrong
         door's signature: the bot stands at a spot with no NPC screen, the
-        coordinate panel readable the whole time."""
-        drive = _visit(give_up_s=10.0)
+        coordinate panel readable the whole time.
+
+        With the bumps switched off, so the clock is the only thing running;
+        :class:`NpcRetryTests` covers the fact that they run FIRST.
+        """
+        drive = _visit(give_up_s=10.0, max_npc_retries=0)
         drive.enter()
         drive.locate((0.3, -1.6))
         drive.tick(9.0, mission_done=True)
@@ -693,8 +698,12 @@ class ScriptedVisitAutoLeaveTests(unittest.TestCase):
         self.assertEqual(visit.phase, indoor_visit.LEAVING)
 
     def test_without_the_option_it_still_waits(self):
-        """The real-visit behaviour is untouched."""
-        visit = self._at_npc()
+        """A real visit does not leave on a clock -- it bumps the NPC again.
+
+        ``max_npc_retries=0`` is the old park-and-wait exactly, which is what
+        this case is about; :class:`NpcRetryTests` covers the bumps.
+        """
+        visit = self._at_npc(max_npc_retries=0)
         for step in range(8):
             self.assertEqual(
                 visit.update(100.0 + step, coords_ready=True, black_screen=False),
@@ -709,3 +718,163 @@ class ScriptedVisitAutoLeaveTests(unittest.TestCase):
             action = visit.update(100.0 + step, coords_ready=True, black_screen=False)
             self.assertEqual(action, indoor_visit.WAIT)
         self.assertNotEqual(visit.phase, indoor_visit.LEAVING)
+
+
+# ---------------------------------------------------------------------------
+# Bumping an NPC that answered with nothing (FM-80)
+# ---------------------------------------------------------------------------
+
+# Where the walk-in leg leaves the toon: on top of the counter/NPC, ~17.6
+# units from the gag shop's recorded spawn (which IS its doormat).
+NPC_SPOT = (0.3, 16.0)
+
+
+class NpcRetryTests(unittest.TestCase):
+    """A toon talks to an NPC by walking INTO it, so a silent one is bumped.
+
+    An NPC already serving another player answers that bump with nothing at
+    all: no balloon, no panel, no occluded readout.  Every signal this module
+    has is absent, so the visit used to park with the approach mission's
+    ``MISSION COMPLETE`` on the dashboard until the give-up clock spent a whole
+    return-to-playground reset on it -- and, once that budget was gone, until a
+    human noticed.
+    """
+
+    def _parked(self, **kwargs) -> _Visit:
+        drive = _at_npc(**kwargs)
+        # The first AT_NPC tick starts the patience clock; nothing else.
+        self.assertEqual(drive.tick(10.0, position=NPC_SPOT), WAIT)
+        return drive
+
+    def test_a_silent_npc_is_bumped_again(self) -> None:
+        drive = self._parked()
+        self.assertEqual(drive.tick(14.9, position=NPC_SPOT), WAIT)
+        # Five quiet seconds: reverse out of the NPC's collision...
+        self.assertEqual(drive.tick(15.0, position=NPC_SPOT), BACK_OFF)
+        self.assertTrue(drive.visit.backing_off)
+        self.assertIn("backing off", drive.visit.describe())
+        self.assertEqual(drive.tick(16.0, position=(0.3, 12.0)), BACK_OFF)
+        # ...and 1.5s later walk straight back into it.
+        self.assertEqual(drive.tick(16.6, position=(0.3, 11.0)), APPROACH)
+        self.assertFalse(drive.visit.backing_off)
+        self.assertEqual(drive.visit.phase, indoor_visit.APPROACHING)
+        self.assertEqual(drive.visit.npc_retries, 1)
+        self.assertIn("did not answer", drive.visit.reason)
+
+    def test_each_arrival_gets_its_own_patience(self) -> None:
+        """The re-approach is a fresh bump, not a continuation of the last."""
+        drive = self._parked()
+        drive.tick(15.0, position=NPC_SPOT)
+        drive.tick(16.6, position=(0.3, 11.0))                 # -> APPROACH
+        # Walking back in, then arriving: the clock restarts from there, so
+        # the next bump is five seconds after THIS arrival.
+        self.assertEqual(drive.tick(19.0), WAIT)
+        self.assertEqual(drive.tick(20.0, mission_done=True), WAIT)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+        self.assertEqual(drive.tick(21.0, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.tick(25.5, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.tick(26.1, position=NPC_SPOT), BACK_OFF)
+
+    def test_the_bumps_are_spent_before_anything_is_given_up_on(self) -> None:
+        """The cheap answer first: three bumps cost seconds, the escalation
+        costs a reset and the whole walk back."""
+        drive = self._parked(give_up_s=10.0)
+        now = 10.0
+        for attempt in range(1, 4):
+            now += 5.1
+            self.assertEqual(drive.tick(now, position=NPC_SPOT), BACK_OFF)
+            now += 1.6
+            self.assertEqual(drive.tick(now, position=NPC_SPOT), APPROACH)
+            self.assertEqual(drive.visit.npc_retries, attempt)
+            now += 1.0
+            drive.tick(now, mission_done=True)      # walked back in
+            now += 0.5
+            drive.tick(now, position=NPC_SPOT)      # patience clock restarts
+        # Out of bumps: the give-up clock finally starts, and only now.
+        self.assertNotIn(ESCALATE, drive.actions)
+        # (the clock started on the last tick of the loop above, which is the
+        # first one with no bump left to try)
+        self.assertEqual(drive.tick(now + 1.0, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.tick(now + 9.9, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.tick(now + 10.1, position=NPC_SPOT), ESCALATE)
+        self.assertIn("3 more bump(s)", drive.visit.reason)
+        # And no fourth bump behind it.
+        for offset in (12.0, 30.0, 60.0):
+            self.assertEqual(drive.tick(now + offset, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.actions.count(BACK_OFF), 3)
+
+    def test_a_screen_appearing_ends_the_reverse_on_the_spot(self) -> None:
+        """The NPC came free mid-reverse: stop walking backwards NOW rather
+        than finish the 1.5s and have to walk in again."""
+        drive = self._parked()
+        self.assertEqual(drive.tick(15.0, position=NPC_SPOT), BACK_OFF)
+        self.assertEqual(
+            drive.tick(15.4, position=NPC_SPOT, reading=BALLOON),
+            indoor_visit.ADVANCE_DIALOGUE,
+        )
+        self.assertFalse(drive.visit.backing_off)
+        self.assertEqual(drive.visit.npc_retries, 0)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+
+    def test_an_occluded_panel_is_a_conversation_and_suspends_the_bumps(self):
+        """The fallback watcher's channel counts too: an NPC screen this bot
+        cannot NAME still covers the coordinate readout, and reversing out of
+        one would abandon a conversation mid-line."""
+        drive = self._parked()
+        for now in (11.0, 12.0, 13.0, 15.5, 20.0, 40.0):
+            self.assertEqual(drive.tick(now, ready=False, position=NPC_SPOT),
+                             WAIT)
+        self.assertEqual(drive.visit.npc_retries, 0)
+        self.assertNotIn(BACK_OFF, drive.actions)
+
+    def test_the_reverse_stops_short_of_the_doormat(self) -> None:
+        """The exit door is ~19 units behind the NPC and the exit watcher runs
+        in every phase -- so reversing through it would confirm a walk-out that
+        never happened and ACK a task the toon never did."""
+        drive = self._parked()
+        self.assertEqual(drive.tick(15.0, position=NPC_SPOT), BACK_OFF)
+        # A tick later the toon is on the doormat (the shop's own spawn).
+        self.assertEqual(drive.tick(15.3, position=(0.3, 2.0)), APPROACH)
+        self.assertEqual(drive.visit.npc_retries, 1)
+
+    def test_the_reverse_stops_on_measured_displacement(self) -> None:
+        """Backwards speed is not measured and a lagging client can cover more
+        ground per second than any constant here assumes."""
+        drive = self._parked()
+        self.assertEqual(drive.tick(15.0, position=NPC_SPOT), BACK_OFF)
+        self.assertEqual(drive.tick(15.3, position=(9.0, 16.0)), APPROACH)
+
+    def test_an_unknown_pose_leaves_the_clock_to_do_it_alone(self) -> None:
+        """Both distance bounds go quiet when the panel does; the clock is
+        short enough to be safe on its own."""
+        drive = self._parked()
+        self.assertEqual(drive.tick(15.0, position=None), BACK_OFF)
+        self.assertEqual(drive.tick(16.0, position=None), BACK_OFF)
+        self.assertEqual(drive.tick(16.6, position=None), APPROACH)
+
+    def test_a_visit_that_never_placed_the_interior_never_bumps(self) -> None:
+        """There is nothing to walk back into: the toon is parked because the
+        bot cannot drive here at all."""
+        drive = _visit(LAYOUTS, locate_timeout_s=8.0)
+        drive.enter()
+        drive.locate((200.0, 200.0))
+        drive.tick(12.0, position=(200.0, 200.0))
+        self.assertIsNone(drive.visit.interior)
+        for now in range(13, 60):
+            self.assertEqual(drive.tick(float(now)), WAIT)
+
+    def test_a_scripted_visit_never_bumps(self) -> None:
+        """An injected VISIT is a navigation test and the game was never told
+        the toon owes this NPC anything -- so no screen is EXPECTED, and the
+        auto-leave clock is what ends it."""
+        drive = _at_npc(auto_leave_s=6.0)
+        for now in (10.0, 12.0, 14.0, 15.5):
+            self.assertEqual(drive.tick(now, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.tick(16.0, position=NPC_SPOT), LEAVE)
+        self.assertNotIn(BACK_OFF, drive.actions)
+
+    def test_switching_the_bumps_off_is_the_old_behaviour_exactly(self) -> None:
+        drive = self._parked(max_npc_retries=0)
+        for now in (15.0, 20.0, 60.0, 300.0):
+            self.assertEqual(drive.tick(now, position=NPC_SPOT), WAIT)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)

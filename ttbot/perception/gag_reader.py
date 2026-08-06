@@ -77,8 +77,44 @@ the worst correct read of the sixteen is 0.50 against a floor of 0.46, and only
 0, 4, 5, 6, 7, 8 and 10 have ever appeared in a badge.  Per-digit segmentation
 (the way `indoor_ui._match_digits` reads the jellybean jar) rather than
 whole-number matching is the real fix if it starts slipping.  The sticky note's
-"Total gags N / M" is NOT the way out: its glyphs are the same 6-7 px and dark
-on yellow, and every threshold tried read it wrong at 0.12-0.22.
+"Total gags N / M" is NOT the way out for the COUNTS -- see below; only its
+right-hand number is readable, and that one is the pouch, not a track.
+
+The sticky note: the POUCH is readable, the total carried is not
+------------------------------------------------------------------
+The note prints ``Total gags`` over ``N / M`` -- how many gags the toon is
+carrying over how big its pouch is -- in the same 5x7 px glyphs, dark on
+yellow.  Segmenting it is hopeless at that size (a "0" breaks into two arcs, a
+"2" merges with the slash, and connected components disagree capture to
+capture), and so is reading it as one whole string: correlating rendered
+``"N / M"`` for every plausible pair gets the truth top on 2 of the 5 gag pages
+on disk, with margins in the thousandths.
+
+**What works is anchoring on the slash and asking only about the pouch.**
+:func:`read_pouch_capacity` scores the rendered string ``"/ M"`` for each M in
+:data:`POUCH_SIZES` with `combat_vision.GlyphReader` -- the game-font matcher
+that already reads this exact sentence off the battle panel's sticky note --
+and takes the argmax.  The slash is the anchor: it is the one glyph on the line
+whose position is unambiguous, and including it forbids a candidate from
+locking onto the LEFT number instead.  Over the five gag pages the truth wins
+5 of 5 (20, 20, 25, 20, 25) at 0.756-0.899 with margins of 0.031-0.074, and it
+stays 5 of 5 -- 0 accepted-and-wrong -- when the ROI is jittered +/-3 rows,
++/-4 columns and the ink height swept 6-9.
+
+**The vocabulary is what makes it work, and it is closed on purpose.**  Sweep
+every integer instead and ``21`` beats the truth on 3 of those 5, because a
+"1" is a two-pixel bar that hides in the antialiasing anywhere it likes -- the
+unrestricted read is measurably worse than useless.  Every pouch the game
+grants is a multiple of five, the starter toon's is 20 and open-toontown's
+``ToontownGlobals.MaxCarryLimit`` is 80, so :data:`POUCH_SIZES` is 20..80 by 5.
+
+**The carried total N is deliberately NOT read.**  The mirror trick (score
+``"M /"`` as a prefix) gets it wrong on 3 of the 5, and for a plain reason: a
+prefix template happily matches the *tail* of a longer number, so "20 /" reads
+as "0 /".  Nothing here needs it -- the pouch's free room would need it, and
+the shop's own grey-out answers that question directly and better
+(`indoor_ui_actions.buy`).  Adding it needs a bigger capture, not a cleverer
+matcher.
 
 To improve exact counts, capture the gag page at a higher game resolution --
 the geometry here is all fractional, so it scales, and the digits stop being
@@ -185,6 +221,30 @@ MIN_BAR_CONFIDENCE = 0.30
 
 # Distinct track-bar hues required before a frame counts as the gag page.
 MIN_TRACK_BARS = 5
+
+# The sticky note's "N / M" line (the row under the "Total gags" caption), as
+# fractions of the frame.  Generous by a couple of pixels either way: the match
+# searches for its own template inside the band, so slack costs nothing and a
+# tight box that clips a glyph costs the read.  See the module docstring.
+POUCH_ROI_FRAC = (398.0 / REF_W, 446.0 / REF_H, 462.0 / REF_W, 459.0 / REF_H)
+
+# The ink height handed to the matcher.  It sweeps +/- 2 around this by itself,
+# so this is the middle of the band rather than a measurement to defend.
+POUCH_INK_HEIGHT = 7
+
+# Every pouch the game grants is a multiple of five; the starter toon's is 20
+# and open-toontown's ``ToontownGlobals.MaxCarryLimit`` is 80.  The closed
+# vocabulary is not a convenience -- an unrestricted integer sweep reads "21"
+# over the truth on 3 of the 5 gag pages on disk (module docstring).
+POUCH_SIZES = tuple(range(20, 81, 5))
+
+# Accept floors for that read.  Every correct read over the five captures --
+# and over an ROI jitter of +/-3 rows, +/-4 columns and ink heights 6-9 --
+# scores at least 0.756 and beats its runner-up by at least 0.031.  A tie is
+# no opinion, the same rule `laff_reader` and `indoor_visit.match_interior`
+# apply: the pouch is worth having and never worth guessing.
+MIN_POUCH_CONFIDENCE = 0.70
+MIN_POUCH_MARGIN = 0.025
 
 
 def is_gag_page(frame: Any) -> bool:
@@ -372,6 +432,60 @@ def read_cell_count(
     return int("".join(digits)), worst
 
 
+def read_pouch_capacity(frame: Any) -> Optional[int]:
+    """How many gags the toon's pouch holds, off the page's sticky note.
+
+    ``None`` whenever the line does not read cleanly -- which is most of what
+    this function is for.  A wrong pouch is worse than no pouch: it is the
+    ceiling `indoor_ui_actions.restock_order` trims its order against, so
+    reading it small would quietly stop the bot filling up.
+
+    See the module docstring for why it is the RIGHT-hand number only, why the
+    candidate list is closed, and what was measured.
+    """
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return None
+    # Imported here rather than at module scope: this reader is on the INIT
+    # path, `combat_vision` is a 1 700-line module, and the glyph renders it
+    # memoises on first use are not something a book survey should pay for
+    # unless it gets this far.
+    from ttbot.combat.combat_vision import _blackness
+
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = (int(round(f * (w if i % 2 == 0 else h)))
+                      for i, f in enumerate(POUCH_ROI_FRAC))
+    if not (0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w):
+        return None
+    band = _blackness(frame[y0:y1, x0:x1])
+    reader = _pouch_reader()
+    scored = sorted(
+        ((reader.match_word(band, f"/ {size}", bright_ink=True,
+                            ink_height=POUCH_INK_HEIGHT)[0], size)
+         for size in POUCH_SIZES),
+        reverse=True,
+    )
+    if not scored:
+        return None
+    best, size = scored[0]
+    margin = best - scored[1][0] if len(scored) > 1 else 1.0
+    if best < MIN_POUCH_CONFIDENCE or margin < MIN_POUCH_MARGIN:
+        return None
+    return int(size)
+
+
+_POUCH_READER: Any = None
+
+
+def _pouch_reader() -> Any:
+    """One `GlyphReader`, because its glyph renders are memoised on it."""
+    global _POUCH_READER
+    if _POUCH_READER is None:
+        from ttbot.combat.combat_vision import GlyphReader
+
+        _POUCH_READER = GlyphReader()
+    return _POUCH_READER
+
+
 def read_gag_stock_from_frame(frame: Any) -> Optional[GagStock]:
     """Parse a gag-page frame into a :class:`GagStock`.
 
@@ -414,6 +528,7 @@ def read_gag_stock_from_frame(frame: Any) -> Optional[GagStock]:
         counts=counts,
         unlocked=unlocked,
         confidence=float(np.mean(scores)) if scores else 0.0,
+        pouch=read_pouch_capacity(frame),
     )
 
 

@@ -87,12 +87,25 @@ def evaluate(
     gags: Any = None,
     laff_floor: int = DEFAULT_LAFF_FLOOR,
     require_gags: bool = True,
+    force_gags: bool = False,
 ) -> PreflightResult:
     """Decide whether the selected task may start, and what must happen first.
 
     Checks run in refusal order -- an unrunnable task (REFUSE, permanent) and a
     laff floor (HEAL, temporary) both stop the start, and neither should be
     masked by a gag detour that would never have helped.
+
+    ``force_gags`` (``--restock-gags``) asks for the detour whatever the stock
+    says.  It is the user's own decision, so it beats ``require_gags``: the two
+    flags together mean "do not apply the rule, but go anyway", which is
+    coherent and is most of the point -- the rule only fires when BOTH attack
+    tracks are down to their last gag, and topping up before that is exactly
+    what a person watching the run wants to be able to ask for.  It still runs
+    AFTER the REFUSE and HEAL checks: there is no task to come back to if the
+    card will not resolve, and a toon below the laff floor should heal before it
+    goes shopping.  A forced trip ends normally -- `RestockTrip.restocked` asks
+    ``sufficient``, which a healthy bag answers at once -- so it is one trip,
+    not a loop.
     """
     warnings: list[str] = []
 
@@ -143,7 +156,8 @@ def evaluate(
                 "the LOW check needs both attack tracks, so it is not being "
                 "applied"
             )
-        if not require_gags and not getattr(gags, "sufficient", True):
+        if not require_gags and not force_gags and not getattr(
+                gags, "sufficient", True):
             # The dashboard's Gags row still says LOW while --no-gag-check is
             # on, so a run that drives straight past a spent inventory looks
             # like a broken detour. Say which it is.
@@ -151,7 +165,8 @@ def evaluate(
                 f"gags are LOW ({gag_summary}) but the gag check is OFF "
                 "(--no-gag-check): no gag-shop detour will be planned"
             )
-        if require_gags and not getattr(gags, "sufficient", True):
+        if require_gags and not force_gags and not getattr(
+                gags, "sufficient", True):
             low = getattr(gags, "low_tracks", None) or []
             which = " and ".join(low) if low else "attack gags"
             return PreflightResult(
@@ -161,6 +176,19 @@ def evaluate(
                 gag_summary=gag_summary,
                 warnings=warnings,
             )
+
+    if force_gags:
+        # Outside the `gags is None` branch on purpose: a bag that would not
+        # read is one of the reasons to ask for this, and refusing to shop
+        # because the reader abstained would be the wrong way round.
+        return PreflightResult(
+            GAG_SHOP,
+            f"restock requested (--restock-gags; "
+            f"{gag_summary or 'stock unknown'})",
+            laff=current,
+            gag_summary=gag_summary,
+            warnings=warnings,
+        )
 
     return PreflightResult(
         GO, "ready", laff=current, gag_summary=gag_summary, warnings=warnings
@@ -558,6 +586,11 @@ CAMERA_IN = indoor_visit.CAMERA_IN
 APPROACH = indoor_visit.APPROACH
 LEAVE = indoor_visit.LEAVE
 CAMERA_OUT = indoor_visit.CAMERA_OUT
+# ...and the one that REPEATS: hold the back key, because the shopkeeper
+# answered the bump with nothing. A gag shop has two counters however many
+# toons are in the room, so an occupied one is not a task-visit problem and
+# the trip gets the same retry every other visit does (indoor_visit.BACK_OFF).
+BACK_OFF = indoor_visit.BACK_OFF
 # ...and the NPC's own screen, relayed the same way for the same reason: the
 # loop owns the mouse. Unlike the four above these may repeat -- a shopkeeper
 # gets one BUY_GAGS per appearance of the counter, but a talkative NPC gets an

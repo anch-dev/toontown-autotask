@@ -70,6 +70,11 @@ class GagStock:
     confidence: float = 0.0
     fight_level: int = FIGHT_LEVEL
     low_threshold: int = LOW_LEVEL_THRESHOLD
+    # How many gags the toon's pouch holds, when the gag page's sticky note
+    # read (`gag_reader.read_pouch_capacity`).  None means "not read", never
+    # "small": it is a CEILING on a shop order and nothing else, so an absent
+    # one simply leaves the order unbounded, which is what it always was.
+    pouch: Optional[int] = None
 
     def count(self, track: str, level: int) -> int:
         return int(self.counts.get(track, {}).get(level, 0))
@@ -115,6 +120,23 @@ class GagStock:
             if not self.level_read(t, self.stock_level_for(t))
         ]
 
+    def unlocked_levels(self, track: str) -> tuple:
+        """Every level of ``track`` the toon owns, lowest first.
+
+        The same evidence split as :meth:`top_unlocked_level`, and it exists
+        for the same reason one level up: `indoor_ui_actions.restock_order`
+        fills the pouch from the top level DOWN, so it needs the whole list and
+        not just its maximum -- and taking that list from ``counts`` would drop
+        every unlocked level whose badge digit abstained, which is exactly the
+        level a fill is most likely to be shopping for.  ``counts`` is the
+        fallback so a hand-built stock (tests, injected fixtures) still fills.
+        """
+        found = self.unlocked.get(track)
+        if found:
+            return tuple(sorted(int(level) for level in found))
+        levels = self.counts.get(track) or {}
+        return tuple(sorted(int(level) for level in levels))
+
     def top_unlocked_level(self, track: str) -> Optional[int]:
         """The highest level of ``track`` the toon has, or None if unknown.
 
@@ -159,7 +181,15 @@ class GagStock:
         The union rather than a copy, because the book's map can be stale in the
         other direction too: a toon can unlock a level at a reward screen, and
         the battle grid is then the fresher witness.
+
+        The POUCH comes across the same seam and for the same reason: only the
+        book's sticky note prints it, so a fight that publishes a fresher bag
+        would otherwise throw the pouch away and leave the next shop order with
+        no ceiling.  A pouch grows about five times in a toon's whole life, so
+        the stale one is right for months; a fresher reading still wins.
         """
+        if self.pouch is None:
+            self.pouch = getattr(other, "pouch", None)
         levels: Dict[str, set] = {
             track: set(self.unlocked.get(track) or ())
             | set(self.counts.get(track) or {})
@@ -263,6 +293,8 @@ class GagStock:
                 f"{lvl}:{levels.get(lvl, 0)}" for lvl in sorted(levels)
             ) or "-"
             rows.append(f"{track} {inner}")
+        if self.pouch is not None:
+            rows.append(f"pouch {self.pouch}")
         return " | ".join(rows)
 
 

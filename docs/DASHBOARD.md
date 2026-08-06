@@ -236,7 +236,7 @@ task.
 |---|---|---|
 | `REFUSE` | the task is unrunnable (no destination, no route) | START does nothing; the reason is shown in red |
 | `HEAL` | laff below `--laff-floor` (default 10) | START does nothing *yet*; the reason is shown in amber. Laff comes back on its own, so `--auto` keeps retrying (with its own longer backoff) instead of counting a failed attempt — FM-34 |
-| `GAG_SHOP` | both level-3 attack gags at or below 1 (`gag_stock.GagStock.sufficient`) | drive to the gag shop door first, wait for you to restock, re-read the gag page, then continue to the task |
+| `GAG_SHOP` | both attack tracks at or below 1 at their fight level (`gag_stock.GagStock.sufficient`), **or `--restock-gags`** | drive to the gag shop door first, work the counter, re-read the gag page, then continue to the task |
 | `GO` | otherwise | load the task's mission and start driving |
 
 Checks run in refusal order — a toon too hurt to fight is never sent shopping
@@ -247,6 +247,23 @@ when it does, so the console prints the gate's state on every START:
 ```
 preflight GAG_SHOP: THROW and SQUIRT spent (T3:0 S3:1) - restock first
     (laff=23, gags=T3:0 S3:1, gag check on)
+```
+
+**`--restock-gags` asks for the detour whatever the stock says.** The rule
+above is deliberately late — it needs *both* attack tracks down to their last
+gag — so this is how to top up before that, and it is what an unreadable bag
+wants too (`gags=None` is a `GO` on its own). It is **one shot**: spent the
+moment the detour is actually driving, so an unattended run tops up once and
+then goes back to the rule rather than shopping before every task all night. It
+stays armed through a START that found no shop to route to, since that start
+never got the trip. It beats `--no-gag-check` (the pair means "do not apply the
+rule, but go anyway") and it still loses to `REFUSE` and `HEAL` — there is
+nothing to come back to if the card will not resolve, and a toon under the laff
+floor should heal before it walks anywhere.
+
+```
+preflight GAG_SHOP: restock requested (--restock-gags; T3:5 S3:5)
+    (laff=42, gags=T3:5 S3:5, gag check on, restock forced)
 ```
 
 ### The restock detour
@@ -407,8 +424,9 @@ python navigate_mission.py --idle
 4. Press **START**. The preflight gate decides GO / GAG_SHOP / REFUSE and the
    reason is shown either way.
 
-Add `--inject-task <file.json>` to have JSON tasks join the list, and
-`--no-gag-check` to skip the gag preflight. Add `--dashboard-backend tk` to run
+Add `--inject-task <file.json>` to have JSON tasks join the list,
+`--no-gag-check` to skip the gag preflight, and `--restock-gags` to make the
+first START shop first whatever the bag says. Add `--dashboard-backend tk` to run
 the same workflow on the Tk shell (slower live — see "Two shells").
 
 ## `--auto` — the same workflow with nobody at the buttons

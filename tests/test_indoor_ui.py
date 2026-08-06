@@ -627,7 +627,11 @@ class FakeShop:
 
     def _cell(self, track, level):
         key = (track, level)
-        unlocked = key in self.unlocked
+        # THE GREY-OUT: a cell at its cap is drawn the same way a cell the toon
+        # has not unlocked is, because both mean "you may not add one of these".
+        cap = self.caps.get(key)
+        unlocked = key in self.unlocked and not (
+            cap is not None and self.cart.get(key, 0) >= cap)
         cart = self.cart.get(key)
         if key in self.illegible:
             cart = None
@@ -759,6 +763,45 @@ class BuyTests(unittest.TestCase):
         # It gave up rather than spending every round on a full cell.
         self.assertLess(result.clicked[("THROW", 3)], 15)
 
+    def test_a_cell_that_greys_out_is_finished(self) -> None:
+        """The grey-out is the game's own "no more of these fit".
+
+        Nothing else on the screen answers that question -- the carry limit is
+        not printed and the pouch's free room is not printed -- so an order that
+        asks for more than fits must stop here and nowhere else.
+        """
+        shop = FakeShop(caps={("THROW", 3): 3})
+        self.act = _wire(shop)
+        result = self.act.buy({("THROW", 3): 10})
+        self.assertEqual(shop.cart[("THROW", 3)], 3)
+        self.assertEqual(result.clicked[("THROW", 3)], 3)
+        self.assertIn(("THROW", 3), result.full)
+        self.assertIn("maxed: T3", result.describe())
+
+    def test_the_tracks_fill_evenly_and_throw_clicks_first(self) -> None:
+        """One click per cell per pass, in the order's own order.
+
+        `restock_order` interleaves the tracks; this is what turns that into
+        alternating clicks rather than one track's whole column before the
+        other's -- so a pouch that fills mid-order leaves the two tracks level
+        instead of leaving SQUIRT empty.
+        """
+        shop = FakeShop()
+        self.act = _wire(shop)
+        self.act.buy({("THROW", 3): 3, ("SQUIRT", 3): 3})
+        throw = shop._cell("THROW", 3).centre
+        squirt = shop._cell("SQUIRT", 3).centre
+        gags = [c for c in shop.clicks if c in (throw, squirt)]
+        self.assertEqual(gags, [throw, squirt] * 3)
+
+    def test_a_pouch_that_fills_mid_order_leaves_the_tracks_level(self) -> None:
+        """Five clicks' worth of room, ten asked for, two tracks."""
+        shop = FakeShop(caps={("THROW", 3): 3, ("SQUIRT", 3): 2})
+        self.act = _wire(shop)
+        self.act.buy({("THROW", 3): 10, ("SQUIRT", 3): 10})
+        self.assertEqual(shop.cart[("THROW", 3)], 3)
+        self.assertEqual(shop.cart[("SQUIRT", 3)], 2)
+
     def test_buy_refuses_when_the_shop_is_not_up(self) -> None:
         shop = FakeShop()
         shop.present = False
@@ -794,11 +837,17 @@ class RestockOrderTests(unittest.TestCase):
         from ttbot.tasks.gag_stock import stock_from_pairs
         stock = stock_from_pairs(throw={3: 4}, squirt={3: 0})
         self.assertEqual(actions.restock_order(stock, target=5),
-                         {("THROW", 3): 1, ("SQUIRT", 3): 5})
+                         {("THROW", 3): 6, ("SQUIRT", 3): 10})
 
     def test_a_full_track_is_left_out_entirely(self) -> None:
+        """Full against the ASK, which is what "fill the pouch" means here.
+
+        Nothing on this screen says how many of a gag the toon may carry or how
+        much room the pouch has, so the order asks up to ``fill_target`` and
+        lets the shop refuse the rest (`restock_order`).
+        """
         from ttbot.tasks.gag_stock import stock_from_pairs
-        stock = stock_from_pairs(throw={3: 9}, squirt={3: 5})
+        stock = stock_from_pairs(throw={3: 10}, squirt={3: 10})
         self.assertEqual(actions.restock_order(stock, target=5), {})
 
 

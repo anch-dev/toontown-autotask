@@ -28,7 +28,8 @@ The sequence, and every step of it exists for a reason:
                is driving it.
   AT_NPC       parked in front of the NPC with the controls off, working the
                NPC's own UI through :mod:`npc_interaction` -- the speech
-               balloons, the task panel, the shop counter.
+               balloons, the task panel, the shop counter.  An NPC that puts
+               nothing up is BUMPED AGAIN: see :data:`BACK_OFF`.
   LEAVING      the conversation is over; the caller has loaded the exit mission
                and the runner is driving back to the door.
   EXITED       the door blackout has been crossed and confirmed.  The camera is
@@ -65,6 +66,28 @@ answer (``coordinates_ready and not dead_reckoned``, i.e.
 ``CoordinateFix.real_ready``) and never the bridged one.  This is the third
 consumer that must see through the bridge; the other two are named in
 CLAUDE.md.
+
+**An NPC that says nothing is BUMPED AGAIN before anything is given up on.**
+A toon talks to an NPC by walking into it, and an NPC already serving ANOTHER
+player answers that bump with nothing at all -- no balloon, no panel, no
+occluded readout.  Every signal this module has is absent, so the visit used
+to park in AT_NPC with the dashboard showing the approach mission's
+``MISSION COMPLETE`` until the give-up clock below spent a whole
+return-to-playground reset on it (and, once the reset budget was gone, until a
+human noticed).  The gag shop has the same shape for the same reason: two
+counters however many toons are in the room.  So a silent NPC now gets
+:data:`BACK_OFF` -- reverse out of the NPC's collision for
+``back_off_s`` -- and then the ordinary :data:`APPROACH` again, up to
+``max_npc_retries`` times.  It is the cheap answer tried before the expensive
+one, exactly as :mod:`unstick_recovery` is tried before the book reset.
+
+Two bounds on the reverse are not negotiable.  The exit door sits **19-22
+units behind the NPC** in every shipped interior, the exit watcher runs in
+every phase, and a bot-driven blackout would be indistinguishable from the
+user's own walk out -- i.e. it would confirm a walk-out that never happened and
+ACK a task the toon never did.  So the reverse stops at the earliest of its
+clock, ``back_off_units`` of measured displacement, and ``doormat_keepout``
+units from the interior's own recorded spawn (which IS the doormat).
 
 **Everything degrades to "wait for the user" -- unless the caller opts into
 the escalation.**  An interior nobody has graphed, a spawn that matches
@@ -114,6 +137,12 @@ APPROACH = "APPROACH"        # load the walk-to-the-NPC mission (see `interior`)
 LEAVE = "LEAVE"              # load the exit mission
 CAMERA_OUT = "CAMERA_OUT"    # tap Tab `CAMERA_OUT_PRESSES` times
 DONE = "DONE"                # confirmed back outside; the visit is over
+# Hold the BACK key for this tick: the NPC answered the bump with nothing, so
+# reverse out of it and walk in again.  Unlike the five edges above this one
+# repeats -- it is raised on every tick of the reverse, so the caller's key is
+# released simply by it no longer being asked for -- and it is always followed
+# by an ordinary `APPROACH`.
+BACK_OFF = "BACK_OFF"
 # The visit is HOPELESS -- parked with no way forward -- and has been for
 # `give_up_s`: ask the caller for its recovery (the book's return to the
 # playground).  Raised at most once, and only when the caller opted in
@@ -136,6 +165,10 @@ UI_ACTIONS = (ADVANCE_DIALOGUE, CHOOSE_TASK, BUY_GAGS)
 CAMERA_KEY = "tab"
 CAMERA_IN_PRESSES = 5
 CAMERA_OUT_PRESSES = 3
+# The key a :data:`BACK_OFF` holds. Named here beside the camera key for the
+# same reason: the caller presses it, but there is one vocabulary for what this
+# machine asks for and this module is where it is spelled.
+BACK_KEY = "down"
 
 DEFAULT_OPEN_HOLD_S = 1.5
 DEFAULT_CLOSE_HOLD_S = 1.0
@@ -156,6 +189,35 @@ DEFAULT_LOCATE_TIMEOUT_S = 12.0
 # clock clears the moment any of that evidence appears, so the floor only has
 # to beat the few seconds a real NPC takes to put its first screen up.
 DEFAULT_GIVE_UP_S = 30.0
+# -- bumping a silent NPC again (see :data:`BACK_OFF`) ---------------------
+# How long the toon may stand at the NPC with NOTHING recognised and the
+# coordinate panel never once occluded before it reverses and walks in again.
+# Only has to beat the few seconds a real NPC takes to put its first screen up;
+# a screen that IS up (either channel) suspends the whole cycle.
+DEFAULT_NPC_RETRY_AFTER_S = 5.0
+# How long the back key is held. The user's number, and backwards walking is
+# well under half of the measured 20.5 units/s forward, so this is a handful of
+# units -- comfortably clear of the 2.5-unit arrival radius the re-approach
+# has to walk back through, and nowhere near the ~19 units to the door.
+DEFAULT_BACK_OFF_S = 1.5
+# ...but the clock is not trusted on its own. Backwards speed is not measured
+# and a lagging client can walk further per second than any constant here
+# assumes, so the reverse also ends on measured displacement.
+DEFAULT_BACK_OFF_UNITS = 8.0
+# ...and it ends early anywhere near the interior's spawn point, which for a
+# door that NAMES its interior is literally the doormat (`interior_spawn`
+# falls back to the exit node) and for an NPC layout is ~3.5 units off it.
+# Reversing THROUGH the exit door would be read as the user walking out --
+# the exit watcher cannot tell the two apart -- and would ack a task the toon
+# never did. Measured spawn-to-NPC over the shipped interiors: gagshop 18.9,
+# indoor0 15.8, indoor1 16.0, indoor2 18.8, toonhq 39.9. So this leaves at
+# least ~9.8 units to reverse into, everywhere.
+DEFAULT_DOORMAT_KEEPOUT = 6.0
+# How many times to bump the NPC again before this stops being a busy NPC and
+# starts being a broken visit (the give-up clock below, then the caller's
+# reset). Three costs ~20 s, against ~40 s for one reset that walks the whole
+# way back.
+DEFAULT_MAX_NPC_RETRIES = 3
 # A spawn further than this from every candidate is not one of them.
 DEFAULT_MAX_SPAWN_DISTANCE = 12.0
 # The nearest candidate must beat the runner-up by this much. indoor0 and
@@ -337,6 +399,11 @@ class IndoorVisit:
         npc_ui: Optional[Any] = None,
         give_up_s: Optional[float] = None,
         auto_leave_s: Optional[float] = None,
+        max_npc_retries: int = DEFAULT_MAX_NPC_RETRIES,
+        npc_retry_after_s: float = DEFAULT_NPC_RETRY_AFTER_S,
+        back_off_s: float = DEFAULT_BACK_OFF_S,
+        back_off_units: float = DEFAULT_BACK_OFF_UNITS,
+        doormat_keepout: float = DEFAULT_DOORMAT_KEEPOUT,
     ) -> None:
         self.candidates = dict(candidates or {})
         self.outside_graph = outside_graph
@@ -358,6 +425,21 @@ class IndoorVisit:
         # result, and walking back out is how the test ends.
         self.auto_leave_s = auto_leave_s
         self._at_npc_since: Optional[float] = None
+        # Bumping a silent NPC again (:data:`BACK_OFF`).  ON by default, in
+        # both callers, because an occupied NPC is not a task-visit problem --
+        # the gag shop has two counters however many toons are in the room.
+        # `max_npc_retries=0` is the old park-and-wait behaviour exactly.
+        self.max_npc_retries = max_npc_retries
+        self.npc_retry_after_s = npc_retry_after_s
+        self.back_off_s = back_off_s
+        self.back_off_units = back_off_units
+        self.doormat_keepout = doormat_keepout
+        # How many bumps have been spent, and whether one is in progress.
+        # Public: the caller logs the count, and only the caller knows the
+        # difference between a quiet console and a bot that has hung.
+        self.npc_retries = 0
+        self._backing_since: Optional[float] = None
+        self._backing_from: Optional[tuple[float, float]] = None
 
         self.phase = ENTERING
         self.interior: Optional[str] = None    # decided in LOCATING
@@ -442,6 +524,11 @@ class IndoorVisit:
         return self.phase != ENTERING and not self._camera_restored
 
     @property
+    def backing_off(self) -> bool:
+        """Is the toon reversing out of a silent NPC this tick?"""
+        return self._backing_since is not None
+
+    @property
     def wants_ui(self) -> bool:
         """Should the caller scan this frame for an NPC UI?
 
@@ -462,6 +549,11 @@ class IndoorVisit:
         if self.phase == LOCATING:
             return "inside - working out which building this is"
         if self.phase == APPROACHING:
+            if self.npc_retries:
+                return (
+                    f"walking into the NPC again "
+                    f"({self.npc_retries}/{self.max_npc_retries})"
+                )
             return f"walking to the NPC in {self.interior}"
         if self.phase == LEAVING:
             return "walking back out"
@@ -471,6 +563,11 @@ class IndoorVisit:
             # Never identified: the bot cannot drive, so say so rather than
             # promise a walk-out that is not coming.
             return f"inside - {self.reason or 'cannot navigate'}; walk out when done"
+        if self.backing_off:
+            return (
+                "at the NPC - no answer; backing off to try again "
+                f"({self.npc_retries + 1}/{self.max_npc_retries})"
+            )
         if self.npc_ui.seen_any or not self.npc_ui.active:
             # The UI machine has something to say, or has stood down and its
             # reason is the only actionable thing on the screen.
@@ -564,10 +661,14 @@ class IndoorVisit:
         if self.phase == APPROACHING:
             if mission_done:
                 self.phase = AT_NPC
+                # Re-arm the patience clock: this is a fresh bump, whether it
+                # is the first arrival or a retry walking back in.
+                self._at_npc_since = None
             return WAIT
         if self.phase == LEAVING:
             return WAIT
-        return self._step_at_npc(now, coords_ready, black_screen, reading)
+        return self._step_at_npc(now, coords_ready, black_screen, reading,
+                                 position)
 
     def _step_entering(self, now: float, black_screen: bool) -> str:
         """Wait out the loading screen, then ask for the camera change."""
@@ -682,7 +783,7 @@ class IndoorVisit:
 
     def _step_at_npc(
         self, now: float, coords_ready: bool, black_screen: bool,
-        reading: Any = None,
+        reading: Any = None, position: Optional[tuple[float, float]] = None,
     ) -> str:
         """One AT_NPC tick: the normal machinery first, then the give-up clock.
 
@@ -690,7 +791,15 @@ class IndoorVisit:
         (or a phase change) is progress, and progress clears the clock through
         :meth:`_hopeless` anyway.
         """
-        action = self._at_npc_action(now, coords_ready, black_screen, reading)
+        action = self._at_npc_action(now, coords_ready, black_screen, reading,
+                                     position)
+        if action != BACK_OFF:
+            # Any other action ends the reverse, wherever it was decided: the
+            # UI paths above return before `_bump_again` is ever reached, so a
+            # balloon arriving mid-reverse would otherwise leave the machine
+            # believing it was still walking backwards.
+            self._backing_since = None
+            self._backing_from = None
         if action == WAIT:
             escalation = self._maybe_escalate(now)
             if escalation is not None:
@@ -721,10 +830,13 @@ class IndoorVisit:
             # "no UI ever seen" test below -- which is exactly what a scripted
             # visit looks like -- must not escalate it into a book reset first.
             return False
-        return (
-            not self.npc_ui.seen_any
-            and self.npc.phase == NpcInteractionWatcher.BEFORE
-        )
+        if self.npc_retries < self.max_npc_retries or self.backing_off:
+            # There is still a bump to try, which is the cheap explanation for
+            # a silent NPC (it is serving someone else) and costs seconds where
+            # the escalation costs a reset and the walk back.  Only once they
+            # are spent is a park with nothing observed hopeless.
+            return False
+        return self._npc_is_silent()
 
     def _maybe_escalate(self, now: float) -> Optional[str]:
         """The one-shot :data:`ESCALATE`, once a hopeless park has aged."""
@@ -744,8 +856,13 @@ class IndoorVisit:
                 "the conversation is over but no route leads back to the door"
             )
         elif self.interior is not None:
+            bumps = (
+                f" after {self.npc_retries} more bump(s)"
+                if self.npc_retries else ""
+            )
             self.reason = (
-                f"no NPC UI appeared in {self.give_up_s:.0f}s at the NPC"
+                f"no NPC UI appeared in {self.give_up_s:.0f}s at the "
+                f"NPC{bumps}"
             )
         # else: keep the reason LOCATING / abandon_approach already wrote --
         # it names the actual broken thing (spawn, panel, route).
@@ -753,7 +870,7 @@ class IndoorVisit:
 
     def _at_npc_action(
         self, now: float, coords_ready: bool, black_screen: bool,
-        reading: Any = None,
+        reading: Any = None, position: Optional[tuple[float, float]] = None,
     ) -> str:
         """Parked at the NPC (or parked because we never got there).
 
@@ -813,7 +930,88 @@ class IndoorVisit:
         ):
             self.phase = LEAVING
             return LEAVE
-        return WAIT
+        return self._bump_again(now, position)
+
+    # -- the NPC said nothing: reverse and walk in again --------------------
+
+    def _npc_is_silent(self) -> bool:
+        """Has NOTHING been observed here -- either channel, ever?
+
+        The same triple :meth:`_hopeless` asks, and deliberately so: a screen
+        `indoor_ui` cannot name still occludes the coordinate readout, and
+        reversing out of a conversation the fallback watcher is following
+        would abandon it mid-line.
+        """
+        return (
+            not self.npc_ui.seen_any
+            and self.npc.phase == NpcInteractionWatcher.BEFORE
+        )
+
+    def _bump_again(
+        self, now: float, position: Optional[tuple[float, float]]
+    ) -> str:
+        """Reverse out of a silent NPC, then ask for the walk-in again.
+
+        A toon talks to an NPC by walking INTO it, and an NPC busy with another
+        player answers that with nothing at all -- so the one thing worth trying
+        is the bump itself, again.  Cheap (about six seconds) and tried before
+        the give-up clock, which spends a whole return-to-playground reset.
+        """
+        if (self.interior is None or self.auto_leave_s is not None
+                or self.max_npc_retries <= 0):
+            return WAIT
+        if not self._npc_is_silent():
+            # Something IS happening. Drop a reverse in progress rather than
+            # finish it: the caller stops holding the key on the tick this
+            # stops being asked for.
+            self._backing_since = None
+            return WAIT
+        if self._backing_since is not None:
+            return self._keep_backing(now, position)
+        if self._at_npc_since is None:
+            self._at_npc_since = now
+            return WAIT
+        if self.npc_retries >= self.max_npc_retries:
+            return WAIT
+        if now - self._at_npc_since < self.npc_retry_after_s:
+            return WAIT
+        self._backing_since = now
+        self._backing_from = position
+        return BACK_OFF
+
+    def _keep_backing(
+        self, now: float, position: Optional[tuple[float, float]]
+    ) -> str:
+        """Hold the back key until the FIRST of three bounds is reached.
+
+        The clock is the one the user asked for; the other two exist because
+        the door is only ~19 units behind the NPC and reversing through it
+        would be read as the user's own walk-out -- confirming a visit the toon
+        never made.  An unknown pose (the panel unreadable, or the bridge
+        substituting one) simply leaves those two silent, which is why the
+        clock is short enough to be safe on its own.
+        """
+        stop = now - self._backing_since >= self.back_off_s
+        if not stop and position is not None:
+            if (self._backing_from is not None
+                    and dist(position, self._backing_from)
+                    >= self.back_off_units):
+                stop = True
+            spawn = self.candidates.get(self.interior or "")
+            if spawn is not None and dist(position, spawn) <= self.doormat_keepout:
+                stop = True
+        if not stop:
+            return BACK_OFF
+        self._backing_since = None
+        self._backing_from = None
+        self.npc_retries += 1
+        self._at_npc_since = None
+        self.phase = APPROACHING
+        self.reason = (
+            f"the NPC did not answer -- walking into them again "
+            f"({self.npc_retries}/{self.max_npc_retries})"
+        )
+        return APPROACH
 
     def _finish(self) -> str:
         """The exit blackout is confirmed: put the camera back, then report.

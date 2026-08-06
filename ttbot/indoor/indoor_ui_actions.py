@@ -12,25 +12,34 @@ What a caller actually wants from this module is two sentences long:
 
 Everything else here is in service of those two being safe to call blind.
 
-Two asymmetries carry the design
---------------------------------
-**Never re-click on an unread badge.**  :meth:`IndoorUiActions.buy` verifies
-its clicks by re-reading each cell's cart badge, which is a ~6 px digit that
+Three rules carry the design
+----------------------------
+**The GREY-OUT is how many fit.**  The game greys a gag cell the toon may not
+add another of -- at its carry limit, with a full pouch, or with an empty purse
+-- and that is the only answer to "how many of this gag can I still buy" that
+exists on any screen this bot reads.  The carry limits are not printed, the
+pouch's free room is not printed, and the shop's grid shows the CART rather
+than what the toon owns.  So :meth:`IndoorUiActions.buy` asks generously and
+lets the grey-out stop it, one cell at a time.
+
+**Never re-click on an unread badge.**  `buy` re-reads each cell's cart badge
+to see how many of its clicks LANDED, and that badge is a ~6 px digit which
 abstains a good share of the time (`indoor_ui.read_cart_badge`).  A shortfall
 is therefore only ever acted on when the badge was actually READ and read low;
-an *unreadable* badge is left alone.  The asymmetry is not fussiness -- it is
-which way the two errors point.  Buying too few gags costs a second trip to a
-shop the bot already knows how to walk to; buying too many spends jellybeans
-that cannot be refunded, and does it silently.  This is the same shape as
-`battle_report`'s strict gag read and the opposite of the lenient homing lock,
-both for the same underlying reason: match the leniency to which mistake is
-recoverable.
+an *unreadable* badge is credited with the clicks already issued, so the cell
+stops at the order rather than getting extra ones.  The asymmetry is not
+fussiness -- it is which way the two errors point.  Buying too few gags costs a
+second trip to a shop the bot already knows how to walk to; buying too many
+spends jellybeans that cannot be refunded, and does it silently.  This is the
+same shape as `battle_report`'s strict gag read and the opposite of the lenient
+homing lock, both for the same underlying reason: match the leniency to which
+mistake is recoverable.
 
-**A cap is proved by a click that does nothing.**  The shop refuses to add a
-gag past its per-gag carry limit or past what the toon can afford, and it
-refuses silently -- the click simply has no effect.  So a round that issues
-clicks and does not move the badge means STOP, not "click harder".  Without
-that rule the retry loop spends its whole budget hammering a full cell.
+**A refusal the shop does not DRAW is proved by a click that does nothing.**
+The grey-out is the signal to trust, but it is one capture's reading of one
+hue test, so a cell whose badge has not moved for two passes is finished too.
+Two and not one: one motionless pass is also what a dropped click looks like,
+and those are worth clicking again.
 
 NPC dialogue
 ------------
@@ -87,6 +96,7 @@ class BuyResult:
     clicked: GagOrder = field(default_factory=dict)     # clicks issued per cell
     verified: Dict[GagKey, Optional[int]] = field(default_factory=dict)
     unavailable: List[GagKey] = field(default_factory=list)  # locked / absent
+    full: List[GagKey] = field(default_factory=list)    # greyed out mid-fill
     confirmed: bool = False                            # the tick was clicked
     jellybeans_before: Optional[int] = None
     jellybeans_after: Optional[int] = None
@@ -100,6 +110,9 @@ class BuyResult:
             return f"buy failed: {self.reason}"
         bits = [f"{t[0]}{lvl}x{n}" for (t, lvl), n in sorted(self.clicked.items())]
         out = f"bought {' '.join(bits) or 'nothing'}"
+        if self.full:
+            out += " (maxed: " + ", ".join(
+                f"{t[0]}{lvl}" for t, lvl in self.full) + ")"
         if self.unavailable:
             out += " (locked: " + ", ".join(
                 f"{t}{lvl}" for t, lvl in self.unavailable) + ")"
@@ -145,38 +158,147 @@ class ChooseResult:
 
 DEFAULT_STOCK_LEVEL = 3            # only used when the stock says nothing
 
+# What "max out this level" ASKS for.  It is not a claim about the game's carry
+# limits -- see :func:`restock_order` on why nothing here may be one.
+FILL_TARGET = 10
+
 
 def restock_order(stock: Any = None, *,
                   tracks: Sequence[str] = ("THROW", "SQUIRT"),
-                  level: Optional[int] = None, target: int = 5) -> GagOrder:
-    """Build the order that tops ``tracks`` up to ``target``.
+                  level: Optional[int] = None, target: int = 5,
+                  fill: bool = True,
+                  fill_target: int = FILL_TARGET) -> GagOrder:
+    """Build the order that fills the pouch, best gags first.
 
     ``stock`` is a `gag_stock.GagStock` (or anything with ``count(track,
-    level)``); without one every track is ordered at the full ``target``.
+    level)``); without one every track is ordered at the full ``target``, at
+    :data:`DEFAULT_STOCK_LEVEL`, because a stock that cannot name a level
+    cannot name which other levels exist either.
 
-    **The level is the stock's own, per track** (``stock.stock_level_for`` --
-    highest unlocked, capped at the fight level), because the order has to name
-    a level the toon can actually buy.  A flat level 3 is what sent a toon whose
-    tracks stop at level 1 into a shop where every level-3 cell was greyed out,
-    to buy nothing and walk back in again.  Pass ``level`` to override, which is
-    what a test wants and a caller normally does not.
+    The order is built in two parts, and the parts answer different questions.
 
-    This mirrors the sufficiency rule exactly, and has to: `gag_stock` decides
-    the toon is short at a level, and this is what goes and fixes it.  The two
-    naming different levels is how a trip returns still short.
+    **The RESERVE comes first**, and it is the old behaviour whole: ``target``
+    of the one cell the sufficiency rule turns on (``stock.stock_level_for`` --
+    highest unlocked, capped at the fight level).  `gag_stock` decides the toon
+    is short at a level and this is what goes and fixes it, so the two naming
+    different levels is how a trip returns still short -- and it is first in the
+    order because it is the part that must survive running out of pouch or out
+    of jellybeans.  `IndoorUiActions.buy` clicks the cells in insertion order,
+    so "first" here is literally first at the counter.  For a toon whose tracks
+    stop at or below the fight level the reserve is the top level anyway and
+    this costs nothing; only a developed toon front-loads five level-3 gags
+    ahead of its level-6 ones, which is the price of the START gate not looping
+    the bot back to the shop it has just left.
+
+    **Then the FILL**, top down: every unlocked level of every track, highest
+    first, asked up to ``fill_target``, with the tracks INTERLEAVED per level.
+    Interleaving is not cosmetic -- ``sufficient`` needs both attack tracks
+    stocked, so a THROW-then-SQUIRT order that runs out of pouch halfway leaves
+    a toon that cannot fight and a trip that has to be made again.
+
+    **Nothing here knows the game's carry limits or the pouch's capacity, and
+    it must not pretend to.**  Neither is on any screen the bot reads: the shop
+    shows the CART, not what the toon owns, and the only "N / M" total the code
+    can read at all is the battle sticky note, which counts all seven tracks
+    and is not carried on a `GagStock`.  So the ask is deliberately generous and
+    **the shop is the authority**: a cell at its carry cap, a pouch with no room
+    and a purse with no beans all grey the cell out (which `buy` skips outright)
+    or swallow the click (which `_verify_cart` reads as "the shop is refusing
+    more" and stops on).  A refused click costs no jellybeans, so over-asking
+    costs time and under-asking costs a second trip -- the same way round as
+    every other decision in this module.  If the pouch total ever becomes
+    readable, a budget belongs here, not in `buy`.
+
+    Pass ``level`` to name one cell per track and skip the fill entirely, which
+    is what a test wants and a caller normally does not; ``fill=False`` keeps
+    the per-track reserve and nothing else.
     """
     order: GagOrder = {}
-    for track in tracks:
-        want_level = level
-        if want_level is None:
-            chooser = getattr(stock, "stock_level_for", None)
-            want_level = (chooser(track) if callable(chooser)
-                          else DEFAULT_STOCK_LEVEL)
+
+    def want_up_to(track: str, want_level: int, total: int) -> None:
+        """Order enough of one cell to bring the toon up to ``total``.
+
+        An unread cell counts as EMPTY here (``count`` returns 0), which is the
+        opposite of what the sufficiency rule does with the same silence -- and
+        deliberately so.  The rule is deciding whether to spend a trip, where a
+        guess sends a stocked toon shopping; this is already at the counter,
+        where the same guess costs at most a handful of clicks the shop refuses.
+        """
+        key = (track, int(want_level))
         have = int(stock.count(track, want_level)) if stock is not None else 0
-        want = max(0, int(target) - have)
-        if want:
-            order[(track, int(want_level))] = want
-    return order
+        want = int(total) - have - order.get(key, 0)
+        if want > 0:
+            order[key] = order.get(key, 0) + want
+
+    if level is not None:
+        for track in tracks:
+            want_up_to(track, int(level), target)
+        return order
+
+    chooser = getattr(stock, "stock_level_for", None)
+    for track in tracks:
+        deciding = chooser(track) if callable(chooser) else DEFAULT_STOCK_LEVEL
+        want_up_to(track, int(deciding), target)
+
+    if not fill:
+        return order
+
+    getter = getattr(stock, "unlocked_levels", None)
+    if not callable(getter):
+        # A stock that cannot say which levels the toon owns cannot be filled
+        # from -- and guessing the grid is how the reserve's own lesson started.
+        return order
+    owned = {track: tuple(getter(track)) for track in tracks}
+    for want_level in sorted({lvl for levels in owned.values() for lvl in levels},
+                             reverse=True):
+        for track in tracks:
+            if want_level in owned[track]:
+                want_up_to(track, want_level, fill_target)
+    return _trim_to_pouch(order, stock)
+
+
+def _trim_to_pouch(order: GagOrder, stock: Any) -> GagOrder:
+    """Drop the tail of ``order`` that provably could not fit in the pouch.
+
+    A CEILING, not a budget, and the difference matters.  How much room the
+    pouch really has needs the total the toon is carrying across all SEVEN
+    tracks, and that number is on no screen the bot can read -- only the pouch
+    itself comes off the sticky note (`gag_reader`'s module docstring).  What
+    IS provable is an upper bound: the pouch, less the gags this stock actually
+    counted.  Those counts are a LOWER bound on what the toon carries (the
+    other five tracks are never read, and an abstaining badge counts as
+    nothing), so the room they imply is an UPPER bound on the real room, which
+    is the safe direction for a ceiling.
+
+    The order is already built best-first, so the room is spent down it in
+    order -- but **level by level, and one gag at a time between the tracks
+    inside a level**.  Spending it strictly key by key is the same bug the
+    interleaving exists to prevent, one layer up: four gags of room would go
+    entirely to THROW and leave SQUIRT with nothing, and ``sufficient`` needs
+    both.
+
+    It cannot cause a lasting under-buy: the shop's grey-out still stops each
+    cell early, and a trip that comes home short is re-driven.  What it buys is
+    the case this reader can now see -- a FULL pouch, where the whole order
+    would otherwise be a hundred clicks into greyed-out cells.
+    """
+    pouch = getattr(stock, "pouch", None)
+    if pouch is None:
+        return order
+    room = max(0, int(pouch) - int(getattr(stock, "total", 0) or 0))
+    out: GagOrder = {}
+    for level in dict.fromkeys(lvl for _, lvl in order):
+        if room <= 0:
+            break
+        peers = [k for k in order if k[1] == level]
+        while room > 0 and any(out.get(k, 0) < order[k] for k in peers):
+            for key in peers:
+                if room <= 0:
+                    break
+                if out.get(key, 0) < order[key]:
+                    out[key] = out.get(key, 0) + 1
+                    room -= 1
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +352,10 @@ class IndoorUiActions:
         offset: Tuple[int, int] = (0, 0),
         frame_size: Tuple[int, int] = (ui.REF_W, ui.REF_H),
         dry_run: bool = False,
-        click_delay: float = 0.18,
+        # A gag-shop fill is now tens of clicks (`restock_order` fills the
+        # pouch), so the dwell between them is real time: 0.18 was ~20 s of a
+        # trip on its own. Halved 2026-08-06 at the user's measure.
+        click_delay: float = 0.09,
         settle_s: float = 0.35,
         step_timeout: float = 6.0,
         poll_interval: float = 0.25,
@@ -414,16 +539,34 @@ class IndoorUiActions:
         return True
 
     def buy(self, order: GagOrder, *, confirm: bool = True,
-            verify: bool = True, max_rounds: int = 3) -> BuyResult:
+            verify: bool = True, max_rounds: int = 15) -> BuyResult:
         """Put ``order`` in the cart and (by default) confirm the purchase.
 
         ``order`` maps ``(track, level) -> how many to ADD``, e.g.
         ``{("THROW", 3): 5}`` for five level-3 throw gags.
 
-        Verification re-reads the cart badges and tops up a shortfall, under
-        the two rules in the module docstring: an unread badge is never
-        re-clicked, and a round whose clicks did not move the badge ends the
-        loop (that is the shop refusing -- carry cap or jellybeans).
+        **One click per cell per PASS, in the order's own order**, so the two
+        attack tracks come out level however far down the order the pouch or
+        the purse runs dry -- `restock_order` interleaves them THROW-first, and
+        a pass-at-a-time is what turns that into alternating clicks rather than
+        one track's whole column before the other's.  Between passes the shop is
+        re-read, and **a cell that has GREYED OUT is finished**: the game greys
+        a gag the toon may not add another of, so the grey-out is the game's own
+        answer to "how many of this gag fit", which nothing this module can
+        compute -- the carry limit and the pouch's free room are on no screen it
+        reads.  That is the primary stop; the order's own quantity is the other.
+
+        The cart badge is still read, and still under the module docstring's
+        rule: it is what says how many clicks LANDED (so a dropped one is
+        clicked again), and an *unreadable* badge is no evidence, so the cell
+        falls back to counting the clicks this method issued and never gets
+        extra ones.  A badge that stays put across two passes ends that cell
+        too -- a shop refusing without grey is not a shop that will yield on the
+        next click.
+
+        ``max_rounds`` is the cap on passes, i.e. on clicks into any one cell.
+        ``verify=False`` issues the whole order blind in a single pass, which is
+        only useful when there is no screen to re-read.
         """
         frame = self.capture_fn()
         state = self.vision.read_gag_shop(frame)
@@ -443,18 +586,22 @@ class IndoorUiActions:
                 self.log(f"buy: no such cell {track} L{level}")
                 continue
             if not cell.unlocked:
+                # Greyed BEFORE a single click: locked, already at its cap, or
+                # a pouch with no room. All three mean the same thing here.
                 result.unavailable.append(key)
-                self.log(f"buy: {track} L{level} is locked -- skipping")
+                self.log(f"buy: {track} L{level} is greyed out -- skipping")
                 continue
             if int(qty) > 0:
                 wanted[key] = int(qty)
                 baseline[key] = cell.cart
 
-        for key, qty in wanted.items():
-            result.clicked[key] = self.click_gag(state, key[0], key[1], qty)
-
-        if verify and wanted and not self.dry_run:
-            self._verify_cart(wanted, baseline, result, max_rounds)
+        if wanted and verify and not self.dry_run:
+            self._fill_cells(state, wanted, baseline, result, max_rounds)
+        else:
+            # No screen worth re-reading: issue the order in one blind pass,
+            # which is what a dry run wants and all `buy` ever used to do.
+            for key, qty in wanted.items():
+                result.clicked[key] = self.click_gag(state, key[0], key[1], qty)
 
         if confirm:
             self._settle()
@@ -471,67 +618,62 @@ class IndoorUiActions:
             result.jellybeans_after = after.jellybeans
         return result
 
-    def _verify_cart(self, wanted: GagOrder,
-                     baseline: Dict[GagKey, Optional[int]],
-                     result: BuyResult, max_rounds: int) -> None:
-        """Re-read badges and top up genuine, readable shortfalls."""
-        pending = dict(wanted)
+    def _fill_cells(self, state: ui.GagShopState, wanted: GagOrder,
+                    baseline: Dict[GagKey, Optional[int]],
+                    result: BuyResult, max_rounds: int) -> None:
+        """Click one of each wanted cell per pass until the shop says stop."""
+        pending = list(wanted)
+        stuck: Dict[GagKey, int] = {}
         last_seen: Dict[GagKey, Optional[int]] = {}
-        for _ in range(max(0, max_rounds - 1)):
+        for _ in range(max(1, int(max_rounds))):
             if not pending:
-                break
+                return
+            for key in pending:
+                result.clicked[key] = result.clicked.get(key, 0) + \
+                    self.click_gag(state, key[0], key[1], 1)
             self._settle()
             state = self.vision.read_gag_shop(self.capture_fn())
             if not state.present:
-                self.log("verify: shop no longer on screen")
+                self.log("buy: shop no longer on screen")
                 return
-            still: GagOrder = {}
-            for key, qty in pending.items():
+            still: List[GagKey] = []
+            for key in pending:
                 cell = state.cell(*key)
-                got = cell.cart if cell is not None else None
+                if cell is None or not cell.unlocked:
+                    # THE GREY-OUT. The game will not add another of this gag,
+                    # whether because the cell is at its carry limit, the pouch
+                    # is full or the beans ran out -- and it is the only one of
+                    # the three anything here can see.
+                    result.full.append(key)
+                    self.log(f"buy: {key[0]} L{key[1]} greyed out after "
+                             f"{result.clicked.get(key, 0)} click(s) -- full")
+                    continue
+                got = cell.cart
                 result.verified[key] = got
                 if got is None:
-                    # Abstention, not evidence.  Re-clicking here is how a
-                    # confident bot double-buys; see the module docstring.
-                    self.log(f"verify: {key[0]} L{key[1]} badge unreadable "
-                             "-- leaving it alone")
-                    continue
-                base = baseline.get(key)
-                added = got - base if base is not None else got
-                short = qty - added
-                if short <= 0:
-                    continue
-                if last_seen.get(key) is not None and got <= last_seen[key]:
-                    # Clicks went in and the badge did not move: the shop is
-                    # refusing (carry cap, or not enough jellybeans).
-                    self.log(f"verify: {key[0]} L{key[1]} stuck at {got} "
-                             "-- the shop is refusing more")
-                    continue
-                cap = self._notepad_cap(state, key)
-                if cap is not None and got >= cap:
-                    self.log(f"verify: {key[0]} L{key[1]} at its cap {cap}")
-                    continue
-                self.log(f"verify: {key[0]} L{key[1]} short by {short} "
-                         "-- clicking again")
-                result.clicked[key] = result.clicked.get(key, 0) + \
-                    self.click_gag(state, key[0], key[1], short)
-                last_seen[key] = got
-                still[key] = qty
+                    # An abstention is not a shortfall (module docstring). With
+                    # no evidence the cell is credited with the clicks issued,
+                    # so it stops at the order and never gets extra ones.
+                    landed = result.clicked.get(key, 0)
+                else:
+                    base = baseline.get(key)
+                    landed = got - base if base is not None else got
+                    if last_seen.get(key) is not None and got <= last_seen[key]:
+                        stuck[key] = stuck.get(key, 0) + 1
+                        if stuck[key] >= 2:
+                            # Two passes, no movement, still not grey: the shop
+                            # is refusing in a way it does not draw. One pass is
+                            # not enough -- that is what a dropped click looks
+                            # like, and those are worth a second try.
+                            self.log(f"buy: {key[0]} L{key[1]} stuck at {got}"
+                                     " -- the shop is refusing more")
+                            continue
+                    else:
+                        stuck.pop(key, None)
+                    last_seen[key] = got
+                if landed < wanted[key]:
+                    still.append(key)
             pending = still
-
-    @staticmethod
-    def _notepad_cap(state: ui.GagShopState, key: GagKey) -> Optional[int]:
-        """The notepad's per-gag cap, when it plausibly describes ``key``.
-
-        The notepad describes whichever gag was last clicked, and this module
-        cannot see which -- so the cap is only ever used to STOP clicking,
-        never to justify more.  Wrong-gag caps therefore cost at most an
-        under-buy, which the caller can see in the result.
-        """
-        pad = state.notepad
-        if pad is None or pad.maximum is None:
-            return None
-        return pad.maximum
 
     # -- task panel --------------------------------------------------------
 

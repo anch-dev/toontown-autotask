@@ -638,6 +638,89 @@ class TestLineFinder(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Whole NPC panels, cropped the way the live loop crops them
+# ---------------------------------------------------------------------------
+
+INDOOR_UI = REFERENCE_UI / 'indoor_ui'
+
+# (file, offer index) -> the card as the resolver must see it.
+PANEL_GOLDENS = [
+    # The FM: the MIDDLE card's crop reaches ~8 px into the card below, so the
+    # top of the next "WANTED" heading lands in it as a 6-row sliver. Live it
+    # cost this card its location line and, with it, the whole card.
+    ('task_panel_bossbots_sliver.png', 1,
+     dict(kind='DEFEAT_COG', cog='Bossbot', count=2, supported=True),
+     dict(playground='Toontown Central')),
+    ('task_panel_lawbots_and_catch.png', 0,
+     dict(kind='DEFEAT_COG', cog='Lawbot', count=5, supported=True),
+     dict(playground='Toontown Central')),
+    # A CATCH card: headed like a DEFEAT and in no target vocabulary, so the
+    # strict rule must refuse it (FM-71) rather than hunt a cog called "Fish".
+    ('task_panel_lawbots_and_catch.png', 2,
+     dict(kind='DEFEAT_COG', supported=False),
+     dict(anywhere=True)),
+    ('task_panel_pencil_pushers.png', 2,
+     dict(kind='DEFEAT_COG', cog='Pencil Pusher', count=2, supported=True),
+     dict(anywhere=True)),
+    ('task_panel_five_cogs.png', 2,
+     dict(kind='DEFEAT_COG', cog='Cogs', count=5, supported=True),
+     dict(playground='Toontown Central')),
+]
+
+
+def _panel_card(name: str, index: int):
+    from ttbot.indoor import indoor_ui
+    frame = cv.imread(str(INDOOR_UI / name))
+    assert frame is not None, f'missing reference image {name}'
+    panel = indoor_ui.detect_task_panel(frame)
+    x0, y0, x1, y1 = panel.offers[index].card_box
+    return frame[y0:y1, x0:x1]
+
+
+class PanelCropTests(unittest.TestCase):
+    """The crop the panel hands the reader carries a NEIGHBOUR's ink."""
+
+    def test_the_next_cards_heading_lands_in_the_middle_crop(self):
+        card = tr.normalize_card(
+            _panel_card('task_panel_bossbots_sliver.png', 1))
+        lines = tr.find_lines(card)
+        ch = card.bgr.shape[0]
+        typical = float(np.median([l.h for l in lines]))
+        slivers = [l for l in lines if l.y1 >= ch - tr._EDGE_SLIVER_PX]
+        self.assertEqual(len(slivers), 1, 'expected one bottom-edge sliver')
+        self.assertTrue(tr._edge_sliver(slivers[0], ch, typical))
+        # ... and nothing this card actually says is mistaken for one
+        for line in lines:
+            if line is slivers[0]:
+                continue
+            with self.subTest(y0=line.y0):
+                self.assertFalse(tr._edge_sliver(line, ch, typical))
+
+
+@unittest.skipUnless(PADDLE, 'PaddleOCR unavailable')
+class NpcPanelGoldenTests(unittest.TestCase):
+    """Every card an NPC offered live, read end to end off the full frame."""
+
+    def test_panel_cards(self):
+        for name, index, fields, location in PANEL_GOLDENS:
+            with self.subTest(card=f'{name}[{index}]'):
+                task = tr.parse_card(_panel_card(name, index))
+                self.assertIsNotNone(task)
+                for key, want in fields.items():
+                    self.assertEqual(getattr(task, key), want, key)
+                for key, want in location.items():
+                    self.assertEqual(getattr(task.location, key), want, key)
+
+    def test_the_target_line_is_not_also_a_location(self):
+        """"2 Bossbots" snaps onto the Cog HQ "Bossbot HQ" at 0.73."""
+        task = tr.parse_card(
+            _panel_card('task_panel_bossbots_sliver.png', 1))
+        assert task is not None
+        self.assertEqual(task.location.playground, 'Toontown Central')
+        self.assertEqual(task.raw_lines.count('Bossbot HQ'), 0)
+
+
+# ---------------------------------------------------------------------------
 # Header classification (harvested slab-font templates)
 # ---------------------------------------------------------------------------
 

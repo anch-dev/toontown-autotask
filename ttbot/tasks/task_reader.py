@@ -1277,6 +1277,39 @@ def _reaches_middle(line: TextLine, width: int) -> bool:
             and line.x0 < _MIDDLE_BAND[1] * width)
 
 
+# A sliver at the very top/bottom of the crop, this much shorter than the
+# card's own text, is the NEIGHBOURING card's ink (see :func:`_edge_sliver`).
+_EDGE_SLIVER_PX = 3
+_EDGE_SLIVER_H_FRAC = 0.6
+
+
+def _edge_sliver(line: TextLine, card_h: int, typical_h: float) -> bool:
+    """Is `line` the top of the NEXT card, clipped into this crop?
+
+    `indoor_ui._card_box` measures a fixed rectangle off each Choose button,
+    and on the 3-card panel that rectangle is ~8 px taller than the cards are
+    apart -- so the first rows of the card below can land inside this card's
+    crop.  Live (2026-08-06) that was six normalized rows of the next card's
+    "WANTED" heading, which cleared ``BAND_H_MIN`` exactly, spanned the middle
+    of the column, and so became the bottom-most "body line" of a card whose
+    real text stops 150 px higher.
+
+    Both body-layout rules are positional and read from the BOTTOM, which is
+    `_reaches_middle`'s lesson through a different piece of junk: the location
+    scan stopped on the sliver, so "Toontown Central" stayed in ``leftover``,
+    the wrapped-target join glued it onto the target as "2 Bossbot Toontown
+    Central", and `_parse_target`'s strict rule correctly refused a card that
+    reads perfectly ("2 Bossbots" at the top of the same crop) -- so an
+    ordinary cog hunt was never offered and ``--auto`` parked on the repeat
+    guard.  Height alone is not enough to say this (a clipped line is still a
+    line) and neither is touching the edge (a header can start at row 0), so
+    it is both: a short band hard against a crop edge.
+    """
+    if typical_h <= 0 or line.h >= _EDGE_SLIVER_H_FRAC * typical_h:
+        return False
+    return line.y0 <= _EDGE_SLIVER_PX or line.y1 >= card_h - _EDGE_SLIVER_PX
+
+
 def _caption_of(line: TextLine,
                 icon: tuple[int, int, int, int]) -> bool:
     ix0, iy0, ix1, iy1 = icon
@@ -1508,10 +1541,12 @@ def parse_card(card_bgr: np.ndarray, reader=None,
                     captions.append(line)
                     break
 
-    plain = [l for l in body_lines
-             if l is not bar_line and l is not mid_label
-             and l not in captions
-             and _reaches_middle(l, card.bgr.shape[1])]
+    middling = [l for l in body_lines
+                if l is not bar_line and l is not mid_label
+                and l not in captions
+                and _reaches_middle(l, card.bgr.shape[1])]
+    typical_h = float(np.median([l.h for l in middling])) if middling else 0.0
+    plain = [l for l in middling if not _edge_sliver(l, ch, typical_h)]
     # everything below the icon band (or below the header) is body text
     icon_bottom = max((b[3] for b in card.icon_boxes), default=0)
     caption_bottom = max((c.y1 for c in captions), default=icon_bottom)
@@ -1685,6 +1720,15 @@ def parse_card(card_bgr: np.ndarray, reader=None,
     else:                                   # WANTED / DEFEAT
         task.kind = 'DEFEAT_COG'
         target_lines = leftover or plain[:1]
+        if not leftover and target_lines:
+            # The scan CLAIMED the target line as a location, and a line
+            # cannot be both: "2 Bossbots" snapped onto the Cog HQ "Bossbot
+            # HQ" at 0.73, which outranks the card's real "Toontown Central"
+            # in the fold below simply by sitting higher up the card.  The
+            # target vocabulary is the narrower question and it is asked
+            # right here, so the location claim is the one to drop.
+            location_readings = [(l, g) for l, g in location_readings
+                                 if l is not target_lines[0]]
         target_cands = vocab.cog_target_candidates() \
             + vocab.building_target_candidates()
         if len(target_lines) == 1:

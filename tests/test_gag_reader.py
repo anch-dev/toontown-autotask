@@ -208,6 +208,62 @@ class GagPageDetectionTests(unittest.TestCase):
         self.assertEqual(gag_reader.GAG_TAB_FRAC, book_reset._tab_frac(4))
 
 
+LEVEL_3 = _REF_DIR / "gag_page_level3_no_gags.png"
+
+# The sticky note's right-hand number, per capture, read off the page by eye.
+# Not derivable from GOLDENS: that carries what the toon is CARRYING, and the
+# pouch is the other half of the same line.
+POUCHES = {
+    REFERENCE: 25,        # "25 / 25"
+    REFERENCE_2: 25,      # "22 / 25"
+    TEN_GAGS: 20,         # "20 / 20"
+    NO_GAGS: 20,          # "0 / 20"
+    LEVEL_2: 20,          # "16 / 20"
+    LEVEL_3: 25,          # "0 / 25"
+}
+
+
+@unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
+class PouchCapacityTests(unittest.TestCase):
+    """The pouch size, off the note that prints "Total gags N / M".
+
+    Only the RIGHT-hand number is read, and only against a closed vocabulary --
+    see `gag_reader`'s module docstring for what was measured and why the
+    obvious generalisations are worse than useless at this glyph size.
+    """
+
+    def test_every_gag_page_on_disk_reads_its_pouch(self):
+        for path, pouch in POUCHES.items():
+            if not path.exists():
+                continue
+            with self.subTest(path.name):
+                self.assertEqual(
+                    gag_reader.read_pouch_capacity(_load(path)), pouch)
+
+    def test_the_pouch_rides_on_the_stock(self):
+        stock = gag_reader.read_gag_stock_from_frame(_load(REFERENCE))
+        self.assertEqual(stock.pouch, POUCHES[REFERENCE])
+        self.assertIn("pouch 25", stock.describe_full())
+
+    def test_a_page_with_no_note_abstains(self):
+        """Never a guess: the pouch is a CEILING on what the bot buys."""
+        import numpy as np
+
+        self.assertIsNone(gag_reader.read_pouch_capacity(None))
+        self.assertIsNone(
+            gag_reader.read_pouch_capacity(np.zeros((600, 800, 3), np.uint8)))
+
+    @unittest.skipUnless(MAP_PAGE.exists(), "map page capture missing")
+    def test_another_book_page_is_not_a_pouch(self):
+        self.assertIsNone(gag_reader.read_pouch_capacity(_load(MAP_PAGE)))
+
+    def test_the_vocabulary_is_multiples_of_five_up_to_the_game_cap(self):
+        """``ToontownGlobals.MaxCarryLimit`` is 80; the starter pouch is 20."""
+        self.assertEqual(gag_reader.POUCH_SIZES[0], 20)
+        self.assertEqual(gag_reader.POUCH_SIZES[-1], 80)
+        self.assertTrue(all(s % 5 == 0 for s in gag_reader.POUCH_SIZES))
+
+
 @unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
 class SufficiencyIntegrationTests(unittest.TestCase):
     """The reader feeding the real preflight gate."""
