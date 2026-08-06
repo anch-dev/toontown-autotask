@@ -75,8 +75,16 @@ DECIMAL_ASPECT_TOLERANT = (0.40, 2.4)
 # behaviour of every recording on disk; it is the default until the A/B has
 # been watched live.
 COORD_DETECTOR_PROFILES = {
-    "shipped": {"matcher": "binary", "decimal_aspect": DECIMAL_ASPECT},
-    "v2": {"matcher": "grey", "decimal_aspect": DECIMAL_ASPECT_TOLERANT},
+    "shipped": {
+        "matcher": "binary",
+        "decimal_aspect": DECIMAL_ASPECT,
+        "verify_row_keys": False,
+    },
+    "v2": {
+        "matcher": "grey",
+        "decimal_aspect": DECIMAL_ASPECT_TOLERANT,
+        "verify_row_keys": True,
+    },
 }
 DEFAULT_COORD_PROFILE = "shipped"
 
@@ -220,6 +228,7 @@ class CoordinateDetector:
         minimum_margin: float | None = None,
         matcher: str = DEFAULT_GLYPH_MATCHER,
         decimal_aspect: tuple[float, float] = DECIMAL_ASPECT,
+        verify_row_keys: bool = False,
     ) -> None:
         self.font_path = Path(font_path)
         if not self.font_path.is_file():
@@ -232,6 +241,7 @@ class CoordinateDetector:
         self.dark_threshold = dark_threshold
         self.matcher = matcher
         self.decimal_aspect = tuple(decimal_aspect)
+        self.verify_row_keys = bool(verify_row_keys)
         # The two matchers score on different scales -- a blend of four
         # features against a Pearson correlation -- so each brings its own
         # floors and an explicit argument still overrides them.
@@ -720,6 +730,47 @@ class CoordinateDetector:
         return list(reversed(left_reversed)) + right, minus, decimal
 
     @staticmethod
+    def _row_parens(
+        components: list[tuple[int, int, int, int, int]],
+        baseline: int,
+        typical_height: float,
+        slots: list[tuple[int, int, int, int, int]],
+    ) -> tuple[bool, bool]:
+        """Does this row OPEN with ``(`` and/or CLOSE with ``)``?
+
+        The panel labels its own rows and nothing else in this module reads
+        the label: ``(`` is drawn only beside x's first digit and ``)`` only
+        after z's last.  Those two marks are what make :meth:`_row_keys_shifted`
+        possible.  Shape test is FM-42's paren rule -- tall (>= 0.68 of the
+        row's ink height) and narrow (w/h <= 0.45), which separates a paren
+        from every digit and from the H colon's dots.
+        """
+        if not slots:
+            return False, False
+        first = min(slot[0] for slot in slots)
+        last = max(slot[0] + slot[2] for slot in slots)
+        band_top = round(baseline - typical_height) - 2
+        tall = [
+            component
+            for component in components
+            if component[3] >= 0.68 * typical_height
+            and component[2] / max(component[3], 1) <= 0.45
+            and min(component[1] + component[3], baseline + 4)
+            - max(component[1], band_top)
+            >= max(2, component[3] // 2)
+        ]
+        opens = any(
+            component[0] + component[2] <= first + 1
+            and first - (component[0] + component[2]) <= 6
+            for component in tall
+        )
+        closes = any(
+            component[0] >= last - 1 and component[0] - last <= 6
+            for component in tall
+        )
+        return opens, closes
+
+    @staticmethod
     def _split_touching_glyphs(
         labels: np.ndarray,
         components: Iterable[tuple[int, int, int, int, int]],
@@ -870,6 +921,57 @@ class CoordinateDetector:
             rows.append((baseline, slots, minus, decimal))
             if len(rows) == 4:
                 break
+
+        # THE PANEL LABELS ITS OWN ROWS, AND THE FIRST ONE HAS TO BE x.
+        #
+        # Keys are assigned top-down, so a row lost off the TOP is not
+        # abstained, it is deleted and everything below moves up a key -- the
+        # FM-77 fault, reached the other way.  Live 2026-08-06, driving into a
+        # Loopy Lane tunnel: the ROI's top edge clipped the x row, `_components`
+        # dropped its glyphs as border ink, and a panel plainly reading
+        # `(-451.277 / 71.765 / 0.025) H: 90.000` came back
+        # `x=71.765, y=0.025, z=90.000` for 56 consecutive ticks.  Nothing
+        # downstream can refuse that on its face; only the reckoner's teleport
+        # test caught it, and only because the toon had a recent anchor.
+        #
+        # `(` is drawn beside x's first digit, `)` after z's last, and nowhere
+        # else on the panel.  So the marks NAME two of the four rows: the row
+        # that opens is x and belongs at index 0, the row that closes is z and
+        # belongs at index 2.  Either landing anywhere else means rows above it
+        # are missing and the keys are a guess.
+        #
+        # Testing only the FIRST row is not enough and the live frame above is
+        # why: `y` is the unmarked row, so a shift of ONE leaves index 0 with
+        # no mark at all.  The closing paren is the reliable one -- it is at a
+        # fixed depth whatever happened above it.
+        #
+        # It refuses on POSITIVE evidence only, which is the whole design: rows
+        # carrying no mark (a relocated ROI that cropped the paren, a
+        # half-drawn bubble, a 2-row read that never reaches z) prove nothing
+        # and are left alone.  Measured over 552 recorded frames, 85 first rows
+        # open and 402 carry neither; the 8 that CLOSE at index 0 read `4.025`,
+        # `4.025`, `0.025`, `4.025`, `0.025`, `0.025`, `4.025`, `0.525` for x --
+        # every one a GROUND HEIGHT in the x slot.
+        #
+        # The values are dropped and the BASELINES are kept, so this reads
+        # downstream as FM-42's "structure found, value refused" and holds the
+        # ROI where it is.  Whether a persistently clipped panel should instead
+        # start FM-51's relocation search is open: it would be right when the
+        # window is genuinely misplaced and wrong for the transient tunnel case
+        # above, and nothing on disk separates them yet.
+        if self.verify_row_keys and rows:
+            marks = [
+                self._row_parens(components, baseline, typical_height, slots)
+                for baseline, slots, _, _ in rows
+            ]
+            opening = [i for i, (opens, closes) in enumerate(marks) if opens]
+            closing = [i for i, (opens, closes) in enumerate(marks) if closes]
+            mis_keyed = (opening and opening[0] != 0) or (
+                closing and closing[0] != 2
+            )
+            if mis_keyed:
+                rows = [(baseline, [], None, decimal)
+                        for baseline, _, _, decimal in rows]
 
         for baseline, slots, minus, decimal in rows:
             if not slots:

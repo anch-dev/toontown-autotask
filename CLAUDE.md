@@ -315,8 +315,42 @@ Perception → planning → keys, one tick at a time:
   knob at a time). **Hole counting was measured as a 6-vs-8 tie-break and
   REJECTED**: 17 of 68 real `6`s count TWO holes at HUD sizes, the stem
   closing against the bowl — which is also where the shipped blend's own 6/8
-  confusions come from. **NOTHING HERE HAS RUN LIVE**, which is why `shipped`
-  is still the default);
+  confusions come from.
+  **FM-79 is the one the LIVE run found, and it is FM-77 through the other
+  edge**: the ROI's TOP border clipped the x row on a tunnel approach, so its
+  glyphs went as border ink, the row was DELETED rather than abstained, and a
+  panel plainly reading `(-451.277 / 71.765 / 0.025) H: 90.000` published
+  `x=71.765, y=0.025, z=90.000` for 56 consecutive ticks — 522 units out.
+  Both readers do it, so it is pre-existing; the only thing that caught it was
+  the reckoner's teleport test, which works solely because the toon had a
+  recent anchor, and in ACQUIRING there is none. **The obvious guard is a trap
+  and was measured before it was believed**: "glyph-sized ink on the ROI's top
+  border with fewer than four rows" touches 4 real reads across 811 frames and
+  **2 of them are GOOD** — the ink is the bubble's own scalloped outline on
+  one and street scenery above a low-sitting panel on the other. What works is
+  the panel's own labels: `(` is drawn beside x's first digit and `)` after
+  z's last and nowhere else, so the OPENING row is x at index 0 and the
+  CLOSING row is z at index 2. Testing only the first row is not enough and
+  the live frame is why — **`y` is the unmarked row**, so a shift of ONE
+  leaves index 0 with no mark at all; the closing paren sits at a fixed depth
+  whatever happened above it. It refuses on POSITIVE evidence only, so an
+  unmarked row (a relocated ROI that cropped the paren, a two-row read that
+  never reaches z) is left alone: over 552 frames, 85 first rows open, 402
+  carry neither, and the 8 that CLOSE at index 0 read `4.025`/`0.025`/`0.525`
+  for x — every one a ground height in the x slot. Both A/B measures are
+  unchanged by it, so it costs nothing.
+  **LIVE 2026-08-06, one watched session**: three VISITs to Cast Iron Kites
+  driven door-to-door (spawn matched at 0.0 units, NPC balloon clicked and
+  closed, camera restored, task acked) and a Punchline Place cog hunt that won
+  a 3-round battle with real gag clicks, banked the defeat and took a mid-run
+  gag-shop detour; it ended on a TTR **server outage**, not on the bot. On the
+  runs' own telemetry, driving ticks: x-or-y blank with the panel found
+  **32.9% -> 6.4%**, COORDINATES LOST with the panel on screen **6.7% -> 3.0%**,
+  ticks on the dead-reckoning bridge **14.6% -> 7.2%**. **The cost did not
+  surface**: 26-30 fps against the 30 cap and `bot` 6.8-10.3 ms, the same band
+  the shipped reader runs in. `shipped` is still the default — one session is
+  not fishing, is not an interior other than `indoor1`, and did not get a
+  second cog defeat);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -1809,7 +1843,7 @@ docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
 docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
 docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md,
 docs/COORDINATE_DETECTOR.md (**the two panel readers and how to A/B them** —
-`--coord-detector v2`, FM-76/FM-77, and what the hand-read set can and cannot
+`--coord-detector v2`, FM-76/77/79, and what the hand-read set can and cannot
 tell you),
 docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
 table; the extracted world vs the hand graph),
@@ -1866,20 +1900,18 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
-000. **`--coord-detector v2` wants ONE watched live run, and that is all that
-   is between it and being the default** (2026-08-06, FM-76/FM-77,
-   docs/COORDINATE_DETECTOR.md). Offline it is not close: 24 wrong rows -> 1
-   over 206 hand-read ones, and pose-complete frames 67.8% -> 78.1% over 2 500
-   recorded ones. But every measurement is over frames that already exist, and
-   the two things a recording cannot show are the ones to watch. **Cost on the
-   loop thread**: +0.8 ms a detect offline, and the real question is what the
-   perf line's fps and `coord-lock` do on a street leg — this is the same
-   thread that lost 6 fps to a 20 ms key dwell. **And a panel the recordings
-   never contain**: the bank is built per canvas shape, so a camera angle no
-   run has taken pays a one-off build the offline replay has always already
-   amortised. Run a normal task with `--coord-detector v2 --record` and
-   compare `rows_refused` in `tools/replay_recording.py` against a `shipped`
-   run of the same leg. Nothing about the default changes until that happens.
+000. **`--coord-detector v2` has had its watched run and it held; what is left
+   is COVERAGE, not doubt** (2026-08-06, FM-76/77/79,
+   docs/COORDINATE_DETECTOR.md). Live: three door-to-door VISITs and a won cog
+   battle with a gag-shop detour, x-or-y blank on driving ticks **32.9% ->
+   6.4%**, LOST-with-the-panel-on-screen **6.7% -> 3.0%**, and the cost never
+   surfaced (26-30 fps, `bot` 6.8-10.3 ms — the shipped reader's own band).
+   The session also FOUND a bug, FM-79, which is now fixed and tested. What
+   the session did not cover is the list to work through before making it the
+   default: **fishing** (`--fishing-live`, where the panel is read from the
+   dock's low camera), **an interior other than `indoor1`**, a **second cog
+   defeat and the book VERIFY trip** (a TTR server outage ended the run first),
+   and any **playground** leg. Each is one injected task.
 
 00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
    2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot

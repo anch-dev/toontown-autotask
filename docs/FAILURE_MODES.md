@@ -28,6 +28,67 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-79: the ROI's TOP edge ate the x row, and the pose shifted up a key for 56 straight ticks — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+
+**Found LIVE**, in the first watched run of `--coord-detector v2`, driving into
+a Loopy Lane tunnel. `recordings/20260806-150210-flight` tick 1663: the panel
+plainly reads
+
+    (-451.277
+     71.765
+     0.025)
+    H: 90.000
+
+and the reader returns `x=71.765, y=0.025, z=90.000` — y's number in x's slot,
+z's in y's, h's in z's. 522 units from where the toon is. It held for 56
+consecutive ticks and then shifted again by one more (`x=0.025, y=90.000`).
+
+**Mechanism — FM-77 reached from the other side.** The camera pitches on the
+tunnel approach, the bubble rides up, and the x row's digits touch the ROI's
+top border, where `_components` drops them as border ink. No glyphs, no
+baseline, no anchor, so the row is not abstained — it is DELETED, and keys are
+assigned top-down. FM-59 already refuses a bubble running off the top of the
+FRAME and its docstring reasons that the other three edges are safe; the fixed
+ROI's own top edge is the case that reasoning does not cover.
+
+**Both readers do this identically** — `shipped` and `v2` return the same
+shifted values — so it is pre-existing, and the only thing that caught it live
+was `DeadReckoner._is_teleport`, which works solely because the toon had a
+recent anchor. In ACQUIRING there is no anchor and the shifted pose would be
+believed.
+
+**The obvious guard was measured and thrown away.** "Glyph-sized ink touching
+the ROI's top border, with fewer than four rows registered" fires on 97 of 811
+recorded frames — but 93 of those parse nothing anyway, and of the 4 reads it
+would actually suppress, **2 are good**: the top ink is the bubble's own
+scalloped outline on one and street scenery above a low-sitting panel on the
+other. A guard that is right half the time on the only frames it touches is
+not a guard.
+
+**The fix reads the panel's own labels.** `(` is drawn beside x's first digit
+and `)` after z's last, nowhere else — so the marks NAME two rows: the opening
+row is x and belongs at index 0, the closing row is z and belongs at index 2.
+Either landing elsewhere means rows above are missing. Testing only the first
+row is not enough, and the live frame is why: **`y` is the unmarked row**, so a
+shift of one leaves index 0 with no mark at all; the closing paren is the
+reliable one because it sits at a fixed depth whatever happened above it.
+
+It refuses on **positive evidence only**. A row carrying no mark — a relocated
+ROI that cropped the paren, a half-drawn bubble, a two-row read that never
+reaches z — proves nothing and is left alone. Over 552 recorded frames, 85
+first rows open, 402 carry neither mark, and the 8 that close at index 0 read
+`4.025`, `4.025`, `0.025`, `4.025`, `0.025`, `0.025`, `4.025`, `0.525` for x:
+every one a GROUND HEIGHT sitting in the x slot. Both A/B measures are
+**unchanged** by adding it — the hand-read set stays 203 correct / 1 wrong and
+the 2 500-frame replay stays at +258 pose-complete frames — so it costs nothing
+and removes a whole class of silently wrong poses.
+
+Values are dropped and the BASELINES are kept, so this reads downstream as
+FM-42's "structure found, value refused" and holds the ROI where it is.
+**Open**: whether a *persistently* clipped panel should instead start FM-51's
+relocation search. It would be right when the window is genuinely misplaced and
+wrong for the transient tunnel case, and nothing on disk separates the two yet.
+
 ## FM-77: a decimal point that rasterised 4x2 DROPPED its row, and every row below moved up a key — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
 
 `recordings/20260805-150731-flight/rec_81075765.jpg` (eval tag **A00**) reads

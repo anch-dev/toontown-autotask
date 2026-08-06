@@ -1,0 +1,14 @@
+{
+    "_about": "Live A/B for --coord-detector v2, cog half. One hunt only: an injected list is never consumed, so --auto re-offers whatever is first and a multi-task file only ever runs its head (three laps, then the repeat guard stands the run down).",
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cold Caller",
+            "dept": "Sellbot",
+            "count": 2,
+            "progress": [0, 2],
+            "location": {"street": "Punchline Place"},
+            "slot": 1
+        }
+    ]
+}

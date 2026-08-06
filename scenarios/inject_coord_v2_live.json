@@ -1,0 +1,16 @@
+{
+    "_about": "Live A/B for --coord-detector v2 (FM-76/FM-77). One VISIT on each of two streets plus a cog hunt on a third, so the run crosses tunnels, doors and battles and the panel is read at several camera distances.",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Cast Iron Kites", "street": "Loopy Lane"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"}, "slot": 1},
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cold Caller",
+            "dept": "Sellbot",
+            "count": 2,
+            "progress": [0, 2],
+            "location": {"street": "Punchline Place"},
+            "slot": 1
+        }
+    ]
+}

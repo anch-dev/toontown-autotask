@@ -207,6 +207,84 @@ class DroppedRowTests(unittest.TestCase):
         )
 
 
+class RowKeyVerificationTests(unittest.TestCase):
+    """FM-79: a row lost off the TOP is deleted, so every key moves up one.
+
+    Found LIVE on 2026-08-06, driving into a Loopy Lane tunnel with
+    ``--coord-detector v2``: the ROI's top edge clipped the x row, its glyphs
+    were dropped as border ink, and a panel plainly reading
+    ``(-451.277 / 71.765 / 0.025) H: 90.000`` came back as
+    ``x=71.765, y=0.025, z=90.000`` for 56 consecutive ticks.  Only the
+    reckoner's teleport test refused it, and only because the toon had a
+    recent anchor -- in ACQUIRING the same read would have been believed.
+
+    The panel labels its own rows and nothing else in the module reads the
+    label: ``(`` opens x, ``)`` closes z.  So the CLOSING row must sit at
+    index 2 and the OPENING one at index 0.  The two healthy frames here are
+    the point of the test -- both have ink on the ROI's top border (the
+    bubble's own scalloped outline, and street scenery above a low-sitting
+    panel), which is why the obvious "top-border ink means a clipped row"
+    guard was measured and thrown away: it killed both of them.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.shipped = detector_for_profile("shipped")
+        cls.v2 = detector_for_profile("v2")
+
+    def test_shipped_publishes_the_shifted_pose(self) -> None:
+        result = read("fm79_row_shift_by_one.png", CALIBRATED_ROI, self.shipped)
+        # y's value in x's slot, z's in y's, h's in z's. Complete, plausible,
+        # wrong -- and 522 units from where the toon actually is.
+        self.assertEqual(result.coordinates.get("x"), 71.765)
+        self.assertEqual(result.coordinates.get("y"), 0.025)
+        self.assertEqual(result.coordinates.get("z"), 90.0)
+
+    def test_v2_refuses_a_shift_of_one(self) -> None:
+        result = read("fm79_row_shift_by_one.png", CALIBRATED_ROI, self.v2)
+        self.assertEqual(result.coordinates, {})
+        # Refused, not blind: the structure is still reported, so the ROI is
+        # held exactly as it is for a row FM-42 rejects on its sign.
+        self.assertGreaterEqual(len(result.baselines), 3)
+
+    def test_v2_refuses_a_shift_of_two(self) -> None:
+        # Here the z row lands in x's slot, so index 0 itself CLOSES.
+        result = read("fm79_row_shift_by_two.png", CALIBRATED_ROI, self.shipped)
+        self.assertEqual(result.coordinates.get("x"), 4.025)
+        result = read("fm79_row_shift_by_two.png", CALIBRATED_ROI, self.v2)
+        self.assertEqual(result.coordinates, {})
+
+    def test_the_bubbles_own_outline_is_not_a_lost_row(self) -> None:
+        result = read(
+            "fm79_healthy_outline_at_roi_top.png", CALIBRATED_ROI, self.v2
+        )
+        self.assertEqual(
+            result.coordinates,
+            {"x": -108.805, "y": -2.247, "z": -1.465},
+        )
+
+    def test_scenery_above_a_low_panel_is_not_a_lost_row(self) -> None:
+        result = read(
+            "fm79_healthy_panel_low_in_roi.png", CALIBRATED_ROI, self.v2
+        )
+        self.assertEqual(result.coordinates, {"x": -35.400, "y": -81.300})
+
+    def test_an_unmarked_read_proves_nothing_and_is_left_alone(self) -> None:
+        # A two-row read never reaches z, so no row closes and there is no
+        # evidence either way. Refusing on absence would blind the reader
+        # every time the ROI cropped a paren.
+        detector = CoordinateDetector(
+            matcher="grey", verify_row_keys=True, decimal_aspect=DECIMAL_ASPECT_TOLERANT
+        )
+        result = read("fm79_healthy_panel_low_in_roi.png", CALIBRATED_ROI, detector)
+        self.assertIn("x", result.coordinates)
+
+    def test_the_check_is_off_in_the_shipped_profile(self) -> None:
+        self.assertFalse(detector_for_profile("shipped").verify_row_keys)
+        self.assertTrue(detector_for_profile("v2").verify_row_keys)
+        self.assertFalse(CoordinateDetector().verify_row_keys)
+
+
 class MatcherUnitTests(unittest.TestCase):
     """The matcher on its own, away from the panel geometry."""
 
