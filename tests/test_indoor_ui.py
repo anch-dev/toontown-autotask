@@ -317,6 +317,33 @@ class DialogueReadingTests(unittest.TestCase):
                 state = ui.detect_dialogue(_load(INDOOR / name))
                 self.assertFalse(state.has_button, state.describe())
 
+    def test_a_just_for_fun_card_is_still_handed_in(self) -> None:
+        """The marker means "do not ACCEPT this", never "do not HAND IT BACK".
+
+        Live 2026-08-05, Toon HQ: "COMPLETE / Return to: 4 Pencil Pushers /
+        HQ Officer, Reward: 40 jellybeans" -- a finished, pale-green card that
+        also carries the blue "Just for fun!" scrawl, on a correctly identified
+        RETURN panel. Every trip refused the only card there was, walked out,
+        and came back to an unchanged task list until `--auto` parked the run.
+        """
+        frame = _load(INDOOR / "task_panel_return_just_for_fun.png")
+        panel = ui.detect_task_panel(frame)
+        self.assertEqual(panel.kind, ui.TASK_RETURN, panel.describe())
+        self.assertEqual(len(panel.offers), 1, panel.describe())
+        self.assertTrue(panel.offers[0].just_for_fun, panel.describe())
+        self.assertEqual([o.index for o in panel.selectable], [0],
+                         "a hand-in was refused for being just-for-fun")
+
+    def test_a_just_for_fun_card_is_still_refused_when_OFFERED(self) -> None:
+        """...and the CHOICE side of that asymmetry must not move."""
+        frame = _load(INDOOR / "task_selection_screen.png")
+        panel = ui.detect_task_panel(frame)
+        self.assertEqual(panel.kind, ui.TASK_CHOICE, panel.describe())
+        marked = [o for o in panel.offers if o.just_for_fun]
+        self.assertTrue(marked, "the choice capture has no marked card")
+        for offer in marked:
+            self.assertNotIn(offer, panel.selectable, panel.describe())
+
     def test_the_task_panel_outranks_the_balloon_beside_it(self) -> None:
         reading = ui.identify(_load(INDOOR / "return_task_screen.png"))
         self.assertEqual(reading.kind, ui.UI_TASK_PANEL)

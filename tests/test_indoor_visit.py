@@ -47,15 +47,35 @@ class MatchInteriorTests(unittest.TestCase):
                         match_interior((x + dx, y + dy), LAYOUTS)[0], key
                     )
 
-    def test_a_single_candidate_is_taken_without_question(self) -> None:
+    def test_a_single_candidate_wins_any_argument_a_real_read_can_start(self):
         """A door that NAMES its interior has already answered.
 
-        No coordinate read should be able to talk the bot out of it -- not even
-        one that lands nowhere near the recorded spawn.
+        No ORDINARY coordinate read talks the bot out of it: a good Toon HQ
+        visit reads 8.5 units from the recorded spawn, and the doormat itself
+        moves a few units between captures, so nothing in that range may
+        override the door.
         """
-        key, why = match_interior((900.0, -900.0), SHOP)
-        self.assertEqual(key, "gagshop")
-        self.assertIn("gagshop", why)
+        spawn = next(iter(SHOP.values()))
+        for offset in (0.0, 8.5, 20.0, 39.0):
+            with self.subTest(offset=offset):
+                key, why = match_interior(
+                    (spawn[0] + offset, spawn[1]), SHOP)
+                self.assertEqual(key, "gagshop")
+                self.assertIn("gagshop", why)
+
+    def test_a_named_door_still_loses_to_a_DIFFERENT_BUILDING(self) -> None:
+        """FM-67: the black screen was not that door at all.
+
+        A tunnel crossing into Goofy Speedway looked like a door entry, the
+        door named `toonhq`, and the pose was 89.8 units from its doormat --
+        so the bot drove an indoor mission in the wrong zone and left the run
+        somewhere no recovery could reach. That far out, the pose is not
+        arguing about which room: it is saying the toon is not in the building.
+        """
+        spawn = next(iter(SHOP.values()))
+        key, why = match_interior((spawn[0], spawn[1] + 89.8), SHOP)
+        self.assertIsNone(key)
+        self.assertIn("not that building", why)
 
     def test_a_pose_far_from_everything_is_refused(self) -> None:
         key, why = match_interior((80.0, 80.0), LAYOUTS)

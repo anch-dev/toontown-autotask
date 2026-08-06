@@ -446,6 +446,43 @@ class DeferredRecoveryTests(unittest.TestCase):
             )
         self.assertEqual(runner.state, MissionRunner.BATTLE)
 
+    def test_a_still_true_anomaly_does_not_re_enter_every_tick(self) -> None:
+        """FM-63: a permanent anomaly + a deferring recovery = a frame-rate spin.
+
+        An off-graph position is true on every tick, forever, so the defer
+        handed the tick back to DRIVING and DRIVING handed it straight back --
+        live 2026-08-05, 16 full RECOVER_LOCALIZATION -> ESCALATE -> RESET ->
+        DEFER laps in 1.5 s, each one spending an escalation.  The retry is
+        throttled to DEFER_RETRY_S instead; nothing is lost by waiting, because
+        the states that hide the book icon are the ones that clear on their own.
+        """
+        from ttbot.mission.navigate_mission import DEFER_RETRY_S
+
+        class AlwaysDetector:
+            def check(self, snapshot):
+                return AnomalyEvent(AnomalyKind.COORDS_LOST, detail="off-graph")
+
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")] * 50)
+        runner = self._reach_reset(handler, detector=AlwaysDetector())
+        entries_after_first = 0
+        t = 2.0
+        # Half the throttle window at 30 fps: the recovery must be entered
+        # exactly once more, at the far end of it.
+        while t < 2.0 + DEFER_RETRY_S * 1.5:
+            runner.update(obs(t, ready=True),
+                          snap(t, state=runner.state, ready=True))
+            t += 1.0 / 30.0
+        entries_after_first = handler.entered - 1
+        self.assertLessEqual(
+            entries_after_first, 2,
+            f"the recovery was re-entered {entries_after_first} times inside "
+            f"{DEFER_RETRY_S * 1.5:.1f}s -- the throttle is not holding",
+        )
+        self.assertGreaterEqual(
+            entries_after_first, 1,
+            "the recovery was never retried at all",
+        )
+
     def test_no_origin_holds_exactly_as_before(self) -> None:
         # RETURNING is a planned mission step, not a recovery: nothing recorded
         # an origin for it, so a DEFER degrades to the pre-DEFER hold rather
@@ -753,6 +790,51 @@ class PlaygroundResetLocalizationTests(unittest.TestCase):
         self.assertIsNone(directive.failure)
         self.assertEqual(runner.leg_index, 1)      # unchanged
         self.assertFalse(directive.graph_changed)
+
+    def test_unread_location_falls_back_to_the_streets_playground(self) -> None:
+        """FM-63: a DONE reset landed in a playground whether it read one or not.
+
+        Back to Playground was clicked, so the toon is in the playground the
+        street it was driving hangs off.  Keeping the street graph is not a
+        degraded answer, it is a broken one: the playground-frame position
+        reads ~100-200 units off the street graph and PLAN_FAILED fires forever.
+        """
+        handler = ScriptedHandler([HandlerResult.done("returned", reset_graph=None)])
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[OneShotDetector(AnomalyKind.COORDS_LOST)],
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: "ttc" if key == "loopylane" else None,
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.leg_index = 1                       # a loopylane leg
+        runner._set_current_area("loopylane", source="transition", now=1.0)
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertIsNone(directive.failure)
+        self.assertEqual(runner.current_area.graph_key, "ttc")
+        self.assertEqual(runner.leg.graph_name, "ttc")
+        self.assertTrue(directive.graph_changed)
+
+    def test_the_fallback_never_overrides_a_location_that_did_read(self) -> None:
+        handler = ScriptedHandler(
+            [HandlerResult.done("returned", reset_graph="ttc")]
+        )
+        seen: list = []
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[OneShotDetector(AnomalyKind.COORDS_LOST)],
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: seen.append(key) or "daisygardens",
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner.leg_index = 1
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.current_area.graph_key, "ttc")
+        self.assertEqual(seen, [], "the fallback ran despite a real reading")
 
     def test_reset_graph_not_in_mission_parks_idle_without_swapping(self) -> None:
         # A resolvable-but-absent graph (no leg in this mission drives it, e.g.

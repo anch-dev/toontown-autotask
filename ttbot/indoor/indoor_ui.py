@@ -611,6 +611,24 @@ class TaskPanelState:
 
     @property
     def selectable(self) -> List[TaskOffer]:
+        """Cards the bot may click Choose on -- which depends on the SCREEN.
+
+        The just-for-fun marker means "this task cannot advance the toon's
+        story", and that is a reason not to ACCEPT one. It is not a reason to
+        refuse to HAND ONE IN: on a RETURN panel the toon has already done the
+        work and Choose collects the reward. The two screens get opposite
+        leniencies everywhere else in this stack for exactly this reason, and
+        this property was the one place that forgot.
+
+        Live 2026-08-05: "COMPLETE / Return to: 4 Pencil Pushers / HQ Officer,
+        Reward: 40 jellybeans" -- a finished, pale-green, just-for-fun card on
+        a correctly-identified RETURN panel. Every trip to Toon HQ read it,
+        refused the only card ("none of the 1 card(s) are selectable (all
+        just-for-fun)"), walked back out, and the task list came back
+        unchanged; `--auto` parked the run on its third identical lap.
+        """
+        if self.kind == TASK_RETURN:
+            return list(self.offers)
         return [o for o in self.offers if o.selectable]
 
     def describe(self) -> str:

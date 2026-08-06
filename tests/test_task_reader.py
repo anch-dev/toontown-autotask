@@ -264,6 +264,41 @@ class TestParseTarget(unittest.TestCase):
         self.assertEqual(task.kind, 'DEFEAT_BUILDING')
         self.assertEqual((task.stories, task.dept), (2, None))
 
+    def test_an_unreadable_target_is_kept_but_not_run(self):
+        """FM-71: the WANTED target vocabulary is CLOSED.
+
+        Live 2026-08-05 a card came back ``raw_lines=["Box O' Crayons",
+        'No OK']`` -- header confidence 0.0, no count, no progress bar -- and
+        was published as a runnable ``DEFEAT_COG cog='No OK'``.  The resolver
+        could not place that on any street, fell through to "generic cogs:
+        any street works", and the bot burned its whole reset budget on Loopy
+        Lane hunting a task that does not exist.
+        """
+        task = tr.Task(kind='DEFEAT_COG')
+        tr._parse_target('No OK', task, strict=True)
+        self.assertEqual(task.cog, 'No OK')     # kept, for the dashboard
+        self.assertFalse(task.supported)        # but never driven
+
+    def test_a_real_target_stays_supported_under_the_same_rule(self):
+        for text in ('6 Bloodsuckers', '3 Cogs', '2 Cold Callers',
+                     '140 Level 10+ Cogs', '4 Sellbots'):
+            with self.subTest(target=text):
+                task = tr.Task(kind='DEFEAT_COG')
+                tr._parse_target(text, task, strict=True)
+                self.assertTrue(task.supported, text)
+                self.assertIsNotNone(task.cog)
+
+    def test_a_recover_source_that_does_not_read_stays_a_generic_hunt(self):
+        """The asymmetry FM-28 established, and this must not break it.
+
+        A RECOVER card with an unreadable ``from:`` caption is still a real
+        task -- a generic hunt is what most of them mean -- so only the WANTED
+        target line refuses.
+        """
+        task = tr.Task(kind='RECOVER')
+        tr._parse_cog_source('Something Unreadable', task)
+        self.assertTrue(task.supported)
+
 
 class TestParseCogSource(unittest.TestCase):
     """The RECOVER card's "from:" caption -- the WANTED language, articled."""

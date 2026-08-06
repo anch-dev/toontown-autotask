@@ -138,6 +138,55 @@ def coordinate_panel_readable(result) -> bool:
             and len(coordinates) >= EXIT_PARSED_ROWS)
 
 
+def battle_ui_evidence(state: BattleState) -> bool:
+    """Did this frame carry ANY piece of the battle UI?
+
+    The battle detector on the driving path is deliberately cheap -- one red
+    blob of the right size and aspect (``navigate_mission.is_battle_frame`` ->
+    ``combat_vision.find_panel``) -- so it can be fooled by scenery, and on
+    2026-08-05 it was: an orange building on Punchline Place matched, the
+    machine's coordinate exit fired 8 reads later, and a fight that never
+    happened was reported WON, banking a phantom defeat (FM-68).  Winning back
+    the same signal the detector used would be circular, so this asks the FULL
+    read instead: a fight that really is a fight shows at least one of a
+    grid-bearing red panel, a cog plate, a gag track, the round timer, the
+    toon's own laff, the sticky-note total or a battle button, at some point
+    in its life.
+
+    A real fight can legitimately end without the bot ever ACTING -- another
+    toon lands the killing blow while ours is still choosing -- so "rounds
+    fought" is not the test; ``BattleSummary.saw_battle_ui`` is, and it is
+    latched across the whole fight rather than judged per frame (an attack
+    movie parses nothing at all).  Measured on the FM-68 frames: every one of
+    them scores zero of the seven, while the reference ``Waiting for other
+    Toons`` box -- the emptiest legitimate battle frame there is, with no panel
+    and no grid -- still carries a cog plate and a timer.
+    """
+    if state is None:
+        return False
+    if getattr(state, "panel_bbox", None) is not None:
+        return True
+    if getattr(state, "cogs", None):
+        return True
+    if getattr(state, "tracks", None):
+        return True
+    if getattr(state, "timer_seconds", None) is not None:
+        return True
+    if getattr(state, "own_laff", None) is not None:
+        return True
+    if getattr(state, "total_gags", None) is not None:
+        return True
+    buttons = getattr(state, "buttons", None)
+    if buttons is not None and (
+        getattr(buttons, "pass_visible", False)
+        or getattr(buttons, "run_visible", False)
+        or getattr(buttons, "fire_visible", False)
+        or getattr(buttons, "sos_visible", False)
+    ):
+        return True
+    return False
+
+
 def _default_coords_probe() -> Callable[[object], bool]:
     """Build the authoritative battle-exit probe: F1 coordinate panel readable.
 
@@ -250,6 +299,11 @@ class BattleSummary:
     # those.  Additive/None-safe -- the report tolerates a summary without it.
     last_grid_state: BattleState | None = None
     last_grid_spent: int = 0
+    # Did ANY frame of this fight carry a piece of the battle UI?  See
+    # ``battle_ui_evidence`` -- False on every frame is the signature of a
+    # battle that was never a battle (FM-68), and the caller is not allowed to
+    # call that a win.
+    saw_battle_ui: bool = False
 
 
 class BattleMachine:
@@ -434,6 +488,11 @@ class BattleMachine:
         frame = self._capture.get_screenshot()
         state = self._vision.analyze(frame)
         self.summary.last_state = state
+        # Latched, never per-frame: an attack movie parses nothing, and the
+        # question this answers is "was there ever a battle here at all"
+        # (FM-68), not "is the panel up this tick".
+        if not self.summary.saw_battle_ui and battle_ui_evidence(state):
+            self.summary.saw_battle_ui = True
         # Remember the most recent tick that actually read a cog roster; the
         # dashboard shows it (dimmed) while the current tick has none (attack
         # movie). Live parses always win -- this is only fallback memory.

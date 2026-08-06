@@ -913,6 +913,54 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         self.assertNotEqual(reader.roi, reader.default_roi)
         self.assertEqual(result.coordinates.get("x"), 87.7)
 
+    def test_a_half_clipped_panel_still_starts_the_streak(self) -> None:
+        """FM-70: the search could not see its own trigger.
+
+        The streak used to reset on any PARSED row, so a window that had slid
+        so only the bubble's lower rows were inside it parsed two rows for
+        ever, never reached RELOCATE_AFTER, and was never corrected -- fifteen
+        seconds of that is the `no coordinate lock within 15s` that fails a
+        task. The rows it does read are a SHIFT (y keyed as x, z as y), so
+        they are worse than nothing.
+        """
+        from tests.test_coordinate_detector import displaced_panel
+
+        # The live signature exactly: the calibrated window keeps two of the
+        # four rows, BOTH of which read. Under the old rule that reset the
+        # streak on every tick, for ever.
+        clipped = displaced_panel(origin=(410, 133))
+        reader = self.reader()
+        before = reader.read(clipped)[1]
+        self.assertLess(len(getattr(before, "baselines", ()) or ()),
+                        reader.ADOPT_MIN_ROWS,
+                        "fixture does not clip the panel")
+        self.assertTrue(before.coordinates,
+                        "fixture must PARSE rows, or it tests the old rule")
+        result = self.pump(reader, clipped, reader.RELOCATE_AFTER + 1)
+        self.assertEqual(reader.relocations, 1)
+        self.assertNotEqual(reader.roi, reader.default_roi)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+
+    def test_a_row_refused_for_its_own_reasons_still_holds_the_window(self) -> None:
+        """The other half, unchanged: FM-4/FM-42 must not move the ROI.
+
+        A row whose STRUCTURE is there and whose VALUE was refused is the
+        window doing its job, not a window in the wrong place.
+        """
+        reader = self.reader()
+        real_detect = reader.filter.detector.detect
+
+        def refusing(frame, roi=None, **kw):
+            got = real_detect(frame, roi, **kw)
+            # Structure for all four rows, no value survives.
+            return type(got)({}, ("", "", "", ""), 0.0, (),
+                             roi=got.roi, baselines=got.baselines)
+
+        reader.filter.detector.detect = refusing
+        self.pump(reader, self.normal, reader.RELOCATE_AFTER + 5)
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+
     def test_the_search_is_rate_limited(self) -> None:
         # A frame with no panel at all must not pay for a blob scan every
         # tick: a battle and a loading screen are both minutes of this.

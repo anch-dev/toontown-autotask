@@ -77,7 +77,52 @@ Perception → planning → keys, one tick at a time:
   further left cannot both be true; parked panels show 1-2 px outline slivers
   down the ROI edge and the indoor layout parks the panel ~7 px left, neither
   of which may cost the read), and without that proof, glyph-sized border ink
-  in the row's band abstains the row. FM-42 has the measured evidence);
+  in the row's band abstains the row. FM-42 has the measured evidence.
+  **And a DIGIT SITS ON THE BASELINE, which is the only thing that separates
+  it from X's `(`** — FM-69, 2026-08-05: the paren rasterises 5x18 against
+  digits at 11-12 x 13-15, so its aspect (0.28) sails through `w/h <= 1.15`
+  (it is NARROWER than a digit, not wider) and only the `<= 1.20 *
+  typical_height` ceiling stands in its way — which admits an 18 px paren
+  exactly when the ROI's MEDIAN glyph height comes out 15 rather than 14.
+  Two frames 94 ms apart read the same `(425.456` as `1425.456` and
+  `425.456`, and on the first the bot drove Punchline Place (graph x 0.4-786)
+  believing x = 1433. Admitted, the paren also silences the sign logic: FM-42
+  reads its window `0-4 px` left of the FIRST INTEGER DIGIT, and eating the
+  paren as a digit moves that cursor past it. So `DIGIT_MAX_DESCENT_FRAC`
+  (0.15 of the typical height, floored at 2 px) drops anything hanging under
+  the baseline from the digit list only — the `flank` the sign window reads is
+  untouched. Over all 63 959 recorded frames: 1 726 reads corrected, 111
+  abstentions turned into reads, **0 rows lost**, no other key touched, and
+  consecutive-frame x jumps over 200 units fall 64 -> 9.
+  **The ROI relocation search could not see its own trigger** — FM-70,
+  2026-08-05, and it is the same distinction one layer up. `CoordinateReader`
+  reset its miss streak on any PARSED row, reasoning that "any row at all means
+  the window is still over the panel". True of FM-4/FM-42 (the row is THERE,
+  the value is refused) and false of a window that has slid half off the
+  bubble: a half-clipped panel parses two rows every tick, so the streak never
+  reached `RELOCATE_AFTER` and the window was never corrected. Six of the 13
+  timed-out ACQUIRING episodes on disk are that — hundreds of ticks with
+  `rows_found` 2, parsed keys stuck on `('x','y')`, and four-row samples
+  reading `z = 323.327`, which is a row SHIFT, not a height. The streak now
+  starts on `len(baselines) < ADOPT_MIN_ROWS` — the field FM-45 added for
+  exactly this question — so a refused row still holds the window and only a
+  blind one moves it. Replayed over the recordings: frames with a lockable
+  read go 20 -> 741 on the worst one from ONE extra relocation, 237 -> 415 on
+  the next, and the healthy recordings are bit-identical at 0 and 1
+  relocations — no thrashing, which was the risk. **The other half of FM-70 is
+  DIAGNOSED, unfixed, and the obvious remedy is a trap**: a bubble that renders
+  SMALL (the camera pulled back from the toon it hangs over) is found by
+  `find_panel_candidates` exactly and read as ZERO rows, so it never clears
+  `ADOPT_MIN_ROWS` and the window never moves —
+  `reference_ui/coords/fm70_bubble_too_small_to_read.png` shows
+  `(-147.305, 26.400, 0.025) H: 189.631` plainly legible at a median glyph
+  height of **9 px** against the calibrated panel's **15**, with all 7
+  baselines found and not one value parsed. Upscaling the crop before detection
+  reads `147.305` — **minus dropped** — and `169.631` for a true `189.631`,
+  which is FM-42's mirrored toon and worse than abstaining, so nothing was
+  shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
+  camera pulled back) before anyone chooses between rendering the digit bank
+  down to 9 px and upscaling behind a margin test);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -316,8 +361,22 @@ Perception → planning → keys, one tick at a time:
   fallback** — 2026-08-02: the box is a closed vocabulary in the rendered GUI
   font, so `read_location_by_template` reads it in ~10 ms with
   `task_reader.RenderedLineReader` where PaddleOCR cost seconds plus an
-  engine build. The STREET line decides (0.75-0.93 with wide margins, and a
-  street names its playground uniquely); the "You are in:" line is weaker —
+  engine build. The STREET line decides (0.88-0.93 with margins of 0.22+, and a
+  street names its playground uniquely); **each candidate is scaled to the
+  strip's WIDTH, never to its height** — FM-63, 2026-08-05, the day the reader
+  was found never to have read a street at all. `_location_line_strips` ends a
+  line's band at the first row carrying under 2% of the ROI width in ink, and a
+  single descender is under it: "Playground" (two, 0.032-0.048 per row) keeps
+  its 16-row band while "Silly Street" (one 'y', 0.008-0.016) is cut at the
+  baseline and comes back 12 rows, so `whole_line_score`'s ±16% height search
+  rendered every template a third too small and the true answer scored 0.311 and
+  EIGHTH, behind "Elm Street". The strip is cropped to its ink COLUMNS, so the
+  width is trustworthy where the height is not: `_scaled_line_score` renders
+  once at a reference height, solves for the height that matches the strip's ink
+  width, and tries a few scales either side. Over every distinct location box in
+  `recordings/` (12) the truth now wins on all of them and the four estate boxes
+  — which are in no vocabulary and MUST refuse — top out at 0.453 against a 0.60
+  accept; the "You are in:" line is weaker —
   every candidate shares the prefix — so it is prefix-cropped and only
   decisive when line 2 reads "Playground"; any miss or disagreement REFUSES
   rather than guessing, because a wrong playground teleports the reset the
@@ -399,6 +458,19 @@ Perception → planning → keys, one tick at a time:
   entry does not preempt RESET (`BATTLE_ENTRY_STATES` excludes it), so the
   handler is the only place a fight can pause a running reset.
   Every completed RESET parks in IDLE with controls off.
+  **And it localizes to a playground even when the page would not read**
+  (FM-63): a reset reports DONE only after *Back to Playground* was clicked, so
+  the toon IS in a playground, and keeping the street graph is not a degraded
+  answer but a guaranteed wrong one — the playground-frame position reads
+  76-180 units off the street graph, PLAN_FAILED fires on every tick, and
+  RECOVER_LOCALIZATION escalates into another reset forever.
+  `MissionRunner._reset_landing_fallback` names the playground the current
+  graph hangs off (`playground_of`, injected, so the pure-state tests are
+  unaffected) whenever `result.reset_graph` is None; the book's own reading
+  still wins whenever it exists. The same episode is why a DEFERRED recovery is
+  not re-entered for `DEFER_RETRY_S` (1 s): an anomaly that is true on every
+  tick bounced off the deferring reset 16 times in 1.5 s, spending an
+  escalation each lap.
   **Any bot-driven book read must appear in the loop's `panel_blocked` term**
   (`progress_reader` / `gag_reread` / `init_runner`): an open book covers the F1
   panel, and a reader missing from that list makes the runner fail the mission
@@ -421,7 +493,28 @@ Perception → planning → keys, one tick at a time:
   gating on the coloured fill's width read an empty roster for every damaged cog
   and was the "blind from round 2" bug fixed 2026-07-27 (docs/COMBAT.md TODO 2).
   Every reference capture shows a cog at FULL health — never assume a reader
-  that passes them handles a damaged one; `ttbot/combat/combat_policy.py` (`ThrowSquirtPolicy` —
+  that passes them handles a damaged one.
+  **`find_panel` also asks WHERE, because colour+size+aspect is not enough to
+  tell a gag panel from a building** — FM-68, 2026-08-05, the day the bot won
+  21 fights in 90 seconds with no cog on screen. An orange façade on Punchline
+  Place is red-hued, 8.7% of the frame, 41% of its width and aspect 1.96, so it
+  passed every test the detector had; the runner entered BATTLE on it, the
+  coordinate exit fired 8 reads later, and a 0-round "win" banked a defeat
+  nobody fought — self-sustaining, because each phantom drops the runner into
+  ACQUIRING, where the coordinate lock is legitimately not ready, which is half
+  the entry condition. The battle UI is a **centred HUD block in the middle
+  band of the screen**; swept over all 63 959 recorded frames the clusters do
+  not touch (real panels |centre − 0.5| ≤ 0.004 and top 0.218-0.433; the 883
+  scenery blobs ≥ 0.055 and 0.000-0.068, plus one centred railing at 0.733), so
+  `PANEL_MAX_CENTRE_OFFSET` 0.05 and `PANEL_TOP_BAND` (0.15, 0.55) sit in open
+  space. Both hold at 16:9 as well as 4:3. The second layer is in
+  `battle_handler`: a fight NO frame of which ever carried a piece of the
+  battle UI (`combat_controller.battle_ui_evidence`, latched on the summary as
+  `saw_battle_ui`) is not a win — it still leaves BATTLE, but publishes no
+  report, no `battles_resolved` edge and no gag stock, so nothing downstream
+  can bank it. Deliberately NOT "rounds > 0": a real fight another toon
+  finishes while ours is choosing reports 0 rounds and still parses a cog
+  plate; `ttbot/combat/combat_policy.py` (`ThrowSquirtPolicy` —
   level-matched throw→squirt for one cog, RUN for 2+); `ttbot/combat/combat_actions.py`
   (fraction-calibrated clicks incl. `run_away`, dry-run-able);
   `ttbot/combat/combat_controller.py` (`run_battle`; **the battle EXIT asks whether the F1
@@ -548,7 +641,22 @@ Perception → planning → keys, one tick at a time:
   the game prints on the GENERIC and department forms — because the suit-name
   list alone cannot say "any cog" and snapped "The Cogs" onto "Big Wigs"
   (FM-24), and it is set **only** on an `ocr+snap`, since a guessed suit picks
-  the wrong street and arms homing on the wrong name; `claim_building` — the
+  the wrong street and arms homing on the wrong name.
+  **The WANTED card's own target line needed the same rule and did not have it**
+  (FM-71, live 2026-08-05): `_parse_target` ended `else: task.cog = body or
+  None`, so a body matching no plural, no suit, no department and no generic
+  word was kept VERBATIM as the cog — and `task_resolver`, unable to place it on
+  any street, fell through to "generic cogs: any street works". A card that came
+  back `raw_lines=["Box O' Crayons", 'No OK']` with **header confidence 0.0**, no
+  count and no progress bar was therefore published `supported=True` and spent
+  the whole `max_resets` budget on Loopy Lane hunting a task that does not exist.
+  That target vocabulary is CLOSED — every card the game prints there names a
+  suit, a plural, a department, the generic word or a building spec — so an
+  unmatched body is a failed READ, and `_parse_target(..., strict=True)` keeps
+  the text for the dashboard and sets `supported=False`. The asymmetry with the
+  `from:` caption is deliberate and tested: a RECOVER card whose source did not
+  read is still a real task, and a generic hunt is what most of them mean;
+  `claim_building` — the
   body lines above the recognised locations — now runs on COMPLETE and DELIVER
   cards as well as VISIT ones, without which every task handed in anywhere but
   Toon HQ resolved to "the card names nowhere to turn it in" (FM-25); and
@@ -915,7 +1023,15 @@ Perception → planning → keys, one tick at a time:
   corner, above and left of every icon a card can carry (63 blue px on the
   marked card, 0 on the other three), and it is checked BEFORE the parse because
   that card's "CATCH" header is in no vocabulary and `task_reader` reads it as a
-  confident, `supported=True` VISIT that nothing downstream would catch; and
+  confident, `supported=True` VISIT that nothing downstream would catch —
+  **but it only means "do not ACCEPT this", never "do not HAND IT BACK"**
+  (FM-64, 2026-08-05): a just-for-fun task the toon has FINISHED still turns in
+  for its reward, so `TaskPanelState.selectable` and
+  `IndoorUiActions.choose_task` both ask the panel's KIND and skip the refusal
+  on a `TASK_RETURN`. Live, a "Return to: 4 Pencil Pushers / HQ Officer,
+  Reward: 40 jellybeans" card was read perfectly (`kind=RETURN`,
+  `green_frac 0.729`, `just_for_fun` on 44 blue px) and refused on every trip
+  to Toon HQ until `--auto` parked the run; and
   **buy() never re-clicks an unread badge** — the cart digit is ~6 px and
   abstains often, so only a badge actually READ low is topped up, because an
   under-buy costs a second trip and an over-buy silently spends jellybeans that
@@ -1225,6 +1341,56 @@ Perception → planning → keys, one tick at a time:
   either — `render(bot_status=None)`, readouts live in the panel column.
   docs/DASHBOARD.md has the `--idle --inject-task` two-stage confirm workflow.
   `tools/graph_studio.py` (docs/GRAPH_STUDIO.md); `tools/replay_recording.py`.
+- **Unattended runs go through `tools/run_bot_supervised.py`, not through
+  `navigate_mission.py`** (2026-08-05). The thing that ends a night is not the
+  bot: it is the CLIENT. Three modals do it — *your internet connection ... has
+  been unexpectedly broken*, *Uh oh! ... failed to reconnect* (whose OK quits to
+  the launcher), and, the common one, **"Your Toon got sleepy and went to bed"**,
+  the AFK kick, which every honest stand-down the bot has walks straight into: a
+  parked toon stops moving, and a toon that stops moving is put to bed. The
+  supervisor runs the bot, watches the client every 5 s, and when it is no
+  longer in the world stops the bot (a dead client is no place to be pressing
+  keys), drives whatever is on screen back to a toon standing in a playground —
+  modal, launcher GO, title screen, picker, in any order, because the order is
+  the part no capture pins down — and starts the bot again, which IS the INIT.
+  The modal detector is about SHAPE, not about which modal: a big cream box
+  centred on a DARK screen with a blue OK disc low inside it, clicked at the
+  disc that was actually found. Keying on the backdrop was the first attempt and
+  it was wrong — the backdrop is the faded world, so the same dialog measured
+  backdrop saturation 209.7 on one capture and 7.1 on another. Swept over all
+  25 888 recorded frames it claims 931, every one a real modal or picker.
+  It also restarts a bot that has STOOD DOWN (`auto: standing down`,
+  `executor: task NOT acked`, `Parking in IDLE:`) and stayed that way for
+  7 minutes: nothing inside the process ever un-parks it, a fresh INIT clears
+  the repeat guard, and the world has moved on. Its own DPI-awareness call is
+  load-bearing — an unaware process reads the game's 822x656 window as 548x437
+  and every detector fails on a perfectly good screen.
+  **`TOON_CARD_FRAC` names WHICH toon, and it named the wrong one** (live
+  2026-08-05): the picker is a 3x2 grid, the fraction was measured on an
+  account whose only toon sat in the MIDDLE slot, and on a two-toon account
+  that same point is slot 2 — so a reconnect logged in as a fresh tutorial toon
+  with no tasks, no gags and no book, and the bot drove it. The bot's toon is
+  slot 1, top left. There is no cheap way to read a name off a card, so this is
+  a constant to change when the toon moves slots, guarded by a test that at
+  least asserts the click lands in the left column and top row of a real picker
+  capture. **`is_toon_picker` asked the same roster-shaped question and was
+  rewritten with it**: "the MIDDLE card is GREEN" held only because that
+  account's only toon sat in slot 2, and a reconnect that cannot see the picker
+  ends the night. It now asks the structural question — all SIX cells of the
+  3x2 grid are big saturated blocks (an occupied card or a `MAKE A TOON`
+  placeholder, both), on the flat blue sheet. Measured over all 137 806
+  recorded frames on the weakest of the six: the three real pickers on disk
+  score **0.739 / 0.745 / 0.828** and every other frame **<= 0.43** (closest:
+  a blue-tiled Cog HQ interior at 0.406), so `PICKER_MIN_CARD_SATURATION` 0.60
+  sits in the gap. Two of the sweep's three "false positives" turned out to be
+  pickers nobody had noticed in the ring recorder — one a previous reconnect,
+  one the `PLAY THIS TOON` rollover, both now fixtures.
+  **And a client that DIES leaves a launcher modal ON TOP OF GO**, so the
+  remembered GO fraction lands on a disabled window for ever ("Gadzooks! ...
+  crashed ... log in again?"). It is a Win32 message box, not game art, so
+  `dismiss_launcher_crash_dialog` answers it the Win32 way — find by title,
+  find the Yes button by text, post BM_CLICK — and `click_launcher_go` calls it
+  first. No coordinates to re-measure.
 
 Docs index: docs/MILESTONE.md (**the goal tracker — keep it updated**),
 docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
@@ -1275,18 +1441,128 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
-1. **Unstick recovery — landed offline 2026-08-02, WANTS A LIVE READ.**
+00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
+   2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot
+   could get it out: every option reads "current playground is unknown or
+   ungraphed" so `--auto` stands down and nothing drives; the AFK kick returns
+   the toon to the same zone; and the book's own Go Home detour reaches the
+   estate whose *Back to Playground* goes back to the zone it came from. What
+   DOES work, measured live: the Shticker book's map page is **clickable** —
+   one click on Toon Hall at client **(402, 252)** of an 800x600 frame
+   (frac `(0.5025, 0.4200)`) teleported the toon from the Speedway straight
+   into Toontown Central. That is the general escape from any zone the bot will
+   never graph, and `_ask_the_book_for_a_way_home` should use it instead of the
+   reset. Needs a click target measured per playground (only TTC's is known)
+   and the book-state care `BookResetMachine` already has. **Find out how the
+   toon got there first**, though: `ttc` has a tunnel to Goofy Speedway and
+   `street_playgrounds` deliberately skips it, so no planned route enters it —
+   and the answer is FM-67: an **unstick** episode in the playground walked the
+   toon through a tunnel nothing routed it to, the black screen read as a door
+   entry, and the door's NAMED interior was believed 89.8 units out of the
+   building. The named-door spawn check now catches the second half; whether
+   `unstick_recovery`'s growing arcs should respect the door/tunnel guard the
+   follower uses is the first half, and still open.
+
+0a. **A DECISION FOR THE USER, not a bug: the bot ran out of runnable tasks**
+   (live 2026-08-05, ~06:50, after it had autonomously finished a DELIVER, a
+   4x Pencil Pusher hunt and the HQ turn-in). With an empty task list it drives
+   to Toon HQ and is offered three cards:
+   *CHOOSE — Drop or: Lure, HQ Officer, Reward: Gag training*;
+   *WANTED (Just for fun!) — 5 Level 5+ Cogs, Anywhere*;
+   *WANTED (Just for fun!) — 10 Cogs, Anywhere*.
+   It refuses all three, correctly by its own rules — the first is a gag-TRACK
+   choice that `task_resolver` cannot route (and picking a track is a permanent
+   character decision nobody should make for you), the other two carry the
+   just-for-fun marker — so `--auto` parks and the supervisor restarts it into
+   the same lap. The two WANTED cards are the question: they are ordinary,
+   parseable, completable generic cog hunts, and the *stated* reason for the
+   just-for-fun refusal ("the bot has no way to complete one") is true of a
+   CATCH card and false of these. Letting them through means parsing marked
+   cards and leaning on `_task_card_is_routable` alone — which is the check
+   that actually answers the question — but it also spends a task SLOT on
+   something that does not advance the story, so it is the user's call, not a
+   fix to apply unattended.
+   **The bigger half of it is a GRAPH GAP, found 2026-08-05 and it is data, not
+   code.** Named door nodes per graph: sillystreet **43**, loopylane **30**,
+   punchlineplace **23** — and the TTC **playground 2**, `Toon HQ` and
+   `Gag Shop`. Everything else in the playground is ungraphed: the School
+   House, the Library, the Bank, the Clothing Shop, the Pet Shop, Toon Hall.
+   So a VISIT or DELIVER card naming one of them is unroutable. Watched live:
+   three consecutive HQ trips offered `VISIT Professor Wiggle`,
+   `VISIT Professor Pete` (Toontown School House) and a garbled cog card, all
+   refused, and `auto` parked on the repeat guard —
+   *"started 'Pick up a task from Toon HQ' 3 times and the task list never
+   changed"* — which is the guard working, not a bug. Graphing the remaining
+   playground doors (`tools/graph_studio.py`) closes that gap and needs no
+   code. **It is a SMALL win, though, not a priority** — only about two tasks
+   in the game ever send a toon to one of those buildings (user, 2026-08-06,
+   correcting an earlier note here that called it "the single highest-value
+   piece of work for task throughput"; that ranking was invented and no
+   measurement ever supported it). Check this BEFORE reading a quiet night as
+   a failure.
+
+0. **COORDS_LOST on a street is usually a WEDGE, and it goes straight to the
+   book reset** (live 2026-08-05, four times in an hour on Silly Street). The
+   pinned frames show the same thing every time: the toon is jammed against a
+   building and the camera has clipped *inside* the wall, so the F1 thought
+   bubble is off-screen and the panel reads nothing. `StallDetector` cannot
+   fire — it needs poses, and there are none — so the 10 s coords watchdog wins
+   and spends ~40 s on a teleport plus a re-plan to fix what
+   `unstick_recovery`'s jump-and-arc fixes in three seconds.
+   `ANOMALY_TARGET_STATE[COORDS_LOST]` pointing at RECOVER_STUCK (whose
+   ESCALATE is already the same reset) is the obvious change and it is one
+   line, but it is a change to the recovery CHAIN and wants a watched live run:
+   the same anomaly also fires for a joined battle (FM-15) and for a genuinely
+   blind panel, where wiggling is not wrong so much as pointless. Every reset
+   tonight recovered cleanly, so this is a cost fix, not a correctness one.
+   **Re-confirmed live 2026-08-05 and then measured, TRIED, and backed out.**
+   Two more of these on Punchline Place, both the identical pinned-frame shape
+   (blurred wall filling the screen, camera inside the geometry, position
+   frozen at `(308.5, 76.6)` for the whole window), so the diagnosis is not in
+   doubt; and `unstick_recovery` freed the toon on all six STALLED entries the
+   same hour, 3-6 rounds each, so the cheap answer works. The line was changed
+   and reverted for one reason: **21 tests use COORDS_LOST as their way IN to
+   RESET**, and it is the only anomaly that targets RESET, so rerouting it
+   leaves no anomaly reaching the state those tests are about
+   (`ResetEventTests`, `PlaygroundResetLocalizationTests`,
+   `DeferredRecoveryTests`, `ResetHandlerTests`, `ResetContextStampTests`,
+   `test_current_area`). That is a redesign of how the suite enters RESET, not
+   a one-line mapping change, and it is not the sort of thing to reshape
+   unattended for a throughput win. Whoever takes it should give RESET its own
+   test entry point FIRST — a direct `request_reset`, or a fixture anomaly —
+   and then move the mapping.
+
+0b. **A DECISION FOR THE USER: Punchline Place is graphed close enough to its
+   buildings that the follower's ordinary wander reaches them** (FM-72, live
+   2026-08-05, three incidents in ten minutes on the same leg — one wedge on a
+   building corner, two walks through an ungraphed door, all plain route
+   driving with no homing and no threats). Measured over every recorded DRIVING
+   tick, distance to the nearest graph edge: ttc median 2.4 / p90 15.1,
+   sillystreet 6.6 / 16.2, loopylane 8.1 / 16.9, **punchlineplace 9.5 / 23.0**;
+   and on Punchline the wander is SYMMETRIC (7 606 ticks left of the edge, 7 017
+   right; signed p10 −15.6, median +0.6, p90 +20.6), so it is not a steering
+   bias and not a Punchline-specific fault. ±15-20 units is simply this
+   follower's working envelope on every street, and Punchline's serpentine
+   corridor (x~300, x~454, x~526 weaving between building blocks) is drawn
+   inside it. Two fixes and both are yours to pick: **graph data** — move those
+   vertical runs toward the street centre and/or give the edges a `width` (only
+   the two tunnel-mouth edges carry one today), which is cheap and touches
+   nothing else; or **a cross-track term in the follower**, which is the
+   steering path and changes every street at once. The recoveries do handle it
+   today (~3 s for the wedge, ~15 s for the wrong door), so this is throughput,
+   not correctness.
+
+1. **Unstick recovery — landed offline 2026-08-02, LIVE-CONFIRMED 2026-08-05.**
    `ttbot/recovery/unstick_recovery.py` above: STALLED → RECOVER_STUCK → jump + forward +
-   growing alternating turns → escalate to the same reset as before. What no
-   offline test can settle is the part that touches the game: whether the
-   client hops on a HELD Ctrl or only on its rising edge (the handler pulses,
-   so it should hop either way — watch the toon, not the log), whether an arc
-   at walking speed actually frees the geometry the bot gets caught on, and
+   growing alternating turns → escalate to the same reset as before. It fired
+   six times in one supervised hour and freed the toon every time without
+   reaching the reset — 3 rounds / 50.3 units, 5 / 40.4, 4 / 47.1, 5 / 11.2,
+   2 / 14.0, 6 / 342.0 — so the client does hop on the pulsed Ctrl and an arc at
+   walking speed does free real street geometry. What is still unmeasured is
    whether `escape_units` 8 is the right line between "slid free" and "shuffled
-   in place". Every round prints one `unstick:` console line and the dashboard
-   state reads `RECOVERING - WEDGED, WIGGLING FREE`; a run that reaches RESET
-   anyway prints the give-up reason. `--no-unstick` restores the old
-   straight-to-reset behaviour if it makes things worse.
+   in place" (the 11.2-unit escape is the one to watch). Every round prints one
+   `unstick:` console line and the dashboard state reads `RECOVERING - WEDGED,
+   WIGGLING FREE`; `--no-unstick` restores the old straight-to-reset behaviour.
 1b. **Dead reckoning wants a live read** (landed offline 2026-07-28,
    docs/MILESTONE.md). Watch `reckon %` in the perf line on a real street leg: it
    says what share of ticks the bridge covered, and next to `coord-lock` it

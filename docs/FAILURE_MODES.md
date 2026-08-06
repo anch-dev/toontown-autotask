@@ -16,6 +16,789 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-74: the reset clicked the map page without opening the book, and the recovery of last resort failed — OPEN 2026-08-05
+
+**Live, and the log is unambiguous.** Between an `--auto` task-list refresh
+(which opens and closes the book itself) and a reset thirty seconds later:
+
+```
+auto: task 3 finished -- re-reading the list
+click open book (try 1) at screen=(773,605)      <- the REFRESH opens it
+click close book (try 1) at screen=(773,605)     <- the REFRESH closes it
+init: area=unknown laff=unknown gags=unknown tasks=1
+auto: starting Pick up a task from Toon HQ
+[1/1 ENTERING TUNNEL] pos=(34.9, 16.4) ... x20s
+executor: mission failed (tunnel entry never produced a zone transition ...)
+RESET requested: mission failed (...)
+click goto map page (try 1) at screen=(693,169)  <- straight to MAP
+click goto map page (try 2) at screen=(693,169)
+click goto map page (try 3) at screen=(693,169)
+executor: task NOT acked -- reset failed: book reset failed: could not reach map page
+```
+
+**There is no `click open book` between the reset request and the map-page
+clicks.** The recorded frame for that window shows the closed green "?" book
+icon in its corner and no book on screen, so the machine skipped its OPEN
+stage believing the book was already open — thirty seconds and a whole mission
+after the refresh had closed it. The reset then failed outright, the task was
+NOT acked, and the executor PARKED.
+
+This is the "the Shticker book's page is sticky state the bot neither reads nor
+normalises" gap in CLAUDE.md, but sharper: it is not a book left open by a
+killed run, it is the bot's own two book users disagreeing about whether the
+book is open *right now*.
+
+**Not traced to a line.** What is certain is the click sequence and the frame;
+what is not is which piece of state carried "open" across from the refresh.
+The next step is `BookResetMachine`'s stage entry — specifically whatever lets
+it start past OPEN — and the fix probably belongs with the same normalisation
+FM-43 gave the Settings page: *read what is on screen, do not remember*.
+
+**Severity:** recoverable but expensive. The very next reset succeeded and
+`--auto` picked the run back up, so this parks a task rather than ending a
+night — but a reset that fails is the recovery of last resort failing, and it
+happened once in ~25 minutes of productive running.
+
+**Its trigger is worth a look too**, and may be the same wedge family as FM-72:
+the mission it killed had failed with `tunnel entry never produced a zone
+transition` at the **Toon HQ door**, with the pose frozen at `(34.9, 16.4)`
+and `z = 4.024` — the toon standing ON the building's raised porch beside the
+doorway rather than in it, with a Party Planner NPC's dialogue up beside it.
+
+## FM-73: an NPC panel left up by a dead run blocks the book for ever, and no watchdog can reach it — OPEN 2026-08-05
+
+**Induced, then recognised.** The bot was restarted seven seconds after the toon
+walked into Toon HQ, so the fresh process INIT'd, read `area=Toontown Central`,
+planned `ttc -> Toon HQ (drive through)` and drove — while the toon was already
+inside, standing at the ToonTask **choice panel** with three cards on screen.
+My doing. But the state it landed in is reachable without me, and that is the
+entry worth keeping.
+
+What follows is a closed loop:
+
+```
+FSM DRIVING -> RESET anomaly=COORDS_LOST (coordinate lock lost for 10s)
+handler_defer: {"state": "RESET", "to": "DRIVING",
+                "reason": "the book icon is not in its corner"}
+Options phone in the book corner (battle forming?): the book cannot be opened yet
+... x45s ...
+mission: failed - coordinates lost for 45s while driving leg 1/1
+FSM FAILED -> RESET (requested: mission failed ...)
+[1/1 RESETTING - RETURN TO PLAYGROUND] pos=(27.2, 13.3)   <- for ever
+```
+
+The position is a stale ttc pose frozen for the whole episode; the real toon is
+indoors and the F1 bubble is not on screen at all. Every escape is closed:
+
+* the book corner shows the Options phone (the game will not serve the book
+  while a panel is up), so `BookResetMachine` holds — correctly, per FM-58,
+  once it has touched anything;
+* `npc_interaction` would happily work that panel, but it only runs in the
+  executor's INSIDE phase, and the mission never got there — there was no door
+  crossing for this process to see;
+* and the supervisor cannot help either: its stand-down markers are
+  `auto: standing down`, `executor: task NOT acked` and `Parking in IDLE:`,
+  none of which this prints, and a restart would inherit the same panel anyway.
+
+Clicking the panel's **Cancel** by hand cleared it instantly and the reset,
+the localization and the task loop all resumed on the next tick.
+
+**Why it is reachable unattended:** the supervisor kills the bot on any client
+hiccup, and the fail-safe crash the same night proves a run can die at an
+arbitrary moment. Die during an HQ or shop visit and the next run starts with
+a panel up.
+
+**The fix already has a precedent — FM-43's aftermath.** The Settings page left
+up by a killed run is *dismissed, not waited out*: `detect_settings_page` routes
+both `open_book` and the machine's SETTINGS stage to click its close X, checked
+BEFORE the corner gate, because dismissing is actionable where waiting is not.
+An NPC panel wants exactly the same treatment, and the readers exist —
+`indoor_ui.identify` already names `UI_TASK_CHOICE` / `UI_TASK_RETURN` /
+`UI_GAG_SHOP`, and `indoor_ui_actions` can click their Cancel. What it costs is
+a dependency from `book_reset` (deliberately light) onto `indoor_ui`, so the
+cleaner shape is probably the live loop's: recognise it where the mouse already
+lives and hand the reset a "screen cleared" edge.
+
+## FM-72: the follower wanders ±15-20 units off the corridor, and Punchline Place is graphed close enough to its buildings for that to cost — OPEN 2026-08-05
+
+**Three incidents in ten minutes of one supervised run**, all the same shape
+and all on Punchline Place's long leg (`punchlineplace -> waypoint beside dd`):
+
+* wedged on a building corner at `(441.4, 49.8)`, 11.8 units west of edge 8->9
+  (which runs x ~454); freed by `unstick_recovery` in 4 rounds / 47 units;
+* walked through an **ungraphed** door at `(285, 66)`, 15.0 units west of edge
+  6->7 (x ~300) -- twice, ~100 s apart. `RECOVER_DOOR` escalated both times
+  (`interior never became readable`) into a book reset. ~15 s each.
+
+Every one of them was plain route driving: `homing_locked False`, `threats 0`,
+`heading_bias 0`, `forward_allowed True`, keys `up` only. Not a homing lane
+(FM-14), not avoidance.
+
+**Measured over every recorded DRIVING tick, distance to the nearest graph
+edge**, with the FM-69 paren reads (which put the toon 650 units off) excluded:
+
+| graph | n | median | p75 | p90 |
+|---|---|---|---|---|
+| ttc (playground) | 47 149 | 2.4 | 7.7 | 15.1 |
+| sillystreet | 48 851 | 6.6 | 11.8 | 16.2 |
+| loopylane | 3 939 | 8.1 | 14.1 | 16.9 |
+| punchlineplace | 14 048 | 9.5 | 15.6 | 23.0 |
+
+And on Punchline the wander is **symmetric, not a bias**: 7 606 ticks left of
+the edge against 7 017 right, signed cross-track p10 −15.6 / median +0.6 /
+p90 +20.6.
+
+So this is not a Punchline steering fault and not a drift to one side. The
+follower simply does not hold a corridor tightly on any street -- ±15-20 units
+is its ordinary working envelope -- and Punchline's serpentine corridor (the
+route weaves x~300, x~454, x~526 between building blocks) is drawn close
+enough to the shopfronts that the envelope reaches them.
+
+**Two ways to fix it, and both are the user's call:**
+
+1. **Graph data** -- move Punchline's vertical runs toward the street centre,
+   and/or give those edges a `width` (only the two tunnel-mouth edges carry one
+   today). Cheapest, no code, no risk to other streets.
+2. **A cross-track term in the follower** -- which is the steering path and
+   would change every street's behaviour at once.
+
+Until then the recoveries do handle it: the wedge costs ~3 s, the wrong door
+~15 s. It is a throughput problem, not a correctness one.
+
+## FM-71: a garbled card became a runnable task, and the bot spent its whole reset budget on it — MITIGATED 2026-08-05
+
+**What the run published**, from the `--auto` option list after a task-list
+refresh:
+
+```
+init: option 'Defeat Cog No OK  |  Loopy Lane / No OK' | Task(
+  kind='DEFEAT_COG', cog='No OK', count=None, progress=None,
+  location=Location(all False), supported=True, confidence=0.399,
+  field_confidence={'header': 0.0, 'target': 0.399},
+  raw_lines=["Box O' Crayons", 'No OK'])
+  | generic cogs: any street works, chose a graphed street
+auto: starting Defeat Cog No OK  |  Loopy Lane / No OK
+```
+
+Every field says the card did not read. The header scored **0.0** — not a
+near-tie, no match at all. There is no count, no progress bar, and no
+recognised location. `"Box O' Crayons"` is a Toontown Central *building* and
+`"No OK"` is in no vocabulary the game prints on a WANTED card. And it ran:
+three resets on Loopy Lane, the whole `max_resets` budget, on a task that does
+not exist.
+
+**The mechanism is one line.** `_parse_target` ends:
+
+```python
+    else:
+        task.cog = body or None
+```
+
+so a target line matching no plural, no suit name, no department and no
+generic word is kept VERBATIM as the cog. `task_resolver` then cannot place
+`"No OK"` on any street, falls through to *"generic cogs: any street works"*,
+and picks a graphed one.
+
+**This is FM-28's lesson one card-kind over.** The RECOVER card's `from:`
+caption is believed **only on an `ocr+snap`**, precisely because a guessed suit
+picks the wrong street. The WANTED card's own target line never got the same
+treatment — and its vocabulary is *closed*: every card the game prints there
+names a suit, a plural, a department, the generic word, or a building spec.
+A body matching none of them is a failed READ, not an exotic cog.
+
+So `_parse_target` grew a `strict` flag, passed only from the WANTED/DEFEAT
+branch: the text is still kept (the dashboard should show what was read) but
+`supported` goes False, `_task_card_is_routable` refuses it, and `--auto`
+takes the next runnable option. The asymmetry is deliberate and tested — a
+RECOVER card whose source did not read is still a real task, and a generic
+hunt is what most of them mean.
+
+**Still open:** *why* the card read that way. No frame of the book page
+survived in the ring recorder (page-title score peaks at 0.36 against the 0.60
+accept on every keyframe kept), so whether this was a VISIT card whose header
+failed, a mis-cropped poster, or a page caught mid-draw is unknown. The guard
+above makes the outcome safe either way; a capture of the offending page would
+make it diagnosable.
+
+## FM-70: 12% of all ACQUIRING episodes end in "no coordinate lock within 15s" — and it fails the task — OPEN 2026-08-05
+
+**Found by chasing the wrong thing, which is worth recording.** Live, a task
+died with `no coordinate lock within 15s on leg 1/3` and the executor PARKED.
+The frame said why: the zone-loading splash, the gold *"MISTER MAN starring
+in… THE PLAYGROUND"* card the game draws after the reset's teleport. Measured
+on that recording it was up for **15.86 s** against a 15 s budget — the runner
+has no idea it is a loading screen (it is 84.6% warm gold, not black), so the
+reacquire clock ran through it. Same class as FM-12 / FM-22: a screen the
+bot's own reset caused, charged against the bot.
+
+**But the splash is not the story.** Two measurements changed the picture.
+
+*One:* gold fraction alone cannot recognise it. Swept over all 137 806
+recorded frames the histogram runs 0.0 → 0.9 continuously, and the frame
+scoring **0.927** in `mission_state BATTLE` is a top-down battle camera on
+cobblestone pavement. 514 frames clear 0.9. A splash detector needs a second
+gate (smoothness, the progress bar, the absent HUD) and none of them is
+measured yet.
+
+*Two — and this is the finding:* the distribution of ACQUIRING episode
+durations over every recording is **censored at the timeout**.
+
+| seconds | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| episodes | 49 | 60 | 54 | 5 | 7 | 13 | 7 | 3 | 2 | 3 | 2 | 1 | **20** | **8** |
+
+163 of 234 episodes finish inside 2 s; a thin tail runs 3-13 s; and then
+**28 pile up at 14-15 s**, which is the shape of a distribution that was cut
+off rather than one that ended. **28 of 234 (12%) of all reacquires fail the
+mission.**
+
+Of those 28, exactly **one** is the loading splash (peak gold 0.845); the rest
+peak at 0.0-0.6, i.e. ordinary world frames. So the splash is ~3% of the
+problem and the other 97% is the coordinate reader failing on a panel that is
+on screen.
+
+**What the reader was doing during them** (`coords.rows_found` vs `parsed`,
+over the 5 774 informative ticks — older recordings predate the column):
+
+| rows_found, parsed | ticks | meaning |
+|---|---|---|
+| 0, 0 | 3 141 | **no rows at all** -- the bubble is not in the ROI (FM-51's shape) |
+| 2,2 / 2,1 / 1,1 / 3,2 / 2,0 / 1,0 | 2 490 | structure found, too few rows for a lock |
+| 3,3 / 4,4 / 4,3 | 132 | enough rows -- not these ticks |
+
+And the values MOVE across such an episode (`17.000` → `29.586` → `35.823` →
+`45.212`), so the toon is driving, not wedged: the panel is there and partially
+legible for fifteen seconds without ever giving the lock enough rows.
+
+**The half of it that IS fixed: the relocation search could not see its own
+trigger.** Split the 13 timed-out episodes by what the reader saw and they are
+bimodal — 7 where the window found NOTHING for the whole 15 s, and 6 where it
+found rows on essentially every tick and still never locked:
+
+```
+recording                 dur  ticks  zero-row  max rows
+20260805-063448-flight   15.0    446       446         0
+20260805-071019-flight   15.0    443         0         3
+20260805-084029-flight   15.0    445         0         3
+20260805-084029-flight   14.9    444         0         4
+```
+
+In that second group the parsed keys are stuck on `('x', 'y')` for hundreds of
+ticks and the occasional four-row sample reads `z = 323.327` — a height of 323
+is not a height, it is a **row shift**: the window has slid so only the bubble's
+lower rows are inside it, and the reader keys them top-down as x, y, z, H.
+
+`CoordinateReader.read` reset its relocation streak on **any parsed row**:
+
+```python
+if self._rows(result) or not self.relocate:
+    # Any row at all means the window is still over the panel ...
+    self._misses = 0
+```
+
+A half-clipped panel parses two rows every tick, so `_misses` never reached
+`RELOCATE_AFTER` (10), `_maybe_relocate` never ran, and the window was never
+corrected. The comment's reasoning is right about FM-4/FM-42 (the row is
+THERE, the value is refused) and wrong about a window that cannot see the
+panel — and FM-45 already added the field that tells them apart,
+`DetectionResult.baselines`, which counts rows the detector found STRUCTURE
+for whatever became of their values. The streak now starts when
+`len(baselines) < ADOPT_MIN_ROWS`.
+
+**Measured, replaying the real reader over the recordings** (frames with a
+lockable read, i.e. >= 3 parsed rows, and how many times the window moved):
+
+| recording | frames | lock old | lock new | relocations old → new |
+|---|---|---|---|---|
+| 20260805-063448-flight | 2 048 | 1 263 | 1 263 | 0 → 0 |
+| 20260805-065229-flight | 2 592 | 1 098 | 1 104 | 1 → 1 |
+| **20260805-071019-flight** | 1 610 | **20** | **741** | 0 → **1** |
+| 20260805-082630-flight | 1 553 | 237 | 415 | 1 → 1 |
+
+37x more lockable frames on the worst recording, from ONE extra relocation,
+and the healthy recordings are untouched — no thrashing, which was the risk.
+
+**The other 7 episodes are DIAGNOSED but not fixed, and the obvious fix is a
+trap.** Live 2026-08-05, a second mission died the same way
+(`coordinates lost for 45s while driving leg 2/3`). The frame settles it: the
+bubble is **plainly legible on screen** — `(-147.305, 26.400, 0.025)
+H: 189.631` — but it has drifted below the calibrated window, so `rows_found`
+is 0 for the whole 45 s. That is what the relocation search exists for
+(FM-51), and it ran ~45 times without adopting anything. Why:
+
+* `find_panel_candidates` DOES find it, exactly: box `(404, 149, 521, 268)`;
+* the detector reads **0 rows** from that box, so it never clears
+  `ADOPT_MIN_ROWS` and the window is never moved;
+* and it is not the box — every tighter crop around the numeric rows reads 0
+  too.
+
+It is the SCALE. The panel is a billboard over the toon's head, so a camera
+further away renders it smaller:
+
+| | median glyph height | baselines |
+|---|---|---|
+| healthy calibrated panel | **15 px** | 4 |
+| this drifted bubble | **9 px** | 7 |
+
+Nine-pixel glyphs are below what the digit bank resolves. The structure is all
+there (7 baselines, including the Zone / Ver / District lines the calibrated
+ROI excludes) and not one value parses.
+
+**Upscaling the crop before detection is the obvious remedy and it produces
+CONFIDENTLY WRONG NUMBERS**, which is the one direction this reader must never
+go:
+
+| scale | reads | truth |
+|---|---|---|
+| 1.0 | nothing | `(-147.305, 26.400, 0.025) H: 189.631` |
+| 1.5 | `26.400`, `168.631` | H is 189 |
+| 2.5 | `147.305`, `0.025`, `169.631` | **minus dropped**, H is 189 |
+
+A dropped sign mirrors the toon across an axis and nothing downstream can tell
+(FM-42); a wrong heading is worse than no heading. So nothing was shipped.
+
+**What it needs is a capture, not more thought.** These are 9 px glyphs in a
+recording JPEG, and recorded frames are lossier than what the bot sees — the
+standing warning in this repo, and the reason the numbers above cannot settle
+whether a lossless small bubble would upscale correctly. The next step is a
+LOSSLESS capture of a small-rendered panel (`--record` while the camera is
+pulled back), and only then a decision between rendering the digit bank down
+to 9 px and upscaling with a margin test strict enough to abstain rather than
+guess.
+
+**Also still open:** the splash, a real but minor contributor (1 of 29), which
+needs a measured second gate before any detector for it is trustworthy.
+
+## FM-69: X's opening `(` read as a leading `1`, putting the toon 1 000 units off its own street — MITIGATED 2026-08-05
+
+**Live on Punchline Place, and it is a one-pixel coin flip.** The bubble read
+`(433.400`; the reader reported **`1433.400`**. Two frames 94 ms apart of the
+identical on-screen `(425.456` came back `1425.456` and `425.456` — so this is
+not a rendering accident, it is a threshold sitting exactly on a boundary.
+Both frames are kept as fixtures
+(`reference_ui/coords/fm69_paren_read_as_one.png` and
+`…_same_number_read_right.png`) because the synthesizer in
+`tests/test_coordinate_detector.py` rasterises too evenly to reproduce it.
+
+**The mechanism.** `_numeric_row_slots` builds its digit candidates from the
+row with two shape tests: `0.68 * typical_height <= h <= 1.20 * typical_height`
+and `w / h <= 1.15`. Measured on those frames the glyphs are
+
+| glyph | w | h |
+|---|---|---|
+| digits (incl. a real `1`, from `H: 114.757`) | 4–12 | 13–15 |
+| X's opening `(` | 5 | 18 |
+| z's closing `)` | 5 | 18–19 |
+
+The paren's aspect is 0.28, well inside `<= 1.15` — narrower than a digit, not
+wider — so only the height ceiling stands between it and the digit run. And
+`typical_height` is the **median of every glyph in the ROI**, which came out
+**15** on one frame and **14** on the other: `1.20 x 15 = 18.0` admits an 18 px
+paren, `1.20 x 14 = 16.8` rejects it. Admitted, it sits one pixel left of the
+leading digit — inside the integer walk's `gap > 5` cut — and the digit bank
+matches a narrow vertical bar as `1`.
+
+Worse, the sign logic never gets to object. FM-42's paren evidence is gathered
+from a window `0-4 px` left of the **first integer digit**, and consuming the
+paren AS a digit moves that cursor past it: the window then looks at empty
+paper and reports a confident "positive".
+
+**The fix is the invariant the height is not: a digit sits ON the baseline.**
+On every one of those frames every digit's bottom lands exactly on the row
+baseline (deviation 0) while both parens hang **4 px** below it, so
+`DIGIT_MAX_DESCENT_FRAC` (0.15 of the typical height, floored at 2 px) drops
+them from the digit list without touching the `flank` the sign window reads.
+
+**Why it mattered more than a wrong number.** The bot drove Punchline Place
+believing `x = 1433` on a graph whose nodes span `x = 0.4 … 786`, so every
+steering decision on those ticks pointed at a target 650 units in the wrong
+direction, and two stalls followed within 30 s (both recovered by
+`unstick_recovery`, which is the only reason the run survived to show the
+symptom).
+
+**Measured over all 63 959 recorded frames**, old rule vs new:
+
+| | frames |
+|---|---|
+| read changed | 1 837 |
+| …of which the change is exactly a dropped leading `1` | **1 726** |
+| x rows that abstained before and now parse | **111** |
+| x rows LOST | **0** |
+| any other coordinate key touched (y / z / h) | **0** |
+
+The gains are the other half of the same fault: with a fourth "digit" in the
+integer run the row sometimes failed its slot or margin test outright and
+abstained.
+
+**The falsification the count alone cannot give.** A dropped leading `1` that
+was REAL would make the position series less physically continuous, not more.
+Over `20260805-134555-flight` (1 236 consecutive parsed x reads):
+
+| | old | new |
+|---|---|---|
+| consecutive-frame jumps > 200 units | 64 | **9** |
+| mean consecutive-frame jump | 51.96 units | **4.93 units** |
+
+A toon walks 20.5 units/s at ~30 fps, so ~5 units per parsed pair is the
+honest number and ~52 was the fault printing itself.
+
+## FM-68: the bot "won" 21 fights in 90 seconds without a cog on screen — MITIGATED 2026-08-05
+
+**The shape.** Live on Punchline Place, immediately after a real fight ended:
+
+```
+combat: battle over after 0 round(s) (coordinates readable x8)
+executor: battle done, defeats 9/5
+executor: believed done -- verifying against the book
+executor: BATTLE during verification -- deferring the check
+progress: 4/5
+combat: battle over after 0 round(s) (coordinates readable x8)
+executor: battle done, defeats 10/5
+```
+
+…and so on to **26/5**, one lap every four seconds, until the run was stopped.
+Unbounded: nothing in the loop ends it.
+
+**Ground truth first.** The pinned frame for every one of the 21 `battle_start`
+events shows the toon standing still on the street with the F1 bubble plainly
+readable and no battle UI anywhere. What `find_panel` matched, on all of them
+identically, is `(462, 0, 331, 169)` — **the orange building façade in the
+top-right corner of the screen**.
+
+**Why the detector accepted it.** `find_panel` asks for a red-hue blob with
+`area >= 1.5%` of the frame, `w >= 35%` of its width, and aspect in 1.9–2.9.
+The façade is 331x169 → aspect 1.96, width 0.41, and that is the whole test.
+
+**Why it repeated for ever.** The battle signal is
+`not fix.real_ready and not black and is_battle_frame(frame)`. After each
+phantom "win" the runner re-enters ACQUIRING, where `real_ready` is legitimately
+False until the smoother relocks — so the next frame of the same building fires
+the same signal. Phantom win → ACQUIRING → phantom win. The executor's VERIFY
+book read *did* complete every lap and *did* say `4/5`, but it was deferred by
+the next phantom before it could correct the tally, so the count only ever went
+up.
+
+**Two layers landed, and both are needed.**
+
+1. `combat_vision.find_panel` — the entry gate; see below.
+2. `combat_controller.battle_ui_evidence` + `BattleSummary.saw_battle_ui`, and
+   `BattleHandler` refusing to call a fight a WIN when no frame of it ever
+   carried a piece of the battle UI. It still leaves BATTLE (there is nothing
+   to fight) but publishes nothing: no `BattleReport`, no `battles_resolved`
+   edge, no gag stock folded back from a bag that was never read. This is the
+   layer that stops the *damage* whatever fools the detector next, and it is
+   deliberately NOT "rounds fought > 0" — a real fight another toon finishes
+   while ours is still choosing legitimately reports 0 rounds, and it still
+   parses a cog plate. Measured on the FM-68 frames: zero of the seven pieces
+   of evidence, ever; on the reference `Waiting for other Toons` box — the
+   emptiest legitimate battle frame there is, with no panel and no grid — a cog
+   plate and a round timer.
+
+**A regression IN that second layer, found live the same night and fixed.**
+`saw_battle_ui` was latched on the **BattleMachine**, and FM-58's
+unresolved-fight retry builds a NEW machine (`self._machine = None`) — so each
+retry threw away what the earlier attempts had seen:
+
+```
+combat: round 1: gag THROW[1]
+combat: round 2: gag SQUIRT[1]          <- a REAL fight, two gags thrown
+combat: no phase progress, giving up
+battle: unresolved ... (attempt 1/3) -- re-entering the fight loop
+combat: no phase progress, giving up
+battle: unresolved ... (attempt 2/3) -- re-entering the fight loop
+combat: battle over after 0 round(s) (coordinates readable x8)
+battle: no battle here (...) -- nothing banked      <- a real defeat, lost
+```
+
+Attempt 3 was built after the fight was already over, saw nothing, and the
+guard refused a win that had been earned. The latch now lives on the HANDLER
+and is folded up out of each machine before anything can discard it — the same
+reason `unstick_recovery` counts its rounds per EPISODE rather than per entry.
+The cost was bounded (the VERIFY book read overrides the tally, which is
+exactly why the executor does not trust its own count), but it was a defect in
+the fix rather than in what the fix was for, and the test for it asserts the
+discrimination: with the handler latch the fight banks 1, with a machine-only
+latch it banks 0 and reports "no battle here".
+
+## FM-67: a door that NAMES its interior was believed 90 units out of the building — MITIGATED 2026-08-05
+
+**This is how the toon got into FM-66's trap**, found by working backwards
+through the per-run INIT lines: the last run that read
+``area=Toontown Central / Playground`` was ``bot-20260805-081015-004``, the
+next one read ``area=unknown``, so the zone changed inside that run. Its log:
+
+```
+ANOMALY STALLED -> RECOVER STUCK: soft stall: 0.7 units moved in 15s (floor 3)
+unstick: round 1/6 at (53.5, 0.0) -- jump + forward, left for 0.35s
+...
+executor: through the door -- taking over indoors; could be toonhq at (-4.5, -16.7)
+executor: the door leads to toonhq (read 1.0, 73.1; 1 read(s)) -- walking to the NPC
+Plan refused: cannot plan on toonhq: Position is 51.9 units from the navigation graph
+ANOMALY PLAN_FAILED -> RECOVER LOCALIZATION: position 51.9 units off toonhq
+```
+
+An unstick episode in the playground walked the toon somewhere it was not
+routed to; a black-screen transition followed and was read as "through the
+door"; and the door **names** its interior, so `toonhq` was adopted on a pose
+**89.8 units** from its recorded doormat. Every plan after that was off-graph.
+
+**Why the check was missing, and why it was nearly right.**
+`indoor_visit.match_interior` returned a lone candidate unconditionally, with
+the reasoning written out in its docstring: *a door that names its interior has
+already answered the question, and no coordinate read should be able to talk
+the bot out of it*. That is correct against the noise it was defending from --
+a good Toon HQ visit reads **8.5** units from the recorded spawn, and a marginal
+frame after a zone change plus a camera change is exactly the read that should
+not win an argument with the graph. What it did not anticipate is the pose
+disagreeing by two orders of magnitude, which is not an argument about which
+room -- it is the toon not being in the building.
+
+So the named answer still wins every argument a real read can start, and loses
+only past `NAMED_DOOR_MAX_SPAWN_DISTANCE` (40 units), which sits between the
+8.5 a good visit reads and the 89.8 the bad one did. A refusal there is FINAL:
+the visit parks, and with `give_up_s` armed it escalates into the reset the
+indoor pipeline already has.
+
+**A test was passing for the wrong reason and this exposed it.**
+`test_an_unidentifiable_interior_parks_for_the_user` fed one bogus pose and
+then let `_tick`'s default (0, 0) -- 17 units from Toon HQ's doormat, a
+perfectly good read -- through on every later tick. Under the old rule the
+interior was adopted before the bogus pose was ever seen, so the assertion held
+without testing anything. It now feeds the far pose throughout.
+
+**Still open:** the unstick episode that started it. Growing alternating arcs in
+a playground can walk the toon into a tunnel nothing routed it to, and the
+Goofy Speedway tunnel is one of those (see FM-66). Worth a look at whether
+`unstick_recovery` should respect the door/tunnel guard the follower uses.
+
+## FM-66: the toon reached Goofy Speedway and NOTHING in the bot could get it out — PARTLY MITIGATED 2026-08-05
+
+**The shape.** The toon ended up in **Goofy Speedway** (zone 8000). Every lap
+from then on, for as long as the run was left alone:
+
+```
+init: area=unknown laff=27 / 27 gags=T3:1 S3:3 tasks=1
+init: option 'Pick up a task from Toon HQ  |  UNAVAILABLE' | current playground is unknown or ungraphed
+auto: standing down -- nothing on the task list can be run
+```
+
+**Why nothing recovered it.** This is a dead end no watchdog can reach:
+
+* every option is unavailable, so `--auto` stands down and no mission is
+  driven; nothing drives, so no detector fires;
+* the AFK kick does not help -- logging back in returns the toon to the same
+  zone, so the supervisor's reconnect just re-enters the trap;
+* and the book cannot help either. The Speedway's map page draws **only
+  "Go Home"** (`has_back_to_playground` False -- correctly: the toon IS in
+  that zone's playground). The existing Go Home detour therefore fires, reaches
+  the estate... and *Back to Playground* from the estate returns the toon to
+  the playground it came FROM, which is Goofy Speedway. The detour is a loop.
+
+**What landed.** Two things, and they stop the bleeding rather than fix it:
+
+* `navigate_mission._ask_the_book_for_a_way_home` -- a survey that names no
+  graphed playground now asks for a reset instead of silently standing down,
+  bounded at `MAX_LOST_SURVEY_RESETS` (2) per process, after which it says
+  ``the book still says <where> after 2 teleports home - a human is needed``
+  rather than looping;
+* `auto_pilot.require_full_survey` -- the lap after such a teleport must be a
+  full SURVEY, not a REFRESH. A refresh never reads the "You are in:" box, so
+  the first version teleported correctly and then reported `area=unknown`
+  anyway;
+* and `BookResetMachine.force_go_home` (armed from the reset context via
+  `BookResetHandler.GO_HOME_MARKERS`), for the case where Back to Playground IS
+  drawn but would land in the same unusable zone. Not what saved this one --
+  the Speedway draws no such button -- but the same trap one zone over.
+
+**What actually gets a toon out, measured live: the MAP TELEPORT.** The
+Shticker book's map page is clickable -- clicking a playground on the map image
+teleports there. From the Speedway, one click on Toon Hall at client
+**(402, 252)** of an 800x600 frame (frac `(0.5025, 0.4200)`) put the toon in
+Toontown Central immediately. That is the general escape from any zone,
+including every neighbourhood the bot will never graph, and it is what this
+recovery should use instead of Go Home.
+
+**Still open**, and the reason this is only PARTLY mitigated:
+
+1. the map teleport is not implemented -- it needs a click target measured per
+   playground (only TTC's is known) and the same book-state care the reset
+   machine already has;
+2. **how the toon got to Goofy Speedway is unknown.** `ttc` has a tunnel to it
+   and `task_missions.street_playgrounds` deliberately skips it (not graphed),
+   so no route the planner builds should ever enter it -- but something walked
+   the toon through. A wandering recovery (unstick's arcs, a localization
+   wiggle, the door guard's forward veto) getting close enough to a tunnel
+   mouth is the obvious suspect and worth a look before the map teleport is
+   built: a bot that cannot enter the trap does not need the ladder.
+
+## FM-65: a reset during the Toon HQ pickup killed the task with a Python error — MITIGATED 2026-08-05
+
+**The shape.** Live, `--auto`, on a lap of the "go and get a task" visit:
+
+```
+executor: task NOT acked -- cannot re-plan after reset: 'NoneType' object has no attribute 'kind'
+auto: task failed (cannot re-plan after reset: ...) -- re-reading the list
+```
+
+**"Pick up a task from Toon HQ" is a SYNTHETIC option and carries no task.**
+`bot_init.hq_pickup_option` sets `task=None` deliberately -- there is no card
+for "go and get a card" -- so the executor legitimately runs a real plan with
+`self.task is None`. Everything downstream coped with that except
+`_after_reset`, which re-plans by RE-RESOLVING the task: `task_resolver.resolve`
+was handed None and reached for `task.kind`.
+
+Two things were wrong, and the second is the one that matters. The task failed
+when it did not have to -- the reset had left the toon in the very playground
+the Toon HQ door is in, so the visit was one re-plan away from resuming. And it
+failed *loudly and wrongly*: a Python `AttributeError` on the dashboard, a spent
+`auto` lap, and a `_park_failed` for what is really "I have nothing to re-plan
+from".
+
+`offer_plan` now carries the `ResolvedDestination` START already built, and
+`_plan_task` uses it whenever there is no task to resolve; with neither, it
+raises the ordinary `UnsupportedTaskError` and parks with a sentence instead of
+a traceback. The destination is only consulted for a task-less plan -- a real
+task is still re-resolved fresh, because where it points can depend on where
+the toon now is.
+
+**Verification.** `tests/test_task_executor.py` covers both halves, and the
+first one was checked against the unfixed code: it fails there with
+`cannot re-plan after reset: None`, the same shape as the live line.
+
+## FM-64: the finished task could not be handed in, because it was marked "Just for fun!" — MITIGATED 2026-08-05
+
+**The shape.** `--auto`, live, after the bot had just finished a 4x Pencil
+Pusher hunt on its own. The next card was its turn-in:
+
+```
+auto: starting Complete HQ Office  |  Toontown Central / Toon HQ
+executor: indoors -- walking to the NPC in toonhq
+NPC: no task chosen: none of the 1 card(s) are selectable (all just-for-fun)
+executor: back outside -- the visit is over
+auto: task 2 finished -- re-reading the list
+init: option 'Complete HQ Office  |  Toontown Central / Toon HQ'      <- unchanged
+...
+auto: park -- started 'Complete HQ Office' 3 times and the task list never changed
+```
+
+**The frame** (`assets/reference_ui/indoor_ui/task_panel_return_just_for_fun.png`)
+is the whole story: the HQ Officer asks *"Got a ToonTask to turn in?"*, and the
+panel holds one pale-green COMPLETE card — *Return to: 4 Pencil Pushers /
+HQ Officer, Toon HQ, Any Street, Any Neighborhood, Reward: 40 jellybeans* —
+with a **Choose** button. And in its top-left corner, in the small blue
+handwriting the reader is calibrated for, *Just for fun!*.
+
+Everything read it correctly. `detect_task_panel` returns
+`kind=RETURN`, one offer, `green_frac 0.729`, `just_for_fun True` on 44 blue
+pixels. What was wrong was the RULE.
+
+**"Just for fun!" is a reason not to ACCEPT a task, never a reason not to hand
+one back.** The marker means the task cannot advance the toon's story, so the
+bot must not take one on (it parses as an ordinary supported task, and nothing
+downstream would catch it — that is why `is_just_for_fun` exists at all). On a
+RETURN panel the work is already DONE and Choose collects the reward. The two
+screens get opposite leniencies everywhere else in this stack —
+`npc_interaction` takes a hand-in unparsed and unjudged precisely because
+refusing one strands the bot in front of the NPC it crossed town for — and
+`TaskPanelState.selectable` was the one place that applied the CHOICE rule to
+both. `IndoorUiActions.choose_task` carried the same refusal a second time,
+below it.
+
+Both now ask the panel's kind: on `TASK_RETURN` every card is selectable and
+`choose_task` clicks it. `TaskOffer.selectable` is untouched — it is per-card
+and cannot see which screen it is on.
+
+**Verification.** The live frame is committed as a golden;
+`tests/test_indoor_ui.py` asserts it is a RETURN panel whose marked card IS
+selectable, and — the half that matters just as much — that the marked cards on
+`task_selection_screen.png` (a CHOICE panel) are still refused.
+
+## FM-63: the reset landed in the playground, the page would not read, and the run planned against the street it had left — MITIGATED 2026-08-05
+
+**The shape.** Live, `--auto`, a Pencil Pusher hunt on Silly Street. A
+COORDS_LOST watchdog escalated into the book reset; the reset ran, clicked
+*Back to Playground*, and the toon was teleported to Toontown Central. The
+console then said
+
+```
+location: templates could not read the map page (the reset path never runs OCR)
+reset: parking in IDLE, no graph swap (playground unknown (no location reading))
+executor: reset 1/3 -- resuming Silly Street: defeat 4x Pencil Pusher from the playground
+Leg 1/2: sillystreet -> waypoint beside dg
+```
+
+and from there the run never recovered:
+
+```
+DRIVING -> RECOVER LOCALIZATION  PLAN_FAILED  position 76.5 units off sillystreet (max 45.0)
+DRIVING -> RECOVER LOCALIZATION  PLAN_FAILED  position 92.9 units off sillystreet
+DRIVING -> RECOVER LOCALIZATION  PLAN_FAILED  position 94.0 units off sillystreet
+... x16 in 1.5 s ...
+```
+
+**The frame settles it** (`recordings/20260805-034718-flight/rec_40475296.jpg`):
+Toon HQ, the Pet Shop, the library, Fisherman Freddy — the toon is standing in
+the Toontown Central playground while the runner plans in `sillystreet`'s
+coordinate frame. This is FM-10 exactly, reached through a hole FM-10's fix left
+open: the graph swap is driven by the book's "You are in:" reading, and nothing
+happens when that reading fails.
+
+**Three defects, and each one alone was enough.**
+
+*1. The location reader had never read a STREET.* `read_location_by_template`
+scales its candidates to the strip's HEIGHT (`RenderedLineReader.
+whole_line_score`, ±16%), which assumes the strip spans the font's full
+ascender-to-descender extent. `_location_line_strips` splits lines on rows
+carrying more than 2% of the ROI width in ink — and a lone descender is under
+that. Measured on the failing frame: "Playground" (descenders 'y' *and* 'g',
+0.032–0.048 per row) keeps its whole 16-row band; "Silly Street" (one 'y',
+0.008–0.016) is cut at the baseline and comes back 12 rows. Every template is
+then rendered a third too small, and the answer scored **0.311 and eighth**,
+behind "Elm Street" at 0.649, against a 0.60 accept — refused. Swept over every
+distinct location box in `recordings/` (12 of them, hand-read):
+
+| box | height-scaled | width-scaled |
+|---|---|---|
+| Playground (x7) | 0.928 | 0.928 |
+| Silly Street | 0.311 | **0.908** |
+| Loopy Lane | 0.377 | **0.881** |
+| "your estate" (x4, must refuse) | 0.344–0.453 | 0.451–0.453 |
+
+The fix is `book_reset._scaled_line_score`: the strip is cropped to its ink
+COLUMNS, so its WIDTH is trustworthy where its height is not — render once at a
+reference height, solve for the height that makes the template as wide as the
+strip, and try a few scales either side. Nothing else changes: the coverage
+penalty and the padded `TM_CCOEFF_NORMED` match are `whole_line_score`'s. The
+estate boxes still refuse, which is the direction that matters — a widened
+search is exactly how a matcher starts finding words that are not there.
+
+*2. A completed reset with no reading kept the street graph.* That is not a
+degraded answer, it is a guaranteed wrong one: the reset reports DONE only after
+*Back to Playground* was clicked, so the toon IS in a playground, and the
+playground-frame position reads 76–180 units off the street graph on every tick
+forever. `MissionRunner._reset_landing_fallback` now names the playground the
+current graph hangs off (`task_missions._playground_of`, injected as
+`playground_of` so the pure-state tests are unaffected) whenever the handler
+could not. The book's own reading still wins whenever it exists.
+
+*3. A permanent anomaly plus a DEFERRING recovery is a frame-rate spin.* FM-58
+made the book reset hand the tick back when the corner will not serve the book.
+An off-graph position is true on *every* tick, so DRIVING handed it straight
+back: RECOVER_LOCALIZATION → (budget spent) ESCALATE → RESET → DEFER → DRIVING,
+16 complete laps in 1.5 s, each spending an escalation that `LocalizationRecovery`
+only refills after 60 s of normal driving. `DEFER_RETRY_S` (1.0 s) throttles the
+re-entry: the runner holds in the driving state instead. Nothing is lost by
+waiting — the anomaly is still latched, detectors still run, battle entry is
+checked above the dispatch — and the states that hide the book icon (a battle
+forming, a door fade, the reward screen) are precisely the ones that clear on
+their own given the second the loop was otherwise burning.
+
+**Verification.** `assets/reference_ui/return_to_pg/map_page_on_silly_street.png`
+and `map_page_at_the_estate.png` are the two frames, committed as goldens;
+`tests/test_book_reset.py` asserts the street reads and the estate still
+refuses, and `tests/test_mission_integration.py` covers the landing fallback
+(and that it never overrides a real reading) and the defer throttle.
+
 ## FM-58: the reset waits for a book the battle is hiding, and nothing fights the battle — MITIGATED 2026-08-05
 
 **The shape.** Every recovery the bot has escalates into the book reset, and the

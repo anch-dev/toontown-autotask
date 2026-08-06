@@ -31,6 +31,12 @@ DEFAULT_FONT = FONTS / "impress-bt.ttf"
 TEMPLATE_CHARACTERS = "0123456789"
 NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
+# How far below its row's baseline a component may hang and still be offered
+# as a digit slot, as a fraction of the ROI's typical glyph height.  Digits sit
+# ON the baseline; X's `(` and z's `)` hang ~4 px (0.27 of a 15 px glyph)
+# under it.  See _numeric_row_slots -- this is FM-69's whole fix.
+DIGIT_MAX_DESCENT_FRAC = 0.15
+
 # --- locating the panel ----------------------------------------------------
 # The bubble is white paper, so a candidate is a big near-white blob. The
 # bounds below only have to be loose enough to admit every bubble the game has
@@ -447,11 +453,28 @@ class CoordinateDetector:
             return [], False, None
         decimal = max(dots, key=lambda component: component[0])
         dx, _, dw, _, _ = decimal
+        # A DIGIT SITS ON THE BASELINE; X's opening `(` HANGS BELOW IT.
+        # The height band alone cannot separate them and it was never more
+        # than a pixel from failing (FM-69, live 2026-08-05): the paren
+        # rasterises 5 x 18-19 against digits at 11-12 x 13-15, so it clears
+        # the `w/h <= 1.15` test outright and the `<= 1.20 * typical_height`
+        # ceiling only rejects it while the ROI's MEDIAN glyph height is 14 --
+        # at 15 the ceiling is 18.0 and an 18 px paren is admitted, walks into
+        # the integer run one gap of 1 px left of the leading digit, and reads
+        # as a `1`.  Two frames 94 ms apart read the same `(425.456` as
+        # `1425.456` and `425.456`, and the run drove a thousand units off its
+        # own street on the first.  The descent is the invariant the height is
+        # not: measured on those frames every digit's bottom lands EXACTLY on
+        # the row baseline (deviation 0) while both parens -- X's opener and
+        # z's closer -- hang 4 px under it.  Relative to the glyph height so a
+        # rescaled HUD degrades the same way everything else here does.
         digits = [
             component
             for component in row
             if 0.68 * typical_height <= component[3] <= 1.20 * typical_height
             and component[2] / component[3] <= 1.15
+            and component[1] + component[3]
+            <= baseline + max(2.0, DIGIT_MAX_DESCENT_FRAC * typical_height)
         ]
 
         # Three fixed fractional slots, walking right from the decimal.

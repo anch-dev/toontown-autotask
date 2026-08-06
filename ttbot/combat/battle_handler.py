@@ -43,6 +43,13 @@ Two pieces, both wave-2 seam registrations (see INTEGRATION.md):
                     of ``MissionRunner._apply_handler_result`` is the shared
                     non-RESET path -> replan + ACQUIRING).
 
+      no battle     ``exited`` again, but no frame of the whole "fight" ever
+                    carried a piece of the battle UI
+                    (``combat_controller.battle_ui_evidence``): the driving
+                    path's cheap red-blob signal was fooled by scenery.  Same
+                    ``done()`` exit -- but NOTHING is published, so no phantom
+                    defeat is banked (FM-68).
+
       ran away      ``ThrowSquirtPolicy`` returns RUN for a 2+ cog battle;
                     ``run_battle`` / ``run_away`` clicks RUN -> confirm -> OK,
                     which teleports the toon ALL THE WAY back to the
@@ -391,6 +398,16 @@ class BattleHandler(BaseStateHandler):
         # decided this battle is not worth winning.  Cleared by ``enter``, so it
         # never leaks into the next one.
         self._flee_reason: Optional[str] = None
+        # Did ANY attempt at this fight see the battle UI?  Latched on the
+        # HANDLER, not on the machine, for the same reason ``unstick_recovery``
+        # counts its rounds per EPISODE rather than per entry: the unresolved-
+        # fight retry above builds a NEW machine (``self._machine = None``), so
+        # a machine-level latch throws away everything the earlier attempts saw.
+        # Live 2026-08-05 that lost a real defeat -- two gags thrown in attempt
+        # 1, two `no phase progress` retries, and attempt 3 started after the
+        # fight was already over, saw nothing, and reported "no battle here".
+        # Cleared by ``enter``: it is evidence about THIS fight.
+        self._saw_battle_ui = False
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -401,6 +418,7 @@ class BattleHandler(BaseStateHandler):
         self._machine = None
         self._attempt = 0
         self._deadline = None
+        self._saw_battle_ui = False
         # A flee request belongs to one fight. It arrives AFTER this (the
         # executor sees BATTLE in its post_update, on the same tick the runner
         # entered it), so clearing here cannot eat the request it is about to
@@ -612,6 +630,11 @@ class BattleHandler(BaseStateHandler):
             if self._machine is None:
                 self._start_attempt()
             outcome = self._machine.advance()
+            # Fold the machine's evidence up BEFORE anything can discard it:
+            # the unresolved-fight retry replaces the machine wholesale.
+            if getattr(getattr(self._machine, "summary", None),
+                       "saw_battle_ui", False):
+                self._saw_battle_ui = True
         except Exception as exc:  # pragma: no cover - safety net
             self._done = True
             self.last_battle_summary = f"battle error: {exc!r}"
@@ -669,6 +692,29 @@ class BattleHandler(BaseStateHandler):
             )
         if self._exit_confirmed():
             self._done = True
+            saw_ui = self._saw_battle_ui or getattr(
+                summary, "saw_battle_ui", True)
+            if not saw_ui:
+                # The fight never happened.  The driving path's battle signal
+                # is one cheap red blob and street scenery can supply it
+                # (FM-68: an orange building on Punchline Place, entered from
+                # ACQUIRING where the coordinate lock is legitimately not yet
+                # ready), and the coordinate exit then fires immediately --
+                # 0 rounds, no panel, no roster.  Reporting THAT as a win
+                # banks a defeat nobody fought: the live loop ran the tally to
+                # 26/5 in ninety seconds while the VERIFY book read that would
+                # have corrected it was deferred by the next phantom.  So the
+                # fight is left the same way (DONE -> replan + ACQUIRING) but
+                # NOTHING is published: no report, no ``battles_resolved``
+                # edge, no gag stock folded back from a bag that was never
+                # read.  Said loudly, because a phantom means a detector is
+                # being fooled and the reason is the only place it shows.
+                self.last_battle_summary = (
+                    "no battle here (the battle signal was never corroborated "
+                    "by any battle UI) -- nothing banked"
+                )
+                self.log("battle: " + self.last_battle_summary)
+                return HandlerResult.done(self.last_battle_summary)
             self._publish_report(summary, ran_away)
             return HandlerResult.done(
                 f"battle won ({self.last_battle_summary})"

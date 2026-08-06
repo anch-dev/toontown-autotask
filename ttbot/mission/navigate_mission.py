@@ -198,6 +198,17 @@ BATTLE_CONFIRM_TICKS = 2
 # appear). Blindness gets its own generous bound instead — long enough
 # for a joined-mid-round battle to reach a detectable gag-choose phase.
 DRIVING_COORD_LOSS_TIMEOUT_S = 45.0
+# How long a DEFERRED recovery is left alone before the anomaly that wanted it
+# may re-enter it. A defer means "I could not start and I changed nothing", so
+# asking again on the very next tick just spins (FM-63): the caller holds
+# instead, and one second is both long enough to matter -- 30 wasted laps at
+# the frame rate -- and short enough that a corner which starts serving the
+# book is used almost at once.
+DEFER_RETRY_S = 1.0
+# How many times one process may teleport home because the book named a
+# zone with no graphed playground. A bound, not a budget: one works, and a
+# second that does not means something a restart or a human has to look at.
+MAX_LOST_SURVEY_RESETS = 2
 
 
 # Every Nth row and column is sampled instead of the whole frame. This runs on
@@ -822,6 +833,24 @@ DOOR_PIVOT_DEGREES = 55.0
 PLAYGROUND_GRAPH_KEYS: frozenset[str] = frozenset({"ttc"})
 
 
+def _playground_of_graph(graph_key: str | None, graphs_path) -> str | None:
+    """graph key -> the playground graph it hangs off (import-light wrapper).
+
+    ``task_missions`` is imported lazily everywhere on this path (it pulls in
+    the resolver), so the wrapper keeps that discipline and swallows a missing
+    or corrupt graphs.json into None -- the callers all treat None as "cannot
+    say", never as an answer.
+    """
+    if not graph_key:
+        return None
+    try:
+        from ttbot.mission import task_missions
+
+        return task_missions._playground_of(graph_key, graphs_path)
+    except Exception:                         # pragma: no cover - defensive
+        return None
+
+
 def door_entry_applies(graph_name: str, graph) -> bool:
     """Only a STREET door, approached from outside, gets the squared-up entry.
 
@@ -1248,8 +1277,15 @@ class MissionRunner:
         task_provider: TaskProvider | None = None,
         detectors: "Sequence[AnomalyDetector]" = (),
         handlers: "dict[str, StateHandler] | None" = None,
+        playground_of=None,
     ) -> None:
         self.mission = mission
+        # graph key -> the playground graph it hangs off (itself for a
+        # playground). Only consulted when a COMPLETED book reset could not
+        # read where it landed -- see _apply_handler_result's RESET branch.
+        # None (the pure-state tests, and any caller with no graphs) keeps the
+        # old behaviour: park with no graph swap.
+        self.playground_of = playground_of
         self.reacquire_timeout = reacquire_timeout
         self.stuck_timeout = stuck_timeout
         self.entrance_escape_distance = entrance_escape_distance
@@ -1312,6 +1348,9 @@ class MissionRunner:
         self._defer_kind: str | None = None
         self._defer_since: float | None = None
         self._defer_logged_at: float = 0.0
+        # Not before this time may the deferred anomaly re-enter its recovery
+        # (see DEFER_RETRY_S / _trigger_anomaly).
+        self._defer_retry_at: float = 0.0
         self._handler_command: ControlCommand | None = None
         self._handler_hold_forward = False
         self._handler_detail = ""
@@ -1556,6 +1595,7 @@ class MissionRunner:
             self._defer_origin = None
             self._defer_kind = None
             self._defer_since = None
+            self._defer_retry_at = 0.0
             self._enter(self.BATTLE, now, reason="battle signal confirmed")
             self._enter_handler(self.BATTLE, snapshot)
         elif self.state == self.BATTLE:
@@ -1890,6 +1930,23 @@ class MissionRunner:
             and self._defer_kind == event.kind.value
         )
         if repeat:
+            if now < self._defer_retry_at:
+                # THROTTLE THE RETRY. A recovery that DEFERS gives the tick
+                # back to the driving state, and if the anomaly is still true
+                # on that very tick -- an off-graph position is, on every tick,
+                # forever -- the two bounce off each other at the frame rate:
+                # live 2026-08-05, 16 full RECOVER_LOCALIZATION -> ESCALATE ->
+                # RESET -> DEFER laps in 1.5 s, each one spending an escalation
+                # a wiggle budget can never refill (FM-63). Nothing is gained by
+                # asking again this tick, and quite a lot is lost: the states
+                # that hide the book icon (a battle forming, a door fade, the
+                # reward screen) are exactly the ones that clear on their own,
+                # given the second the loop is otherwise burning. Holding here
+                # costs nothing either -- the anomaly is still latched, the
+                # detectors still run, and battle entry is checked elsewhere,
+                # so a fight starting during the wait is still fought.
+                return
+            self._defer_retry_at = now + DEFER_RETRY_S
             if now - self._defer_logged_at >= 30.0:
                 self._defer_logged_at = now
                 waited = now - (self._defer_since or now)
@@ -2132,6 +2189,7 @@ class MissionRunner:
         # a fresh incident and gets its console line and its pin back.
         self._defer_kind = None
         self._defer_since = None
+        self._defer_retry_at = 0.0
         if result.status in (HandlerResult.DONE, HandlerResult.ESCALATE):
             # EDGES ONLY. A recovery reports BUSY on most of its ticks and
             # publishing those would drown the stream in exactly the ticks
@@ -2155,13 +2213,14 @@ class MissionRunner:
                 # mission has no leg there (the exact live complaint). The name
                 # is set even when the playground is ungraphed (reset_graph
                 # None) so the dashboard can show "area: <name> (ungraphed)".
+                landed = result.reset_graph or self._reset_landing_fallback()
                 self._set_current_area(
-                    result.reset_graph,
+                    landed,
                     name=result.reset_area,
                     source=CurrentArea.SOURCE_RESET,
                     now=now,
                 )
-                self._localize_to_playground(result.reset_graph, now)
+                self._localize_to_playground(landed, now)
                 self._enter(
                     self.IDLE, now, reason="reset complete, parking in IDLE"
                 )
@@ -2313,6 +2372,9 @@ class MissionRunner:
             self._defer_logged_at = now
             print(f"{state} deferred: {detail} -- returning to {origin} "
                   "until the recovery can run")
+        # Do not let the anomaly walk straight back in on the next tick; see
+        # the THROTTLE THE RETRY note in _trigger_anomaly.
+        self._defer_retry_at = now + DEFER_RETRY_S
         emit_event(
             "handler_defer",
             {"state": state, "to": origin, "reason": result.detail or None},
@@ -2324,6 +2386,48 @@ class MissionRunner:
         self._best_distance = best
         self._defer_origin = None
         return result.release_keys
+
+    def _reset_landing_fallback(self) -> str | None:
+        """Where a COMPLETED reset must have landed when it could not read it.
+
+        A reset only reports DONE after Back to Playground was clicked (or, for
+        the in-place case, after a positive read of the playground it is
+        already standing in), so the toon IS in a playground -- the one the
+        street it was driving hangs off.  The book's own reading is better
+        evidence and is used whenever it exists; this is the answer for the
+        frames where it does not.
+
+        WITHOUT this the runner keeps the STREET graph it can no longer be
+        standing on, and that is not a degraded state, it is a guaranteed
+        broken one: the playground-frame position reads ~100-200 units off the
+        street graph, PLAN_FAILED fires on every tick, RECOVER_LOCALIZATION
+        wiggles its two attempts, escalates into another reset, and the whole
+        thing goes round -- live 2026-08-05 on Silly Street, where the reset
+        landed the toon in Toontown Central and the run spent the rest of its
+        life planning against ``sillystreet`` (FM-63). Reading the location is
+        what USUALLY prevents this, so the reader was fixed too; this is the
+        half that does not depend on a reader working.
+
+        Deliberately silent about ungraphed playgrounds and unknown keys: the
+        callback returns None and the caller falls back to the old
+        park-with-no-swap.
+        """
+        if self.playground_of is None:
+            return None
+        try:
+            landed = self.playground_of(self.current_area.graph_key)
+        except Exception:                     # pragma: no cover - defensive
+            return None
+        if not landed or landed == self.current_area.graph_key:
+            # Already a playground key (or nothing to say): the graph the
+            # runner holds is the one the toon is in, so there is nothing to
+            # swap and nothing to announce.
+            return None
+        print(
+            f"reset: the location did not read; the toon left {self.current_area.graph_key!r} "
+            f"through Back to Playground, so localizing to {landed!r}"
+        )
+        return landed
 
     def _localize_to_playground(self, graph_name: str | None, now: float) -> None:
         """Switch the active leg onto the playground graph after a reset.
@@ -3645,6 +3749,9 @@ def main() -> None:
         detectors=detectors,
         handlers=handlers,
         sprint_window=0.0 if args.no_sprint_recovery else SPRINT_WINDOW_S,
+        # "Back to Playground was clicked, but the page would not read" ->
+        # the playground the current street hangs off (_reset_landing_fallback).
+        playground_of=lambda key: _playground_of_graph(key, args.graph),
     )
     # =================== END INTEGRATION SEAM ===========================
     # World-space keep-out around every non-target shop door (recording
@@ -3786,6 +3893,9 @@ def main() -> None:
     # poll(), and a second caller would eat somebody else's answer.
     gag_reread = BotInitRunner()
     init_report = None
+    # How many times this process has book-teleported out of a zone whose
+    # playground is not graphed (see _ask_the_book_for_a_way_home).
+    lost_survey_resets = 0
     # Which survey ``init_runner`` is running, so the one landing function can
     # tell a full INIT from the cheap tasks-only refresh a finished task asks
     # for. They share the worker (and therefore the "book already open" guard);
@@ -4185,6 +4295,56 @@ def main() -> None:
                 f"{len(report.options)} task(s) - pick one and press START"
             )
 
+    def _ask_the_book_for_a_way_home(report) -> bool:
+        """The survey named nowhere the bot can work from: teleport and retry.
+
+        A toon in an UNGRAPHED zone is a dead end that no watchdog escapes.
+        Every option is unavailable ("current playground is unknown or
+        ungraphed"), so `--auto` stands down; nothing drives, so no detector
+        fires; and the AFK kick does not help, because logging back in returns
+        the toon to the same zone. Live 2026-08-05: the toon ended up in
+        **Goofy Speedway** -- ttc has a tunnel to it and it is deliberately not
+        graphed -- and every lap from then on read
+        ``init: area=unknown`` and parked, for as long as the run was left
+        alone.
+
+        The way out was on the page the survey had just read: *Back to
+        Playground*, drawn right there next to "You are in: Goofy Speedway".
+        So ask for the ordinary book reset and let `auto` re-survey where it
+        lands. Bounded per process, because a reset that cannot fix this must
+        not become the loop -- and the supervisor's restart is what gives the
+        next process a fresh attempt.
+
+        Returns True when a reset was asked for (the caller stops there: the
+        options it was about to publish are the ones from the wrong zone).
+        """
+        nonlocal lost_survey_resets
+        where = report.area_name or "nowhere it recognises"
+        if lost_survey_resets >= MAX_LOST_SURVEY_RESETS:
+            print(f"init: the book still says {where} after "
+                  f"{lost_survey_resets} teleports home - a human is needed")
+            window.set_message(f"stuck in {where} - no graphed playground",
+                               DASH_DANGER)
+            return False
+        request = getattr(runner, "request_reset", None)
+        if not callable(request):
+            return False
+        lost_survey_resets += 1
+        print(f"init: the book says {where}, which has no graphed playground "
+              f"- teleporting back to a playground "
+              f"({lost_survey_resets}/{MAX_LOST_SURVEY_RESETS})")
+        window.set_message(f"{where} is not graphed - going home", DASH_WARN)
+        try:
+            request("survey named no graphed playground", None)
+        except Exception as exc:              # pragma: no cover - defensive
+            print(f"init: could not ask for the teleport ({exc!r})")
+            return False
+        if auto is not None:
+            # A FULL survey, not a refresh: the question is where the toon now
+            # IS, and only the survey reads the "You are in:" box.
+            auto.require_full_survey("teleported out of an ungraphed zone")
+        return True
+
     def apply_init_report(report, error) -> None:
         """Land a finished survey on the widgets (mission thread only)."""
         nonlocal init_report
@@ -4226,6 +4386,8 @@ def main() -> None:
             # survey that read tasks but named nowhere is a refusal, not a
             # crash -- and it is why the run may be unlocalized.
             emit_refusal("book_reset", "location unresolved")
+        if not report.playground_graph and _ask_the_book_for_a_way_home(report):
+            return
         if not report.options:
             window.set_message("no tasks found - inject one or visit Toon HQ",
                                DASH_WARN)
@@ -4465,7 +4627,12 @@ def main() -> None:
         if executor is not None:
             if gag_shop is None:
                 executor.release()
-                executor.offer_plan(getattr(option, "task", None), plan)
+                # The destination goes with it: the Toon HQ pickup option
+                # carries no task, so it is the only thing a post-reset
+                # re-plan can be built from (FM-65).
+                executor.offer_plan(
+                    getattr(option, "task", None), plan, destination
+                )
             else:
                 executor.hold("gag-shop detour")
         runner.start()

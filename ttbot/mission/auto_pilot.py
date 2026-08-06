@@ -220,6 +220,26 @@ class AutoPilot:
         if full:
             self._full_survey_done = True
 
+    def require_full_survey(self, reason: str = "the world moved") -> None:
+        """The toon is somewhere ELSE: the location has to be read again.
+
+        ``note_options(full=True)`` latches "the book has been surveyed", and
+        every lap after that re-reads the task LIST only -- a REFRESH, which
+        never touches the "You are in:" box. That is right while the toon stays
+        put and wrong the moment something teleports it.
+
+        Live 2026-08-05: the way-home teleport out of Goofy Speedway (see
+        `navigate_mission._ask_the_book_for_a_way_home`) landed the toon in a
+        real playground, and the very next lap still read ``area=unknown`` and
+        stood down -- because the lap was a refresh, and the refresh had
+        nothing to say about where the toon was standing.
+        """
+        self.log(f"auto: {reason} -- the book needs a full re-read")
+        self._options = None
+        self._full_survey_done = False
+        self._awaiting = None
+        self._clear_wait()
+
     def note_survey_failed(self, reason: str) -> None:
         """A book read came back empty-handed (it errored, or never ran)."""
         self._awaiting = None

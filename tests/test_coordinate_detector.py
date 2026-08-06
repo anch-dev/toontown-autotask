@@ -1,6 +1,6 @@
 import json
 
-from ttbot.paths import FONTS
+from ttbot.paths import FONTS, REFERENCE_UI
 import unittest
 from pathlib import Path
 
@@ -299,6 +299,50 @@ class SignFlipFixtureTests(unittest.TestCase):
         result = self.read(CLIP_RECORDING, "rec_46015859.png")
         self.assertNotIn("x", result.coordinates)
         self.assertNotIn("y", result.coordinates)
+
+
+PAREN_FIXTURES = REFERENCE_UI / "coords"
+
+
+class OpeningParenIsNotADigitTests(unittest.TestCase):
+    """FM-69: X's opening ``(`` read as a leading ``1``, adding 1 000 units.
+
+    Both captures are Punchline Place, seconds apart, and the number on
+    screen is a plain three-digit positive X.  The paren rasterises 5 x 18
+    against digits at 11-12 x 13-15, so the shipped height band admitted it
+    whenever the ROI's median glyph height came out 15 rather than 14 --
+    a one-pixel coin flip that decided whether the run believed it was on
+    its own street or a thousand units past the end of it.  The synthesizer
+    above cannot reproduce that (its glyphs rasterise too evenly), so these
+    are real frames.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.detector = CoordinateDetector()
+
+    def read(self, name: str):
+        image = cv.imread(str(PAREN_FIXTURES / name))
+        self.assertIsNotNone(image, f"missing fixture {name}")
+        return self.detector.detect(image, SIGN_ROI)
+
+    def test_the_paren_does_not_become_a_leading_one(self) -> None:
+        # The bubble reads "(433.400"; the old rule read "1433.400".
+        result = self.read("fm69_paren_read_as_one.png")
+        self.assertEqual(
+            result.coordinates,
+            {"x": 433.4, "y": 48.6, "z": 0.025, "h": 83.835},
+        )
+
+    def test_the_frame_that_always_read_right_still_does(self) -> None:
+        # The same panel one row-height shorter in the median: it never
+        # showed the fault, and tightening the digit slots must not cost it
+        # a row.
+        result = self.read("fm69_paren_same_number_read_right.png")
+        self.assertEqual(
+            result.coordinates,
+            {"x": 425.456, "y": 42.42, "z": 0.025, "h": 114.757},
+        )
 
 
 if __name__ == "__main__":

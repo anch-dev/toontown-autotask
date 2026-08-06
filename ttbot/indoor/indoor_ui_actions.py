@@ -120,7 +120,19 @@ class ChooseResult:
 
     def describe(self) -> str:
         if not self.ok:
-            return f"no task chosen: {self.reason}"
+            # NAME WHAT WAS ON THE COUNTER. A refusal here is one of the few
+            # places the bot legitimately stops and waits for a human -- an
+            # unroutable story card (Toon HQ's "CHOOSE: Drop or Lure", which is
+            # a gag-track decision nobody should make for the user) leaves the
+            # toon with no task and `--auto` parks. Without the cards in the
+            # line, the morning log says only that something did not match,
+            # which is the least useful half of it.
+            offers = ""
+            if self.panel is not None and self.panel.offers:
+                offers = " -- offered: " + "; ".join(
+                    o.describe() for o in self.panel.offers
+                )
+            return f"no task chosen: {self.reason}{offers}"
         what = self.offer.describe() if self.offer else "?"
         tail = " (dialogue pending)" if self.dialogue_pending else ""
         return f"chose {what}{tail}"
@@ -542,11 +554,16 @@ class IndoorUiActions:
                     index: int) -> ChooseResult:
         """Click one card's Choose button.
 
-        Refuses a just-for-fun card outright.  That is not a policy the caller
-        can override here, because the marker means the task cannot advance
-        the toon's story and the bot has no way to complete one -- and the
-        card parses as an ordinary supported task, so nothing downstream would
-        catch it (see `indoor_ui.is_just_for_fun`).
+        Refuses a just-for-fun card on a CHOICE panel, outright.  That is not a
+        policy the caller can override here, because the marker means the task
+        cannot advance the toon's story and the bot has no way to complete one
+        -- and the card parses as an ordinary supported task, so nothing
+        downstream would catch it (see `indoor_ui.is_just_for_fun`).
+
+        On a RETURN panel the same card is a HAND-IN: the work is already done
+        and Choose collects the reward, so the marker says nothing worth acting
+        on. Refusing there stranded a live run (see
+        `indoor_ui.TaskPanelState.selectable`).
         """
         if not panel.present:
             return ChooseResult(False, "no task panel on screen", panel=panel)
@@ -554,7 +571,7 @@ class IndoorUiActions:
             return ChooseResult(False, f"no card at index {index}",
                                 panel=panel)
         offer = panel.offers[index]
-        if offer.just_for_fun:
+        if offer.just_for_fun and panel.kind != ui.TASK_RETURN:
             return ChooseResult(False, "that card is marked 'Just for fun!'",
                                 offer=offer, index=index, panel=panel)
         self.click_point(offer.choose_point, f"Choose task [{index}]")

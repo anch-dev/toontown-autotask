@@ -336,6 +336,7 @@ class TaskExecutor:
         on_finished: Optional[Callable[[Any], None]] = None,
         exit_confirm_s: float = 1.5,
         max_resets: int = 3,
+        reset_budget_refills_after: float = 300.0,
         verifier: Optional[Any] = None,
         verify_timeout: float = 45.0,
         max_verify_rounds: int = 6,
@@ -356,6 +357,19 @@ class TaskExecutor:
         self.on_finished = on_finished
         self.exit_confirm_s = exit_confirm_s
         self.max_resets = max_resets
+        # A reset budget that only ever counts DOWN is a clock on the task, not
+        # a guard against a doomed one. ``max_resets`` exists to stop a task
+        # walking the same broken route forever -- three resets in a row, one
+        # after another, with nothing achieved in between. A task that resets,
+        # then hunts happily for five minutes, then gets wedged somewhere else
+        # entirely has not done that, and on a long unattended hunt the old
+        # rule failed it on the third unrelated stumble of the night. So the
+        # budget REFILLS after this much productive time since the last reset,
+        # the same shape `LocalizationRecovery.budget_reset_after` and
+        # `unstick_recovery`'s quiet-minute rule already use. None disables it.
+        self.reset_budget_refills_after = reset_budget_refills_after
+        self._last_reset_at: Optional[float] = None
+        self._now: Optional[float] = None
         self.verifier = verifier
         self.verify_timeout = verify_timeout
         # How many times the book may CONTRADICT the tally before the run is
@@ -398,6 +412,9 @@ class TaskExecutor:
         # overrides it during VERIFY -- the game's M beats the resolver's.
         self.required: Optional[int] = None
         self.verify_rounds = 0
+        # The last count the BOOK printed for this task: a book that goes UP
+        # refills the verify budget (see _step_verify).
+        self._last_banked: Optional[int] = None
         self._verify_started = False
         self._verify_since: Optional[float] = None
         # A battle interrupted the book check and the toon is on its way back to
@@ -415,6 +432,9 @@ class TaskExecutor:
         self._pending: Optional[tuple] = None
         self._last_position: Any = None
         self._offered: Optional[task_missions.TaskMissionPlan] = None
+        # The ResolvedDestination behind ``_offered``, kept only so a plan with
+        # no task behind it can be re-planned after a reset (see offer_plan).
+        self._destination: Any = None
         # The task this executor is FINISHED with -- acked, or given up on.
         # ``runner.current_task`` outlives both (it is the runner's display /
         # queue slot, not the executor's bookkeeping: see :meth:`hold`), so
@@ -562,7 +582,8 @@ class TaskExecutor:
         if self.auto_start or left_idle_with_task or self._offered is not None:
             self._activate(position)
 
-    def offer_plan(self, task: Any, plan: "task_missions.TaskMissionPlan") -> None:
+    def offer_plan(self, task: Any, plan: "task_missions.TaskMissionPlan",
+                   destination: Any = None) -> None:
         """Adopt a plan the dashboard's START already built AND loaded.
 
         START does its own resolve-and-load so it can refuse on the dashboard
@@ -570,9 +591,21 @@ class TaskExecutor:
         re-resolve the very same task on its next ``pre_update`` and load a
         second mission over the top -- and a resolver hiccup there would park a
         run the user had just started.
+
+        ``destination`` is how a plan with **no task behind it** survives a
+        reset.  "Pick up a task from Toon HQ" is a synthetic option --
+        `bot_init.hq_pickup_option` carries `task=None`, because there is no
+        card for "go and get a card" -- so `self.task` is legitimately None
+        while the plan is real.  Re-planning by re-resolving the task then
+        means resolving None, which is where a live run died with
+        ``'NoneType' object has no attribute 'kind'`` (FM-65). Keeping the
+        destination the caller already resolved makes the re-plan possible;
+        without one, `_plan_task` refuses in the ordinary way instead of
+        raising.
         """
         self.task = task
         self._offered = plan
+        self._destination = destination
 
     def _activate(self, position: Any) -> None:
         if self._offered is not None:
@@ -609,6 +642,7 @@ class TaskExecutor:
         self.required = plan.defeat_count
         self.defeats = self._banked_on_the_card()
         self.verify_rounds = 0
+        self._last_banked = None
         self._verify_started = False
         self._verify_since = None
         self._verify_after_reset = False
@@ -626,6 +660,7 @@ class TaskExecutor:
         self._dock_reentry_tried = False
         self._dock_arrival_pos = None
         self.resets = 0
+        self._last_reset_at = None
         self.failure_reason = None
         self._prev_state = None
         self.runner.current_task = self.task
@@ -696,7 +731,13 @@ class TaskExecutor:
             # Same task, fresh plan, defeats so far preserved (see _after_reset)
             # along with anything a book verification already calibrated.
             defeats, resets = self.defeats, self.resets
+            # WHEN the last reset was is part of the budget, not part of the
+            # plan: _start_plan clears it (a new task starts clean) and the
+            # resume has to put it back, or the refill window restarts on every
+            # resume and can never elapse.
+            last_reset_at = self._last_reset_at
             required, rounds = self.required, self.verify_rounds
+            last_banked = self._last_banked
             # A fishing lap already spent is still spent: a trip that reset
             # away and came back must not get its whole budget again, or the
             # bound the budget exists to be is not one.
@@ -704,7 +745,9 @@ class TaskExecutor:
             verify_next = self._verify_after_reset
             self._start_plan(pending[1])
             self.defeats, self.resets = defeats, resets
+            self._last_reset_at = last_reset_at
             self.required, self.verify_rounds = required, rounds
+            self._last_banked = last_banked
             self.fishing_rounds = laps
             if verify_next:
                 # The reset was the way OUT of a battle that interrupted the
@@ -732,6 +775,9 @@ class TaskExecutor:
     ) -> ExecutorTick:
         if position is not None:
             self._last_position = position
+        now = getattr(snapshot, "now", None)
+        if now is not None:
+            self._now = now
         if not self.active:
             return ExecutorTick(handled=False)
         if self.held:
@@ -808,6 +854,7 @@ class TaskExecutor:
                 "executor: the reset chain itself failed -- not asking again"
             )
             return False
+        self._refill_reset_budget()
         if self.resets >= self.max_resets:
             return False
         self.log(f"executor: {reason} -- returning to the playground")
@@ -1164,6 +1211,28 @@ class TaskExecutor:
                 f"executor: counted {self.defeats}, the book says {banked} "
                 "-- the book wins"
             )
+        # THE BOOK WENT UP: the hunt is working, so forget the earlier
+        # disagreements. ``max_verify_rounds`` is there to catch a tally that is
+        # counting the WRONG THING systematically -- defeating cog after cog
+        # that the card does not want -- and the evidence for that is the book
+        # standing still, not the bot having been wrong before. Live 2026-08-05:
+        # a 4x Pencil Pusher hunt on Silly Street fights whatever bumps into it,
+        # so most wins are the wrong suit and the book advances every few
+        # fights; without this the sixth wrong cog of the night parks a hunt
+        # that was making steady progress. Same shape as the reset budget's
+        # refill and `LocalizationRecovery.budget_reset_after`.
+        if (
+            self._last_banked is not None
+            and banked > self._last_banked
+            and self.verify_rounds
+        ):
+            self.log(
+                f"executor: the book went {self._last_banked} -> {banked} "
+                f"-- the hunt is working, clearing {self.verify_rounds} "
+                "disagreement(s)"
+            )
+            self.verify_rounds = 0
+        self._last_banked = banked
         self.defeats = banked
 
         if self.defeats >= (self.required or 1):
@@ -2122,7 +2191,9 @@ class TaskExecutor:
             )
             self._complete_task(position)
             return
+        self._refill_reset_budget()
         self.resets += 1
+        self._last_reset_at = self._now
         if self.resets > self.max_resets:
             self._park_failed(
                 f"gave up after {self.max_resets} resets back to the playground"
@@ -2140,6 +2211,28 @@ class TaskExecutor:
         )
         self.phase_text = f"resuming after reset ({self.resets}/{self.max_resets})"
         self._pending = ("resume", plan)
+
+    def _refill_reset_budget(self) -> None:
+        """Forget earlier resets once the task has run cleanly for a while.
+
+        See ``reset_budget_refills_after``. Silent when there is nothing to
+        forget; loud when there is, because "the budget you thought was spent
+        is not" is exactly the kind of thing that should never be inferred from
+        a console that says nothing.
+        """
+        window = self.reset_budget_refills_after
+        if not window or not self.resets:
+            return
+        if self._now is None or self._last_reset_at is None:
+            return
+        if self._now - self._last_reset_at < window:
+            return
+        self.log(
+            f"executor: {self._now - self._last_reset_at:.0f}s of clean running "
+            f"since the last reset -- refilling the reset budget "
+            f"(was {self.resets}/{self.max_resets})"
+        )
+        self.resets = 0
 
     def _notify_finished(self, task: Any) -> None:
         """Tell the caller a task just finished, with the toon parked.
@@ -2174,7 +2267,20 @@ class TaskExecutor:
     # ------------------------------------------------------------------
 
     def _plan_task(self, task: Any, position: Any) -> "task_missions.TaskMissionPlan":
-        dest = self.resolve_fn(task, self.graph_path)
+        if task is None:
+            # A plan with no task behind it (the synthetic Toon HQ pickup):
+            # re-plan from the destination START resolved, or refuse the way
+            # every other unplannable case refuses. Handing None to the
+            # resolver is what crashed the run (FM-65) -- and a crash here does
+            # not just fail the task, it fails it with a Python message on the
+            # dashboard and burns the auto repeat guard on the way past.
+            dest = self._destination
+            if dest is None:
+                raise task_missions.UnsupportedTaskError(
+                    "no task and no destination to re-plan from"
+                )
+        else:
+            dest = self.resolve_fn(task, self.graph_path)
         if not getattr(dest, "resolvable", False):
             raise task_missions.UnsupportedTaskError(
                 dest.reason or "task could not be resolved"

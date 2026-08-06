@@ -162,6 +162,13 @@ DEFAULT_MAX_SPAWN_DISTANCE = 12.0
 # indoor1 sit 4.2 units apart, so this is the real constraint on the match, not
 # the distance cap above.
 DEFAULT_SPAWN_MARGIN = 2.0
+# How far a NAMED door's interior may be from the pose before even a door that
+# answered the question outright is disbelieved. Deliberately far looser than
+# `DEFAULT_MAX_SPAWN_DISTANCE`: this is not adjudicating between layouts, it is
+# catching "the toon is not in this building at all". Measured on Toon HQ,
+# whose door names `toonhq`: a good visit reads 8.5 units from the recorded
+# spawn, and the live miss of 2026-08-05 (FM-67) read 89.8.
+NAMED_DOOR_MAX_SPAWN_DISTANCE = 40.0
 
 
 def match_interior(
@@ -190,14 +197,27 @@ def match_interior(
     (:meth:`IndoorVisit._step_locating`).  Pass ``margin=0.0`` to ask the
     nearest-wins question directly.
 
-    A single candidate is returned without any check at all: a door that names
-    its interior has already answered the question, and no coordinate read
-    should be able to talk the bot out of it.
+    A single candidate is very nearly returned without a check: a door that
+    names its interior has already answered the question, and no ORDINARY
+    coordinate read should be able to talk the bot out of it. But "ordinary"
+    has a limit, and FM-67 found it -- a black-screen transition that was not
+    that door at all (the toon crossed a tunnel into Goofy Speedway) adopted
+    `toonhq` on a pose **89.8 units** from its recorded spawn, drove an indoor
+    mission in the wrong zone, and left the run somewhere no recovery could
+    reach. So the named answer still wins every argument a real read can start
+    -- a good Toon HQ visit reads 8.5 units off -- and loses only when the pose
+    says the toon is not in the building at all.
     """
     if not spawns:
         return None, "no graphed interior for this door"
     if len(spawns) == 1:
         only = next(iter(spawns))
+        gap = dist(position, spawns[only])
+        if gap > NAMED_DOOR_MAX_SPAWN_DISTANCE:
+            return None, (
+                f"the door names {only}, but the toon spawned {gap:.1f} units "
+                f"from its doormat - this is not that building"
+            )
         return only, f"the door leads to {only}"
     ranked = sorted(
         ((dist(position, spawn), key) for key, spawn in spawns.items()),

@@ -9,6 +9,56 @@ Figure out where to go, go there, repeat — with task OCR deciding the
 destination, graph navigation getting there, cog detection avoiding (or
 seeking) fights, and a state machine noticing when anything goes wrong.
 
+## Two perception faults found in one 6-minute supervised run (2026-08-05, live)
+
+The run reached Punchline Place, banked three real cog defeats, and then broke
+in two independent ways within a minute of each other. Both were found the same
+way — **render the frame before forming a hypothesis** — and both had been
+present, unnoticed, in older recordings.
+
+**FM-68: 21 "battles won" in 90 seconds, with no cog on screen.** The driving
+path's battle signal is one cheap red blob (`is_battle_frame` → `find_panel`:
+hue, 1.5% of frame area, 35% of frame width, aspect 1.9–2.9) and Punchline
+Place's orange building façade satisfies all four. The fight then "exited" on
+the first eight coordinate reads — 0 rounds, no panel, no roster — and the
+handler called it a WIN, banking a defeat nobody fought; the hunt's tally ran
+5/5 → 26/5 while the VERIFY book read that would have corrected it (`4/5`,
+correct, every lap) was deferred by the next phantom. It is self-sustaining:
+each phantom drops the runner into ACQUIRING, where the coordinate lock is
+legitimately not ready, which is half the entry condition.
+
+Two layers landed. `find_panel` now also asks WHERE: the battle UI is a centred
+HUD block in the middle band of the screen. Swept over all 63 959 recorded
+frames the clusters do not touch — real panels sit at |centre − 0.5| ≤ 0.004
+and top 0.218–0.433, the 883 scenery blobs at ≥ 0.055 and 0.000–0.068 — and
+every rejected blob was inspected in the states that matter. And
+`BattleHandler` will not call a fight a win when no frame of it ever carried a
+piece of the battle UI (`combat_controller.battle_ui_evidence`, latched): it
+still leaves BATTLE, but publishes nothing, so the tally cannot move. That
+second layer is deliberately NOT "rounds > 0" — a fight another toon finishes
+while ours is choosing legitimately reports 0 rounds and still parses a cog
+plate.
+
+The 2026-07-31 recordings carry 77 frames of the identical failure on a
+Toontown Central roofline, in `mission_state BATTLE`, that nobody had looked at.
+
+**FM-69: X's opening `(` read as a leading `1`.** The bubble said `(433.400`
+and the reader reported `1433.400`, so the bot drove a street whose graph spans
+`x = 0.4…786` believing it stood 650 units past the end of it. A one-pixel coin
+flip: the paren rasterises 5 × 18 against digits at 13–15, so the digit band's
+`≤ 1.20 × typical_height` ceiling admits it exactly when the ROI's median glyph
+height comes out 15 rather than 14 — two frames 94 ms apart read the same
+number both ways. The fix is the invariant the height is not: a digit sits ON
+its row's baseline and the paren hangs 4 px below it. Over all 63 959 frames:
+1 726 reads corrected, 111 abstentions turned into reads, **0 rows lost**, no
+other key touched — and the position series stops teleporting (consecutive-frame
+x jumps over 200 units: 64 → 9; mean jump 52.0 → 4.9 units, against a walk
+speed of 20.5 units/s).
+
+Also live for the first time and working: `unstick_recovery` freed a genuinely
+wedged toon twice (3 rounds / 50.3 units, 5 rounds / 40.4 units) where the old
+path would have spent a minute on a book teleport.
+
 ## A recovery that cannot start now hands the tick back (2026-08-05, offline)
 
 From a design question rather than a crash: *should recovery mode even happen
@@ -50,6 +100,111 @@ Offline: 12 new tests, full suite 2435 green but for the four documented
 inherited failures. FM-58 has the detail. **Wants a live read** — the real rate
 of book-icon false negatives, and whether the churn stays this quiet on a
 street.
+
+## The night no longer ends at the first modal (2026-08-05, live)
+
+Two unattended-run killers, found in one session and neither of them in the
+bot:
+
+**The reset landed in the playground and the run went on planning against the
+street** (FM-63). A COORDS_LOST reset on Silly Street teleported the toon to
+Toontown Central, the map page would not read, and the graph was therefore not
+swapped -- so every subsequent plan measured a playground position against
+`sillystreet` and refused it. Three things were wrong and each alone was fatal:
+the location reader had **never once read a street** (it scales its templates
+to the strip's height, and a line with a single descender loses four rows to
+the band splitter -- "Silly Street" scored 0.311 and eighth); a DONE reset with
+no reading kept a graph the toon provably could not be standing on; and the
+resulting permanent PLAN_FAILED bounced off the deferring book reset 16 times
+in 1.5 s. Fixed by scaling to the strip's WIDTH (12/12 location boxes in
+`recordings/` now read correctly, estate included -- which must refuse, and
+does), by inferring the playground from the street when the page will not read,
+and by a 1 s throttle on re-entering a deferred recovery.
+
+**The game itself stops the run, and nothing was watching.** Three different
+modals ended earlier sessions: *your internet connection ... has been
+unexpectedly broken*, *Uh oh! ... failed to reconnect* (which quits to the
+launcher), and -- the common one -- **"Your Toon got sleepy and went to bed"**,
+the AFK kick. That last one is the trap the design walks into: every honest
+stand-down the bot has (auto parking, a preflight refusal, a recovery giving
+up) stops the toon moving, and a toon that stops moving is put to bed. 801 of
+the recorded frames are that dialog.
+
+`tools/run_bot_supervised.py` is the answer: it runs `navigate_mission.py`,
+watches the client every 5 s, and when the toon is no longer in the world it
+stops the bot, drives whatever screen is up back to a toon standing in a
+playground -- modal, launcher, title screen, picker, in any order -- and starts
+the bot again, which IS the INIT. The modal detector is about SHAPE (a big
+cream box on a dark screen with a blue OK disc low inside it) rather than about
+which modal, because the backdrop is the faded world and the same dialog was
+recorded on green and on grey; the click goes to the disc that was found. Swept
+over all 25 888 recorded frames it claims 929, every one of them a real modal or
+picker, and nothing else. It recovered a live sleepy-kick end to end on its
+first run.
+
+Run it instead of the bare entry point:
+
+```
+.\venv\Scripts\python.exe -u tools\run_bot_supervised.py --poll 5
+```
+
+It also restarts a bot that has STOOD DOWN and stayed that way for 7 minutes,
+which is the same idea from the other end: nothing inside the process ever
+un-parks it, a fresh INIT clears the repeat guard, and a parked toon is going
+to be put to bed anyway.
+
+**Two budgets learned to refill, for the same reason.** A long unattended run
+stumbles occasionally, and every "give up after N" in the executor was counting
+the stumbles of a whole night against a bound meant for N-in-a-row:
+
+* `max_resets` (3) failed a task on its third unrelated wedge, minutes apart.
+  It now refills after `reset_budget_refills_after` (300 s) of clean running
+  since the last reset -- the same shape as
+  `LocalizationRecovery.budget_reset_after` and `unstick_recovery`'s quiet
+  minute. Three back to back still fail the task.
+* `max_verify_rounds` (6) parked a hunt that was working. A "4x Pencil Pusher"
+  card sends the bot to Silly Street, where it fights whatever bumps into it,
+  so most wins are the wrong suit and the book advances every few fights --
+  live, two checks in a row read 3/4 against a tally of 4. The budget exists to
+  catch a tally counting the WRONG THING systematically, and the evidence for
+  that is the BOOK STANDING STILL, so it now clears whenever the book's number
+  goes up.
+
+**The loop then closed on its own, three tasks deep, and stopped on the one
+thing it should stop on.** Unattended and in one sitting: *Deliver A Package*
+to Dr. Pulyurleg on Punchline Place (drive, enter, talk, walk out, ack), then
+*Defeat 4 Pencil Pushers* on Silly Street (shuttle, fight, book-verify, and the
+book overriding the tally three times before confirming), then *Complete HQ
+Office* — the turn-in — inside Toon HQ. The turn-in took two attempts and the
+second one found FM-64: the finished card was marked *Just for fun!*, and
+`TaskPanelState.selectable` applied the do-not-ACCEPT rule to a HAND-IN, so
+every trip refused the only card there was. Fixed by asking the panel's KIND.
+
+With the list then empty the bot walked to Toon HQ, was offered a gag-TRACK
+choice it cannot route and two just-for-fun cog hunts, refused all three and
+parked — which is the right answer: picking Drop or Lure is a permanent
+character decision. See CLAUDE.md "Next, in order" item 0a; the two WANTED
+cards are a policy question worth settling.
+
+**And one it taught an hour later: a watchdog that looks for the CAUSE is
+dead code.** The stand-down restart searched the tail of the bot's log for the
+line that caused the park (`auto: standing down`). A parked bot writes a status
+line every tick, so nine minutes of standing still put **254 kB** between that
+line and the end of the file, and the restart never fired once -- only the
+game's own AFK kick was recovering the run, by luck, twenty minutes later. It
+now reads the STATE instead: `[1/1 IDLE - WAITING TO START]` is the last line
+of a parked run's log and cannot scroll away, and the cause markers stay as a
+second channel for a park that prints no status line.
+`tests/test_bot_supervisor.py` pins it with a log of exactly that shape.
+
+**One thing the supervisor taught immediately: a spare key press is not free.**
+Its first version pressed space at any screen it could not name, on the theory
+that only the title screen would ever get there. In the world, space is the
+jump key -- and it opened the Toontown Party Planner, whose panel hides the
+book icon, so "am I in the world?" stayed false and the loop pressed space at
+it for six minutes. Unrecognised screens now get two presses and are then
+handed to the bot, which is a far better judge of a world with a UI up than
+this loop is.
 
 ## Live validation log — 2026-08-04 (fishing: the pale Cast disc, FM-56)
 

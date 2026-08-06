@@ -79,6 +79,24 @@ class TheHappyLapTests(unittest.TestCase):
         self.assertEqual(idle(auto).action, REFRESH)
         self.assertEqual(auto.laps, 1)
 
+    def test_a_teleport_forces_a_WHOLE_book_read_not_a_refresh(self) -> None:
+        """Where the toon IS only comes off a full survey.
+
+        A refresh re-reads the task list and never touches the "You are in:"
+        box, so a pilot that has been teleported keeps whatever playground it
+        last knew.  Live 2026-08-05: the way-home teleport out of Goofy
+        Speedway landed correctly and the next lap still read `area=unknown`
+        and stood down, because the lap was a refresh.
+        """
+        auto, _ = pilot()
+        idle(auto)
+        auto.note_options([Option("a")], full=True)
+        auto.note_started(True)
+        auto.note_task_finished(object())
+        self.assertEqual(idle(auto).action, REFRESH, "not the refresh baseline")
+        auto.require_full_survey("teleported")
+        self.assertEqual(idle(auto).action, SURVEY)
+
     def test_the_next_lap_starts_the_new_first_task(self) -> None:
         auto, _ = pilot()
         idle(auto)

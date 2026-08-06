@@ -108,6 +108,28 @@ class AnomalyKind(Enum):
 # handler registered the defaults below escalate immediately, which reproduces
 # the old mapping for both -- the STALLED -> RESET behaviour every existing test
 # asserts is what an unregistered RECOVER_STUCK still does.
+#
+# COORDS_LOST is the one that has NOT moved, and the reason is worth writing
+# down because the case for moving it is strong.  On a STREET a lost lock is
+# usually A WEDGE -- the pinned frames say so every time: the toon is jammed
+# against a building and the camera has clipped *inside* the wall, so the F1
+# thought bubble is off screen and the panel reads nothing (live 2026-08-05:
+# four times in an hour on Silly Street, twice more on Punchline Place, always
+# with the position frozen for the whole window).  StallDetector cannot fire
+# there, because it needs poses and there are none, so the 10 s coords watchdog
+# wins the race and spends ~40 s on a teleport plus a re-plan to fix what a jump
+# and an arc fix in three (measured the same night: unstick freed the toon on
+# all six STALLED entries, 3-6 rounds each).  Pointing this at RECOVER_STUCK
+# would be safe on its own terms -- the ESCALATE is the same reset one handler
+# later, and ``unstick_recovery`` degrades correctly with no pose at all, since
+# ``_moved`` returns None without ``coordinates_ready``.
+#
+# What stopped it is the SUITE, not the runner: 21 tests use COORDS_LOST as
+# their way IN to RESET, and it is the only anomaly that targets RESET, so
+# rerouting it leaves no anomaly that reaches the state those tests are about.
+# That is a redesign of how the suite enters RESET rather than a one-line
+# mapping change, and it is a throughput fix, not a correctness one.  See
+# FM-72 and CLAUDE.md "next steps" item 0.
 ANOMALY_TARGET_STATE: dict[AnomalyKind, str] = {
     AnomalyKind.BATTLE_ENTERED: BATTLE,
     AnomalyKind.WRONG_INTERIOR: RECOVER_DOOR,

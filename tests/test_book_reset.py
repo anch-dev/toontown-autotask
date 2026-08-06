@@ -30,6 +30,17 @@ GAG_IMG_2 = os.path.join(REF_DIR, "map_button_highlighted.png")
 # The map page as seen FROM the playground: only "Go Home" is drawn, because
 # there is nowhere to go back to. Captured live 2026-07-26.
 PLAYGROUND_MAP_IMG = os.path.join(REF_DIR, "map_page_in_playground.png")
+# The map page on SILLY STREET, recorded live 2026-08-05 -- the frame that
+# showed the reader had never read a street whose line has a single descender
+# (FM-63).  Its "Silly Street" scored 0.311 and eighth against a 0.60 accept;
+# the read was refused, the reset localized nowhere, and the run spent the rest
+# of its life planning against a street the toon had left.
+SILLY_MAP_IMG = os.path.join(REF_DIR, "map_page_on_silly_street.png")
+# The same page at the ESTATE ("You are at / your estate"), from the Go Home
+# detour of the same run.  Not in any vocabulary and MUST stay refused -- the
+# fix widened the scale search, and a wider search is exactly how a matcher
+# starts finding words that are not there.
+ESTATE_MAP_IMG = os.path.join(REF_DIR, "map_page_at_the_estate.png")
 # A street battle forming around the toon (recorded live 2026-07-31): the
 # book icon is gone and the Options phone occupies its corner slot -- the
 # frame whose corner click opened Settings (FM-43).
@@ -379,6 +390,32 @@ class TestLocationTemplates(unittest.TestCase):
         self.assertEqual(loc.playground, "Toontown Central")
         self.assertIsNone(loc.street)
         self.assertTrue(loc.in_playground)
+
+    def test_a_street_line_with_one_descender_still_reads(self):
+        """FM-63: the band splitter cuts a line with too little descender ink.
+
+        "Playground" has two descenders and keeps its full 16-row band;
+        "Silly Street" has one 'y', whose rows carry 0.008-0.016 of the ROI
+        width against the splitter's 0.02 floor, so the band comes back 12 rows
+        and every template is rendered a third too small.  Scaling the
+        candidates to the strip's WIDTH instead of its height is the fix
+        (:func:`book_reset._scaled_line_score`) -- the strip is cropped to its
+        ink columns, so its width is trustworthy where its height is not.
+        """
+        if not os.path.exists(SILLY_MAP_IMG):
+            self.skipTest("Silly Street map capture missing")
+        loc = br.read_location_by_template(br._load_frame(SILLY_MAP_IMG))
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc.playground, "Toontown Central")
+        self.assertEqual(loc.street, "Silly Street")
+        self.assertFalse(loc.in_playground)
+
+    def test_the_estate_page_is_still_refused(self):
+        """"your estate" is in no vocabulary: a guess teleports the wrong way."""
+        if not os.path.exists(ESTATE_MAP_IMG):
+            self.skipTest("estate map capture missing")
+        self.assertIsNone(
+            br.read_location_by_template(br._load_frame(ESTATE_MAP_IMG)))
 
     def test_non_map_pages_are_refused_not_guessed(self):
         """A refusal hands over to OCR; a guess would teleport the wrong way."""
@@ -879,6 +916,44 @@ class TestBookResetMachine(unittest.TestCase):
         self.assertTrue(result.teleport_initiated)
         self.assertFalse(game.went_home)
         self.assertNotIn("go-home", [self._label(x, y) for x, y in game.clicks])
+
+    def test_force_go_home_takes_the_estate_route_despite_the_button(self):
+        """FM-66: "Back to Playground" means the playground of THIS zone.
+
+        In a zone the bot cannot work from -- Goofy Speedway, live 2026-08-05
+        -- that button is drawn and does nothing useful: it lands the toon in
+        the Speedway hub it is already standing in, and every survey after
+        that reads `area=unknown` forever. Go Home reaches the estate, and the
+        ordinary reset from there returns the toon to its OWN playground; it
+        is the only route out that needs no graph.
+        """
+        game = FakeGame()                      # street map page: button drawn
+        machine = br.BookResetMachine(
+            self._actions(game, home_settle=0.0), force_go_home=True)
+        self._drive(machine)
+        self.assertTrue(game.went_home, "never took the estate route")
+        self.assertIn("go-home", [self._label(x, y) for x, y in game.clicks])
+
+    def test_the_context_marker_arms_it_on_the_handler(self):
+        handler = br.BookResetHandler(
+            actions=None,
+            reset_context_fn=lambda: "requested:survey named no graphed playground",
+            log=lambda *a: None,
+        )
+        handler.enter(TickSnapshot(now=0.0, state="RESET", leg_index=0,
+                                   leg_description="leg"))
+        self.assertTrue(handler._force_go_home)
+        self.assertFalse(handler._allow_in_place)
+
+    def test_an_ordinary_cause_does_not_arm_it(self):
+        handler = br.BookResetHandler(
+            actions=None,
+            reset_context_fn=lambda: "anomaly:COORDS_LOST",
+            log=lambda *a: None,
+        )
+        handler.enter(TickSnapshot(now=0.0, state="RESET", leg_index=0,
+                                   leg_description="leg"))
+        self.assertFalse(handler._force_go_home)
 
     def test_a_go_home_that_never_teleports_gives_up_instead_of_looping(self):
         # The detour is one-shot by construction: a Go Home whose blackout

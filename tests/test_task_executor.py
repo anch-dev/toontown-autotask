@@ -792,10 +792,15 @@ class IndoorVisitTests(unittest.TestCase):
         """Nothing drives, but the visit still finishes when the user walks."""
         _, provider, ex, _ = self._visit()
         self._enter(ex)
-        self._locate(ex, position=(400.0, 400.0))
+        # The pose has to stay unidentifiable on EVERY tick. `_tick`'s default
+        # (0, 0) is 17 units from Toon HQ's doormat -- a perfectly good read --
+        # so feeding it here let the visit identify a moment later and the test
+        # passed for the wrong reason (found 2026-08-05, tightening FM-67).
+        far = (400.0, 400.0)
+        self._locate(ex, position=far)
         loaded = len(ex._loaded)
         for now in (10.0, 20.0, 30.0):
-            tick = self._tick(ex, now)
+            tick = self._tick(ex, now, position=far)
             self.assertTrue(tick.handled)
             self.assertFalse(tick.controls_enabled)
         self.assertEqual(len(ex._loaded), loaded)   # never tried to drive
@@ -1559,6 +1564,145 @@ class FailurePathTests(unittest.TestCase):
         self.assertFalse(ex.active)
         self.assertIn("gave up", ex.failure_reason)
         self.assertEqual(len(provider), 1)
+
+    def test_a_reset_survives_a_plan_with_no_task_behind_it(self) -> None:
+        """FM-65: "Pick up a task from Toon HQ" carries `task=None`.
+
+        There is no card for "go and get a card", so the option is synthetic
+        and `self.task` is legitimately None while the plan is real. A reset
+        mid-visit re-planned by re-resolving the task -- i.e. resolving None --
+        and a live run died on ``'NoneType' object has no attribute 'kind'``,
+        failing the task with a Python message and burning an auto lap.
+        """
+        import ttbot.mission.task_missions as tm
+
+        runner = FakeRunner()
+        runner.state = "ACQUIRING"
+        dest = _hq_dest()
+        plan = tm.build_task_mission(dest, current_graph="ttc")
+        ex = _make(runner, StaticTaskProvider([]), resolve_map={})
+        ex.offer_plan(None, plan, dest)
+        ex.pre_update((0.0, 0.0))
+        self.assertTrue(ex.active)
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))
+        ex.pre_update((0.0, 0.0))
+        self.assertIsNone(ex.failure_reason, "the re-plan raised")
+        self.assertTrue(ex.active, "gave up on a re-plannable visit")
+        self.assertEqual(ex.resets, 1)
+
+    def test_no_task_and_no_destination_refuses_cleanly(self) -> None:
+        """...and with nothing to re-plan from, it must PARK, not raise."""
+        import ttbot.mission.task_missions as tm
+
+        runner = FakeRunner()
+        runner.state = "ACQUIRING"
+        plan = tm.build_task_mission(_hq_dest(), current_graph="ttc")
+        ex = _make(runner, StaticTaskProvider([]), resolve_map={})
+        ex.offer_plan(None, plan)              # no destination handed over
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("RESET"), _SNAP, (0.0, 0.0))
+        ex.post_update(FakeDirective("IDLE"), _SNAP, (0.0, 0.0))
+        ex.pre_update((0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertIsNotNone(ex.failure_reason)
+        self.assertNotIn("NoneType", ex.failure_reason)
+
+    def test_a_book_that_goes_up_refills_the_verify_budget(self) -> None:
+        """A hunt that is slowly working must not park on the sixth wrong cog.
+
+        Live 2026-08-05: a "4x Pencil Pusher" hunt fights whatever bumps into
+        the toon, so most wins are the wrong suit and the book advances every
+        few fights. ``max_verify_rounds`` is for a tally counting the WRONG
+        THING systematically -- a book standing still -- not for a hunt making
+        slow progress.
+        """
+        verifier = FakeVerifier([
+            ProgressReading(progress=(2, 6)),   # standstill: costs a round
+            ProgressReading(progress=(2, 6)),   # standstill: costs a round
+            ProgressReading(progress=(3, 6)),   # the book MOVED
+        ])
+        runner, provider, ex = _hunt(6, verifier)
+        ex.max_verify_rounds = 3
+
+        def believe_done():
+            ex.defeats = ex.required or 6
+            _win(ex)                             # one more win -> VERIFY
+            for _ in range(2):
+                ex.post_update(FakeDirective("ACQUIRING"), _SNAP, (0.0, 0.0))
+
+        believe_done()
+        believe_done()
+        self.assertEqual(ex.verify_rounds, 2, "a standstill must cost rounds")
+        # One away from parking. The book then moves, which forgives the two
+        # standstills; this check still costs its own round, but the hunt
+        # survives -- and the run before this fix did not.
+        believe_done()
+        self.assertEqual(ex.verify_rounds, 1, "the budget did not refill")
+        self.assertTrue(ex.active)
+        self.assertIsNone(ex.failure_reason)
+
+    def test_the_reset_budget_refills_after_clean_running(self) -> None:
+        """Three resets in a row is a doomed task; three in a night is not.
+
+        A long unattended hunt stumbles occasionally -- a wedge here, a
+        coordinate loss there, minutes apart, with productive hunting in
+        between. Counting those against the same three-strike budget failed
+        the task on the third unrelated stumble of the night.
+        """
+        class Snap:
+            def __init__(self, now):
+                self.now = now
+
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _cog_dest(count=8)})
+        ex.max_resets = 2
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DRIVING"), Snap(0.0), (0.0, 0.0))
+
+        def cycle(now):
+            ex.post_update(FakeDirective("RESET"), Snap(now), (0.0, 0.0))
+            ex.post_update(FakeDirective("IDLE"), Snap(now), (0.0, 0.0))
+            ex.pre_update((0.0, 0.0))
+
+        cycle(10.0)
+        cycle(20.0)                      # back to back: the budget really is 2
+        self.assertEqual(ex.resets, 2)
+        # ...then a long, clean stretch, and a stumble that has nothing to do
+        # with the first two.
+        cycle(20.0 + ex.reset_budget_refills_after + 1.0)
+        self.assertTrue(ex.active, "failed the task on an unrelated stumble")
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(ex.resets, 1, "the budget did not refill")
+
+    def test_back_to_back_resets_still_fail_the_task(self) -> None:
+        """The refill must not turn the bound into no bound at all."""
+        class Snap:
+            def __init__(self, now):
+                self.now = now
+
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _cog_dest()})
+        ex.max_resets = 2
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DRIVING"), Snap(0.0), (0.0, 0.0))
+        for i in range(3):
+            now = 10.0 * (i + 1)
+            ex.post_update(FakeDirective("RESET"), Snap(now), (0.0, 0.0))
+            ex.post_update(FakeDirective("IDLE"), Snap(now), (0.0, 0.0))
+            ex.pre_update((0.0, 0.0))
+        self.assertFalse(ex.active)
+        self.assertIn("gave up", ex.failure_reason)
 
     def test_user_stop_aborts_quietly_and_keeps_task(self) -> None:
         runner = FakeRunner()

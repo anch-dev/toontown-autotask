@@ -1657,6 +1657,59 @@ class WaitingForToonsTests(unittest.TestCase):
         self.assertFalse(state.waiting_for_toons)
 
 
+class SceneryIsNotTheGagPanelTests(unittest.TestCase):
+    """FM-68: red-orange architecture matched the gag panel's colour, size and
+    aspect, the runner entered BATTLE on it, and the fight "exited" 0 rounds
+    later -- 21 phantom wins in 90 s, each banking a defeat nobody fought.
+
+    The battle UI is a centred HUD block in the middle band of the screen and
+    scenery is not; both captures below are frames the shipped detector
+    accepted.
+    """
+
+    STREET = os.path.join(str(REFERENCE_UI), "combat",
+                          "fm68_street_facade_not_a_gag_panel.png")
+    PLAYGROUND = os.path.join(str(REFERENCE_UI), "combat",
+                              "fm68_playground_roofline_not_a_gag_panel.png")
+
+    @unittest.skipUnless(os.path.exists(STREET), "reference capture missing")
+    def test_an_orange_facade_is_not_a_panel(self):
+        import cv2
+
+        frame = cv2.imread(self.STREET)
+        self.assertIsNone(cv_mod.find_panel(frame))
+        self.assertEqual(cv_mod.analyze(frame, CombatVision()).phase,
+                         NOT_IN_BATTLE)
+
+    @unittest.skipUnless(os.path.exists(PLAYGROUND), "reference capture missing")
+    def test_a_playground_roofline_is_not_a_panel(self):
+        import cv2
+
+        frame = cv2.imread(self.PLAYGROUND)
+        self.assertIsNone(cv_mod.find_panel(frame))
+        self.assertEqual(cv_mod.analyze(frame, CombatVision()).phase,
+                         NOT_IN_BATTLE)
+
+    def test_every_reference_battle_capture_still_finds_its_panel(self):
+        """The gates must not cost a real panel -- including the 16:9
+        multi-toon captures, whose window aspect differs from every other."""
+        import cv2
+
+        for name, expected in (
+            ("ttr_screenshot_accurate.png", (54, 133, 694, 312)),
+            ("cog_info_panel.png", (54, 133, 694, 312)),
+            ("tt_realms_all_gags_buttons.png", (94, 144, 615, 259)),
+            ("multitoons_example.png", (446, 248, 1062, 450)),
+            ("multicogs_multitoons_example.png", (450, 251, 1060, 449)),
+            ("ttr_waiting_for_other_toons.png", (237, 260, 319, 117)),
+        ):
+            path = os.path.join(str(REFERENCE_UI), "combat", name)
+            if not os.path.exists(path):
+                continue
+            with self.subTest(capture=name):
+                self.assertEqual(cv_mod.find_panel(cv2.imread(path)), expected)
+
+
 class BattleMachineTickTests(unittest.TestCase):
     """The machine advances one cycle per call and gates by wall-clock time."""
 
@@ -1685,6 +1738,31 @@ class BattleMachineTickTests(unittest.TestCase):
         clock[0] = 0.6
         self.assertEqual(m.advance(), BattleMachine.BUSY)
         self.assertEqual(calls["shots"], 2)
+
+    def test_a_fight_with_no_battle_ui_says_so(self):
+        """FM-68: scenery fooled the entry gate, so the machine must be able
+        to say the whole 'fight' carried no battle UI at all."""
+        vision = _ScriptedVision([NOT_IN_BATTLE] * 20)
+        m = BattleMachine(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0, coords_probe=lambda _f: True,
+            escape_fn=lambda: False, log=lambda *_: None,
+            exit_coords_reads=3)
+        for _ in range(6):
+            m.advance()
+        self.assertEqual(m.summary.outcome, "exited")
+        self.assertFalse(m.summary.saw_battle_ui)
+
+    def test_a_fight_that_showed_the_panel_latches_the_evidence(self):
+        vision = _ScriptedVision([CHOOSING] * 4 + [NOT_IN_BATTLE] * 20)
+        m = BattleMachine(
+            _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
+            vision=vision, tick=0, coords_probe=lambda _f: True,
+            escape_fn=lambda: False, log=lambda *_: None,
+            exit_coords_reads=3)
+        for _ in range(10):
+            m.advance()
+        self.assertTrue(m.summary.saw_battle_ui)
 
     def test_advance_reaches_terminal_then_latches(self):
         vision = _ScriptedVision([NOT_IN_BATTLE] * 20)

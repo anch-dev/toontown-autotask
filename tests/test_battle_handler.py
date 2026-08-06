@@ -232,6 +232,86 @@ class BattleHandlerTests(unittest.TestCase):
         self.assertFalse(result.hold_forward)
         self.assertIsNotNone(h.last_battle_summary)
 
+    def test_a_fight_that_showed_no_battle_ui_banks_nothing(self) -> None:
+        """FM-68: the driving path's red-blob signal was fooled by scenery.
+
+        The machine then exits on the first coordinate reads it gets -- 0
+        rounds, no panel, no roster -- and calling that a WIN banked a defeat
+        nobody fought.  The handler still leaves BATTLE (there is nothing to
+        fight), but publishes no report, so ``battles_resolved`` never moves
+        and the hunt's tally does not.
+        """
+        def run(*a, **k):
+            summary = fake_summary(outcome="exited", rounds=0, cogs=())
+            summary.saw_battle_ui = False
+            return summary
+
+        h = BattleHandler(
+            None, run_battle_fn=run, actions_factory=lambda c: None,
+            policy=_GagPolicy(), escape_fn=lambda: False,
+            coords_probe=lambda _f: True,
+            log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        result = drive(h)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIn("no battle here", result.detail)
+        self.assertEqual(h.battles_resolved, 0)
+        self.assertIsNone(h.last_battle_report)
+
+    def test_evidence_from_an_earlier_attempt_still_counts(self) -> None:
+        """The live regression in FM-68's own guard.
+
+        The unresolved-fight retry (FM-58) builds a NEW machine, so a latch on
+        the machine throws away what the earlier attempts saw. Live
+        2026-08-05: attempt 1 threw two gags, two `no phase progress` retries
+        followed, and attempt 3 started after the fight was already over, saw
+        nothing, and reported "no battle here" -- losing a real defeat.
+        """
+        attempts = []
+
+        def run(*a, **k):
+            attempts.append(len(attempts))
+            summary = fake_summary(outcome="exited", rounds=0)
+            # First attempt sees the fight; the last one starts after it ended.
+            summary.saw_battle_ui = len(attempts) == 1
+            return summary
+
+        confirmations = iter([False, True])   # exit unconfirmed once, then ok
+
+        h = BattleHandler(
+            None, run_battle_fn=run, actions_factory=lambda c: None,
+            policy=_GagPolicy(), escape_fn=lambda: False,
+            exit_check_fn=lambda: next(confirmations, True),
+            log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        result = drive(h)
+        self.assertGreater(len(attempts), 1, "the retry never happened")
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIn("won", result.detail)
+        self.assertEqual(h.battles_resolved, 1)
+
+    def test_a_fight_that_showed_battle_ui_still_banks(self) -> None:
+        """The same 0-round exit WITH evidence is a real win: another toon
+        landed the killing blow while ours was still choosing."""
+        def run(*a, **k):
+            summary = fake_summary(outcome="exited", rounds=0)
+            summary.saw_battle_ui = True
+            return summary
+
+        h = BattleHandler(
+            None, run_battle_fn=run, actions_factory=lambda c: None,
+            policy=_GagPolicy(), escape_fn=lambda: False,
+            coords_probe=lambda _f: True,
+            log=lambda *a, **k: None,
+        )
+        h.enter(snap())
+        result = drive(h)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIn("won", result.detail)
+        self.assertEqual(h.battles_resolved, 1)
+
     def test_ran_away_escalates(self) -> None:
         def run(*a, **k):
             # run_battle drives the (wrapped) policy, which chooses RUN.

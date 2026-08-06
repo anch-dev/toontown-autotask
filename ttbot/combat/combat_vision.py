@@ -692,6 +692,32 @@ def _blackness(bgr: np.ndarray) -> np.ndarray:
 # Detection stages
 
 
+# WHERE the battle UI is drawn, and it is not a preference -- it is what the
+# colour/size/aspect tests above cannot say (FM-68).  The gag panel and the
+# "Waiting for other Toons" box are HUD blocks the game centres horizontally
+# and parks in the middle band of the screen; a red-orange building fills a
+# corner.  Swept over all 63 959 recorded frames the two do not overlap and
+# they do not come close:
+#
+#   accepted blob                     |centre - 0.5|      top edge / height
+#   ----------------------------------------------------------------------
+#   gag panel      (7 037 blobs)      0.000 - 0.004       0.218 - 0.232
+#   waiting box      (289 blobs)      0.001               0.433
+#   scenery          (883 blobs)      0.055 - 0.325       0.000 - 0.068
+#                                     (and one centred red railing at 0.733)
+#
+# The gaps are 0.037 -> 0.055 across and 0.068 -> 0.218 down, so the bounds
+# below sit in open space rather than on a boundary.  Every one of the 883
+# rejected blobs was inspected by eye in the states that matter: Punchline
+# Place's orange façade (578, the FM-68 loop), a Toontown Central roofline
+# (77, mission_state BATTLE -- the SAME failure on 2026-07-31, unnoticed at
+# the time), and the reward screen's brick wall (3).  None is a gag panel.
+# Both bounds hold at 16:9 as well as 4:3: the 1956x1036 multi-toon captures
+# measure offset 0.001 and top 0.240.
+PANEL_MAX_CENTRE_OFFSET = 0.05
+PANEL_TOP_BAND = (0.15, 0.55)
+
+
 def find_panel(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     """Locate the red gag-panel assembly.  Returns (x, y, w, h) or None."""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -708,6 +734,10 @@ def find_panel(frame: np.ndarray) -> tuple[int, int, int, int] | None:
             continue
         aspect = w / max(h, 1)
         if not 1.9 <= aspect <= 2.9:
+            continue
+        if abs((x + w / 2) / fw - 0.5) > PANEL_MAX_CENTRE_OFFSET:
+            continue
+        if not PANEL_TOP_BAND[0] <= y / fh <= PANEL_TOP_BAND[1]:
             continue
         if best is None or area > best[1]:
             best = ((x, y, w, h), area)

@@ -529,9 +529,11 @@ class CoordinateReader:
     while the fast path is failing, so a healthy run never pays for it.
     """
 
-    # Ticks of nothing-parsed before the fixed ROI is doubted.  At 30 Hz this
-    # is a third of a second -- long enough that a loading screen or a battle
-    # is over before it fires, short enough that it costs no mission.
+    # Ticks of "the window cannot see a lockable panel" before the fixed ROI is
+    # doubted.  At 30 Hz this is a third of a second -- long enough that a
+    # loading screen or a battle is over before it fires, short enough that it
+    # costs no mission.  What starts the streak is `baselines`, not parsed rows
+    # (see `read`, FM-70).
     RELOCATE_AFTER = 10
     RELOCATE_EVERY_S = 1.0
     # Rows a candidate must parse before it replaces the calibrated ROI.  Three
@@ -600,10 +602,27 @@ class CoordinateReader:
                 interpolation=cv.INTER_AREA,
             )
         result = self.filter.detector.detect(coordinate_frame, self.roi)
-        if self._rows(result) or not self.relocate:
-            # Any row at all means the window is still over the panel; a row
-            # rejected for its own reasons (a weak glyph, an unclassifiable
-            # sign) is FM-4/FM-42's business and must not move the window.
+        # A row REJECTED is the window's friend; a row NOT THERE is not.
+        #
+        # This used to reset the streak on any PARSED row, reasoning that "any
+        # row at all means the window is still over the panel" -- which is
+        # right about FM-4/FM-42 (the row is there, the value is refused) and
+        # wrong about a window that has slid half off the bubble.  A panel
+        # showing two of its four rows parses two rows every tick, so the
+        # streak never reached RELOCATE_AFTER, the search never ran, and the
+        # window was never corrected: measured over the recordings, 6 of the
+        # 13 timed-out ACQUIRING episodes look exactly like that -- 443 ticks
+        # with `rows_found` 2, the parsed keys stuck on ('x', 'y'), and a
+        # four-row sample reading `z = 323.327`, which is a row SHIFT rather
+        # than a height.  Fifteen seconds later the mission failed.
+        #
+        # `baselines` is the distinction, and FM-45 added it for exactly this:
+        # it counts rows the detector found STRUCTURE for, whatever became of
+        # their values.  So a weak glyph or an unclassifiable sign still holds
+        # the window (structure found, value refused -- unchanged), and only a
+        # window that cannot SEE a lockable panel starts the clock.
+        found = len(getattr(result, "baselines", ()) or ())
+        if found >= self.ADOPT_MIN_ROWS or not self.relocate:
             self._misses = 0
             return coordinate_frame, result
         self._misses += 1

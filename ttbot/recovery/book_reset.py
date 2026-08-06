@@ -788,12 +788,87 @@ def _location_line_strips(frame: np.ndarray) -> List[np.ndarray]:
     return strips
 
 
+# How far the rendered candidate's width may sit from the strip's ink width
+# before the scale is rejected.  This is what ANCHORS the search (see
+# :func:`_scaled_line_score`): the strip's height is not trustworthy, its
+# width is.
+LOC_TMPL_WIDTH_BAND = (0.80, 1.30)
+
+
+def _scaled_line_score(reader, strip: np.ndarray, text: str) -> float:
+    """Whole-line match of ``text``, scaled to the strip's WIDTH not its height.
+
+    ``RenderedLineReader.whole_line_score`` sizes its templates off the strip's
+    HEIGHT (+/-16%), which assumes the strip's ink band spans the font's full
+    ascender-to-descender extent.  On this box it does not, and that cost the
+    reader every street it ever saw (FM-63, 2026-08-05).  The band splitter in
+    :func:`_location_line_strips` cuts a row once its ink drops below 2% of the
+    ROI width, and a descender's worth of ink is under that: "Playground"
+    (two descenders, 0.032-0.048 per row) keeps its full 16-row band while
+    "Silly Street" (one 'y', 0.008-0.016) is cut at the baseline and comes back
+    12 rows tall.  The templates are then rendered a third too small, so the
+    true text scored 0.311 and eighth -- behind "Elm Street" at 0.649 -- and the
+    read was refused.  Measured over every distinct location box in
+    ``recordings/`` (12 of them): "Playground" 0.928 x7, "Silly Street" 0.908,
+    "Loopy Lane" 0.881, and the four estate boxes -- which are in no vocabulary
+    and MUST be refused -- top out at 0.453, well under the 0.60 accept.
+    Height-scaled, the two streets read 0.311 and 0.377.
+
+    The width is trustworthy because the band is cropped to its ink COLUMNS,
+    and a glyph's first and last column carry a full letter's ink where its
+    top and bottom rows carry one stroke.  So: render once at a reference
+    height, solve for the height that makes the template as wide as the
+    strip's ink, and try a few scales either side of it.  Everything else --
+    the coverage penalty, the padded TM_CCOEFF_NORMED match -- is
+    ``whole_line_score``'s, unchanged.
+    """
+    import cv2 as cv
+    from ttbot.tasks.task_reader import _pad_strip
+
+    sh, sw = strip.shape[:2]
+    ink_w = max(1, sw - 6)                 # the strip carries a 3 px pad
+    ref_h = 20
+    try:
+        ref = reader.renderer.template(text, ref_h)
+    except Exception:                       # pragma: no cover - no font
+        return 0.0
+    if ref.shape[1] <= 0:
+        return 0.0
+    ideal = ref_h * ink_w / ref.shape[1]
+    # A band cut at the baseline is SHORTER than the font, never taller, so
+    # leave room above the strip for a template the crop did not keep.
+    padded = _pad_strip(strip, max(6, round(0.10 * sw)), py=max(4, sh // 2))
+    lo, hi = LOC_TMPL_WIDTH_BAND
+    best = 0.0
+    seen: set[int] = set()
+    for factor in (0.90, 0.95, 1.0, 1.05, 1.10):
+        th = max(6, round(ideal * factor))
+        if th in seen:
+            continue
+        seen.add(th)
+        tpl = reader.renderer.template(text, th)
+        ratio = tpl.shape[1] / ink_w
+        if not (lo <= ratio <= hi):
+            continue
+        if tpl.shape[0] >= padded.shape[0] or tpl.shape[1] >= padded.shape[1]:
+            continue
+        score = float(
+            cv.matchTemplate(padded, tpl, cv.TM_CCOEFF_NORMED).max()
+        )
+        # Same coverage penalty whole_line_score applies: a candidate that
+        # explains only part of the line must not win on its perfect
+        # sub-window.
+        score *= min(1.0, tpl.shape[1] / ink_w) ** 0.5
+        best = max(best, score)
+    return best
+
+
 def _best_two(reader, strip: np.ndarray,
               candidates: Sequence[str]) -> tuple[tuple[float, str], float]:
     """((best_score, best_text), runner_up_score) over whole-line matches."""
     best, best_text, second = 0.0, "", 0.0
     for cand in candidates:
-        s = reader.whole_line_score(strip, cand)
+        s = _scaled_line_score(reader, strip, cand)
         if s > best:
             best, second, best_text = s, best, cand
         elif s > second:
@@ -1442,9 +1517,18 @@ class BookResetMachine:
     CLOSE = "close-book"
 
     def __init__(self, actions: "BookResetActions", *, time_fn=None,
-                 allow_in_place: bool = False) -> None:
+                 allow_in_place: bool = False,
+                 force_go_home: bool = False) -> None:
         self.a = actions
         self.allow_in_place = allow_in_place
+        # Take the ESTATE route even though Back to Playground is drawn.
+        # "Back to playground" means the playground of the zone you are IN, so
+        # in a zone the bot cannot work from -- Goofy Speedway, live
+        # 2026-08-05 -- it is a no-op that lands the toon exactly where it
+        # already was. Go Home goes to the toon's ESTATE, and the ordinary
+        # reset from there returns it to its own playground, which is the only
+        # route out that does not need a graph (FM-66).
+        self.force_go_home = force_go_home
         self._time_fn = time_fn or actions.time_fn
         self._stage = self.OPEN
         self._attempts = 0
@@ -1647,10 +1731,12 @@ class BookResetMachine:
                     self.location = fresh
             self._saw_back_button = \
                 detect_book_state(frame).has_back_to_playground
-            if not self._saw_back_button and not self._went_home:
+            if (not self._saw_back_button or self.force_go_home) \
+                    and not self._went_home:
                 loc = self.location
                 if (self.allow_in_place and loc is not None
-                        and loc.resolved and loc.in_playground):
+                        and loc.resolved and loc.in_playground
+                        and not self.force_go_home):
                     # The caller vouched the game already relocated the toon
                     # (a battle RUN, a return leg) and the map page agrees on
                     # BOTH channels -- no button to go "back" with, and a
@@ -1661,8 +1747,13 @@ class BookResetMachine:
                                "playground - closing the book in place")
                     self._stage = self.CLOSE
                 else:
-                    self.a.log("no Back to Playground button (already in a "
-                               "playground): going Home first")
+                    self.a.log(
+                        "going Home first: "
+                        + ("this zone's playground is not one the bot can "
+                           "work from" if self.force_go_home else
+                           "no Back to Playground button (already in a "
+                           "playground)")
+                    )
                     self._stage = self.GO_HOME
             else:
                 self._stage = self.BACK
@@ -1796,6 +1887,9 @@ class BookResetHandler(BaseStateHandler):
     # drops the toon in the playground); "returning" is the teleport-to-
     # playground leg, where already-being-there is the leg succeeding; and
     # "escalated:RETURNING" is the RESET retry of that same leg.
+    # A reset context CONTAINING any of these takes the estate route even when
+    # Back to Playground is drawn (see BookResetMachine.force_go_home).
+    GO_HOME_MARKERS = ("no graphed playground",)
     IN_PLACE_CONTEXTS = ("escalated:BATTLE", "returning",
                          "escalated:RETURNING")
 
@@ -1818,6 +1912,7 @@ class BookResetHandler(BaseStateHandler):
         self.log = log
         self.reset_context_fn = reset_context_fn
         self._allow_in_place = False
+        self._force_go_home = False
         # Where the return lands, resolved so the runner can localize against
         # the playground graph instead of the stale street graph (FM-10):
         #  * ``playground_graphs`` maps the read "You are in:" playground name
@@ -1852,7 +1947,15 @@ class BookResetHandler(BaseStateHandler):
                 context = self.reset_context_fn() or ""
             except Exception:                 # pragma: no cover - defensive
                 context = ""
-        self._allow_in_place = context in self.IN_PLACE_CONTEXTS
+        self._force_go_home = any(
+            marker in context for marker in self.GO_HOME_MARKERS
+        )
+        if self._force_go_home:
+            self.log(f"reset: cause {context!r} - Back to Playground would "
+                     "land in the same unusable zone, so going Home first")
+        self._allow_in_place = (
+            context in self.IN_PLACE_CONTEXTS and not self._force_go_home
+        )
         if self._allow_in_place:
             self.log(f"reset: cause {context!r} - the toon was relocated by "
                      "the game, so an already-in-playground read may finish "
@@ -1941,7 +2044,8 @@ class BookResetHandler(BaseStateHandler):
         try:
             if self._machine is None:
                 self._machine = BookResetMachine(
-                    self.actions, allow_in_place=self._allow_in_place
+                    self.actions, allow_in_place=self._allow_in_place,
+                    force_go_home=self._force_go_home,
                 )
             status = self._machine.advance()
         except Exception as exc:                  # pragma: no cover - safety

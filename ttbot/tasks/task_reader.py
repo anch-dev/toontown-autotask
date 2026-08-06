@@ -1316,8 +1316,30 @@ _STORY_RE = re.compile(r'(\w+)\+ Story (?:(\w+) )?Buildings?$')
 _STORY_NUM = {w: i + 1 for i, w in enumerate(vocab.STORY_WORDS)}
 
 
-def _parse_target(text: str, task: Task) -> None:
-    """Fill target fields of `task` from a read target string."""
+def _parse_target(text: str, task: Task, *, strict: bool = False) -> None:
+    """Fill target fields of `task` from a read target string.
+
+    ``strict`` is for the WANTED / DEFEAT card's own target line, where the
+    vocabulary is CLOSED: every card the game prints there names a suit, a
+    plural, a department, the generic word, or a building spec.  A body that
+    matches none of them is therefore a failed READ, not an exotic cog -- and
+    keeping it as ``task.cog`` is how a garbled line becomes a runnable
+    mission (FM-71, live 2026-08-05: a card that came back
+    ``raw_lines=["Box O' Crayons", 'No OK']`` with header confidence 0.0, no
+    count and no progress bar was published as ``DEFEAT_COG cog='No OK'``,
+    ``supported=True``.  The resolver could not place "No OK" on any street,
+    so it fell through to "generic cogs: any street works", sent the toon to
+    Loopy Lane, and spent three resets and the whole ``max_resets`` budget on
+    a task that does not exist).
+
+    That is FM-28's lesson one card-kind over: the ``from:`` caption is only
+    believed on an ``ocr+snap`` because a GUESSED suit picks the wrong street.
+    The difference is that a RECOVER card with no readable source is still a
+    real task -- a generic hunt is what most of them mean -- while a WANTED
+    card whose target did not read is a card nobody read.  So this refuses
+    rather than generalising: the text is kept for the dashboard, the task is
+    marked unsupported, and ``--auto`` moves to the next runnable option.
+    """
     m = _TARGET_RE.match(text)
     if not m:
         return
@@ -1345,6 +1367,8 @@ def _parse_target(text: str, task: Task) -> None:
         task.cog = body
     else:
         task.cog = body or None
+        if strict:
+            task.supported = False
 
 
 _ARTICLE_RE = re.compile(r'^[Tt]he\s+')
@@ -1660,7 +1684,7 @@ def parse_card(card_bgr: np.ndarray, reader=None,
                 target_lines[0],
                 LineContext('target', target_cands, counted=True)))
             target_lines[0].role = 'target'
-            _parse_target(got.text, task)
+            _parse_target(got.text, task, strict=True)
             fc['target'] = got.confidence
         elif len(target_lines) >= 2:
             text, conf = _read_wrapped_target(
@@ -1668,7 +1692,7 @@ def parse_card(card_bgr: np.ndarray, reader=None,
             for line in target_lines[:2]:
                 line.role = 'target'
             record(target_lines[0], LineReading(text, conf, 'wrapped'))
-            _parse_target(text, task)
+            _parse_target(text, task, strict=True)
             fc['target'] = conf
         leftover = []
 
