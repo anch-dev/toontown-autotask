@@ -68,6 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ttbot.indoor import indoor_ui as ui
+from ttbot.input import backends as input_backends
 GagKey = Tuple[str, int]           # (track, level), level 1-based
 GagOrder = Dict[GagKey, int]       # how many of each to ADD to the cart
 
@@ -268,19 +269,10 @@ class IndoorUiActions:
         if self._click_fn is not None:
             self._click_fn(sx, sy)
         else:
-            import pyautogui              # deferred: game-only dependency
-            try:
-                pyautogui.click(sx, sy)
-            except Exception as exc:
-                # A pointer resting in a screen CORNER makes pyautogui refuse every
-                # call, keyboard ones included -- and the game window sat flush
-                # against the screen's top-left live on 2026-08-05, so the game's
-                # own corner IS a fail-safe point and a user reaching for it ended
-                # a run. A refused click is treated as a click that did not land,
-                # which every caller here already retries; see
-                # `street_runtime.press_key` for the same guard on the F1 refresh.
-                if type(exc).__name__ != "FailSafeException":
-                    raise
+            # A refused click is a click that did not land, which every caller
+            # here already retries. Only the pyautogui backend can refuse (its
+            # screen-corner fail-safe); the posted backend cannot.
+            if not input_backends.current().click(sx, sy):
                 self.log(f"click {label} REFUSED - the pointer is in a screen corner")
         if self.click_delay > 0:
             self.sleep_fn(self.click_delay)
@@ -308,13 +300,7 @@ class IndoorUiActions:
         if self._move_fn is not None:
             self._move_fn(sx, sy)
             return
-        import pyautogui                  # deferred: game-only dependency
-        try:
-            # _pause=False: this can run on the live loop thread and must not
-            # spend pyautogui's global 0.1 s pause on a pointer move.
-            pyautogui.moveTo(sx, sy, _pause=False)
-        except TypeError:                 # pragma: no cover - older pyautogui
-            pyautogui.moveTo(sx, sy)
+        input_backends.current().move_to(sx, sy)
 
     def pointer_in_box(self, box: Tuple[int, int, int, int]) -> bool:
         """Is the OS pointer inside this FRAME box right now?
@@ -329,9 +315,11 @@ class IndoorUiActions:
                 return False
 
             def fn() -> Tuple[int, int]:
-                import pyautogui          # deferred: game-only dependency
-                pos = pyautogui.position()
-                return int(pos[0]), int(pos[1])
+                # The BACKEND's pointer, not necessarily the OS one: under the
+                # posted backend the game follows a pointer this process only
+                # imagines, and that -- not the physical cursor -- is the one
+                # sitting on the button.
+                return input_backends.current().position()
         try:
             sx, sy = fn()
         except Exception:                 # pragma: no cover - defensive

@@ -110,11 +110,6 @@ class FishingActions:
     def _screen(self, point: Point) -> Point:
         return (int(point[0]) + self.offset[0], int(point[1]) + self.offset[1])
 
-    def _pyautogui(self) -> Any:
-        import pyautogui                    # deferred: game-only dependency
-
-        return pyautogui
-
     def _sleep(self, seconds: float) -> None:
         if not self.dry_run and seconds > 0:
             self.sleep_fn(seconds)
@@ -134,7 +129,7 @@ class FishingActions:
         if self._click_fn is not None:
             self._click_fn(sx, sy)
         else:
-            self._pyautogui().click(sx, sy)
+            input_backends.current().click(sx, sy)
         self._sleep(self.click_delay)
         self.park_pointer(label)
 
@@ -159,20 +154,21 @@ class FishingActions:
             return
         self.log(f"cast: drag screen ({px},{py}) -> ({rx},{ry}) "
                  f"over {self.drag_s:.2f}s")
-        pag = None
-        if self._move_fn is None or self._mouse_down_fn is None:
-            pag = self._pyautogui()
-        self._move(pag, px, py)
-        self._mouse_down(pag)
+        self._move(px, py)
+        self._mouse_down()
         self._sleep(self.press_hold_s)
         step_s = self.drag_s / self.drag_steps
         for i in range(1, self.drag_steps + 1):
             frac = i / self.drag_steps
-            self._move(pag, round(px + (rx - px) * frac),
-                       round(py + (ry - py) * frac))
+            # dragging=True so the posted backend carries MK_LBUTTON in the
+            # move: a client that reads the button state out of wParam would
+            # otherwise see the drag as a release followed by a hover, which
+            # is the same nothing-happens the staging above exists to avoid.
+            self._move(round(px + (rx - px) * frac),
+                       round(py + (ry - py) * frac), dragging=True)
             self._sleep(step_s)
         self._sleep(self.release_hold_s)
-        self._mouse_up(pag)
+        self._mouse_up()
         self._sleep(self.click_delay)
         # The release lands ON or beside the Cast button, which is the anchor
         # every subsequent reading is taken from. Get the hand off it (FM-46).
@@ -186,35 +182,31 @@ class FishingActions:
         if self.dry_run:
             self.log(f"[dry-run] park pointer ({reason}) frame=({fx},{fy})")
             return
-        self._move(None if self._move_fn is not None else self._pyautogui(),
-                   sx, sy)
+        self._move(sx, sy)
 
-    # -- the three mouse verbs, injected or pyautogui -----------------------
+    # -- the three mouse verbs, injected or from the input backend ----------
 
-    def _move(self, pag: Any, x: int, y: int) -> None:
+    def _move(self, x: int, y: int, *, dragging: bool = False) -> None:
         if self._move_fn is not None:
             self._move_fn(int(x), int(y))
             return
-        pag = pag if pag is not None else self._pyautogui()
-        try:
-            # _pause=False: this runs on the live loop thread and a drag is
-            # already several moves long; pyautogui's global 0.1 s pause would
-            # turn a 0.4 s gesture into a 1.2 s one.
-            pag.moveTo(int(x), int(y), _pause=False)
-        except TypeError:                   # pragma: no cover - older pyautogui
-            pag.moveTo(int(x), int(y))
+        backend = input_backends.current()
+        if dragging:
+            backend.drag_move(int(x), int(y))
+        else:
+            backend.move_to(int(x), int(y))
 
-    def _mouse_down(self, pag: Any) -> None:
+    def _mouse_down(self) -> None:
         if self._mouse_down_fn is not None:
             self._mouse_down_fn()
             return
-        (pag if pag is not None else self._pyautogui()).mouseDown()
+        input_backends.current().mouse_down()
 
-    def _mouse_up(self, pag: Any) -> None:
+    def _mouse_up(self) -> None:
         if self._mouse_up_fn is not None:
             self._mouse_up_fn()
             return
-        (pag if pag is not None else self._pyautogui()).mouseUp()
+        input_backends.current().mouse_up()
 
 
 # ---------------------------------------------------------------------------

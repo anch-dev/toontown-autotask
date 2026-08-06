@@ -33,11 +33,14 @@ from ttbot.paths import GRAPHS_JSON
 
 import cv2 as cv
 import networkx as nx
-import pyautogui as pg
 
 from ttbot.perception.dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuard
 from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
+from ttbot.input import backends as input_backends
+from ttbot.input.backends import create_input
+from ttbot.input.backends import BACKENDS as INPUT_BACKENDS
+from ttbot.input.backends import DEFAULT_BACKEND as DEFAULT_INPUT_BACKEND
 from ttbot.navigation.graph_io import load_graph as load_named_graph
 from ttbot.navigation.graph_io import serialise_graph
 from ttbot.navigation.live_graph_editor import LiveGraphEditor
@@ -120,6 +123,21 @@ def build_parser() -> argparse.ArgumentParser:
             "top of it; 'dxcam' duplicates a rectangle of the desktop and goes "
             "blind when anything covers the game. Neither can read a MINIMISED "
             "window"
+        ),
+    )
+    parser.add_argument(
+        "--input-backend",
+        choices=INPUT_BACKENDS,
+        default=DEFAULT_INPUT_BACKEND,
+        help=(
+            "how synthetic keys and clicks reach the game (default: "
+            "%(default)s). 'posted' addresses the game's window directly, so "
+            "the run never has to hold the foreground and you can use the "
+            "computer while it plays; 'foreground' is pyautogui, which lands "
+            "in whatever window has focus and is what every run before "
+            "2026-08-06 used. With 'posted', keep the MOUSE off the game "
+            "window: real pointer motion still reaches it and can move the "
+            "click target out from under a click"
         ),
     )
     parser.add_argument("--fps", type=float, default=30.0)
@@ -226,6 +244,11 @@ def main() -> None:
         parser.error("--edit requires the graph visualization")
 
     capture = create_capture(args.capture_backend, args.window)
+    # One backend per PROCESS: a run that posted its arrow keys and
+    # clicked with pyautogui would drive a background window and click
+    # at the foreground. Installed here because it needs the hwnd.
+    input_backends.install(create_input(
+        args.input_backend, capture.hwnd, dry_run=args.dry_run))
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
     cog = CogPipeline(
@@ -387,7 +410,6 @@ def main() -> None:
         print(f"Starting in {remaining}...")
         time.sleep(1)
 
-    pg.PAUSE = 0
     frame_period = 1.0 / max(args.fps, 1.0)
     # Decoupled from the loop rate on purpose -- see the same call in
     # navigate_mission.main for the latency measurements behind it.

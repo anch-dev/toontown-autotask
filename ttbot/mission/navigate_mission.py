@@ -37,7 +37,6 @@ from typing import Hashable, Sequence
 import cv2 as cv
 import networkx as nx
 import numpy as np
-import pyautogui as pg
 
 # combat_vision imports only cv2/numpy/PIL (no paddle), so it is safe to
 # load alongside the torch-based cog detector. find_panel is its cheapest
@@ -46,6 +45,10 @@ from ttbot.combat.combat_vision import find_panel
 from ttbot.perception.dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuard
 from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
+from ttbot.input import backends as input_backends
+from ttbot.input.backends import create_input
+from ttbot.input.backends import BACKENDS as INPUT_BACKENDS
+from ttbot.input.backends import DEFAULT_BACKEND as DEFAULT_INPUT_BACKEND
 from ttbot.navigation.graph_io import (
     INTERIOR_EXIT_LABEL,
     load_graph as load_named_graph,
@@ -3503,6 +3506,21 @@ def build_parser() -> argparse.ArgumentParser:
             "the game. NEITHER can read a MINIMISED window"
         ),
     )
+    parser.add_argument(
+        "--input-backend",
+        choices=INPUT_BACKENDS,
+        default=DEFAULT_INPUT_BACKEND,
+        help=(
+            "how synthetic keys and clicks reach the game (default: "
+            "%(default)s). 'posted' addresses the game's window directly, so "
+            "the run never has to hold the foreground and you can use the "
+            "computer while it plays; 'foreground' is pyautogui, which lands "
+            "in whatever window has focus and is what every run before "
+            "2026-08-06 used. With 'posted', keep the MOUSE off the game "
+            "window: real pointer motion still reaches it and can move the "
+            "click target out from under a click"
+        ),
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--capture-fps",
@@ -3995,6 +4013,11 @@ def main() -> None:
     else:
         mission = MISSIONS[mission_name]()
     capture = create_capture(args.capture_backend, args.window)
+    # One backend per PROCESS: a run that posted its arrow keys and
+    # clicked with pyautogui would drive a background window and click
+    # at the foreground. Installed here because it needs the hwnd.
+    input_backends.install(create_input(
+        args.input_backend, capture.hwnd, dry_run=args.dry_run))
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
     cog = CogPipeline(
@@ -4454,7 +4477,6 @@ def main() -> None:
         print(f"Starting in {remaining}...")
         time.sleep(1)
 
-    pg.PAUSE = 0
     frame_period = 1.0 / max(args.fps, 1.0)
     # The capture thread is deliberately DECOUPLED from the loop rate. It used
     # to be started at args.fps, which meant two free-running 30 Hz clocks: the

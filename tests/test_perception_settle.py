@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from tests.fake_input import FakeInput, installed
+
 
 def make_perception(capture, f1_settle):
     """Build a Perception with the OCR stack stubbed out."""
@@ -58,10 +60,10 @@ class PerceptionSettleTests(unittest.TestCase):
         perception = make_perception(capture, f1_settle="auto")
         self.assertTrue(perception.f1_sync)
 
-        with patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             perception.read()
 
-        pg.press.assert_called_once_with("f1")
+        self.assertEqual(keys.keys("press"), ["f1"])
         capture.wait_for_frame_after.assert_called_once()
         stamp = capture.wait_for_frame_after.call_args[0][0]
         self.assertIsInstance(stamp, float)
@@ -76,7 +78,7 @@ class PerceptionSettleTests(unittest.TestCase):
 
         self.assertFalse(perception.f1_sync)
         self.assertEqual(perception.f1_settle, 0.0)
-        with patch("ttbot.mission.street_runtime.pg"):
+        with installed():
             perception.read()    # must not try the missing handshake
 
     def test_numeric_settle_still_sleeps(self):
@@ -86,7 +88,7 @@ class PerceptionSettleTests(unittest.TestCase):
         )
         perception = make_perception(capture, f1_settle=0.02)
 
-        with patch("ttbot.mission.street_runtime.pg"), patch(
+        with installed(), patch(
             "ttbot.mission.street_runtime.time.sleep"
         ) as sleep:
             perception.read()
@@ -101,7 +103,7 @@ class PerceptionSettleTests(unittest.TestCase):
         )
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("ttbot.mission.street_runtime.pg"), patch(
+        with installed(), patch(
             "ttbot.mission.street_runtime.time.sleep"
         ) as sleep:
             perception.read()
@@ -123,10 +125,10 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.is_foreground.return_value = False
         perception = make_perception(capture, f1_settle="auto")
 
-        with patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             perception.read()
 
-        pg.press.assert_not_called()
+        self.assertEqual(keys.keys("press"), [])
         capture.wait_for_frame_after.assert_not_called()
         # The frame is still read: a stale panel beats no perception at all.
         capture.get_screenshot.assert_called_once()
@@ -136,10 +138,10 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.is_foreground.return_value = True
         perception = make_perception(capture, f1_settle="auto")
 
-        with patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             perception.read()
 
-        pg.press.assert_called_once_with("f1")
+        self.assertEqual(keys.keys("press"), ["f1"])
 
     def test_capture_without_the_probe_still_presses(self):
         """window_capture has no is_foreground; unknown must mean "press"."""
@@ -147,10 +149,10 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             perception.read()
 
-        pg.press.assert_called_once_with("f1")
+        self.assertEqual(keys.keys("press"), ["f1"])
 
     def test_foreground_only_off_presses_regardless(self):
         capture = self._capture()
@@ -158,10 +160,10 @@ class PerceptionForegroundGateTests(unittest.TestCase):
         perception = make_perception(capture, f1_settle=0.0)
         perception.foreground_only = False
 
-        with patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             perception.read()
 
-        pg.press.assert_called_once_with("f1")
+        self.assertEqual(keys.keys("press"), ["f1"])
 
 
 class FailSafeTests(unittest.TestCase):
@@ -173,37 +175,51 @@ class FailSafeTests(unittest.TestCase):
     `(0, 0)` and a user reaching for it with the mouse killed a fishing run
     mid-lap. Nothing is disabled globally; the press just degrades to the
     stale-panel path the not-foreground case already takes.
+
+    The hazard belongs to the pyautogui backend alone -- posted messages have
+    no such abort channel -- so it is tested there, plus the two callers that
+    have to survive a False coming back.
     """
 
     class FailSafeException(Exception):
         pass
 
-    def setUp(self):
-        from ttbot.mission import street_runtime
-        street_runtime._failsafe_noted = False
+    def _backend(self, exc=None):
+        from ttbot.input import foreground_input
 
-    def _pg(self, exc):
+        foreground_input._failsafe_noted = False
+        backend = foreground_input.ForegroundInput()
         pg = Mock()
-        pg.press.side_effect = exc
-        return pg
+        if exc is not None:
+            pg.press.side_effect = exc
+            pg.click.side_effect = exc
+        backend._pg = lambda: pg
+        return backend, pg
 
     def test_a_refused_press_reports_false_instead_of_raising(self):
-        from ttbot.mission import street_runtime
-        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
-            self.assertFalse(street_runtime.press_key("f1"))
+        backend, _ = self._backend(self.FailSafeException())
+        self.assertFalse(backend.press("f1"))
+
+    def test_a_refused_click_reports_false_instead_of_raising(self):
+        backend, _ = self._backend(self.FailSafeException())
+        self.assertFalse(backend.click(4, 5))
 
     def test_a_normal_press_reports_true(self):
-        from ttbot.mission import street_runtime
-        with patch("ttbot.mission.street_runtime.pg") as pg:
-            self.assertTrue(street_runtime.press_key("f1"))
+        backend, pg = self._backend()
+        self.assertTrue(backend.press("f1"))
         pg.press.assert_called_once_with("f1")
 
     def test_any_other_error_still_propagates(self):
         """Only the fail-safe is tolerated; a real fault must still be loud."""
+        backend, _ = self._backend(RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            backend.press("f1")
+
+    def test_press_key_passes_the_refusal_through(self):
         from ttbot.mission import street_runtime
-        with patch("ttbot.mission.street_runtime.pg", self._pg(RuntimeError("boom"))):
-            with self.assertRaises(RuntimeError):
-                street_runtime.press_key("f1")
+
+        with installed(FakeInput(press_result=False)):
+            self.assertFalse(street_runtime.press_key("f1"))
 
     def test_a_read_survives_the_refusal_and_still_returns_a_frame(self):
         capture = Mock(spec=["get_screenshot", "is_foreground"])
@@ -211,7 +227,7 @@ class FailSafeTests(unittest.TestCase):
         capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
         perception = make_perception(capture, f1_settle=0.0)
 
-        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
+        with installed(FakeInput(press_result=False)):
             state = perception.read()
 
         self.assertIsNotNone(state.frame)
@@ -219,8 +235,53 @@ class FailSafeTests(unittest.TestCase):
     def test_tap_key_reports_how_many_actually_went_out(self):
         """A short camera cycle must be visible, not assumed to have landed."""
         from ttbot.mission import street_runtime
-        with patch("ttbot.mission.street_runtime.pg", self._pg(self.FailSafeException())):
+
+        with installed(FakeInput(press_result=False)):
             self.assertEqual(street_runtime.tap_key("tab", 5, interval=0.0), 0)
+
+
+class PostedBackendGateTests(unittest.TestCase):
+    """A posted backend must NOT be gated on focus.
+
+    This is the whole point of background operation and the easiest thing to
+    get wrong: keeping the focus gate would suppress the F1 refresh for exactly
+    the state the feature exists for, and would tell dead reckoning the keys
+    were not landing while the toon drove on.
+    """
+
+    def _capture(self):
+        capture = Mock()
+        capture.get_screenshot.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
+        capture.is_foreground.return_value = False
+        return capture
+
+    def test_f1_still_goes_out_while_the_game_is_not_foreground(self):
+        capture = self._capture()
+        perception = make_perception(capture, f1_settle=0.0)
+
+        with installed(FakeInput(needs_foreground=False)) as keys:
+            perception.read()
+
+        self.assertEqual(keys.keys("press"), ["f1"])
+
+    def test_the_foreground_backend_is_still_gated(self):
+        capture = self._capture()
+        perception = make_perception(capture, f1_settle=0.0)
+
+        with installed(FakeInput(needs_foreground=True)) as keys:
+            perception.read()
+
+        self.assertEqual(keys.keys("press"), [])
+
+    def test_foreground_only_off_still_wins_for_either_backend(self):
+        capture = self._capture()
+        perception = make_perception(capture, f1_settle=0.0)
+        perception.foreground_only = False
+
+        with installed(FakeInput(needs_foreground=True)) as keys:
+            perception.read()
+
+        self.assertEqual(keys.keys("press"), ["f1"])
 
 
 if __name__ == "__main__":

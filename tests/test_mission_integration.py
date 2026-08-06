@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import unittest
 
+from tests.fake_input import FakeInput, installed
+
 from ttbot.paths import GRAPHS_JSON
 from unittest import mock
 
@@ -983,7 +985,7 @@ class BotStatusTests(unittest.TestCase):
 
 class KeyControllerGatingTests(unittest.TestCase):
     def test_set_enabled_releases_on_disable(self) -> None:
-        with mock.patch("ttbot.mission.street_runtime.pg") as pg:
+        with installed() as keys:
             controller = KeyController(enabled=True)
             controller.apply(
                 ControlCommand(
@@ -1001,7 +1003,7 @@ class KeyControllerGatingTests(unittest.TestCase):
             controller.set_enabled(False)
             self.assertFalse(controller.enabled)
             self.assertFalse(controller.state["up"])
-            pg.keyUp.assert_any_call("up")
+            self.assertIn(("up", "up"), keys.events)
 
     def test_set_enabled_is_idempotent(self) -> None:
         controller = KeyController(enabled=False)

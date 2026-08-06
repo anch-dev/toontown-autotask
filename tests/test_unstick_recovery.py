@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import unittest
 
+from ttbot.input import backends as input_backends
+from tests.fake_input import FakeInput
+
 from ttbot.mission.mission_contracts import (
     DRIVING,
     RECOVER_STUCK,
@@ -321,28 +324,16 @@ class StuckFlowTests(unittest.TestCase):
 # The key seam: HandlerResult.jump -> KeyController -> Ctrl
 # ---------------------------------------------------------------------------
 
-class _FakePg:
-    def __init__(self) -> None:
-        self.events = []
-
-    def keyDown(self, key) -> None:
-        self.events.append(("down", key))
-
-    def keyUp(self, key) -> None:
-        self.events.append(("up", key))
-
-
 class JumpKeyTests(unittest.TestCase):
     def setUp(self) -> None:
         from ttbot.mission import street_runtime
         self.module = street_runtime
-        self.pg = _FakePg()
-        self._real_pg = street_runtime.pg
-        street_runtime.pg = self.pg
+        self.pg = FakeInput()
+        input_backends.install(self.pg)
         self.controller = street_runtime.KeyController(enabled=True)
 
     def tearDown(self) -> None:
-        self.module.pg = self._real_pg
+        input_backends.reset()
 
     def test_jump_presses_and_releases_ctrl(self) -> None:
         self.controller.set_jump(True)

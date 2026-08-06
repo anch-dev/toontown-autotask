@@ -1,4 +1,6 @@
 import unittest
+
+from tests.fake_input import FakeInput
 from unittest.mock import patch
 
 from ttbot.mission.navigate_ttc import HeadingCache, KeyController, load_graph
@@ -180,9 +182,9 @@ class TTCNavigationTests(unittest.TestCase):
         command = follower.update((94.0, 0.0), 270.0)
         self.assertTrue(command.arrived)
 
-    @patch("ttbot.mission.navigate_ttc.pg.keyDown")
-    def test_controller_reasserts_a_held_key(self, key_down) -> None:
-        controller = KeyController(enabled=True)
+    def test_controller_reasserts_a_held_key(self) -> None:
+        keys = FakeInput()
+        controller = KeyController(enabled=True, input=keys)
         command = ControlCommand(
             forward=True,
             left=False,
@@ -195,8 +197,7 @@ class TTCNavigationTests(unittest.TestCase):
         )
         controller.apply(command)
         controller.apply(command)
-        self.assertEqual(key_down.call_count, 2)
-        key_down.assert_called_with("up")
+        self.assertEqual(keys.keys("down"), ["up", "up"])
 
     def test_controller_restarts_forward_after_a_turn(self) -> None:
         def command(forward: bool) -> ControlCommand:
@@ -211,18 +212,14 @@ class TTCNavigationTests(unittest.TestCase):
                 segment_index=0,
             )
 
-        with patch("ttbot.mission.navigate_ttc.pg.keyDown") as key_down, patch(
-            "ttbot.mission.navigate_ttc.pg.keyUp"
-        ) as key_up:
-            controller = KeyController(enabled=True)
-            controller.apply(command(True))
-            controller.apply(command(False))
-            controller.apply(command(True))
+        keys = FakeInput()
+        controller = KeyController(enabled=True, input=keys)
+        controller.apply(command(True))
+        controller.apply(command(False))
+        controller.apply(command(True))
 
-        up_downs = [call for call in key_down.call_args_list if call.args == ("up",)]
-        up_ups = [call for call in key_up.call_args_list if call.args == ("up",)]
-        self.assertEqual(len(up_downs), 2)
-        self.assertEqual(len(up_ups), 1)
+        self.assertEqual(keys.keys("down").count("up"), 2)
+        self.assertEqual(keys.keys("up").count("up"), 1)
 
     def test_cruise_gate_suppresses_near_aligned_turns_mid_corridor(self) -> None:
         # Straight 120-unit corridor (default 40 width). Toon on the
