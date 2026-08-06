@@ -82,7 +82,7 @@ from ttbot.navigation.field_follower import (
     FieldFollowerConfig,
 )
 from ttbot.navigation.field_planner import (
-    FieldUnreachable, hazard_cost, low_ground_cost)
+    FieldUnreachable, hazard_cost)
 from ttbot.navigation.navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
@@ -119,6 +119,11 @@ from ttbot.mission.street_runtime import (
     parse_f1_settle,
     resolve_target_node,
     tap_key,
+)
+
+from ttbot.perception.coordinate_detector import (
+    COORD_DETECTOR_PROFILES,
+    DEFAULT_COORD_PROFILE,
 )
 
 # The indoor half of a building visit: the camera key, how many presses, and
@@ -820,23 +825,6 @@ def _hazard_cost_for(points, region):
                        radius=max(r for (_x, _y, r) in points))
 
 
-def _extra_cost_for(points, region):
-    """Everything the field should price up on this leg: hazards, then water.
-
-    Summed rather than chosen between -- a dock sits ON a pond, and the two
-    say different things about the same cells (do not go there at all / do
-    not walk through here).
-    """
-    grids = [g for g in (_hazard_cost_for(points, region), low_ground_cost(region))
-             if g is not None]
-    if not grids:
-        return None
-    total = grids[0]
-    for grid in grids[1:]:
-        total = total + grid
-    return total
-
-
 def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool:
     """Build a flow-field follower for this leg.  False = could not."""
     goal = _target_point(nav, leg, leg_index, region)
@@ -856,7 +844,7 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
     started = time.time()
     try:
         follower = FieldFollower(region, goal, config=config,
-                                 extra_cost=_extra_cost_for(hazards, region))
+                                 extra_cost=_hazard_cost_for(hazards, region))
     except (FieldUnreachable, ValueError) as error:
         log(f"model nav: {error}")
         return False
@@ -3565,6 +3553,16 @@ def build_parser() -> argparse.ArgumentParser:
         "nothing has parsed for a while (FM-51; default: search)",
     )
     parser.add_argument(
+        "--coord-detector",
+        choices=sorted(COORD_DETECTOR_PROFILES),
+        default=DEFAULT_COORD_PROFILE,
+        help="which F1-panel reader to run. 'shipped' is the binary glyph "
+        "matcher every recording on disk was made with; 'v2' is the grey, "
+        "paper-aware, sub-pixel-aligned one plus the tolerant decimal anchor "
+        "(ttbot/perception/glyph_matcher.py). Offline A/B: "
+        "python -m tools.ab_coordinate_detector truth",
+    )
+    parser.add_argument(
         "--dead-reckoning",
         type=float,
         default=MAX_BLIND_SECONDS,
@@ -4244,6 +4242,7 @@ def main() -> None:
         f1_refresh=not args.no_f1_refresh,
         f1_settle=args.f1_settle,
         relocate_panel=not args.no_coord_relocate,
+        coord_profile=args.coord_detector,
         dead_reckoning=(
             None
             if args.dead_reckoning <= 0

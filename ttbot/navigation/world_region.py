@@ -144,7 +144,7 @@ class WalkableRegion:
 
     def __init__(self, key, polygons, bounds, cell=DEFAULT_CELL,
                  doors=(), tunnels=(), obstacles=(), battle_cells=(), zone=0, kind="",
-                 hazards=(), low_ground=()):
+                 hazards=()):
         self.key = key
         self.zone = zone
         self.kind = kind
@@ -154,7 +154,6 @@ class WalkableRegion:
         self.tunnels = tuple(tunnels)
         self.obstacles = tuple(obstacles)
         self.hazards = tuple(hazards)
-        self.low_ground = tuple(low_ground)
         self.battle_cells = tuple(battle_cells)
 
         x0, y0, x1, y1 = bounds
@@ -177,22 +176,10 @@ class WalkableRegion:
         # one; scaled to world units on read.
         self._clearance = cv2.distanceTransform(mask, cv2.DIST_L2, 5) * self.cell
 
-        # Ground the toon CAN walk and should not choose to: the ponds.  A
-        # separate raster rather than a hole in the mask, because water is not
-        # a wall -- a leg whose only route crosses it must still be drivable,
-        # and the mask is what GapPlanner reads for its wall histogram.  See
-        # ``field_planner.low_ground_cost``.
-        low = np.zeros(self.shape, dtype=np.uint8)
-        for poly in self.low_ground:
-            ext = self._to_px(poly["exterior"])
-            if len(ext) >= 3:
-                cv2.fillPoly(low, [ext], 1)
-            for hole in poly.get("holes", ()):
-                px = self._to_px(hole)
-                if len(px) >= 3:
-                    cv2.fillPoly(low, [px], 0)
-        # Water outside the walkable area is not a place at all.
-        self.low_mask = (low & mask) if self.low_ground else low
+        # The extractor still emits ``low_ground`` (the ponds) into
+        # data/world/*.json and it is measured and correct, but NOTHING reads
+        # it: pricing the water up in the field was tried and did not keep the
+        # toon dry.  See CLAUDE.md's pond paragraph before wiring it back in.
 
     # -- construction ------------------------------------------------------
 
@@ -230,7 +217,6 @@ class WalkableRegion:
                                    x=h["x"], y=h["y"], r=h.get("r", 12.0))
                             for h in data.get("hazards", ())],
                    obstacles=data.get("obstacles", ()),
-                   low_ground=data.get("low_ground", ()),
                    battle_cells=data.get("battle_cells", ()),
                    zone=data.get("zone", 0), kind=data.get("kind", ""))
 
@@ -276,16 +262,8 @@ class WalkableRegion:
             cv2.circle(mask, (col, row), rad, 0, -1)
         clone.mask = mask
         clone._clearance = cv2.distanceTransform(mask, cv2.DIST_L2, 5) * self.cell
-        clone.low_mask = self.low_mask & mask
         clone.keepout = tuple(circles)
         return clone
-
-    def is_low_ground(self, point) -> bool:
-        """Whether this point is underwater ground (walkable, undesirable)."""
-        row, col = self.to_cell(point)
-        if not self.in_bounds(row, col):
-            return False
-        return bool(self.low_mask[row, col])
 
     def contains(self, point, *, longitudinal_inset: float = 0.0) -> bool:
         """Whether the toon's CENTRE may be here.

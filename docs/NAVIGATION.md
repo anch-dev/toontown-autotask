@@ -94,9 +94,17 @@ something can stand in.** Each of those clauses was measured into place.
   region, that not one of 87 484 recorded poses ever stood on. Removing it costs
   0.2.
 * **A floor is not automatically somewhere to walk.** The ponds are floors like
-  any other, so the field routed straight through and the toon waded across TTC
-  at `(-68.627, 24.462, -6.158)`. `low_ground` marks them and
-  `field_planner.low_ground_cost` prices them.
+  any other, so the field routes straight through and the toon wades across TTC
+  at `(-68.627, 24.462, -6.158)`. `low_ground` marks them; **nothing reads it**
+  (2026-08-06). Pricing those cells up in the field was tried, shipped and
+  REMOVED — a cost shapes the field's chosen route, low ground was deliberately
+  never cut from the walkable mask, and the mask is what `GapPlanner` reads, so
+  water is no obstacle to the avoider and nothing pushes the toon out again once
+  a cog or the follower's own wander has displaced it in. The sweep and the live
+  wet-tick count quoted for `WATER_WEIGHT` in commit 8704c36 / 9ac9f83 were
+  never run; see CLAUDE.md's pond paragraph. A retry should ask whether water
+  belongs in the **mask** as a hazard-style keepout, and must first check live
+  that such a keepout does not sever the TTC playground.
   **The surface at a point is the TOPMOST floor over it**, never "a floor below
   the line": floors stack, and testing them one at a time calls 29% of the
   playground water, including the walk to the tunnels. The waterline is read off
@@ -149,7 +157,8 @@ docs/DOOR_NAMES_HANDOFF.md.
 ### What lands in `data/world/<key>.json`
 
 `key`, `zone`, `kind`, `hood`, `source`, `bounds`, `area`, `walkable` (the
-polygons), `low_ground`, `doors`, `tunnels`, `hazards`, `obstacles`,
+polygons), `low_ground` (measured, and read by nothing — above), `doors`,
+`tunnels`, `hazards`, `obstacles`,
 `battle_cells`. A door carries `building` / `sign` / `interior_zone` / `npcs` /
 `approach` / `approach_walkable` / `approach_on_main_body`; a tunnel carries a
 derived `dest_key` (`linktunnel_tt_2226` → `loopylane`) beside the hand graph's

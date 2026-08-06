@@ -11,35 +11,6 @@ def square_region(key="test", size=100.0, hole=None, cell=1.0):
     return WalkableRegion(key=key, polygons=[poly], bounds=[0, 0, size, size], cell=cell)
 
 
-class LowGroundTests(unittest.TestCase):
-    """Ponds: walkable ground the toon should not choose to walk."""
-
-    def pond_region(self):
-        poly = {"exterior": [[0, 0], [100, 0], [100, 100], [0, 100]], "holes": []}
-        pond = {"depth": -3.5,
-                "exterior": [[40, 0], [60, 0], [60, 100], [40, 100]], "holes": []}
-        return WalkableRegion(key="pond", polygons=[poly], bounds=[0, 0, 100, 100],
-                              low_ground=[pond])
-
-    def test_water_is_still_walkable(self):
-        """A COST, never a hole -- a severed zone is an unroutable leg."""
-        region = self.pond_region()
-        self.assertTrue(region.contains((50.0, 50.0)))
-        self.assertTrue(region.is_low_ground((50.0, 50.0)))
-        self.assertFalse(region.is_low_ground((10.0, 50.0)))
-
-    def test_a_world_without_low_ground_still_loads(self):
-        """Older data/world files have no such key (schema is additive)."""
-        region = square_region()
-        self.assertEqual(region.low_ground, ())
-        self.assertFalse(region.low_mask.any())
-        self.assertFalse(region.is_low_ground((50.0, 50.0)))
-
-    def test_off_grid_queries_are_false_not_an_error(self):
-        region = self.pond_region()
-        self.assertFalse(region.is_low_ground((10_000.0, -10_000.0)))
-
-
 class ContainsTests(unittest.TestCase):
     def test_inside_and_outside(self):
         region = square_region()
@@ -260,39 +231,25 @@ class HazardPropTests(unittest.TestCase):
         # ... and the original is untouched: regions are cached and shared.
         self.assertTrue(region.contains(near))
 
-    def test_every_zone_knows_its_pond(self):
-        """The water is FLOOR, so the region contains it; it must be marked."""
-        for key in available_zones():
-            region = load_region(key)
-            if key.startswith("indoor"):
-                continue
-            self.assertTrue(region.low_ground, f"{key}: no low ground extracted")
-            self.assertTrue(region.low_mask.any(), key)
+    def test_the_pond_is_walkable_and_nothing_says_otherwise(self):
+        """``(-68.627, 24.462, -6.158)``: the F1 panel with the toon in the water.
 
-    def test_the_toon_waded_here(self):
-        """The measured pose from the live wade, marked as what it was.
-
-        ``(-68.627, 24.462, -6.158)`` -- the F1 panel's own reading with the
-        toon waist-deep in the TTC pond.  Walkable (the game says so) and low
-        ground (the extractor says so).
+        The region contains it because the game's own collision does, and
+        that is now the whole story -- pricing the water up in the field was
+        tried, shipped and did NOT keep the toon out of it (CLAUDE.md's pond
+        paragraph).  ``low_ground`` survives in data/world/*.json, measured
+        and correct, with no consumer.
         """
         region = load_region("ttc")
         self.assertTrue(region.contains((-68.63, 24.46)))
-        self.assertTrue(region.is_low_ground((-68.63, 24.46)))
-        # ... and the dry ground the toon actually walks is not marked.
-        self.assertFalse(region.is_low_ground(
-            region.tunnel_by_label("loopylane").approach))
+        self.assertFalse(hasattr(region, "low_mask"))
 
-    def test_low_ground_never_leaves_the_walkable_area(self):
-        for key in available_zones():
-            region = load_region(key)
-            stray = int((region.low_mask & ~region.mask.astype(bool)).sum())
-            self.assertEqual(stray, 0, key)
-
-    def test_a_keepout_keeps_the_pond_marked(self):
-        region = load_region("ttc")
-        masked = region.with_keepout([(h.x, h.y, h.r) for h in region.hazards])
-        self.assertTrue(masked.low_mask.any())
+    def test_the_extracted_low_ground_is_still_on_disk(self):
+        """Unused, deliberately kept: whoever retries this needs the polygons."""
+        import json
+        from ttbot.navigation.world_region import WORLD_DIR
+        data = json.loads((WORLD_DIR / "ttc.json").read_text(encoding="utf-8"))
+        self.assertTrue(data.get("low_ground"))
 
     def test_cutting_every_hazard_severs_nothing(self):
         from ttbot.navigation.field_planner import FlowField

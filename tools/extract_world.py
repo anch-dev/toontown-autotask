@@ -32,7 +32,10 @@ that cliff is the toon's collision sphere, and TOON_RADIUS sits just under it.
 *A floor is not automatically somewhere to walk.*  The ponds are floors like
 any other and the toon wades straight into them, so the extractor also carries
 each floor's HEIGHT and emits the ground whose top surface is underwater --
-``low_ground`` below, which the field prices up.  z is only ever read that
+``low_ground`` below.  **Nothing consumes it** as of 2026-08-06: pricing those
+cells up in the field was tried and did not stop the toon wading (CLAUDE.md's
+pond paragraph).  The polygons are measured and kept for whoever retries it.
+z is only ever read that
 way: it says nothing about hazard PROPS (the fishing dock is raised, the
 party gate sits at 2.6), which are named by the DNA instead.
 """
@@ -374,6 +377,13 @@ def low_ground(floors, region, threshold=WATER_Z):
     ticks below z=-3 with the toon waist-deep at (-68.6, 24.5, **-6.158**).
     The graph never had the problem because a drawn corridor simply did not go
     there; the field plans the whole zone, so it has to be told.
+
+    Told, and then not listened to: the field COST built on this was removed on
+    2026-08-06 because it did not keep the toon dry -- a cost bends the chosen
+    route, and the walkable mask ``GapPlanner`` steers by never had the water
+    cut out of it, so nothing pushes a displaced toon back onto land.  This
+    output has no consumer today.  It is kept because it is measured and
+    because the next attempt (water as a mask keepout) needs exactly it.
 
     **The surface at a point is the TOPMOST floor over it, never just "a floor
     below the threshold".**  Floors stack -- a bridge over the pond, the bank

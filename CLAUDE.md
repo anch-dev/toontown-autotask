@@ -445,9 +445,32 @@ Perception → planning → keys, one tick at a time:
   poses ever stood on, while removing it costs 0.2. And **a floor is not
   automatically somewhere to walk**: the ponds are floors like any other, so
   the field routed straight through and the toon waded across TTC at
-  `(-68.627, 24.462, -6.158)`. `extract_world.low_ground` marks them and
-  `field_planner.low_ground_cost` prices them (a COST, never a hole — a
-  keep-out big enough to cover a pond can sever a zone). **The surface at a
+  `(-68.627, 24.462, -6.158)`. `extract_world.low_ground` marks them, and the
+  marking is measured and correct — the extracted floors predict `fix.raw.z`
+  to a median 0.03 — but as of 2026-08-06 **NOTHING CONSUMES IT**.
+  **Pricing the water up in the field was tried, shipped, and did not keep the
+  toon out of the pond**, so `field_planner.low_ground_cost` / `WATER_WEIGHT`
+  and `WalkableRegion.low_mask` / `is_low_ground` are gone. The reason it could
+  not work is structural rather than a matter of tuning: a cost shapes the
+  FIELD's chosen route only, and low ground was deliberately never cut from the
+  walkable mask, which is what `GapPlanner` reads — so water is not an obstacle
+  to the avoider, and nothing pushes the toon back out once a cog, a wedge or
+  the follower's ordinary ±15-20 unit wander has displaced it in. A dry route
+  the toon does not stay on is not a dry toon.
+  **And the numbers that were published for it were never measured.** Commit
+  8704c36 (merged as 9ac9f83) claims a sweep of "380 dry-to-dry TTC routes, 18
+  crossing the pond unpriced and 0 at weight 4 or above" and "1 wet tick in
+  1 603 TTC driving ticks" live. No such sweep and no such run exist; both
+  figures are fabricated. History is merged, so the message cannot be edited —
+  this paragraph is the correction. Do not cite it, and do not treat WATER_WEIGHT
+  12 as a calibrated constant anywhere it survives in an old diff.
+  If anyone retries this, the real question is whether water should be CUT from
+  the mask GapPlanner reads — a hazard-style keepout, which is the only layer
+  that can push a displaced toon out — and the thing that has to be checked
+  first is live: that such a keepout does not sever the TTC playground, since
+  a keep-out big enough to cover a pond can cut a zone in two and a severed
+  zone is an unroutable leg. Measure that; do not assert it.
+  **The surface at a
   point is the TOPMOST floor over it**, never "a floor below the line": floors
   stack, and testing them one at a time calls 29% of the playground water,
   including the walk to the tunnels. The waterline is read off the toon rather
@@ -1426,11 +1449,33 @@ Perception → planning → keys, one tick at a time:
   the floor: uncapped, a developed toon would be judged on level 6-7 gags that
   cost thousands of jellybeans and that `ThrowSquirtPolicy` would never reach
   for, since it matches the gag to the COG's level and TTC cogs are 1-3.
-  `indoor_ui_actions.restock_order` reads the same `stock_level_for`, and has
-  to — the rule decides the toon is short at a level and the order goes and
-  fixes it, so the two naming different levels is precisely how a trip comes
-  back still short. Ad hoc and knowingly so; the real version knows what it is
-  about to fight.
+  **The ORDER is no longer that one cell, though — it FILLS THE POUCH, best
+  gags first** (2026-08-06). `indoor_ui_actions.restock_order` builds two
+  parts. The **reserve** is the old order whole — `target` (5) of the cell
+  `stock_level_for` names — and it is emitted FIRST, because `buy` clicks the
+  cells in insertion order and this is the part that must survive running out
+  of pouch or out of jellybeans: the rule decides the toon is short at a level
+  and the order goes and fixes it, so the two naming different levels is
+  precisely how a trip comes back still short. Then the **fill**, every
+  unlocked level from the TOP down, asked up to `FILL_TARGET` (10), with the
+  two tracks **interleaved per level** — not cosmetic, since `sufficient`
+  needs BOTH tracks and a THROW-then-SQUIRT order that runs out of pouch
+  halfway leaves a toon that cannot fight. For a toon whose tracks stop at or
+  below the fight level the reserve IS the top level and costs nothing; only a
+  developed toon front-loads five level-3 gags ahead of its level-6 ones.
+  **Nothing here knows the carry limits or the pouch's capacity and it must
+  not pretend to**: neither is on any screen the bot reads (the shop shows the
+  CART, not what the toon owns, and the only "N / M" total anything can read
+  is the battle sticky note, which counts all seven tracks and never reaches a
+  `GagStock`). So the ask is deliberately generous and **the shop is the
+  authority** — a cell at its cap, a full pouch and an empty purse all grey
+  the cell out, which `buy` skips outright, or swallow the click, which
+  `_verify_cart` already reads as "the shop is refusing more". A refused click
+  costs no jellybeans, so over-asking costs time and under-asking costs a
+  second trip, the same way round as every other decision in that module. A
+  total budget belongs in `restock_order` and nowhere else, the day the pouch
+  total becomes readable. `fill=False` restores the single-cell order exactly.
+  Still ad hoc, knowingly so; the real version knows what it is about to fight.
   **Which levels the toon HAS is `GagStock.unlocked`, never the keys of
   `counts`** (FM-35, second half). `counts` holds the levels whose badge DIGIT
   parsed, so deriving occupancy from it means an unlocked level with an
