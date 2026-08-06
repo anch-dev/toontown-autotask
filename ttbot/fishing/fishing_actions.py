@@ -38,6 +38,7 @@ import time
 from typing import Any, Callable, Optional, Tuple
 
 from ttbot.fishing import fishing_session
+from ttbot.input import backends as input_backends
 Point = Tuple[int, int]
 
 # Where the pointer is parked after a click or a drag, as fractions of the

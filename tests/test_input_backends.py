@@ -260,3 +260,69 @@ class FactoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultBackendReachabilityTests(unittest.TestCase):
+    """Every action layer must reach the backend with NOTHING injected.
+
+    Live 2026-08-06: ``fishing_actions`` named ``input_backends`` without
+    importing it, and the cast died with ``NameError`` the moment the toon
+    reached the dock. Nothing caught it because every existing test of that
+    class injects ``click_fn`` / ``move_fn`` / ``mouse_down_fn``, so the
+    default path -- the only one a real run takes -- was never executed.
+    """
+
+    def tearDown(self):
+        input_backends.reset()
+
+    def _fake(self):
+        from tests.fake_input import FakeInput
+
+        backend = FakeInput()
+        input_backends.install(backend)
+        return backend
+
+    def test_a_fishing_cast_drag_reaches_the_backend(self):
+        from ttbot.fishing.fishing_actions import FishingActions
+
+        backend = self._fake()
+        actions = FishingActions(frame_size=(800, 600), offset=(0, 0),
+                                 sleep_fn=lambda s: None, log=lambda *a: None)
+        actions.cast_drag((400, 300), (380, 380))
+
+        kinds = [event[0] for event in backend.events]
+        self.assertIn("mouse_down", kinds)
+        self.assertIn("drag", kinds)          # moves carry the held button
+        self.assertIn("mouse_up", kinds)
+        self.assertLess(kinds.index("mouse_down"), kinds.index("drag"))
+        self.assertLess(kinds.index("drag"), kinds.index("mouse_up"))
+
+    def test_a_fishing_click_reaches_the_backend(self):
+        from ttbot.fishing.fishing_actions import FishingActions
+
+        backend = self._fake()
+        actions = FishingActions(frame_size=(800, 600), offset=(10, 20),
+                                 sleep_fn=lambda s: None, log=lambda *a: None)
+        actions.click_point((100, 200), "test")
+
+        self.assertIn(("click", 110, 220), backend.events)
+
+    def test_a_combat_click_reaches_the_backend(self):
+        from ttbot.combat.combat_actions import CombatActions
+
+        backend = self._fake()
+        CombatActions(frame_size=(800, 600), offset=(10, 20),
+                      click_delay=0.0, log=lambda *a: None).click_pass()
+
+        self.assertEqual([e[0] for e in backend.events], ["click"])
+
+    def test_a_book_click_reaches_the_backend(self):
+        from ttbot.recovery.book_reset import BookResetActions, BOOK_TOGGLE_FRAC
+
+        backend = self._fake()
+        actions = BookResetActions(
+            capture_fn=lambda: None, frame_size=(800, 600), offset=(10, 20),
+            click_delay=0.0, sleep_fn=lambda s: None, log=lambda *a: None)
+        actions._click(BOOK_TOGGLE_FRAC, "open book")
+
+        self.assertEqual([e[0] for e in backend.events], ["click"])
