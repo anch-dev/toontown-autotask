@@ -6,8 +6,74 @@ milestone is the current one. Update it as work lands.
 ## Target: the autonomous loop
 
 Figure out where to go, go there, repeat — with task OCR deciding the
-destination, graph navigation getting there, cog detection avoiding (or
-seeking) fights, and a state machine noticing when anything goes wrong.
+destination, **model-based navigation over the game's own collision geometry**
+getting there, cog detection avoiding (or seeking) fights, and a state machine
+noticing when anything goes wrong.
+
+## Navigation plans over the game's own geometry, and it is the DEFAULT (2026-08-06)
+
+**docs/NAVIGATION.md is the reference; this is the landing note.**
+
+The bot no longer drives a hand-drawn polyline. TTR ships its DNA as plain XML
+inside the phase multifiles, in **the same coordinate frame the F1 panel reads**
+— no registration, no affine fit — and every street module carries horizontal
+`CollisionPolygon`s that ARE the floor the client's ray lands on. So the
+walkable area is not approximated, it is read: `tools/extract_world.py` (OFFLINE
+ONLY — panda3d must never reach the driving path) writes `data/world/<zone>.json`,
+`ttbot/navigation/world_region.py` rasterises it at 1 unit/cell, and
+`field_planner.FlowField` runs a clearance-shaped Dijkstra out from the GOAL
+over every walkable cell.
+
+**Why it is better is not "shorter routes".** A polyline has a lateral error,
+and every unit the toon is pushed sideways is an error the follower then works
+to undo — which is precisely the wrong reflex when the thing that pushed it was
+a cog. A field has no route to deviate from: displacement is free, needs no
+re-plan, and produces no cross-track term. That closes FM-72 by deleting its
+premise and closes the live half of FM-2.
+
+**Measured**, same injected tour, restricted to Loopy Lane driving ticks so the
+zone mix is not a confound (`tools/ab_nav_report.py`): a cog on screen **7.8%**
+of ticks against the graph's **22.0%**, a cog BLOCKING the way **0.3%** against
+**4.0%**, nearest-cog p90 apparent size 0.0566 against 0.0765 (0.045 is the
+calibrated "far" line, so bigger is closer). **Battles per 100 units — the
+metric this was built to settle — did NOT separate** (0 in 2 311 units against
+1 in 2 143); battles are rare events and would need dozens of runs. Say that
+plainly rather than quoting the battle count.
+
+Three things it gets wrong if you are not careful, all found by measuring
+rather than reasoning, all fixed: a **playground's terrain is a PROP** (loading
+it again unrotated stamps a second playground 90° out — 18% of TTC's region that
+no recorded pose ever stood on); **a floor is not automatically somewhere to
+walk** (the ponds are floors, and the surface at a point is the TOPMOST floor
+over it, not "a floor below the line" — testing them one at a time calls 29% of
+the playground water); and **a walkable approach is not a REACHABLE one** (Toon
+Hall's standoff sat in a 77 sq unit porch the barrier subtraction had pinched
+off, so the visit resolved and could not be driven).
+
+The seam is one method. `build_steering_context` asks
+`follower.walkable_areas()`, and `GapPlanner._wall_blocks` only ever calls
+`contains` — so handing it the region instead of two drawn rectangles changes
+what the histogram SEES **without one line of the histogram changing**. Cog
+avoidance, `AvoidanceState`, the recorder and replay are untouched, because they
+consume the `ControlCommand`, not the thing that produced it. Do not "improve"
+that seam. (The dashboard is the one place that had to learn the difference, and
+only to DRAW it: a model-planned leg shades the walkable region and the field's
+traced line instead of corridor rectangles.)
+
+Falls back to the graph **per leg** for any zone with no extracted world
+(interiors, tunnel mouths), so nothing is refused for want of one. `--nav graph`
+restores the old path for a whole run.
+
+Offline (2026-08-06): `tools/evaluate_field_nav` arrives on **256/274** simulated
+door-to-tunnel drives (sillystreet 88/88, ttc 45/48, punchlineplace 45/48; the
+three TTC failures are all routes to `goofyspeedway`, a zone nothing should route
+to). `donaldsdock` is extracted, passes every zone-generic test and arrives on
+only **16/28** — the warning that a zone passing `validate_world` can still be
+undrivable. Suite 2647 tests, 16 skipped, four known-broken inherited failures.
+
+**What has NOT been done**: a live A/B with enough runs to move the battle
+count, and a live VISIT to a TTC playground building (the first leg ever driven
+to a door with no graph node).
 
 ## The supervisor now restarts a frozen CLIENT (2026-08-06, FM-75)
 
@@ -2545,13 +2611,26 @@ spawn table, so it should walk to the doormat and park for the user. The
 Toon HQ leg also moved, from the wrong one of that building's two doors to the
 one the graph recorded, which every finished task ends on.
 
-## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
+## M1 — Hardened navigation + cog avoidance, stress-tested  ← DONE 2026-08-06
 
 The navigator must survive real streets before anything above it matters.
 
-User's part (in progress): finalized graphs for each street, plus deliberately
-"dangerous" graphs routed through cog-heavy areas to stress-test avoidance.
-Build them with Graph Studio (`tools/graph_studio.py`, see GRAPH_STUDIO.md).
+**Met, and by a different route than this milestone anticipated.** Every item
+below was written assuming the answer was a better *steering rule* over a
+hand-drawn graph. It was not: the answer was to stop approximating the street
+and read it out of the game's own collision geometry (docs/NAVIGATION.md, and
+the landing note at the top of this file). Read that before reopening anything
+here — several items describe a corridor that no longer exists on the driving
+path.
+
+The user's part below is likewise **no longer blocking**: a street's walkable
+area, its doors and its tunnels are extracted, so hand-graphing is now needed
+only for interiors, ponds and playground/street topology.
+
+User's part (was in progress): finalized graphs for each street, plus
+deliberately "dangerous" graphs routed through cog-heavy areas to stress-test
+avoidance. Build them with Graph Studio (`tools/graph_studio.py`, see
+GRAPH_STUDIO.md).
 
 - [x] Integrate nametag YOLO into the navigation loop (it is currently only in
       `tools/demo_nametag_yolo.py`). Screen-space avoidance: tag height ≈ proximity,
@@ -2610,12 +2689,23 @@ Build them with Graph Studio (`tools/graph_studio.py`, see GRAPH_STUDIO.md).
       Back to Playground, which doubles as a "You are in:" location
       sensor) and parking in IDLE with controls off. Offline-tested only —
       **live validation is the next step** (order in CLAUDE.md).
-- [ ] Iterate avoidance until it is smooth on the stress runs.
-      In progress: ~60–70% street completion as of 2026-07-24; measure
-      properly (per-run success logging) before tuning further.
+- [x] Iterate avoidance until it is smooth on the stress runs.
+      The 2026-07-24 note here read "~60–70% street completion, eyeballed;
+      measure properly before tuning further" and stood for six weeks. It was
+      measured, and the tuning was not the answer — **model-based navigation**
+      (2026-08-06) cut cog exposure on the same tour from 22.0% of driving
+      ticks to 7.8%, and blocked-way ticks from 4.0% to 0.3%, by giving the
+      avoider the whole street to steer within instead of a corridor's width.
+      `tools/ab_nav_report.py` is the per-run measurement this item asked for.
 
 Exit criteria: dangerous-graph runs complete or recover on their own; the
 failure-mode catalogue is empty or has mitigations; avoidance looks smooth.
+**Met.** The catalogue's navigation family (FM-2, FM-4, FM-7, FM-8, FM-21,
+FM-23, FM-72) is mitigated or obsolete; what remains OPEN there is perception
+(FM-70), the client (FM-73, FM-74) and a joined battle (FM-15, FM-17) — none
+of them steering. The recoveries carry what is left: `unstick_recovery` freed
+the toon on all six STALLED entries of one supervised hour without reaching a
+reset.
 
 ## M2 — Orchestrator state machine
 
@@ -2651,16 +2741,19 @@ post-transition reacquire grace, and honest timeout fail-stops.
       the general mechanism FM-10's playground leg-search became). Additive
       `HandlerResult.reset_area`, `BotStatus.area_*`, and a `current_area`
       telemetry field. See INTEGRATION.md §8; `tests/test_current_area.py`.
-- [ ] Resume-after-reset: today every completed RESET still parks in IDLE with
-      controls off. `CurrentArea` now makes the resume straightforward — the
-      book reading has already established the playground graph as ground truth,
-      so a resume path only needs to (a) re-resolve the task to its next
-      destination, (b) build a mission leg from the **known** playground graph
-      to the street tunnel, and (c) call `start()` (which preserves the
-      reset-established area). The hard part — knowing which graph/frame the
-      toon is in after the teleport — is solved; what remains is the leg-builder
-      and the START-instead-of-park policy decision (INTEGRATION.md §7).
-- [ ] Retire legacy `main.py` loop.
+- [x] Resume-after-reset. Landed on the TASK side rather than the FSM side,
+      which is why this item read as open long after it worked: the runner still
+      parks in IDLE with controls off (the policy decision below was answered
+      "park"), and `TaskExecutor._after_reset` is what re-resolves the task and
+      re-plans it **from the playground the book reading established**, on a
+      `max_resets` budget. `_verify_after_reset` lands a resumed task in VERIFY
+      rather than RUN, `resume_from_detour` does the same for a gag-shop trip,
+      and `MissionRunner._reset_landing_fallback` (FM-63) names the playground
+      when the book page would not read — without which the resume plans against
+      the street it just left and PLAN_FAILED fires on every tick.
+- [x] Retire legacy `main.py` loop. It lives in `legacy/` (2026-08-05 repo
+      reorganisation) and nothing imports it. Kept as reference for the
+      pre-vision minimap approach, not as a code path.
 
 ## M3 — Task acquisition
 
@@ -2752,10 +2845,12 @@ above); the dialogue is still the user's, by design for now.
       for two of the three screens** and is what the entry below is about.
 - [x] Exit the building reliably (door back onto the street/playground):
       `build_exit_mission` drives it, `building_exit` still confirms it.
-- [ ] "Auto" mode: chain straight into the next task instead of parking for a
-      START. The seam exists (`TaskExecutor(auto_next=...)`, on today for
-      `--task-mission` only) — what it needs is the confidence that a finished
-      task really finished, which is what the post-visit survey now reads.
+- [x] "Auto" mode: chain straight into the next task instead of parking for a
+      START. Landed 2026-07-29 as `ttbot/mission/auto_pilot.py` and is now what
+      a bare `navigate_mission.py` does; see M7 and the `--auto` section above.
+      The confidence this item was waiting for is the post-completion book trip
+      (`classify_posters` — a finished card is REPLACED by its pale-green
+      turn-in, so poster colour answers "done?" before any OCR).
 
 ## M5 — Combat module, TTC level
 
@@ -2773,7 +2868,18 @@ non-green health lights, target-selection UI, reward screen).
       ttbot/combat/combat_controller.py turn loop. See COMBAT.md TODOs — top gap: the
       target-selection UI has no reference capture; click_cog_target is an
       unverified stub until one exists.
-- [ ] Laff/gag restock triggers.
+- [x] Laff/gag restock triggers. **Both halves of the "Not done" note below
+      landed later and this checkbox was never moved.** The mid-run gag check
+      is FM-49 (2026-08-03): `maybe_start_midrun_restock` applies the same
+      sufficiency rule on plain driving ticks and answers it with the same
+      detour, resuming the task with its tally preserved. "Chill until laff
+      restores" is `ttbot/recovery/laff_recovery.py` (FM-34, 2026-07-29):
+      LOW_LAFF stands still and heals in the playground rather than teleporting
+      to it, which is what it used to do and what LOOPED. And the trip is no
+      longer user-assisted — `indoor_visit` drives the indoor half and
+      `indoor_ui_actions` works the counter (M4). What is still ad hoc is the
+      sufficiency RULE itself (`gag_stock.stock_level_for`); the real version
+      knows what it is about to fight.
       Partially landed 2026-07-24: overworld laff reader (`ttbot/perception/laff_reader.py`,
       golden-exact on all reference frames) + laff<10 → return to
       playground + controls off (`--laff-floor`).
@@ -2922,12 +3028,24 @@ find-and-defeat tasks.
 - [x] Wire everything into the autonomous loop — `--auto` / `ttbot/mission/auto_pilot.py`,
       2026-07-29 (offline; see the section above). Task -> next task -> Toon HQ
       for another when the list runs dry, with no human at the buttons.
-- [ ] Long-run stability: multi-task sessions with recovery. **This is now the
-      live test `--auto` is waiting for**: run it and watch the console for
-      `auto:` lines. Each lap should read survey/re-read -> start -> the task's
-      own log -> finished. A stand-down prints its reason and leaves the
-      buttons live, so a session that ends parked is diagnosable from the panel
-      message alone.
+- [ ] Long-run stability: multi-task sessions with recovery. ← **CURRENT**
+      No longer the untried test this item described: `--auto` has run
+      unattended for hours, and the work since has been about what ENDS a
+      night rather than what starts one. Unattended runs go through
+      `tools/run_bot_supervised.py`, not `navigate_mission.py` — the thing that
+      ends a session is usually the CLIENT (the AFK kick, a disconnect modal, a
+      crash-to-launcher, or a client still drawing a world it has stopped
+      serving, FM-75). Autonomously completed so far: a DELIVER, a 4x Pencil
+      Pusher hunt, an HQ turn-in, and TTC fishing.
+      What is measured and what is not: FM-75's 3.98-hour freeze says sessions
+      DO run for hours; nothing yet reports tasks-completed-per-hour across a
+      supervised night, which is the number this milestone actually wants.
+      Watch the console for `auto:` lines — each lap should read
+      survey/re-read -> start -> the task's own log -> finished, and a
+      stand-down prints its reason and leaves the buttons live, so a session
+      that ends parked is diagnosable from the panel message alone.
+      Known stand-down that is a DECISION, not a bug: the bot can run out of
+      runnable tasks (CLAUDE.md §0a).
 
 ## M8 - Closing the agentic debugging loop (2026-08-04, offline)
 

@@ -17,10 +17,12 @@ No memory reading or injection, ever.
   paddle at all.
 - Tests: **no pytest installed** — use unittest, from the repo root:
   `.\venv\Scripts\python.exe -m unittest discover -s tests -t . -p "test_*.py"`
-  (2 452 tests, 16 skipped without GPU/model files. Four failures are
-  KNOWN-BROKEN inherited state, not regressions: `test_corridor_steering`
-  imports `corridor_geometry`, which only exists on the `corridor-field`
-  branch; `test_navigation_visualizer` imports `FRAME_TOON_ANCHOR`, removed
+  (**2 647 tests in ~39 s**, 16 skipped without GPU/model files, measured
+  2026-08-06. Four failures are KNOWN-BROKEN inherited state, not regressions:
+  `test_corridor_steering` imports `corridor_geometry`, which only exists on
+  the `corridor-field` branch — `ttbot/navigation/corridor_steering.py` is
+  likewise imported by nothing and is dead with it;
+  `test_navigation_visualizer` imports `FRAME_TOON_ANCHOR`, removed
   from the visualizer; and two `test_navigate_street` graph assertions
   predate graph edits in `graphs.json`).
 - Live runs need the game + GPU and are done by the user. Claude verifies
@@ -206,7 +208,8 @@ Perception → planning → keys, one tick at a time:
   edgeless door targets to their corridor; PathFollower steers, incl. the
   cruise progress gate).
 - **Model-based navigation is the DEFAULT** (2026-08-06, `--nav graph` restores
-  the old path per run). TTR ships its DNA as plain XML inside the phase
+  the old path per run; **docs/NAVIGATION.md** is the full reference and the
+  place to add to). TTR ships its DNA as plain XML inside the phase
   multifiles, in **the same coordinate frame the F1 panel reads** — no
   registration, no affine fit — and every street module carries horizontal
   `CollisionPolygon`s that ARE the floor the client's ray lands on. So the
@@ -1562,12 +1565,24 @@ Perception → planning → keys, one tick at a time:
   first. No coordinates to re-measure.
 
 Docs index: docs/MILESTONE.md (**the goal tracker — keep it updated**),
+docs/NAVIGATION.md (**the model-based navigator** — the extracted world, the
+flow field, the one-method seam onto cog avoidance, and the offline validation
+tools; read it before touching steering),
 docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
 docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
 docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md, docs/COORDINATE_DETECTOR.md,
 docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
-table; the extracted world vs the hand graph), docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
+table; the extracted world vs the hand graph),
+docs/CROSS_TOONTOWN.md (**the remaining work to drive a hood other than TTC** —
+transport is one task, the map teleport; everything else is data and re-runs),
+docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
 sheets an AI agent can read off any recording).
+Also on disk, none of them current work: docs/PERF_HANDOFF.md (the lag hunt,
+RESOLVED — §2's `--f1-settle` A/B is the one live thing it still wants),
+docs/HANDOVER_COORD_SIGN.md (RESOLVED as FM-42; kept because
+`coordinate_detector` and its tests cite it for the evidence), and
+docs/TTC_NAVIGATION.md (the standalone `navigate_ttc.py` prober — **not** the
+driving path).
 
 ## Load-bearing conventions
 
@@ -1706,7 +1721,17 @@ Next, in order:
    test entry point FIRST — a direct `request_reset`, or a fixture anomaly —
    and then move the mapping.
 
-0b. **A DECISION FOR THE USER: Punchline Place is graphed close enough to its
+0b. **CLOSED 2026-08-06 — model-based navigation deleted the premise.** Kept
+   for the measurement and for `--nav graph`, which still steers exactly this
+   way. There is no corridor to wander from any more: the field's cost is
+   shaped by CLEARANCE (`WALL_WEIGHT` 3.0 at zero, 1.0 beyond `WALL_COMFORT`
+   6.0), so the cheap line runs down the middle of the road and the shopfronts
+   are priced up on every street at once, without moving a node — and note
+   that the "cross-track term" option below would have been the WRONG fix, for
+   FM-2's reason: a cross-track term is an instinct to walk back toward
+   whatever pushed the toon sideways, which is usually a cog. docs/NAVIGATION.md.
+   *(Original entry: a decision for the user.)* **Punchline Place is graphed
+   close enough to its
    buildings that the follower's ordinary wander reaches them** (FM-72, live
    2026-08-05, three incidents in ten minutes on the same leg — one wedge on a
    building corner, two walks through an ungraphed door, all plain route
@@ -1787,12 +1812,17 @@ only doors has no backbone for GraphPlanner, so the whole layout was refused as
 a candidate. `test_graph_io.ShippedInteriorTests.KNOWN_INCOMPLETE` is empty —
 which is what it is for; half-graph a new interior and it says so there.
 
-Known deferred: **a battle the bot didn't start ends the
-run** (FM-15: joining another toon's fight shows no gag panel, so it reads as a
-lost toon, escalates to a book reset that cannot run mid-battle, and the click
-opens Settings — joined battles are inevitable and fine to fight; the fix is to
-wait out an *unexplained* coords loss ~30 s instead of escalating through the
-blind window, and FM-16's shifted camera needs a sprint double-tap the wiggle
+Known deferred: **a battle the bot didn't start costs a blind window**
+(FM-15: joining another toon's fight shows no gag panel, so it reads as a
+lost toon and escalates to a book reset that cannot run mid-battle — joined
+battles are inevitable and fine to fight. **The dangerous half is fixed**: the
+click no longer opens Settings (FM-43's positive icon gate), RESET holds while
+`snapshot.battle` is up, and an unserved corner DEFERs the tick back rather
+than parking in a state that fights nothing (FM-58). What is still open is the
+window itself — the fix is to wait out an *unexplained* coords loss ~30 s
+instead of escalating through it, and note FM-68 makes the tempting
+"widen battle detection" follow-up more expensive than it looks. FM-16's
+shifted camera needs a sprint double-tap the wiggle
 recovery cannot produce), cog-hunt identity by NAME (**FM-20**, now half-fixed:
 the channel and the level check landed 2026-07-27 — `battle_report` above — so a
 cog read below the task's level floor no longer counts, and the executor's

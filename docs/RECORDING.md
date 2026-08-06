@@ -103,9 +103,26 @@ reader only fails somewhere specific, as the dock does. Since the VFH gap-planne
 `heading_bias` means `chosen_target_bearing - route_heading_error` (adding
 it to the unbiased command's error reproduces the planner's chosen bearing)
 and `escaping` is always false (kept for schema compatibility; gap
-commitment replaced the escape arc). Both navigators embed
-`graph_snapshots` in the manifest so `--rerun` can rebuild corridor
-geometry.
+commitment replaced the escape arc). Both drivers (`navigate_street`,
+`navigate_mission`) embed `graph_snapshots` in the manifest so `--rerun` can
+rebuild corridor geometry.
+
+**Which navigator drove a run is read off the manifest's `argv`**, not off a
+dedicated field: `--nav model` (the default since 2026-08-06) or `--nav graph`.
+`tools/ab_nav_report.py` parses it that way and falls back to the directory
+name, which is why the A/B convention is to name run directories
+`ab_model_1` / `ab_graph_1`.
+
+**`--rerun` does not yet know about model nav, and it will not say so.**
+`_rerun_context_builder` reconstructs the gap planner's walkable set out of
+`graph_snapshots` — corridors and junction squares — because that is all a
+manifest carries. A model-driven run's live walkable set was the whole zone
+region, so a rerun of one silently re-plans it under the *graph's* idea of the
+street: the wall wedges will be wrong and the gap choices with them. Until that
+is fixed, `--rerun` is trustworthy for `--nav graph` runs and for cogs-only
+questions; use `tools/ab_nav_report.py` (which reads recorded outcomes rather
+than re-planning) to compare navigators, and `tools/evaluate_field_nav.py` to
+exercise the field itself. docs/NAVIGATION.md.
 
 Frames are saved by a background writer thread through a bounded queue: the
 live loop never waits on disk. If the disk cannot keep up, frames are

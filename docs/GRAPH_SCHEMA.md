@@ -1,5 +1,19 @@
 # Graph schema v2 and the live editor
 
+> **Scope since 2026-08-06.** `graphs.json` is no longer where an outdoor route
+> comes from — model-based navigation plans over the game's own collision
+> geometry (docs/NAVIGATION.md). Everything in this file is still live and still
+> maintained, for the four jobs the extracted world cannot do: **interiors**
+> (`expected-spawn` and NPC nodes, which no data source gives), **ponds**
+> (`fishing*` + `fisherman`), the **playground/street topology**
+> `street_playgrounds` and `_return_leg` read, and the **per-leg fallback** for
+> any zone with no extracted world. Door nodes still matter too: where both
+> sources know a door, the leg target resolves to the graph NODE.
+>
+> What this changes in practice: corridor `width` and node `area_size` no longer
+> shape an outdoor route (the field's clearance cost does), and hand-graphing a
+> street is no longer a prerequisite for driving it.
+
 `ttbot/navigation/graph_io.py` is the single load/save path for `graphs.json`. Old (v1) graphs
 load unchanged; new fields are omitted from the JSON when they hold their
 default, so untouched graphs stay diff-clean.

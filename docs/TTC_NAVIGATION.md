@@ -1,8 +1,12 @@
 # TTC playground traversal
 
-`ttbot/mission/navigate_ttc.py` is the focused TTC navigator. The older navigation loop in
-`main.py` is retained as legacy experimentation and is not used by this
-traversal.
+> **Scope, as of 2026-08-06.** This is `ttbot/mission/navigate_ttc.py`, a
+> standalone single-graph navigator kept for probing the TTC playground graph
+> by hand. **It is not the driving path.** The bot drives
+> `navigate_mission.py`, which plans a flow field over the game's own collision
+> geometry — see **docs/NAVIGATION.md**. Nothing below describes how the bot
+> navigates today; it describes a tool. The pre-vision minimap loop it used to
+> be contrasted with now lives in `legacy/main.py` and nothing imports it.
 
 The navigator:
 
@@ -89,5 +93,9 @@ goes to the game.
 ## Offline tests
 
 ```powershell
-.\venv\Scripts\python.exe -m unittest -v tests/test_navigation.py
+.\venv\Scripts\python.exe -m unittest -v tests.test_navigation
 ```
+
+(A path is not a module: `tests/test_navigation.py` fails to import. The whole
+suite is `python -m unittest discover -s tests -t . -p "test_*.py"` from the
+repo root.)

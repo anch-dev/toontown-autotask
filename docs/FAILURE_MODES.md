@@ -3,6 +3,18 @@
 Observed failure modes from stress runs, with status. Add entries as runs
 surface them; close them with a mitigation and how it was verified.
 
+> **2026-08-06 — model-based navigation is the DEFAULT.** The bot no longer
+> plans over a hand-drawn polyline: `field_planner.FlowField` runs a
+> clearance-shaped Dijkstra over the zone's real collision geometry, extracted
+> from the game's own models (docs/NAVIGATION.md). Read that before reopening
+> anything in the FM-2 / FM-4 / FM-7 / FM-8 / FM-23 / FM-72 family — several of
+> those describe a corridor that no longer exists on the driving path, and the
+> ones that remain live do so through `GapPlanner`, which is unchanged and now
+> sees the whole street as walkable. Measured live over the same tour on Loopy
+> Lane: a cog on screen 7.8% of driving ticks against the graph's 22.0%, a cog
+> BLOCKING the way 0.3% against 4.0% (`tools/ab_nav_report.py`). `--nav graph`
+> restores the old path per run, so every FM below is still reachable that way.
+
 > **2026-07-24 — VFH gap-planner rework.** The scalar-bias steering in
 > `ttbot/navigation/cog_avoidance.py` (signed threat sum + smoothing + engage/release +
 > block/escape state machine) was replaced by a bearing-space gap planner
@@ -205,7 +217,7 @@ a dependency from `book_reset` (deliberately light) onto `indoor_ui`, so the
 cleaner shape is probably the live loop's: recognise it where the mouse already
 lives and hand the reset a "screen cleared" edge.
 
-## FM-72: the follower wanders ±15-20 units off the corridor, and Punchline Place is graphed close enough to its buildings for that to cost — OPEN 2026-08-05
+## FM-72: the follower wanders ±15-20 units off the corridor, and Punchline Place is graphed close enough to its buildings for that to cost — MITIGATED 2026-08-06 (obsolete on the default path)
 
 **Three incidents in ten minutes of one supervised run**, all the same shape
 and all on Punchline Place's long leg (`punchlineplace -> waypoint beside dd`):
@@ -240,7 +252,7 @@ is its ordinary working envelope -- and Punchline's serpentine corridor (the
 route weaves x~300, x~454, x~526 between building blocks) is drawn close
 enough to the shopfronts that the envelope reaches them.
 
-**Two ways to fix it, and both are the user's call:**
+**Two ways to fix it were offered, and neither is what happened:**
 
 1. **Graph data** -- move Punchline's vertical runs toward the street centre,
    and/or give those edges a `width` (only the two tunnel-mouth edges carry one
@@ -248,8 +260,25 @@ enough to the shopfronts that the envelope reaches them.
 2. **A cross-track term in the follower** -- which is the steering path and
    would change every street's behaviour at once.
 
-Until then the recoveries do handle it: the wedge costs ~3 s, the wrong door
-~15 s. It is a throughput problem, not a correctness one.
+**RESOLVED 2026-08-06 by deleting the premise.** Model-based navigation is the
+default and it has no corridor: `field_planner.FlowField` runs a
+clearance-shaped Dijkstra over the zone's real collision geometry, so "distance
+to the nearest graph edge" is no longer a quantity the follower has an opinion
+about, and the cost is shaped by **clearance** -- `WALL_WEIGHT` 3.0 at zero
+clearance falling to 1.0 beyond `WALL_COMFORT` 6.0 -- which is the property this
+FM actually wanted. The cheap line runs down the middle of the road and the
+shopfronts are priced up, on every street at once, without moving a node.
+Note that option 2 would have been the *wrong* fix for the reason FM-2 gives:
+a cross-track term is an instinct to walk back toward whatever pushed the toon
+sideways, which is usually a cog. See docs/NAVIGATION.md.
+
+**What is still live:** `--nav graph`, and any leg that falls back to it
+(interiors, tunnel mouths, an unextracted zone) steers exactly as measured
+above. The recoveries handle those as they did -- the wedge costs ~3 s, the
+wrong door ~15 s. Nobody has re-measured Punchline's cross-track distribution
+under the field, and the honest reason is that it is not a meaningful number
+any more; the metric that replaced it is `tools/evaluate_field_nav`
+(punchlineplace 45/48 simulated drives arrive, 2026-08-06).
 
 ## FM-71: a garbled card became a runnable task, and the bot spent its whole reset budget on it — MITIGATED 2026-08-05
 
@@ -3890,6 +3919,17 @@ the attempt budget and its reset, and the end-to-end runner path;
 `tests/test_drive_tick.py` covers the refusal being data rather than an exception.
 Not yet seen live.
 
+**Mostly does not arise on the default path (2026-08-06).** The 45-unit refusal
+is `GraphPlanner`'s, and a flow field is defined on **every walkable cell**, so
+there is no "too far from the graph" to be. A pose the field cannot reach is
+snapped instead (`nearest_walkable`, 30-unit radius) and only a snap that also
+fails drops the leg back to the graph. `tools/evaluate_field_nav` reports the
+old planner's refusal rate over the same door-to-tunnel pairs and it is 0% on
+all four TTC zones today, so this is not the win it would have been in July —
+but the recovery stays, because `--nav graph`, interiors and any unextracted
+zone still plan on the graph, and a genuinely misread coordinate (FM-6) is
+still what the wiggle is for.
+
 ## FM-20: nothing confirms WHICH cog was fought — every battle counts toward the task — PARTLY FIXED 2026-07-27 (level yes, name not yet)
 
 **Symptom (user, 2026-07-27):** a cog hunt banks a defeat for any battle that
@@ -4317,7 +4357,7 @@ so what has never been watched is a run entering that state and climbing out of
 it by itself. Watch for `SPRINT DOUBLE-TAP` on the dashboard followed by the
 coordinate lock returning, with no `coord_relocate` needed.
 
-## FM-15: joining another toon's battle → coords-lost RESET → the click lands on Settings — OPEN
+## FM-15: joining another toon's battle → coords-lost RESET → the click lands on Settings — PARTLY MITIGATED (the Settings click is fixed; the blind window is not)
 
 **Symptom (live, 2026-07-27):** the toon walks into a battle that is **already
 running** — another toon's fight, mid-round. The bot shows no battle UI and no
@@ -4379,6 +4419,26 @@ the first gag panel, where the bot has neither coordinates nor battle UI.
 - `open_book` should verify the icon under `BOOK_TOGGLE_FRAC` before clicking
   (already on the open list). That alone downgrades this from "the bot is in
   Settings" to a clean reset failure.
+
+**Status update 2026-08-06 — the third and fourth bullets LANDED, so the title's
+worst clause is stale.** `corner_serves_book` now demands the book icon
+POSITIVELY match before anything is clicked (**FM-43**, tightened 2026-08-02),
+so a reset fired during a forming or running battle no longer opens Settings —
+and a Settings panel left up by an earlier run is *dismissed* rather than waited
+out. RESET is gated on the battle probe too: `BookResetHandler.step` holds while
+`snapshot.battle` is up, and an unserved corner with nothing yet clicked now
+**DEFERs** the tick back to the runner instead of holding indefinitely
+(**FM-58**), which is what stopped a fight starting during the hold from never
+being fought.
+
+**What is still genuinely open is the first bullet: the blind window.** The
+unexplained coords-loss timeout is still 10 s, `BattleEnteredDetector` still
+needs the gag panel, and the bot still pulses the wiggle at a toon pinned in a
+battle queue. Note that FM-68 (2026-08-05) raises the cost of the "widen battle
+detection" follow-up: weaker evidence is exactly what let an orange façade read
+as a gag panel and bank 21 phantom wins, so any widening here needs the same
+WHERE test (`PANEL_MAX_CENTRE_OFFSET`, `PANEL_TOP_BAND`) and the
+`saw_battle_ui` latch.
 
 **Note the interaction with the wiggle:** coordinate loss also arms the
 forward-pulse wiggle recovery after 1.5 s (`WIGGLE_AFTER_S`), and battle entry
@@ -4921,7 +4981,7 @@ bearings; gaps requiring a facing-sweep through a hard wedge pay a scoring
 penalty (`crossing_penalty`); no-gap ticks hold a definite rotation key.
 Pinned by GapSteeringMergeTests + the `--rerun` violation counter.
 
-## FM-5: mission runner is battle-blind — FIX IN PROGRESS
+## FM-5: mission runner is battle-blind — MITIGATED 2026-07-22
 
 **Seen:** 2026-07-22, end of recording 20260722-034922. On collision the
 battle UI hides the coordinate panel; the runner treated the coordinate loss
@@ -4937,6 +4997,13 @@ stuck/reacquire timers frozen inside. Exit = panel gone AND coords re-locked
 check on 20260722-034922: 20/20 battle frames positive, 0 false positives on
 driving / wiggle stretch / battle-intro pan / blackout. Fighting the battle
 is out of scope here (combat wiring is M5).
+**Status corrected 2026-08-06** — this said "FIX IN PROGRESS" for six weeks
+after the fix landed and was validated. Fighting the battle landed too
+(`battle_handler` + the combat stack, docs/COMBAT.md). Both halves of the
+detector have since been tightened by their own FMs and those are where the
+live risk is: **FM-68** (`find_panel` also asks WHERE, after the bot "won" 21
+fights in 90 seconds with no cog on screen) and **FM-37 / FM-45** (the battle
+EXIT asks whether the F1 panel is on screen, not whether the bot has a pose).
 
 ## FM-3: coordinate loss after zone entry (camera-settle) — MITIGATED
 
@@ -4960,7 +5027,7 @@ pulse forward 0.4 s on / 0.8 s off until lock returns; status shows
 white bubble blob, normalize scale, re-run the detector. Would remove the
 blind window entirely instead of recovering from it.
 
-## FM-2: cog avoidance barely works in live evaluation — OPEN
+## FM-2: cog avoidance barely works in live evaluation — MITIGATED 2026-08-06
 
 **Seen:** 2026-07-22, user dry-run evaluation on Loopy Lane. Playground
 navigation near perfect; avoidance "barely works" with major problems.
@@ -5016,6 +5083,42 @@ ghost-threat/blind-spot flicker mitigation above is now OFF by default
 --rerun --ghost-danger`) because the decaying "still there" assumption was
 causing more unwanted steering than the flicker it fixed. The FM-2 flicker
 mitigation described above is therefore inactive by default.
+
+**CLOSED 2026-08-06 by the model-based navigator, and the headline was the
+wrong diagnosis.** Everything above treats this as a *perception* problem — the
+tag was occluded, the tag was too big, the ghost latch released too early — and
+all of that was real and is fixed. But the reason the toon kept meeting cogs at
+all was that a **polyline route has nowhere to go**: the graph corridor is a
+narrow band down one line of the street, so avoidance could only ever choose
+between shouldering past a cog and stepping off the route it was then pulled
+back onto. `FieldFollower.walkable_areas` hands `GapPlanner` the zone's whole
+walkable region, so a gap over the far sidewalk became a real gap, and the field
+itself has no cross-track term to undo the displacement (docs/NAVIGATION.md).
+Note that not one line of the histogram, the gap scoring, the homing-lane
+clearing or `AvoidanceState` changed to get this — the avoider was never the
+thing that was wrong.
+
+Measured live over the same injected tour, restricted to Loopy Lane driving
+ticks so the zone mix is not a confound (`tools/ab_nav_report.py`):
+
+| | field | graph |
+|---|---|---|
+| a cog on screen | **7.8%** of driving ticks | 22.0% |
+| a cog BLOCKING the way | **0.3%** | 4.0% |
+| nearest cog apparent size, p90 | **0.0566** | 0.0765 |
+
+(`far_height_fraction` 0.045 is the calibrated "far" line, so bigger is closer.)
+
+**Battles per 100 units — the metric this FM is actually about — did NOT
+separate**: 0 in 2 311 units against 1 in 2 143. Battles are rare events and
+would need dozens of runs to move. Quote the exposure numbers, which are dense
+and did separate, not the battle count.
+
+Still open underneath, and both are detector work rather than steering work: the
+YOLO detector's false positives on street geometry, and recall on tags the
+bot's own F1 info bubble covers (docs/NAMETAG_YOLO.md). Neither now costs a
+route, because a threat the histogram never hears about is a gap the field had
+already priced.
 
 ## FM-1: heading frozen for long stretches in dry-run logs — CLOSED, not a bug
 

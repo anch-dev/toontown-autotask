@@ -77,6 +77,14 @@ again, flipping the default is a one-line change.
   (see "Graph follows CurrentArea"), the coordinate-detector panel, the
   cog-detector panel, and the cog log (see "The cog log" below). During a fight
   the cog column is swapped for the battle perception panel; the cog log stays.
+  **The first column shows which navigator is driving** (2026-08-06). On a
+  model-planned leg the corridor shading is replaced by the zone's real walkable
+  region, with the doors and tunnels marked and the field's traced line through
+  it, captioned `MODEL NAV - walkable region`; the region layer is cached on the
+  region OBJECT (identity), since it never changes within a zone, so only the
+  traced line is redrawn per tick. A graph-planned leg — an interior, a tunnel
+  mouth, an unextracted zone, or all of `--nav graph` — looks exactly as it
+  always did. docs/NAVIGATION.md.
 - **Control panel** (right, `PANEL_WIDTH` = 360 px) — INIT, the task list, the
   readout rows, the message line and START/STOP. On the `cv` backend this is a
   drawn column `np.empty`-allocated once and written in place; the render is

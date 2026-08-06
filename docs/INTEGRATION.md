@@ -166,6 +166,14 @@ it is never more than one tick old. `navigation.OffGraphError` (a `ValueError`
 subclass, so every existing `except ValueError` still catches it) is what
 carries `distance`/`maximum` out of `GraphPlanner.plan`.
 
+**`off_graph` is a GRAPH-planner concept** (2026-08-06). A field-planned leg has
+no 45-unit limit to exceed — the field is defined on every walkable cell — so a
+pose it cannot reach is snapped (`nearest_walkable`, 30 units) and only a failed
+snap refuses, with `distance`/`maximum` unset. A `PlanFailure` from a field leg
+therefore reads as "no route at all", never "too far from the graph", and
+`RECOVER_LOCALIZATION`'s wiggle-then-escalate is correspondingly rarer. Do not
+read an absent `off_graph` as "the pose was fine".
+
 **If no detector claims a reported failure the runner fails the mission** with
 the same message the escaping ValueError used to produce. That is the
 pre-seam behaviour, and it is what `--no-localization-recovery` selects.
@@ -520,9 +528,23 @@ request it from agent 1 (it will be added additively).
 | watchdogs | new watchdog module + overworld laff reader + tests |
 | dashboard | `ttbot/dashboard/navigation_visualizer.py` (+ consume `BotStatus` / `runner.status()` / `start()`/`stop()`) |
 | integration (agent 1) | `ttbot/mission/navigate_mission.py`, `ttbot/mission/mission_contracts.py`, `ttbot/tasks/task_provider.py`, `tests/test_mission_integration.py`, `KeyController.set_enabled` in `ttbot/mission/street_runtime.py`, this file |
+| model-nav (2026-08-06) | `ttbot/navigation/world_region.py`, `ttbot/navigation/field_planner.py`, `ttbot/navigation/field_follower.py`, `tools/extract_world.py`, `tools/validate_world.py`, `tools/evaluate_field_nav.py`, `tools/ab_nav_report.py`, `data/world/*.json`, docs/NAVIGATION.md |
 
 Shared read-only files (contracts): `ttbot/mission/mission_contracts.py`, `ttbot/tasks/task_provider.py`
 — import from these, do not edit them (request changes from agent 1).
+
+**Two navigators share one contract (2026-08-06).** `plan_leg` builds either a
+`PathFollower` over a `graphs.json` route or a `FieldFollower` over the zone's
+extracted collision geometry — `--nav model` is the default and the fallback is
+**per leg**, so an interior or an unextracted zone still plans on the graph
+within an otherwise model-driven run. Nothing in this document changes either
+way: both emit the same `ControlCommand` with the same sign convention, and
+`build_steering_context` asks the follower for its walkable set rather than
+reaching into corridors itself. Where the two genuinely differ is the off-graph
+refusal — `PlanFailure.distance/maximum` (§2) is set only by `GraphPlanner`,
+so `RECOVER_LOCALIZATION` is reachable on a graph-planned leg and not on a
+field-planned one, where an unreachable pose is snapped instead. See
+docs/NAVIGATION.md.
 
 ---
 

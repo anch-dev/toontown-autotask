@@ -1,5 +1,18 @@
 # Graph Studio
 
+> **What is still worth graphing (2026-08-06).** Outdoor streets and playgrounds
+> are *extracted*, not drawn — model-based navigation plans over the game's own
+> collision geometry (docs/NAVIGATION.md), so graphing a new street is no longer
+> how you make it drivable. Graph Studio remains the tool for the things no
+> extraction gives: **interiors** (an `expected-spawn` and NPC nodes),
+> **ponds** (`fishing*` + `fisherman`), and the playground/street topology the
+> router still reads. Graphing an interior is the highest-value use of it today:
+> the three street NPC layouts (`indoor0/1/2`) drive end to end, but the TTC
+> **playground** buildings the extracted door names just made routable — the
+> Library, the School House, the Bank, Toon Hall, the Clothing Shop, the Pet
+> Shop — have no interior graph, so a visit stops on the doormat and the
+> conversation is the user's.
+
 `tools/graph_studio.py` is the graph-creation tool: a local web app for building
 and editing the navigation graphs in `graphs.json`. It **replaces the old
 Tkinter `tools/graph_creator.py`** and supersedes `ttbot/navigation/live_graph_editor.py` for most
