@@ -724,57 +724,42 @@ def _target_point(nav, leg, leg_index, region=None):
     return (float(pos[0]), float(pos[1]))
 
 
-def _hazard_points_for(nav, leg, goal):
-    """Fishing docks on this leg's graph, minus the one the leg is going to."""
-    graph = nav.graphs.get(leg.graph_name)
-    if graph is None:
+def _hazard_points_for(nav, leg, goal, region):
+    """Hazard props on this leg's zone, minus any the leg is going to.
+
+    Read from the EXTRACTED WORLD, not from a graph label.  The old version
+    looked for a node labelled ``fishing*`` in graphs.json and found exactly
+    one, in the TTC playground -- while the DNA names four TTC docks and four
+    more on every street with a pond (Silly Street's sit at y about -665, which
+    no graph node mentions at all).  Sixteen of seventeen hazards were
+    unguarded, and the one that was guarded was the one that had already been
+    noticed by hand.
+
+    A leg whose goal is ON a hazard keeps it: that is a fishing task, and the
+    whitelist is the same shape as ``door_avoidance``'s ``target_door``.
+    """
+    if region is None:
         return []
     points = []
-    for _node, data in graph.nodes(data=True):
-        label = data.get("label") or ""
-        if not str(label).startswith("fishing"):
-            continue
-        pos = data.get("pos")
-        if pos is None:
-            continue
-        point = (float(pos[0]), float(pos[1]))
-        if _point_dist(point, goal) <= FISHING_HAZARD_RADIUS:
-            continue  # this leg's business IS the dock
-        points.append(point)
+    for hz in getattr(region, "hazards", ()):
+        if _point_dist(hz.center, goal) <= hz.r:
+            continue  # this leg's business IS the hazard
+        points.append((hz.center[0], hz.center[1], hz.r))
     return points
 
 
-def _hazard_cost_for(nav, leg, goal, region):
-    """Keep-out cost for places a wandering toon must not end up.
+def _hazard_cost_for(points, region):
+    """Field cost that prices the hazards up, on top of the mask cut.
 
-    Today that is FISHING DOCKS.  Standing on the boards opens the fishing UI,
-    which covers the F1 coordinate panel, and the run then reads as a lost
-    toon and escalates -- a failure the graph never had, purely because a
-    drawn corridor did not pass over the dock.  Planning the whole zone means
-    inheriting the whole zone's hazards.
-
-    Skipped when the leg is actually GOING there, which is how a fishing task
-    still works: the same shape as ``door_avoidance``'s ``target_door``
-    whitelist.
+    Both layers, deliberately.  The mask is what ``GapPlanner`` reads, so it
+    stops an avoidance arc crossing a dock; the cost is what the FIELD reads,
+    so the route gives the dock a wide berth instead of skimming its edge.
+    Either alone leaves one of the two ways onto the boards open.
     """
-    graph = nav.graphs.get(leg.graph_name)
-    if graph is None:
-        return None
-    points = []
-    for _node, data in graph.nodes(data=True):
-        label = data.get("label") or ""
-        if not str(label).startswith("fishing"):
-            continue
-        pos = data.get("pos")
-        if pos is None:
-            continue
-        point = (float(pos[0]), float(pos[1]))
-        if _point_dist(point, goal) <= FISHING_HAZARD_RADIUS:
-            continue  # this leg's business IS the dock
-        points.append(point)
     if not points:
         return None
-    return hazard_cost(region, points, radius=FISHING_HAZARD_RADIUS)
+    return hazard_cost(region, [(x, y) for (x, y, _r) in points],
+                       radius=max(r for (_x, _y, r) in points))
 
 
 def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool:
@@ -782,7 +767,7 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
     goal = _target_point(nav, leg, leg_index, region)
     if goal is None:
         return False
-    hazards = _hazard_points_for(nav, leg, goal)
+    hazards = _hazard_points_for(nav, leg, goal, region)
     masked = nav.masked_region(region, hazards)
     if masked is not region and not masked.contains(goal):
         # The keepout swallowed the destination (a door beside the pond).
@@ -796,7 +781,7 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
     started = time.time()
     try:
         follower = FieldFollower(region, goal, config=config,
-                                 extra_cost=_hazard_cost_for(nav, leg, goal, region))
+                                 extra_cost=_hazard_cost_for(hazards, region))
     except (FieldUnreachable, ValueError) as error:
         log(f"model nav: {error}")
         return False
@@ -1315,9 +1300,9 @@ class NavigationResources:
             return region
         key = (region.key, tuple(sorted(hazards)))
         if key not in self._keepout_cache:
-            self._keepout_cache[key] = region.with_keepout(
-                [(x, y, FISHING_HAZARD_RADIUS) for (x, y) in hazards]
-            )
+            # Each hazard carries its OWN radius from the extraction: a party
+            # gate is not a fishing dock.
+            self._keepout_cache[key] = region.with_keepout(list(hazards))
         return self._keepout_cache[key]
 
 @dataclass

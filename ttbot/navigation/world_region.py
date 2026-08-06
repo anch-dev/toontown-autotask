@@ -56,6 +56,31 @@ PAD_CELLS = 4
 Point = tuple[float, float]
 
 
+class Hazard:
+    """A named prop the router must treat as solid.
+
+    Walking onto one opens a UI (the fishing rod, the party gate) or changes
+    zone, and either way the F1 panel goes and the run is lost until a
+    watchdog fires.  These are extracted from the DNA by name -- see
+    ``tools/extract_world.HAZARD_PROPS`` -- not inferred from geometry, and
+    NOT from height: the dock is a raised platform and the gate sits above
+    ground level, so z identifies neither.
+    """
+
+    __slots__ = ("kind", "code", "x", "y", "r")
+
+    def __init__(self, kind="", code="", x=0.0, y=0.0, r=0.0):
+        self.kind, self.code = kind, code
+        self.x, self.y, self.r = float(x), float(y), float(r)
+
+    @property
+    def center(self):
+        return (self.x, self.y)
+
+    def __repr__(self):
+        return f"<Hazard {self.kind} ({self.x:.1f},{self.y:.1f}) r={self.r:.0f}>"
+
+
 @dataclass(frozen=True)
 class Door:
     """A building door: where it is, which way is out, where to stand."""
@@ -95,7 +120,8 @@ class WalkableRegion:
     """Occupancy + clearance raster for one zone."""
 
     def __init__(self, key, polygons, bounds, cell=DEFAULT_CELL,
-                 doors=(), tunnels=(), obstacles=(), battle_cells=(), zone=0, kind=""):
+                 doors=(), tunnels=(), obstacles=(), battle_cells=(), zone=0, kind="",
+                 hazards=()):
         self.key = key
         self.zone = zone
         self.kind = kind
@@ -104,6 +130,7 @@ class WalkableRegion:
         self.doors = tuple(doors)
         self.tunnels = tuple(tunnels)
         self.obstacles = tuple(obstacles)
+        self.hazards = tuple(hazards)
         self.battle_cells = tuple(battle_cells)
 
         x0, y0, x1, y1 = bounds
@@ -154,6 +181,9 @@ class WalkableRegion:
                    for t in data.get("tunnels", ())]
         return cls(key=data["key"], polygons=data["walkable"], bounds=data["bounds"],
                    cell=cell, doors=doors, tunnels=tunnels,
+                   hazards=[Hazard(kind=h.get("kind", ""), code=h.get("code", ""),
+                                   x=h["x"], y=h["y"], r=h.get("r", 12.0))
+                            for h in data.get("hazards", ())],
                    obstacles=data.get("obstacles", ()),
                    battle_cells=data.get("battle_cells", ()),
                    zone=data.get("zone", 0), kind=data.get("kind", ""))

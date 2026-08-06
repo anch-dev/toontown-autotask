@@ -390,6 +390,36 @@ def resolve_approaches(doors, region):
     return doors
 
 
+# Props whose collision does something the bot cannot handle: walking onto one
+# opens a UI or changes zone, and either way the F1 panel goes and the run is
+# lost until a watchdog fires.  The DNA NAMES them, which is the whole point --
+# the alternative is hand-placed circles that go stale and miss instances (the
+# graph knew ONE TTC fishing spot; the DNA has four).
+#
+# Radius is generous on purpose: the trigger fires anywhere on the boards or
+# the gate, and the cost is a few square metres of playground the toon has no
+# other reason to occupy.  NOT a z question -- the dock is raised and the party
+# gate sits at z 2.6; height identifies neither.
+HAZARD_PROPS = {
+    "fishing_spot": ("fishing", 14.0),
+    "prop_party_gate": ("party_gate", 16.0),
+}
+
+
+def extract_hazards(scene):
+    """Named props the router must treat as solid."""
+    out = []
+    for code, pos, _hpr, _zone in scene.props:
+        spec = HAZARD_PROPS.get(code)
+        if spec is None:
+            continue
+        kind, radius = spec
+        out.append({"kind": kind, "code": code,
+                    "x": round(float(pos[0]), 2), "y": round(float(pos[1]), 2),
+                    "r": radius})
+    return out
+
+
 def extract_tunnels(scene, resolver, region):
     """Tunnel mouths.
 
@@ -512,6 +542,7 @@ def extract_zone(spec, resolver, scene, verbose=True):
 
     resolve_approaches(doors, region)
     tunnels = extract_tunnels(scene, resolver, region)
+    hazards = extract_hazards(scene)
     label_tunnels(tunnels, spec["key"])
 
     payload = {
@@ -526,6 +557,7 @@ def extract_zone(spec, resolver, scene, verbose=True):
         "walkable": region_to_json(region),
         "doors": doors,
         "tunnels": tunnels,
+        "hazards": hazards,
         "obstacles": [
             {"kind": o["kind"],
              **({"a": [round(o["a"][0], 2), round(o["a"][1], 2)],

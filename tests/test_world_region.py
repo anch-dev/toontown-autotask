@@ -110,5 +110,55 @@ class ShippedZoneTests(unittest.TestCase):
         self.assertTrue(region.contains(door.approach))
 
 
+class HazardPropTests(unittest.TestCase):
+    """Named props the router must treat as solid.
+
+    The predecessor read a ``fishing*`` label out of graphs.json and found
+    exactly ONE dock, in the TTC playground.  The DNA names four there and
+    four more on every street with a pond -- sixteen of seventeen were
+    unguarded, and walking onto any of them opens a UI over the F1 panel.
+    """
+
+    def setUp(self):
+        if not available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+
+    def test_every_zone_carries_its_hazards(self):
+        for key in available_zones():
+            region = load_region(key)
+            self.assertTrue(region.hazards, f"{key} extracted no hazards")
+
+    def test_the_playground_knows_all_four_docks_and_the_party_gate(self):
+        region = load_region("ttc")
+        kinds = sorted(h.kind for h in region.hazards)
+        self.assertEqual(kinds, ["fishing"] * 4 + ["party_gate"])
+
+    def test_streets_have_docks_too(self):
+        """No graph node has ever mentioned these."""
+        region = load_region("sillystreet")
+        self.assertEqual(sum(1 for h in region.hazards if h.kind == "fishing"), 4)
+
+    def test_a_keepout_makes_a_hazard_unwalkable(self):
+        region = load_region("ttc")
+        hazard = next(h for h in region.hazards if h.kind == "party_gate")
+        near = (hazard.x + 1.0, hazard.y + 1.0)
+        self.assertTrue(region.contains(near))
+        masked = region.with_keepout([(hazard.x, hazard.y, hazard.r)])
+        self.assertFalse(masked.contains(near))
+        # ... and the original is untouched: regions are cached and shared.
+        self.assertTrue(region.contains(near))
+
+    def test_cutting_every_hazard_severs_nothing(self):
+        from ttbot.navigation.field_planner import FlowField
+        for key in available_zones():
+            region = load_region(key)
+            masked = region.with_keepout(
+                [(h.x, h.y, h.r) for h in region.hazards])
+            field = FlowField(masked, region.tunnels[0].approach)
+            for tunnel in region.tunnels:
+                self.assertTrue(field.reachable(tunnel.approach),
+                                f"{key}: hazard cut severed tunnel {tunnel.label!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
