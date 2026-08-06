@@ -37,7 +37,7 @@ import pyautogui as pg
 
 from ttbot.perception.dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuard
-from ttbot.capture.dxcam_capture import DXCamCapture
+from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
 from ttbot.navigation.graph_io import load_graph as load_named_graph
 from ttbot.navigation.graph_io import serialise_graph
 from ttbot.navigation.live_graph_editor import LiveGraphEditor
@@ -110,6 +110,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--graph", type=Path, default=GRAPHS_JSON)
     parser.add_argument("--window", default="Toontown Rewritten")
+    parser.add_argument(
+        "--capture-backend",
+        choices=BACKENDS,
+        default=DEFAULT_BACKEND,
+        help=(
+            "how to read the screen (default: %(default)s). 'wgc' reads the "
+            "game window's own frames and keeps working with other windows on "
+            "top of it; 'dxcam' duplicates a rectangle of the desktop and goes "
+            "blind when anything covers the game. Neither can read a MINIMISED "
+            "window"
+        ),
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--capture-fps",
@@ -213,7 +225,7 @@ def main() -> None:
     if args.edit and args.no_visualization:
         parser.error("--edit requires the graph visualization")
 
-    capture = DXCamCapture(args.window)
+    capture = create_capture(args.capture_backend, args.window)
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
     cog = CogPipeline(

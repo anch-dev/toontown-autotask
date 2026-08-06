@@ -9,4 +9,9 @@ numpy>=2.2,<2.3
 ultralytics>=8.4.102
 onnxruntime-gpu>=1.27
 dxcam
+# Windows.Graphics.Capture -- the DEFAULT capture backend. Reads the game
+# window's own frames, so it keeps working with other windows on top of it,
+# which dxcam's desktop duplication cannot. dxcam stays installed as the
+# one-flag retreat and is what every recording on disk was captured through.
+windows-capture>=2.0
 aiohttp>=3.14,<4

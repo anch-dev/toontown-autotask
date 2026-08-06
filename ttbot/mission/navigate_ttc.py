@@ -27,7 +27,7 @@ import win32con
 import cv2 as cv
 
 from ttbot.capture.apply_filter import FilterApplier
-from ttbot.capture.dxcam_capture import DXCamCapture
+from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
 from ttbot.navigation.graph_io import load_graph
 from ttbot.navigation.navigation import ControlCommand, GraphPlanner, PathFollower
 from ttbot.dashboard.navigation_visualizer import GraphVisualizer
@@ -96,6 +96,18 @@ def main() -> None:
     target.add_argument("--node", type=int)
     parser.add_argument("--graph", type=Path, default=GRAPHS_JSON)
     parser.add_argument("--window", default="Toontown Rewritten")
+    parser.add_argument(
+        "--capture-backend",
+        choices=BACKENDS,
+        default=DEFAULT_BACKEND,
+        help=(
+            "how to read the screen (default: %(default)s). 'wgc' reads the "
+            "game window's own frames and keeps working with other windows on "
+            "top of it; 'dxcam' duplicates a rectangle of the desktop and goes "
+            "blind when anything covers the game. Neither can read a MINIMISED "
+            "window"
+        ),
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--f1-settle",
@@ -120,7 +132,7 @@ def main() -> None:
     graph = load_graph(args.graph, "ttc")
     planner = GraphPlanner(graph)
     visualizer = None if args.no_visualization else GraphVisualizer(graph)
-    capture = DXCamCapture(args.window)
+    capture = create_capture(args.capture_backend, args.window)
     detector = FilterApplier("coord-detector")
     controller = KeyController(enabled=not args.dry_run)
     heading_cache = HeadingCache()

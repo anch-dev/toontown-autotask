@@ -45,7 +45,7 @@ import pyautogui as pg
 from ttbot.combat.combat_vision import find_panel
 from ttbot.perception.dead_reckoning import MAX_BLIND_SECONDS, DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuard
-from ttbot.capture.dxcam_capture import DXCamCapture
+from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
 from ttbot.navigation.graph_io import (
     INTERIOR_EXIT_LABEL,
     load_graph as load_named_graph,
@@ -3490,12 +3490,25 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--window", default="Toontown Rewritten")
+    parser.add_argument(
+        "--capture-backend",
+        choices=BACKENDS,
+        default=DEFAULT_BACKEND,
+        help=(
+            "how to read the screen (default: %(default)s). 'wgc' captures the "
+            "game window's OWN frames, so it keeps working with other windows "
+            "on top of it -- and measured cheaper on CPU and GPU. 'dxcam' "
+            "duplicates a rectangle of the desktop and is what every recording "
+            "on disk was made with; it goes blind the moment anything covers "
+            "the game. NEITHER can read a MINIMISED window"
+        ),
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--capture-fps",
         type=float,
         default=120.0,
-        help="rate the dxcam thread samples the screen at (default: "
+        help="rate the capture thread samples the screen at (default: "
         "%(default)s). Deliberately ABOVE --fps: it bounds how stale the "
         "frame the loop acts on can be, which is control latency the perf "
         "line cannot show. Lower it if the game itself starts stuttering",
@@ -3981,7 +3994,7 @@ def main() -> None:
         mission = STREET_GRAPH_MISSIONS[mission_name](args.street_graph)
     else:
         mission = MISSIONS[mission_name]()
-    capture = DXCamCapture(args.window)
+    capture = create_capture(args.capture_backend, args.window)
     # CogTracker initializes CUDA; on hybrid Intel/NVIDIA laptops that must
     # happen after DXCam has bound Desktop Duplication (see demo_nametag_yolo).
     cog = CogPipeline(

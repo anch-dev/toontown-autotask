@@ -1,9 +1,14 @@
 import numpy as np
-import win32api
 import win32gui
 import dxcam
 import time
 from threading import Thread, Lock
+
+from ttbot.capture.window_focus import (
+    focus_window,
+    is_window_foreground,
+    list_window_names,
+)
 
 
 class DXCamCapture:
@@ -49,69 +54,15 @@ class DXCamCapture:
     def focus(self):
         """Bring the captured window to the foreground; True if it took.
 
-        Synthetic keys go to whatever window has focus, so pressing a button on
-        the dashboard hands focus to the dashboard and every subsequent arrow
-        key is swallowed by it -- the toon stands still, wiggles, and the stall
-        watchdog resets a run that never started. Clicks are exempt (they focus
-        their target on the way in), which is why the book survey works and
-        driving does not.
+        Shared with :class:`ttbot.capture.wgc_capture.WgcCapture`; the live
+        lessons and the stray-ALT workaround live in
+        :mod:`ttbot.capture.window_focus`.
         """
-        try:
-            import win32con
-
-            if win32gui.IsIconic(self.hwnd):
-                win32gui.ShowWindow(self.hwnd, win32con.SW_RESTORE)
-            if win32gui.GetForegroundWindow() == self.hwnd:
-                return True
-            try:
-                win32gui.SetForegroundWindow(self.hwnd)
-            except Exception:
-                pass
-            if win32gui.GetForegroundWindow() == self.hwnd:
-                return True
-            # A BARE SetForegroundWindow LOSES, and losing costs the whole run
-            # (live 2026-08-04). Windows only grants the foreground to a
-            # process that already owns it or has just synthesised input, so a
-            # bot launched from a background shell -- or one whose own
-            # dashboard window took focus on creation -- gets a silent refusal
-            # and every arrow key after it lands somewhere else: the toon
-            # stands still, the leg reports "no progress for 20s", and the run
-            # resets in a loop having never moved. The documented workaround is
-            # a stray ALT press, which makes this thread the last input source
-            # and re-opens the foreground grant. ALT alone is inert in
-            # Toontown, and this only fires when the bot is about to drive.
-            for _ in range(3):
-                win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
-                win32api.keybd_event(
-                    win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
-                try:
-                    win32gui.SetForegroundWindow(self.hwnd)
-                except Exception:
-                    continue
-                if win32gui.GetForegroundWindow() == self.hwnd:
-                    return True
-        except Exception:
-            # Still best-effort: every caller treats False as "say so and try
-            # again next tick" rather than as an error.
-            return False
-        return win32gui.GetForegroundWindow() == self.hwnd
+        return focus_window(self.hwnd)
 
     def is_foreground(self):
-        """True while the captured window is the foreground app.
-
-        Synthetic keys go to whatever has focus, so anything the loop presses
-        every tick (the F1 coordinate refresh above all) lands in the user's
-        browser / editor the moment they alt-tab out. Callers use this to hold
-        those presses back rather than spraying them at another window.
-        """
-        try:
-            if self.hwnd == win32gui.GetDesktopWindow():
-                # Whole-desktop capture: there is no "our window" to compare
-                # against, so never gate anything off.
-                return True
-            return win32gui.GetForegroundWindow() == self.hwnd
-        except Exception:                          # pragma: no cover - defensive
-            return True
+        """True while the captured window is the foreground app."""
+        return is_window_foreground(self.hwnd)
 
     @staticmethod
     def _age_of(camera):
@@ -212,10 +163,7 @@ class DXCamCapture:
 
     @staticmethod
     def list_window_names():
-        def winEnumHandler(hwnd, ctx):
-            if win32gui.IsWindowVisible(hwnd):
-                print(hex(hwnd), win32gui.GetWindowText(hwnd))
-        win32gui.EnumWindows(winEnumHandler, None)
+        list_window_names()
 
     def get_screen_position(self, pos):
         return (pos[0] + self.offset_x, pos[1] + self.offset_y)
