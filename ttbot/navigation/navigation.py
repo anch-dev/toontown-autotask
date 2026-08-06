@@ -791,6 +791,21 @@ class PathFollower:
                 return False
         return True
 
+    def walkable_areas(self, command: ControlCommand):
+        """Areas the gap planner may steer within, for this command's segment.
+
+        Exists so ``street_runtime.build_steering_context`` can ask the
+        follower what is walkable instead of reaching into ``corridors`` and
+        ``node_areas`` itself -- which is what lets a follower with no
+        corridors at all (``FieldFollower``, whose walkable set is the zone's
+        real collision geometry) satisfy the same seam.
+        """
+        segment = min(command.segment_index, len(self.corridors) - 1)
+        return tuple(self.corridors[segment : segment + 2]) + tuple(
+            area for area in self.node_areas[segment : segment + 3]
+            if area.half_size > 0.0
+        )
+
     def update(self, position: Point, game_heading: float) -> ControlCommand:
         target_distance = distance(position, self.points[-1])
         final_area = self.node_areas[-1]

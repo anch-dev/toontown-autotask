@@ -1145,8 +1145,17 @@ class RecorderSerializerTests(unittest.TestCase):
                 "heading_error": 3.5,
                 "distance_to_target": 42.0,
                 "segment_index": 1,
+                # Additive 2026-08-06.  This is the number the runner's
+                # no-progress fail-stop actually reads; it was absent from
+                # every recording, so `.get` returned None and made a healthy
+                # follower look like one with no route distance at all.
+                "route_distance_remaining": None,
             },
         )
+
+    def test_command_record_carries_the_route_distance(self) -> None:
+        record = command_record(make_command(route_distance_remaining=123.5))
+        self.assertEqual(record["route_distance_remaining"], 123.5)
 
     def test_fix_record_none_and_partial(self) -> None:
         self.assertIsNone(fix_record(None))

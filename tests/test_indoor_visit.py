@@ -656,3 +656,56 @@ class NpcScreenTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScriptedVisitAutoLeaveTests(unittest.TestCase):
+    """An injected VISIT must leave on a CLOCK, never on a coordinate edge.
+
+    The game was never told the toon owes this NPC anything, so no panel and
+    no balloon ever open, so the F1 panel is never occluded and the
+    coordinate come-and-go that ends a real conversation never happens.  A
+    scripted visit that waits for one waits for ever.
+    """
+
+    def _at_npc(self, **kwargs):
+        visit = indoor_visit.IndoorVisit(
+            {"indoor0": (0.0, 0.0)}, outside_graph="sillystreet", **kwargs
+        )
+        visit.phase = indoor_visit.AT_NPC
+        visit.interior = "indoor0"
+        return visit
+
+    def test_leaves_after_the_dwell_with_the_panel_never_occluded(self):
+        visit = self._at_npc(auto_leave_s=2.0)
+        # coords_ready stays True throughout: nothing ever covers the panel.
+        self.assertEqual(
+            visit.update(100.0, coords_ready=True, black_screen=False),
+            indoor_visit.WAIT,
+        )
+        self.assertEqual(
+            visit.update(101.0, coords_ready=True, black_screen=False),
+            indoor_visit.WAIT,
+        )
+        self.assertEqual(
+            visit.update(102.5, coords_ready=True, black_screen=False),
+            indoor_visit.LEAVE,
+        )
+        self.assertEqual(visit.phase, indoor_visit.LEAVING)
+
+    def test_without_the_option_it_still_waits(self):
+        """The real-visit behaviour is untouched."""
+        visit = self._at_npc()
+        for step in range(8):
+            self.assertEqual(
+                visit.update(100.0 + step, coords_ready=True, black_screen=False),
+                indoor_visit.WAIT,
+            )
+        self.assertEqual(visit.phase, indoor_visit.AT_NPC)
+
+    def test_a_scripted_visit_is_never_hopeless(self):
+        """The give-up clock must not escalate before the dwell expires."""
+        visit = self._at_npc(auto_leave_s=30.0, give_up_s=1.0)
+        for step in range(6):
+            action = visit.update(100.0 + step, coords_ready=True, black_screen=False)
+            self.assertEqual(action, indoor_visit.WAIT)
+        self.assertNotEqual(visit.phase, indoor_visit.LEAVING)

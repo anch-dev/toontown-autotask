@@ -962,7 +962,8 @@ class GraphVisualizer:
         return image
 
     def _shaded_base(
-        self, route: Route | None, command: ControlCommand | None
+        self, route: Route | None, command: ControlCommand | None,
+        region=None, field_route=None,
     ) -> np.ndarray:
         """A fresh canvas with the route's corridor shading already on it.
 
@@ -973,6 +974,23 @@ class GraphVisualizer:
         So it is drawn once into a cached layer and copied thereafter, which is
         the same cost as the ``_base.copy()`` a render needed anyway.
         """
+        if region is not None:
+            # Model nav: the walkable region replaces the corridor shading.
+            # Cached on the region OBJECT (identity), which is loaded once per
+            # zone, so the expensive fillPoly runs on a zone change and never
+            # on an ordinary tick.  The field's traced line is cheap and is
+            # drawn on top of the cached layer every tick, because it moves.
+            if self._route_layer is None or self._route_layer_key[0] is not region:
+                layer = self._base.copy()
+                self._draw_walkable_region(layer, region)
+                self._route_layer = layer
+                self._route_layer_key = (region, None)
+            image = self._route_layer.copy()
+            if field_route and len(field_route) >= 2:
+                pts = np.array([self.viewport.transform(tuple(p))
+                                for p in field_route], dtype=np.int32)
+                cv.polylines(image, [pts], False, (90, 230, 255), 2, cv.LINE_AA)
+            return image
         if route is None:
             return self._base.copy()
         active_segment = command.segment_index if command is not None else None
@@ -989,6 +1007,51 @@ class GraphVisualizer:
             self._route_layer = layer
             self._route_layer_key = (route, active_segment)
         return self._route_layer.copy()
+
+    def _draw_walkable_region(self, image, region, field_route=None) -> None:
+        """Shade the zone's real walkable area, and the field's line through it.
+
+        This is the model navigator's answer to ``_draw_route_areas``: there
+        are no corridor rectangles to shade because there is no corridor --
+        the toon may use any of the blue.  Drawn once and cached like the
+        route layer, since the region never changes within a zone.
+        """
+        overlay = image.copy()
+        for poly in getattr(region, "polygons", ()):
+            exterior = np.array([self.viewport.transform(tuple(p))
+                                 for p in poly["exterior"]], dtype=np.int32)
+            if len(exterior) >= 3:
+                cv.fillPoly(overlay, [exterior], (150, 95, 45), cv.LINE_AA)
+            for hole in poly.get("holes", ()):
+                px = np.array([self.viewport.transform(tuple(p))
+                               for p in hole], dtype=np.int32)
+                if len(px) >= 3:
+                    cv.fillPoly(overlay, [px], (30, 30, 30), cv.LINE_AA)
+        cv.addWeighted(overlay, 0.55, image, 0.45, 0.0, dst=image)
+
+        for poly in getattr(region, "polygons", ()):
+            exterior = np.array([self.viewport.transform(tuple(p))
+                                 for p in poly["exterior"]], dtype=np.int32)
+            if len(exterior) >= 3:
+                cv.polylines(image, [exterior], True, (235, 170, 90), 2, cv.LINE_AA)
+
+        for door in getattr(region, "doors", ()):
+            cv.circle(image, self.viewport.transform(door.approach), 3,
+                      (60, 165, 235), -1, cv.LINE_AA)
+        for tunnel in getattr(region, "tunnels", ()):
+            cv.drawMarker(image, self.viewport.transform(tunnel.approach),
+                          (200, 200, 60), cv.MARKER_SQUARE, 9, 2, cv.LINE_AA)
+
+        if field_route and len(field_route) >= 2:
+            pts = np.array([self.viewport.transform(tuple(p))
+                            for p in field_route], dtype=np.int32)
+            cv.polylines(image, [pts], False, (90, 230, 255), 2, cv.LINE_AA)
+
+        # Say which navigator drew this.  Without it the two modes are only
+        # distinguishable by a shading colour, and a leg that quietly fell
+        # back to the graph planner looks identical to one that never tried.
+        cv.putText(image, "MODEL NAV - walkable region", (self.margin, 22),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.5, (235, 170, 90), 1, cv.LINE_AA)
 
     def _draw_route_areas(
         self,
@@ -1467,6 +1530,8 @@ class GraphVisualizer:
         self,
         *,
         route: Route | None = None,
+        region=None,
+        field_route=None,
         position: Point | None = None,
         game_heading: float | None = None,
         command: ControlCommand | None = None,
@@ -1495,7 +1560,7 @@ class GraphVisualizer:
         battle_debug=None,
         battle_dry_run: bool = False,
     ) -> np.ndarray:
-        image = self._shaded_base(route, command)
+        image = self._shaded_base(route, command, region, field_route)
         if route is not None:
             transformed = [self.viewport.transform(point) for point in route.points]
             for index, (start, end) in enumerate(zip(transformed, transformed[1:])):

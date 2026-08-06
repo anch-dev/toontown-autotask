@@ -336,6 +336,7 @@ class IndoorVisit:
         expect_ui: Optional[str] = None,
         npc_ui: Optional[Any] = None,
         give_up_s: Optional[float] = None,
+        auto_leave_s: Optional[float] = None,
     ) -> None:
         self.candidates = dict(candidates or {})
         self.outside_graph = outside_graph
@@ -346,6 +347,17 @@ class IndoorVisit:
         # None keeps every give-up a park-for-the-user, today's behaviour and
         # the default; the task executor opts in (see :data:`ESCALATE`).
         self.give_up_s = give_up_s
+        # Turn round and walk out this many seconds after reaching the NPC,
+        # without waiting for a conversation.  None (the default) is the real
+        # behaviour: a genuine VISIT is COMPLETED by the NPC's dialogue, so
+        # leaving early would abandon the task.  An INJECTED task has no such
+        # dialogue -- the game was never told the toon owes this NPC anything,
+        # so no panel and no balloon ever appear -- and the machine would sit
+        # in AT_NPC until `give_up_s` escalated it into a book reset.  A
+        # scripted visit is a NAVIGATION test: reaching the NPC is the whole
+        # result, and walking back out is how the test ends.
+        self.auto_leave_s = auto_leave_s
+        self._at_npc_since: Optional[float] = None
 
         self.phase = ENTERING
         self.interior: Optional[str] = None    # decided in LOCATING
@@ -704,6 +716,11 @@ class IndoorVisit:
             return True
         if self.exit_route_failed:
             return True
+        if self.auto_leave_s is not None:
+            # The auto-leave clock is going to end this park by itself, so the
+            # "no UI ever seen" test below -- which is exactly what a scripted
+            # visit looks like -- must not escalate it into a book reset first.
+            return False
         return (
             not self.npc_ui.seen_any
             and self.npc.phase == NpcInteractionWatcher.BEFORE
@@ -755,6 +772,32 @@ class IndoorVisit:
             # is what notices. Do NOT run either watcher -- there is no
             # walk-out to trigger, and an "it closed" edge would be a lie.
             return WAIT
+        if self.auto_leave_s is not None:
+            # Scripted visit: the toon is here, which is all a scripted visit
+            # was ever going to prove.  Dwell briefly so the arrival is real,
+            # then turn round and walk out.
+            #
+            # The test is ``seen_any`` -- has any NPC screen been RECOGNISED --
+            # and NOT ``npc_ui.active``, which was the first attempt and was
+            # useless: ``active`` is ``not (finished or stood_down)``, so it is
+            # True on a machine that has never seen anything, i.e. always true
+            # in exactly the scripted case this branch exists for.  The
+            # auto-leave therefore never fired and the visit fell through to
+            # ``NpcInteractionWatcher`` below -- the coordinate come-and-go
+            # inference -- which is the one thing a scripted visit must not
+            # depend on: no dialogue ever opens, so the panel never occludes,
+            # so nothing ever triggers and the toon stands there.
+            #
+            # If a real screen HAS been recognised the reader keeps the say:
+            # it knows how to dismiss a balloon, and walking off leaving one up
+            # blinds the coordinate panel for the drive out (FM-36/FM-46).
+            if self._at_npc_since is None:
+                self._at_npc_since = now
+            if (not self.npc_ui.seen_any
+                    and now - self._at_npc_since >= self.auto_leave_s):
+                self.reason = "scripted visit: reached the NPC, walking out"
+                self.phase = LEAVING
+                return LEAVE
         if self.npc_ui.active:
             action = self.npc_ui.update(now, reading)
             if action == npc_interaction.DONE:

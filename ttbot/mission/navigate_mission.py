@@ -27,8 +27,8 @@ from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import dataclass, replace
-from math import atan2, degrees
+from dataclasses import dataclass, field, replace
+from math import atan2, degrees, dist as _point_dist
 from pathlib import Path
 
 from ttbot.paths import GRAPHS_JSON
@@ -74,6 +74,12 @@ from ttbot.dashboard import dashboard_ui
 from ttbot.dashboard.dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
 from ttbot.tasks import preflight as preflight_mod
 from ttbot.tasks.task_provider import NullTaskProvider, TaskProvider
+from ttbot.navigation.field_follower import (
+    FieldFollower,
+    FieldFollowerConfig,
+)
+from ttbot.navigation.field_planner import (
+    FieldUnreachable, hazard_cost, low_ground_cost)
 from ttbot.navigation.navigation import (
     ControlCommand,
     ENTRANCE_TYPES,
@@ -654,6 +660,172 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
         drive.smoothed_coordinate = perceived.fix.smoothed
 
 
+# The boards around a fishing pod measure ~6 units; 14 keeps the routed line
+# clear of them without being wide enough to sever a playground walkway.
+FISHING_HAZARD_RADIUS = 14.0
+
+_FIELD_PREVIEW_EVERY = 6
+_field_preview_state = {"tick": 0, "route": None, "follower": None}
+
+
+def _field_route_preview(drive):
+    """The field's line from the toon, recomputed every few ticks.
+
+    Display only.  Nothing steers off this -- the follower reads the field
+    directly, one bearing at a time -- so it is fine for it to lag.
+    """
+    state = _field_preview_state
+    state["tick"] += 1
+    if (state["route"] is None or state["follower"] is not drive.follower
+            or state["tick"] % _FIELD_PREVIEW_EVERY == 0):
+        try:
+            state["route"] = drive.follower.route_preview(drive.position)
+        except Exception:
+            state["route"] = None
+        state["follower"] = drive.follower
+    return state["route"]
+
+
+def _target_point(nav, leg, leg_index, region=None):
+    """World coordinates of this leg's destination.
+
+    Destination SELECTION still comes from graphs.json -- ``task_resolver``,
+    ``task_missions`` and the indoor pipeline all name targets by graph node,
+    and re-pointing them is a separate change with a much wider blast radius.
+    But when the extracted world knows the same building or tunnel, its
+    APPROACH POINT is used instead of the graph node's coordinates, and that
+    is not cosmetic: a hand-placed door node sits wherever the toon happened
+    to be standing when it was recorded, which on Loopy Lane's Cast Iron Kites
+    is 1.0 units of clearance inside a sliver the barrier subtraction cut off
+    from the street.  Seeding a flow field there yields a field that is
+    infinite everywhere -- an unreachable goal seven units from a perfectly
+    good doormat.  The extracted approach is chosen to be walkable (all 105
+    of them are, by construction and by test), so it always seeds.
+    """
+    target = nav.target_for(leg_index)
+    graph = nav.graphs.get(leg.graph_name)
+    if graph is None or target not in graph.nodes:
+        return None
+    node = graph.nodes[target]
+    if region is not None:
+        building = node.get("building")
+        if building:
+            door = region.door_by_building(building)
+            if door is not None:
+                return door.approach
+        label = node.get("label")
+        if label:
+            tunnel = region.tunnel_by_label(label)
+            if tunnel is not None:
+                return tunnel.approach
+    # graph_io stores coordinates as a ``pos`` tuple, not x/y attributes.
+    pos = node.get("pos")
+    if pos is None:
+        return None
+    return (float(pos[0]), float(pos[1]))
+
+
+def _hazard_points_for(nav, leg, goal, region):
+    """Hazard props on this leg's zone, minus any the leg is going to.
+
+    Read from the EXTRACTED WORLD, not from a graph label.  The old version
+    looked for a node labelled ``fishing*`` in graphs.json and found exactly
+    one, in the TTC playground -- while the DNA names four TTC docks and four
+    more on every street with a pond (Silly Street's sit at y about -665, which
+    no graph node mentions at all).  Sixteen of seventeen hazards were
+    unguarded, and the one that was guarded was the one that had already been
+    noticed by hand.
+
+    A leg whose goal is ON a hazard keeps it: that is a fishing task, and the
+    whitelist is the same shape as ``door_avoidance``'s ``target_door``.
+    """
+    if region is None:
+        return []
+    points = []
+    for hz in getattr(region, "hazards", ()):
+        if _point_dist(hz.center, goal) <= hz.r:
+            continue  # this leg's business IS the hazard
+        points.append((hz.center[0], hz.center[1], hz.r))
+    return points
+
+
+def _hazard_cost_for(points, region):
+    """Field cost that prices the hazards up, on top of the mask cut.
+
+    Both layers, deliberately.  The mask is what ``GapPlanner`` reads, so it
+    stops an avoidance arc crossing a dock; the cost is what the FIELD reads,
+    so the route gives the dock a wide berth instead of skimming its edge.
+    Either alone leaves one of the two ways onto the boards open.
+    """
+    if not points:
+        return None
+    return hazard_cost(region, [(x, y) for (x, y, _r) in points],
+                       radius=max(r for (_x, _y, r) in points))
+
+
+def _extra_cost_for(points, region):
+    """Everything the field should price up on this leg: hazards, then water.
+
+    Summed rather than chosen between -- a dock sits ON a pond, and the two
+    say different things about the same cells (do not go there at all / do
+    not walk through here).
+    """
+    grids = [g for g in (_hazard_cost_for(points, region), low_ground_cost(region))
+             if g is not None]
+    if not grids:
+        return None
+    total = grids[0]
+    for grid in grids[1:]:
+        total = total + grid
+    return total
+
+
+def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool:
+    """Build a flow-field follower for this leg.  False = could not."""
+    goal = _target_point(nav, leg, leg_index, region)
+    if goal is None:
+        return False
+    hazards = _hazard_points_for(nav, leg, goal, region)
+    masked = nav.masked_region(region, hazards)
+    if masked is not region and not masked.contains(goal):
+        # The keepout swallowed the destination (a door beside the pond).
+        # The cost layer alone still steers the route away; losing the leg
+        # would be the worse trade.
+        masked = region
+    region = masked
+    config = FieldFollowerConfig()
+    if leg.arrival_radius is not None:
+        config = replace(config, arrival_radius=leg.arrival_radius)
+    started = time.time()
+    try:
+        follower = FieldFollower(region, goal, config=config,
+                                 extra_cost=_extra_cost_for(hazards, region))
+    except (FieldUnreachable, ValueError) as error:
+        log(f"model nav: {error}")
+        return False
+    if not follower.field.reachable(drive.position):
+        # The pose is off the field: outside the region, or in a pocket the
+        # goal cannot be reached from.  Unlike the graph planner this is not a
+        # refusal -- ``nearest_walkable`` recovers an OCR wobble or a wedge
+        # against geometry, which is the RECOVER_LOCALIZATION trip the field
+        # is meant to make unnecessary.
+        snapped = region.nearest_walkable(drive.position, max_radius=30.0)
+        if snapped is None or not follower.field.reachable(snapped):
+            log(f"model nav: {drive.position} is not on the field for "
+                f"{leg.graph_name}")
+            return False
+        log(f"model nav: snapped {drive.position} -> {snapped}")
+        measure_from = snapped
+    else:
+        measure_from = drive.position
+    drive.route = None
+    drive.follower = follower
+    log(f"Field route on {leg.graph_name} to {goal}: "
+        f"{follower.field.remaining(measure_from):.0f} units, "
+        f"built in {1000.0 * (time.time() - started):.0f} ms")
+    return True
+
+
 def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
     """Plan the active leg's route, or record why it could not be planned.
 
@@ -665,6 +837,17 @@ def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
     steer along -- but the rest of the tick runs, so the dashboard keeps
     painting and the recording keeps a frame of the refusal.
     """
+    region = nav.region_for_leg(leg)
+    if region is not None:
+        if _plan_leg_field(nav, leg, leg_index, drive, controller, region, log):
+            return
+        # The field could not be built (target off the walkable region, or the
+        # goal unreachable from anywhere).  Fall through to the graph planner
+        # rather than fail the leg: the graph is still loaded and still knows
+        # this route, and a navigation EXPERIMENT must not be able to strand
+        # a run that the old path would have driven.
+        log("model nav: falling back to the graph planner for this leg")
+
     try:
         route = nav.planner_for_leg(leg).plan(
             drive.position, target_id=nav.target_for(leg_index)
@@ -1087,6 +1270,26 @@ class NavigationResources:
     graphs: dict[str, nx.Graph]
     planners: dict[str, GraphPlanner]
     targets: list[Hashable]
+    # "model" drives a flow field over the zone's real collision geometry
+    # (data/world/*.json); "graph" drives the hand-made polyline.  Per-leg,
+    # not global: a zone with no extracted world silently keeps the graph, so
+    # a mission that crosses into one is driven, not refused -- which is also
+    # why this default is safe.
+    #
+    # MODEL IS THE DEFAULT since 2026-08-06.  Measured live over the same
+    # injected tour, restricted to Loopy Lane driving ticks so the zone mix is
+    # not a confound: a cog was on screen on 7.8% of the field's ticks against
+    # 22.0% of the graph's, a cog BLOCKED the way on 0.3% against 4.0%, and the
+    # nearest cog's p90 apparent size was 0.0566 against 0.0765 (0.045 is the
+    # calibrated "far" line, so bigger is closer).  Battles per 100 units --
+    # the metric this was meant to settle -- did NOT separate at that sample
+    # size (0 in 2311 units against 1 in 2143), and it would take dozens of
+    # runs to; the threat-exposure distributions are the same claim measured
+    # on thousands of ticks instead of one rare event.  ``--nav graph``
+    # restores the old behaviour whole.
+    mode: str = "model"
+    regions: dict[str, object] = field(default_factory=dict)
+    _keepout_cache: dict = field(default_factory=dict)
 
     def graph_for(self, leg: Leg) -> nx.Graph:
         return self.graphs[leg.graph_name]
@@ -1097,6 +1300,41 @@ class NavigationResources:
     def target_for(self, leg_index: int) -> Hashable:
         return self.targets[leg_index]
 
+    def region_for_leg(self, leg: Leg):
+        """The extracted walkable region for this leg's zone, or None.
+
+        None is the ordinary answer for interiors and for any zone
+        ``tools.extract_world`` has not covered -- the caller falls back to
+        the graph planner rather than failing the leg.
+        """
+        if self.mode != "model":
+            return None
+        name = leg.graph_name
+        if name not in self.regions:
+            from ttbot.navigation.world_region import load_region
+            self.regions[name] = load_region(name)
+        return self.regions[name]
+
+    def masked_region(self, region, hazards):
+        """``region`` with hazard discs cut out of the walkable mask.
+
+        The field's ``extra_cost`` already prices a dock so the ROUTE avoids
+        it, but the route is not the only thing that can put the toon on the
+        boards: ``GapPlanner`` builds its wall histogram from the region's
+        mask, so an avoidance arc around a cog would happily choose a gap that
+        crosses the dock.  Cutting the mask closes that path too -- a dock
+        becomes a wall the cog avoider steers around rather than a cell the
+        planner merely prefers to skip.  Cached because the cut costs a fresh
+        distance transform.
+        """
+        if not hazards:
+            return region
+        key = (region.key, tuple(sorted(hazards)))
+        if key not in self._keepout_cache:
+            # Each hazard carries its OWN radius from the extraction: a party
+            # gate is not a fishing dock.
+            self._keepout_cache[key] = region.with_keepout(list(hazards))
+        return self._keepout_cache[key]
 
 @dataclass
 class DrivingState:
@@ -1120,7 +1358,7 @@ class DrivingState:
     plan attempt that raised it to the runner tick that consumes it.
     """
 
-    follower: PathFollower | None = None
+    follower: PathFollower | FieldFollower | None = None
     route: object | None = None
     command: ControlCommand | None = None
     unbiased_command: ControlCommand | None = None
@@ -3246,6 +3484,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="run cog inference every N loop iterations (default: %(default)s)",
     )
     parser.add_argument(
+        "--scripted-visit-dwell",
+        type=float,
+        default=2.0,
+        metavar="SECONDS",
+        help=(
+            "With --inject-task: how long to stand at the NPC before turning "
+            "round and walking out. An injected VISIT gets no NPC dialogue "
+            "(the game never gave the toon the task), so arriving is the "
+            "whole result. 0 leaves immediately."
+        ),
+    )
+    parser.add_argument(
+        "--nav",
+        choices=("graph", "model"),
+        default="model",
+        help=(
+            "Which navigator drives a leg. 'model' (the default) plans a flow "
+            "field over the zone's real collision geometry extracted from the "
+            "game's own models (data/world/*.json, see tools.extract_world), "
+            "which lets the toon use the whole street instead of a drawn "
+            "corridor; it falls back to the graph per leg for any zone with "
+            "no extracted world, so nothing is refused for want of one. "
+            "'graph' follows the hand-made polyline in graphs.json and is the "
+            "escape hatch, not the default: measured live, the field spent a "
+            "third as long with a cog on screen and was blocked by one an "
+            "order of magnitude less often."
+        ),
+    )
+    parser.add_argument(
         "--ghost-danger",
         action="store_true",
         help="keep a decaying memory of vanished cog detections (including "
@@ -3586,7 +3853,8 @@ def main() -> None:
             target=_warm_ocr, name="ocr-warmup", daemon=True
         ).start()
 
-    nav = NavigationResources(graphs={}, planners={}, targets=[])
+    nav = NavigationResources(graphs={}, planners={}, targets=[],
+                              mode=getattr(args, "nav", "model"))
     for name in sorted({leg.graph_name for leg in mission.legs}):
         nav.graphs[name] = load_named_graph(args.graph, name)
         nav.planners[name] = GraphPlanner(nav.graphs[name])
@@ -5033,8 +5301,21 @@ def main() -> None:
                 cog_mode = f"{cog.mode} (OFF THIS LEG)"
             battle_handler_obj = runner.handlers.get(MissionRunner.BATTLE)
             battle_active = directive.state == MissionRunner.BATTLE or battle
+            # Model nav has no Route to shade; it hands the visualizer the
+            # walkable region instead, plus the line the field would walk from
+            # where the toon actually is.  The trace is recomputed only every
+            # few ticks -- it is ~120 field queries, cheap but not free, and
+            # it moves slowly.
+            nav_region = None
+            field_route = None
+            if isinstance(drive.follower, FieldFollower):
+                nav_region = drive.follower.region
+                if drive.position is not None:
+                    field_route = _field_route_preview(drive)
             image = visualizer.render(
                 route=drive.route,
+                region=nav_region,
+                field_route=field_route,
                 position=drive.position,
                 game_heading=drive.heading,
                 command=drive.command,
@@ -5281,6 +5562,13 @@ def main() -> None:
         # Only ever called while parked at an NPC, and rate limited inside the
         # session: the balloon scan walks every white blob in the frame.
         read_ui=lambda expect: npc_ui.read(perceived.frame, expect),
+        # --inject-task means the task was never handed out by the game, so no
+        # NPC screen will ever appear for it.  Reaching the NPC IS the result;
+        # walk back out rather than park waiting for a conversation that
+        # cannot happen.
+        scripted_visit_dwell_s=(
+            args.scripted_visit_dwell if args.inject_task else None
+        ),
         # The pond and the fisherman's counter. Same contract as read_ui: only
         # ever called while parked, rate limited inside the session, and None
         # means "I did not look" rather than "nothing there".

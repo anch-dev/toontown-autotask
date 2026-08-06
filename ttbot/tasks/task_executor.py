@@ -342,6 +342,7 @@ class TaskExecutor:
         max_verify_rounds: int = 6,
         read_ui: Optional[Callable[[Optional[str]], Any]] = None,
         indoor_give_up_s: Optional[float] = indoor_visit.DEFAULT_GIVE_UP_S,
+        scripted_visit_dwell_s: Optional[float] = None,
         read_fishing: Optional[Callable[[], Any]] = None,
         max_fishing_rounds: int = 12,
         log: Callable[..., None] = print,
@@ -388,6 +389,13 @@ class TaskExecutor:
         # not evidence -- the bot never looked -- and the old wait-for-the-user
         # behaviour is the only honest option. None disables it outright.
         self.indoor_give_up_s = indoor_give_up_s
+        # Set (to a dwell in seconds) only for INJECTED tasks: see
+        # ``indoor_visit.IndoorVisit.auto_leave_s``.  A scripted VISIT has no
+        # NPC dialogue to wait for -- the game never gave the toon this task --
+        # so the INSIDE phase would park until the give-up clock escalated it
+        # into a book reset, and the run would read as a navigation failure
+        # when navigation had in fact just succeeded.
+        self.scripted_visit_dwell_s = scripted_visit_dwell_s
         # ``read_fishing() -> fishing_vision.FishingReading | None`` -- the
         # loop's throttled look at the fishing UI. None (no reader wired, or a
         # tick it chose to skip) means "I did not look", which `fishing_session`
@@ -1373,6 +1381,7 @@ class TaskExecutor:
             give_up_s=(
                 self.indoor_give_up_s if self.read_ui is not None else None
             ),
+            auto_leave_s=self.scripted_visit_dwell_s,
         )
         self.phase_text = self._indoor.describe()
         # Name the candidate table on the way in. Which layout the toon walked

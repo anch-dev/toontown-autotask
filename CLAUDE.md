@@ -205,6 +205,52 @@ Perception → planning → keys, one tick at a time:
   `ttbot/navigation/navigation.py` (GraphPlanner routes — incl. virtual attachment of
   edgeless door targets to their corridor; PathFollower steers, incl. the
   cruise progress gate).
+- **Model-based navigation is the DEFAULT** (2026-08-06, `--nav graph` restores
+  the old path per run). TTR ships its DNA as plain XML inside the phase
+  multifiles, in **the same coordinate frame the F1 panel reads** — no
+  registration, no affine fit — and every street module carries horizontal
+  `CollisionPolygon`s that ARE the floor the client's ray lands on. So the
+  walkable area is not approximated, it is *read*: `tools/extract_world.py`
+  (OFFLINE ONLY — panda3d must never reach the driving path) writes
+  `data/world/<zone>.json`, and `ttbot/navigation/world_region.py` rasterises it into the
+  two questions steering already asks (`contains` / `boundary_margin`), so
+  `GapPlanner` takes the region in place of drawn corridors **without one line
+  of the histogram changing** — `build_steering_context` asks
+  `follower.walkable_areas()` and the region drops in. Do not "improve" that
+  seam. `field_planner.FlowField` then runs a clearance-shaped Dijkstra out
+  from the GOAL over every walkable cell, so there is no polyline to deviate
+  from: displacement is free, needs no re-plan, and produces no cross-track
+  term pulling the toon back into whatever shoved it — which is the whole
+  point when the thing that shoved it was a cog. `field_follower.py` keeps the
+  identical `ControlCommand` contract. Falls back to the graph **per leg** for
+  any zone with no extracted world (interiors, tunnel mouths), so nothing is
+  refused for want of one.
+  Why it is the default: measured live over the same injected tour, restricted
+  to Loopy Lane driving ticks so the zone mix is not a confound — a cog was on
+  screen for **7.8%** of the field's ticks against **22.0%** of the graph's, a
+  cog BLOCKED the way on **0.3%** against **4.0%**, and the nearest cog's p90
+  apparent size was 0.0566 against 0.0765 (`tools/ab_nav_report.py`; 0.045 is the
+  calibrated "far" line, so bigger is closer). **Battles per 100 units — the
+  metric this was built to settle — did NOT separate** (0 in 2 311 units
+  against 1 in 2 143): battles are rare events and would need dozens of runs.
+  Say that plainly rather than quoting the battle count.
+  Two things the extraction gets wrong if you are not careful, both found by
+  measuring rather than reasoning. **A playground's terrain is a PROP in the
+  DNA** (`toontown_central` at (0,0,0) heading **-90**), so loading the same
+  model again by path and adding it unrotated stamps a second playground 90°
+  out — 14 122 sq units, 18% of TTC's region, that not one of 87 484 recorded
+  poses ever stood on, while removing it costs 0.2. And **a floor is not
+  automatically somewhere to walk**: the ponds are floors like any other, so
+  the field routed straight through and the toon waded across TTC at
+  `(-68.627, 24.462, -6.158)`. `extract_world.low_ground` marks them and
+  `field_planner.low_ground_cost` prices them (a COST, never a hole — a
+  keep-out big enough to cover a pond can sever a zone). **The surface at a
+  point is the TOPMOST floor over it**, never "a floor below the line": floors
+  stack, and testing them one at a time calls 29% of the playground water,
+  including the walk to the tunnels. The waterline is read off the toon rather
+  than chosen — `fix.raw.z` is the F1 panel's third number, the extracted
+  floors predict it to a median **0.03**, the deepest dry ground ever recorded
+  is the road at -0.50 and no street pose has ever read below -1.0.
 - **Cog avoidance + homing (VFH)**: `ttbot/navigation/gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
   steering targets the free gap nearest the route pull. A locked homing target
