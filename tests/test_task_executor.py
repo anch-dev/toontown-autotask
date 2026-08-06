@@ -2065,7 +2065,7 @@ class IndoorRecoveryTests(IndoorVisitTests):
     book reset every watchdog escalates into, instead of a forever-park.
     """
 
-    def _recoverable_visit(self, dest=None, script=None):
+    def _recoverable_visit(self, dest=None, script=None, npc_retries=0):
         runner = ResettableRunner()
         visit = type("_VisitTask", (), {"kind": "VISIT"})()
         runner.current_task = visit
@@ -2080,9 +2080,73 @@ class IndoorRecoveryTests(IndoorVisitTests):
         ex = _make(
             runner, provider, resolve_map={visit: dest or _hq_dest()},
             read_ui=read_ui, indoor_give_up_s=10.0,
+            # The bumps run BEFORE this clock and are covered on their own
+            # (`test_a_silent_npc_is_bumped_before_the_reset` and
+            # tests.test_indoor_visit.NpcRetryTests); off here so these cases
+            # stay about the escalation itself.
+            indoor_npc_retries=npc_retries,
         )
         ex.pre_update((0.0, 0.0))
         return runner, provider, ex, visit
+
+    def test_a_silent_npc_is_bumped_before_the_reset(self):
+        """The cheap answer first: reverse out of the NPC and walk back in.
+
+        An NPC serving another toon puts nothing on screen, which is exactly
+        what a wrong room looks like -- and the reset costs a teleport plus the
+        whole walk back, where a bump costs about six seconds.
+        """
+        runner, _, ex, _ = self._recoverable_visit(npc_retries=2)
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)                           # t=9: parked at the "NPC"
+        self._tick(ex, 10.0)                       # patience clock starts
+        tick = self._tick(ex, 15.5)
+        self.assertTrue(tick.back_up)              # holding the back key...
+        self.assertTrue(tick.handled)
+        self.assertFalse(tick.controls_enabled)    # ...but not driving
+        self.assertTrue(self._tick(ex, 16.0).back_up)
+        # 1.5s later the walk-in mission is loaded all over again.
+        self.assertFalse(self._tick(ex, 17.2).back_up)
+        self.assertEqual(ex._indoor.npc_retries, 1)
+        self.assertEqual(ex._indoor.phase, indoor_visit.APPROACHING)
+        self.assertEqual(len(runner.reset_requests), 0)
+        # Second bump, then the bumps are spent and the clock finally runs.
+        self._tick(ex, 20.0, state="DONE")         # arrived again
+        self._tick(ex, 21.0)
+        self.assertTrue(self._tick(ex, 26.5).back_up)
+        self._tick(ex, 28.2)                       # -> APPROACH
+        self._tick(ex, 31.0, state="DONE")
+        self._tick(ex, 32.0)
+        self.assertEqual(ex._indoor.npc_retries, 2)
+        self.assertEqual(len(runner.reset_requests), 0)
+        self._tick(ex, 43.0)
+        self.assertEqual(len(runner.reset_requests), 1)
+        self.assertIn("2 more bump(s)", runner.reset_requests[0])
+
+    def test_a_hopeless_visit_with_no_reset_left_FAILS_rather_than_parks(self):
+        """The forever-park this whole path exists to end.
+
+        ``ESCALATE`` is latched, so a visit whose reset is refused -- budget
+        spent, or the chain itself just failed -- used to park with the
+        approach mission's ``MISSION COMPLETE`` on the dashboard, printing
+        nothing further: ``--auto`` never got its tick back and the
+        supervisor's stand-down watchdog had no string to match on.
+        """
+        runner, provider, ex, _ = self._recoverable_visit()
+        ex.resets = ex.max_resets
+        self._enter(ex)
+        self._locate(ex)
+        self._arrive(ex)
+        self._tick(ex, 12.0)
+        tick = self._tick(ex, 23.0)
+        self.assertEqual(runner.reset_requests, [])
+        self.assertTrue(tick.handled)
+        self.assertFalse(ex.active)                # failed, loudly
+        self.assertEqual(runner.park_calls, 1)
+        self.assertIn("no reset is left", ex.failure_reason)
+        self.assertIn("no NPC UI", ex.failure_reason)
+        self.assertEqual(len(provider), 1)         # and nothing acked
 
     def test_no_ui_after_mission_complete_returns_to_the_playground(self):
         runner, provider, ex, _ = self._recoverable_visit()
@@ -2247,3 +2311,73 @@ class IndoorRecoveryTests(IndoorVisitTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WrongDoorVisitTests(IndoorVisitTests):
+    """A wrong door is a visit nobody asked for: walk in, dwell, walk out.
+
+    RECOVER_DOOR's own handler turns 180 on the spot and holds forward, and
+    over the recordings that escalated into the ~40 s book reset 22 times out
+    of 25.  In recordings/20260806-141358 the heading never moved off 3.601
+    for the whole 13 s and the forward hold walked the toon from y 9.2 to
+    y 17.1 -- deeper into the shop -- where it wedged.  The executor takes the
+    tick over instead and drives the graphed walk in and back out, which is
+    what an injected VISIT already does (`indoor_visit.auto_leave_s`).
+    """
+
+    def _wrong_door(self, **kwargs):
+        kwargs.setdefault("wrong_door_dwell_s", 2.0)
+        kwargs.setdefault(
+            "wrong_door_interiors",
+            lambda street: {"indoor0": (1.2, 0.9), "indoor1": (2.2, -3.2)},
+        )
+        runner, provider, ex, task = self._visit(**kwargs)
+        # Driving the street leg, then the runner diverts into RECOVER DOOR.
+        self._tick(ex, 0.0, state="DRIVING")
+        tick = self._tick(ex, 0.5, state="RECOVER DOOR", ready=False,
+                          black=True)
+        return runner, provider, ex, task, tick
+
+    def test_the_executor_takes_the_wrong_door_over(self):
+        _, _, ex, _, _ = self._wrong_door()
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self.assertTrue(ex._wrong_door_visit)
+
+    def test_the_candidates_are_the_unnamed_pool_not_the_plans_door(self):
+        # The plan's `interiors` names Toon HQ -- the door the mission MEANT
+        # to enter. This door was an accident, so that table cannot answer.
+        _, _, ex, _, _ = self._wrong_door()
+        self.assertEqual(set(ex._indoor.candidates), {"indoor0", "indoor1"})
+
+    def test_no_conversation_is_expected(self):
+        _, _, ex, _, _ = self._wrong_door()
+        self.assertIsNone(ex._indoor.expect_ui)
+        self.assertEqual(ex._indoor.auto_leave_s, 2.0)
+
+    def test_walking_back_out_resumes_the_task_it_does_not_ack(self):
+        runner, provider, ex, task, _ = self._wrong_door()
+        self._locate(ex, position=(1.0, 1.0), t0=3.0)     # -> indoor0
+        self._arrive(ex, t0=9.0)
+        # No UI is ever recognised; the dwell clock ends the park by itself.
+        self._tick(ex, 12.0)
+        self._tick(ex, 15.0)
+        self._walk_out(ex, t0=25.0)
+        # ack drops the head of the provider's queue; the task is still
+        # owed, so it must still be there.
+        self.assertEqual(len(provider), 1,
+                         "a wrong door must not ack the task")
+        self.assertIs(provider.poll(), task)
+        self.assertFalse(ex._wrong_door_visit)
+
+    def test_without_a_dwell_the_old_handler_keeps_the_tick(self):
+        runner, provider, ex, task = self._visit(wrong_door_dwell_s=None)
+        self._tick(ex, 0.0, state="DRIVING")
+        self._tick(ex, 0.5, state="RECOVER DOOR", ready=False, black=True)
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertIsNone(ex._indoor)
+
+    def test_it_fires_once_per_episode_not_once_per_tick(self):
+        _, _, ex, _, _ = self._wrong_door()
+        machine = ex._indoor
+        self._tick(ex, 1.0, state="RECOVER DOOR", ready=False, black=True)
+        self.assertIs(ex._indoor, machine)

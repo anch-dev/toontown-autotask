@@ -103,6 +103,7 @@ from ttbot.dashboard.navigation_visualizer import (
 from ttbot.mission.street_runtime import (
     CogPipeline,
     EmergencyStop,
+    HeldKey,
     KeyController,
     Perception,
     add_flight_record_arguments,
@@ -3667,6 +3668,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="run cog inference every N loop iterations (default: %(default)s)",
     )
     parser.add_argument(
+        "--wrong-door-dwell",
+        type=float,
+        default=2.0,
+        metavar="SECONDS",
+        help=(
+            "Wrong door: how long to stand at the NPC before walking back "
+            "out. The toon walked into a building nobody chose, so there "
+            "is no conversation to wait for and the graphed walk in and "
+            "out is the whole recovery. 0 restores the old 180-turn-and-"
+            "hold-forward handler."
+        ),
+    )
+    parser.add_argument(
         "--scripted-visit-dwell",
         type=float,
         default=2.0,
@@ -4301,6 +4315,11 @@ def main() -> None:
     )
     window_title = f"Mission: {mission.name}"
     controller = KeyController(enabled=not args.dry_run)
+    # The one key held OUTSIDE the controller's drive gate: reversing out of an
+    # NPC that has answered the bump with nothing (indoor_visit.BACK_OFF), which
+    # happens while parked with the controls deliberately off. Same seam, and
+    # the same reasoning, as the indoor camera's `tap_key`.
+    back_key = HeldKey(indoor_visit.BACK_KEY)
     # Built BEFORE Perception because the dead-reckoning bridge integrates the
     # keys the controller is holding; there is nothing else to reckon from.
     perception = Perception(
@@ -4445,6 +4464,9 @@ def main() -> None:
     task_progress = None
     selected_option = None
     restock_trip = None
+    # Is the shop trip reversing out of a shopkeeper that said nothing? Console
+    # state only -- the action repeats every tick, the line belongs on the edge.
+    shop_backing_off = False
     # The mid-run restock trigger found the shop unroutable (or the mission
     # would not build): don't retry every tick. Re-armed whenever a battle
     # folds fresh stock in -- the only way the bag's state advances.
@@ -5820,6 +5842,24 @@ def main() -> None:
     # escalated or a visit finished. With no task in flight it stays dormant
     # (active=False) and every tick passes straight through, exactly as the
     # plain --mission CLI runs behave today.
+    def _wrong_door_interiors(street: str | None) -> dict:
+        """Which interiors a door on ``street`` could have led to.
+
+        Deliberately the UNNAMED pool -- ``interior_candidates`` with no door
+        node -- because a wrong door is by definition not the one the mission
+        was aiming at, so there is no node to resolve and nothing has named
+        the layout. That is exactly the set ``indoor_visit.match_interior``
+        was built to choose between, off the spawn pose.
+        """
+        if not street:
+            return {}
+        from ttbot.navigation import graph_io as _graph_io
+        try:
+            return _graph_io.interior_candidates(Path(args.graph), street, None)
+        except Exception as exc:              # pragma: no cover - defensive
+            print(f"wrong door: cannot list interiors ({exc!r})")
+            return {}
+
     from ttbot.tasks.task_executor import TaskExecutor
     executor = TaskExecutor(
         runner,
@@ -5849,6 +5889,20 @@ def main() -> None:
         scripted_visit_dwell_s=(
             args.scripted_visit_dwell if args.inject_task else None
         ),
+        # A WRONG door is the same shape: a building nobody chose, with no
+        # conversation waiting. Driving the graphed walk to the NPC and back
+        # replaces RECOVER_DOOR's blind 180-and-hold-forward, which escalated
+        # into the book reset on 22 of its 25 recorded runs. --no-door-recovery
+        # (or a zero dwell) leaves the old handler in charge.
+        wrong_door_dwell_s=(
+            args.wrong_door_dwell if args.door_recovery
+            and args.wrong_door_dwell > 0 else None
+        ),
+        # Which layouts a door on this street could have led to. NOT the plan's
+        # `interiors`, which is keyed on the door the mission MEANT to enter --
+        # this door was an accident, so the pool is every unnamed drivable
+        # interior and `indoor_visit.match_interior` picks from the spawn.
+        wrong_door_interiors=_wrong_door_interiors,
         # The pond and the fisherman's counter. Same contract as read_ui: only
         # ever called while parked, rate limited inside the session, and None
         # means "I did not look" rather than "nothing there".
@@ -6280,6 +6334,8 @@ def main() -> None:
                         if restock_trip.wants_ui else None
                     ),
                 )
+                if action != preflight_mod.BACK_OFF:
+                    shop_backing_off = False
                 if action == preflight_mod.ABORT:
                     # The drive to the shop died (unroutable, wedged). Park
                     # instead of breaking the loop: without this the process
@@ -6316,6 +6372,28 @@ def main() -> None:
                         window.set_message(
                             restock_trip.describe_inside(), DASH_WARN
                         )
+                elif action == preflight_mod.BACK_OFF:
+                    # The shopkeeper answered the bump with nothing -- there
+                    # are only two counters however many toons are in the room.
+                    # Reverse out and walk in again; the machine raises
+                    # APPROACH below when the reverse is done. The tick ends
+                    # here, exactly as APPROACH's does, so nothing downstream
+                    # releases the key mid-reverse.
+                    if not shop_backing_off:
+                        shop_backing_off = True
+                        print("gag shop: the counter is not answering - "
+                              "backing off to walk in again")
+                        if window is not None:
+                            window.set_message(
+                                restock_trip.describe_inside(), DASH_WARN
+                            )
+                    back_key.set(True, now=now, dry_run=args.dry_run)
+                    # The reverse spans ~45 ticks, where every other `continue`
+                    # in this block spans one -- so the dashboard has to be
+                    # pumped by hand or it looks hung for the whole of it.
+                    if window is not None:
+                        window.pump()
+                    continue
                 elif action in preflight_mod.UI_ACTIONS:
                     line = npc_ui.perform(action, restock_trip.click_point)
                     print(f"gag shop: {line}")
@@ -6594,6 +6672,12 @@ def main() -> None:
                     print(line)
                     if window is not None:
                         window.set_message(line)
+                # Reversing out of a silent NPC. Held rather than tapped (the
+                # toon has to WALK), and outside the controller for the same
+                # reason the camera tap is: `controls_enabled` is off on every
+                # tick this fires. Asked every tick of the reverse, so the key
+                # is released simply by the machine no longer asking.
+                back_key.set(ex_tick.back_up, now=now, dry_run=args.dry_run)
                 if ex_tick.command is not None:
                     controller.apply(ex_tick.command)
                 elif ex_tick.hold_forward:
@@ -6617,6 +6701,11 @@ def main() -> None:
                     drive.smoothed_coordinate = perceived.fix.smoothed
                 render_tick(task_phase or directive.status, leg, task_phase)
                 continue
+
+            # Nobody is reversing on a tick the executor did not claim (both
+            # relays that ask for it claim theirs), so this is where the key
+            # goes back up if a `continue` ever skipped the release above.
+            back_key.set(False, now=now, dry_run=args.dry_run)
 
             # Homing: arm/disarm cog homing off the active leg's home_target
             # (task cog-hunt legs carry one; every other leg carries None).
@@ -6672,6 +6761,9 @@ def main() -> None:
         pin_moment(f"crashed: {crash}", post_s=0.0)
     finally:
         controller.stop()
+        # The controller does not own this one, and a movement key left down is
+        # a toon that walks away from wherever the run stopped.
+        back_key.release(dry_run=args.dry_run)
         capture.stop_stream()
         if recorder is not None:
             recorder.close()

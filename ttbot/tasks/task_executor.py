@@ -242,6 +242,14 @@ class ExecutorTick:
     way is what lets the whole executor be tested with no cv2 and no game.
     ``ui_point`` carries the click for :data:`npc_interaction.ADVANCE_DIALOGUE`.
 
+    ``back_up`` asks the loop to hold the BACK key for this tick -- reversing
+    out of an NPC that answered the bump with nothing
+    (:data:`indoor_visit.BACK_OFF`).  Like ``tap`` it is applied INDEPENDENTLY
+    of ``controls_enabled``, which stays off: the toon must not steer, it must
+    only walk backwards a little, and the key goes out through
+    :class:`street_runtime.HeldKey` rather than the KeyController for exactly
+    the reason the camera tap does.
+
     ``ui_point2`` and ``ui_label`` are additive, for the one action that is not
     a click: a cast is a DRAG, so it needs a release point as well as a press
     point (:data:`fishing_session.CAST`).  Two nullable fields rather than a
@@ -259,6 +267,7 @@ class ExecutorTick:
     ui_point: Optional[tuple[int, int]] = None
     ui_point2: Optional[tuple[int, int]] = None
     ui_label: str = ""
+    back_up: bool = False
 
 
 def _xy(position: Any) -> Optional[tuple]:
@@ -342,7 +351,10 @@ class TaskExecutor:
         max_verify_rounds: int = 6,
         read_ui: Optional[Callable[[Optional[str]], Any]] = None,
         indoor_give_up_s: Optional[float] = indoor_visit.DEFAULT_GIVE_UP_S,
+        indoor_npc_retries: int = indoor_visit.DEFAULT_MAX_NPC_RETRIES,
         scripted_visit_dwell_s: Optional[float] = None,
+        wrong_door_dwell_s: Optional[float] = None,
+        wrong_door_interiors: Optional[Callable[[str], Any]] = None,
         read_fishing: Optional[Callable[[], Any]] = None,
         max_fishing_rounds: int = 12,
         log: Callable[..., None] = print,
@@ -389,6 +401,12 @@ class TaskExecutor:
         # not evidence -- the bot never looked -- and the old wait-for-the-user
         # behaviour is the only honest option. None disables it outright.
         self.indoor_give_up_s = indoor_give_up_s
+        # How many times a silent NPC is BUMPED AGAIN -- reverse out of it and
+        # walk back in -- before the give-up clock above is even started. The
+        # cheap explanation for a screen that never appears is an NPC serving
+        # another toon, and a bump costs seconds where the escalation costs a
+        # reset and the walk back. 0 restores the old park-and-wait.
+        self.indoor_npc_retries = indoor_npc_retries
         # Set (to a dwell in seconds) only for INJECTED tasks: see
         # ``indoor_visit.IndoorVisit.auto_leave_s``.  A scripted VISIT has no
         # NPC dialogue to wait for -- the game never gave the toon this task --
@@ -396,6 +414,25 @@ class TaskExecutor:
         # into a book reset, and the run would read as a navigation failure
         # when navigation had in fact just succeeded.
         self.scripted_visit_dwell_s = scripted_visit_dwell_s
+        # A WRONG door is a visit to a building nobody chose, so it has
+        # exactly the shape of a scripted one: nothing to say to the NPC,
+        # and reaching it is all the bot was ever going to prove. Set (to
+        # a dwell in seconds) to drive the wrong-door walk-out through the
+        # same `indoor_visit` machinery an injected VISIT uses -- walk to
+        # the NPC, dwell, walk back out -- instead of the blind 180 the
+        # RECOVER_DOOR handler does. None keeps the handler's behaviour.
+        self.wrong_door_dwell_s = wrong_door_dwell_s
+        # `(outside graph key) -> {interior key: spawn}`: which layouts a
+        # door on this street could have led to. The plan's own
+        # `interiors` cannot answer -- it is keyed on the door the mission
+        # MEANT to enter, and this door was an accident -- so the pool is
+        # every unnamed drivable interior, which is what `match_interior`
+        # is built to choose between.
+        self.wrong_door_interiors = wrong_door_interiors
+        # Is the running `_indoor` machine a wrong-door walk-out rather
+        # than the task's own visit? Its DONE must RESUME the leg, never
+        # ack the task: the toon has not been where the task wanted it.
+        self._wrong_door_visit = False
         # ``read_fishing() -> fishing_vision.FishingReading | None`` -- the
         # loop's throttled look at the fishing UI. None (no reader wired, or a
         # tick it chose to skip) means "I did not look", which `fishing_session`
@@ -462,6 +499,10 @@ class TaskExecutor:
         # The indoor half of a visit into a GRAPHED interior: parked at the
         # NPC, watching for the UI to close, then driving back to the door.
         self._indoor: Optional[indoor_visit.IndoorVisit] = None
+        # Is a BACK_OFF reverse in progress? Console-only: the machine raises
+        # its action on every tick of the reverse, and the log line belongs on
+        # the rising edge.
+        self._npc_backing_off = False
         # The indoor camera debt. A visit switches to the indoor camera
         # (Tab x5) and pays it back (Tab x3, completing the 8-cycle) on the
         # door crossing out -- but a RESET teleports the toon out without ever
@@ -955,6 +996,36 @@ class TaskExecutor:
     ) -> ExecutorTick:
         state = getattr(directive, "state", None)
 
+        # THE TOON WALKED INTO A BUILDING IT WAS NEVER SENT TO.
+        #
+        # RECOVER_DOOR's own handler answers this by turning 180 on the
+        # spot and holding forward, and over the recordings that escalated
+        # into the ~40 s book reset 22 times out of 25. The frames say why
+        # it cannot work blind: in recordings/20260806-141358 the heading
+        # never moved off 3.601 for the whole 13 s -- the turn simply did
+        # not happen -- and the forward hold then walked the toon from
+        # y 9.2 to y 17.1, DEEPER into the shop, where it wedged against
+        # the counter until the escalation.
+        #
+        # A wrong door is a VISIT nobody asked for, and the bot already
+        # knows how to do a visit with no conversation in it: walk to the
+        # NPC, dwell, walk back out (`indoor_visit`'s `auto_leave_s`, what
+        # an injected VISIT task uses). It drives GRAPHED routes both ways
+        # instead of guessing a heading, which is why it is the reliable
+        # one -- and the same episode is evidence the geometry is right:
+        # the toon blundered to (-5.6, 17.1) and indoor0's npc node is at
+        # (-0.2, 16.6). It had the right idea and no target.
+        #
+        # Edge-triggered, and only with a dwell configured -- without one
+        # the RECOVER_DOOR handler keeps the tick and behaves as before.
+        if (state == _RECOVER_DOOR and self._prev_state != _RECOVER_DOOR
+                and self.wrong_door_dwell_s is not None
+                and self._indoor is None):
+            self.log("executor: wrong door -- taking the visit over from "
+                     "the 180-and-walk recovery")
+            return self._begin_inside(directive, snapshot, position,
+                                      wrong_door=True)
+
         # The fight that interrupted a book check ended on the street instead of
         # in the playground: the flee never took (the RUN roll failed, or no
         # handler honoured the request) and the toon won it where it stood. No
@@ -1354,7 +1425,8 @@ class TaskExecutor:
     # ------------------------------------------------------------------
 
     def _begin_inside(
-        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
+        self, directive: Any, snapshot: Optional[TickSnapshot], position: Any,
+        *, wrong_door: bool = False,
     ) -> ExecutorTick:
         """Through the door: hand the tick to the indoor machine.
 
@@ -1368,20 +1440,37 @@ class TaskExecutor:
         """
         self.phase = self.INSIDE
         self._exit_watcher = None
+        self._npc_backing_off = False
+        self._wrong_door_visit = wrong_door
+        interiors = getattr(self.plan, "interiors", None)
+        if wrong_door:
+            outside = self._outside_graph()
+            try:
+                interiors = (self.wrong_door_interiors(outside)
+                             if self.wrong_door_interiors else None)
+            except Exception as exc:      # pragma: no cover - defensive
+                self.log(f"executor: cannot list interiors ({exc!r})")
+                interiors = None
         self._indoor = indoor_visit.IndoorVisit(
-            getattr(self.plan, "interiors", None),
+            interiors,
             outside_graph=self._outside_graph(),
             exit_confirm_s=self.exit_confirm_s,
-            expect_ui=npc_interaction.expectation_for(
-                getattr(self.task, "kind", None)
-            ),
+            # A wrong door has no conversation to expect: the toon was
+            # never sent here, so no NPC is waiting for it and the UI
+            # reader has nothing to look for.
+            expect_ui=(None if wrong_door else
+                       npc_interaction.expectation_for(
+                           getattr(self.task, "kind", None)
+                       )),
             # The give-up escalation needs the UI reader: without one, "no UI
             # ever seen" is not evidence of a wrong room -- the bot never
             # looked -- so the visit keeps the old wait-for-the-user parks.
             give_up_s=(
                 self.indoor_give_up_s if self.read_ui is not None else None
             ),
-            auto_leave_s=self.scripted_visit_dwell_s,
+            auto_leave_s=(self.wrong_door_dwell_s if wrong_door
+                          else self.scripted_visit_dwell_s),
+            max_npc_retries=self.indoor_npc_retries,
         )
         self.phase_text = self._indoor.describe()
         # Name the candidate table on the way in. Which layout the toon walked
@@ -1611,9 +1700,34 @@ class TaskExecutor:
                 self.phase = self.RUN
                 self.phase_text = "returning to the playground"
                 return ExecutorTick(handled=True, release_keys=True)
-            # No reset available: the machine has latched its one ESCALATE, so
-            # this parks exactly as the pre-recovery behaviour did.
-            return self._parked_inside()
+            # No reset available -- the budget is spent, or the chain itself
+            # just failed. The machine has LATCHED its one ESCALATE, so parking
+            # here is parking forever: the visit prints nothing more, `--auto`
+            # never gets its tick back, and the supervisor's stand-down watchdog
+            # has no string to match on. That is the "stuck at MISSION COMPLETE
+            # with no recovery" this whole path exists to end, so fail the task
+            # instead -- loudly, in the same words the reset budget uses when it
+            # runs out on its own.
+            self._park_failed(
+                f"the indoor visit could not be recovered ({why}) and no "
+                "reset is left"
+            )
+            return ExecutorTick(handled=True, release_keys=True)
+
+        if action == indoor_visit.BACK_OFF:
+            # The NPC answered the bump with nothing -- it is serving another
+            # toon. Reverse out of it; the machine raises APPROACH when the
+            # reverse is done and the walk-in happens all over again. One line
+            # per attempt, on the RISING edge: this repeats every tick.
+            if not self._npc_backing_off:
+                self._npc_backing_off = True
+                self.log(
+                    "executor: the NPC is not answering (busy with another "
+                    f"toon?) -- backing off to try again "
+                    f"({indoor.npc_retries + 1}/{indoor.max_npc_retries})"
+                )
+            return self._parked_inside(back_up=True)
+        self._npc_backing_off = False
 
         if action in indoor_visit.UI_ACTIONS:
             # Working the NPC's own screen. Parked, controls off, and the click
@@ -1663,6 +1777,20 @@ class TaskExecutor:
         if action == indoor_visit.DONE:
             self._adopt_area(indoor.outside_graph)
             self._indoor = None
+            if self._wrong_door_visit:
+                # NOT the task arriving. The toon walked into a building
+                # nobody chose and has now walked back out of it, so the
+                # leg it was driving is still owed -- acking here would
+                # finish a task on the strength of an accident.
+                self._wrong_door_visit = False
+                self.log("executor: out of the wrong building -- "
+                         "resuming the task")
+                if not self.resume_from_detour(position):
+                    self._park_failed(
+                        "walked out of the wrong building but the task "
+                        "would not re-plan"
+                    )
+                return ExecutorTick(handled=True, release_keys=True)
             self.log("executor: back outside -- the visit is over")
             self._complete_task(position)
             return ExecutorTick(handled=True, release_keys=True)
@@ -1697,12 +1825,13 @@ class TaskExecutor:
         ui_point: Optional[tuple[int, int]] = None,
         ui_point2: Optional[tuple[int, int]] = None,
         ui_label: str = "",
+        back_up: bool = False,
     ) -> ExecutorTick:
         """Stand still indoors: keys released, controls off, optional tap."""
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False, tap=tap,
             ui_action=ui_action, ui_point=ui_point, ui_point2=ui_point2,
-            ui_label=ui_label,
+            ui_label=ui_label, back_up=back_up,
         )
 
     # The same tick, somewhere that is not indoors: parked on a fishing dock or
