@@ -86,7 +86,10 @@ def evaluate(key, limit_pairs=None, verbose=True):
         return None
     goals = [("tunnel", t.label or f"{t.dest_hood}/{t.dest_zone}", t.approach)
              for t in region.tunnels]
-    starts = [("door", d.building[:26] or d.code, d.approach) for d in region.doors]
+    # ``building`` is None for a building the game gives no name -- not every
+    # landmark has one, and those are the ones with no NPC behind them.
+    starts = [("door", (d.building or d.code)[:26], d.approach)
+              for d in region.doors]
     starts += [("tunnel", t.label or "?", t.approach) for t in region.tunnels]
 
     planner = graph_planner_for(key)

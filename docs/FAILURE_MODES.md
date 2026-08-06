@@ -16,6 +16,92 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-75: the CLIENT froze, and the escape from a frozen client is the one thing a frozen client hides — MITIGATED 2026-08-06
+
+**3.98 hours in one sitting.** `recordings/20260805-084029-flight`: **411 073 of
+424 752 ticks (97%) in RESET**, position and heading bit-identical at
+`(23.951, 23.562)` the whole way, on a `ttc -> Toon HQ` leg. The bot was alive,
+the client was drawing the world, no modal was up, and nothing in the process
+was ever going to get out. Two shorter deaths the same way:
+`recordings/20260806-044210` (727 s) and `recordings/20260806-061228` (262 s).
+
+**Why nothing recovers.** The conditions that stop the game serving the toon are
+the same conditions that stop it drawing the Shticker book icon, and
+`corner_serves_book` (FM-43) correctly refuses to click a corner that does not
+positively match the icon. So RESET — the universal escape, the thing every
+watchdog escalates into — holds for an icon that will never come. It polls no
+detectors and `BATTLE_ENTRY_STATES` excludes it, so nothing else can fire
+either. `StallDetector` cannot help: it needs the leg to change or the pose to
+move, and neither does. The supervisor's three existing triggers all miss it
+too — the client is in the world (no modal, no picker), the bot has not exited,
+and the status line says RESETTING, not IDLE, so `stood_down()` is false. That
+is how 3.98 hours passed with a supervisor running.
+
+**Measured before anything was written** (27 recordings, 2026-08-06). Frozen-pose
+episodes ≥ 5 s with a movement key held: **26 "hard"** (position AND heading
+bit-identical) and **23 wedges** (position pinned, heading still moving). The
+wedges are a SOLVED problem — 21 of 23 free themselves, median 8.1 s, nearly all
+through RECOVER_STUCK — and the hard freezes mostly self-clear too: 20 of 26,
+median **5.7 s**, ordinary server hitches. The 6 that never recovered all died
+in RESET.
+
+**The rule** (`ttbot/recovery/world_freeze.py`, pure, stdlib-only). Bit-identical
+`x`, `y` **and heading**, plus an unchanged `mission_state`, for
+`FREEZE_SECONDS` = **180 s**, in a state where the bot is trying to move.
+Every clause earns its place:
+
+* **heading** is what leaves the wedge path alone for free. A wedged toon still
+  turns — `unstick_recovery`'s growing arcs are exactly that — so a wedge never
+  looks frozen and the client is never restarted under a working recovery;
+* **the state must not be a deliberate park.** Measured over all 128 recordings
+  on disk, a bit-identical pose is held for **434 s** in DONE (a finished
+  mission: an NPC conversation, a fishing session), **382 s** in RECOVER_LAFF
+  (standing in a playground to heal), **191 s** in BATTLE (a fight stands still
+  on purpose) and **hours** in IDLE. Any threshold that cleared those would sit
+  above seven minutes and catch almost nothing; excluding them is what makes a
+  three-minute threshold possible at all. IDLE is the stand-down watchdog's
+  business and always was;
+* **180 s** sits in a real gap. Over the same 128 recordings the longest
+  constant `(pose, heading, state)` run in a driving state that **recovered** is
+  **111.5 s** (a slow but healthy RESET); the shortest that **never** did is
+  **262 s**. 180 is 1.6× the worst healthy episode and 0.69× the shortest fatal
+  one. It is enormously generous against the 5.7 s hitches it must ignore, and
+  still saves hours.
+
+An unreadable pose is **neutral** — the panel is perfectly readable through a
+freeze (that is how `(23.951, 23.562)` got recorded 409 100 times), so a blind
+tick is an OCR event; letting one reset a three-minute clock would mean never
+firing, and letting one advance it would fire on a blind toon that was walking
+the whole time. It cannot fire on its own either, because the samples bracketing
+it must still be identical.
+
+**Where the poses come from.** `navigate_mission` flight-records by default, one
+telemetry row per tick carrying `position`, `heading` and `mission_state`, and it
+prints the directory on stdout — which the supervisor already tees to the run's
+log. So `TelemetryTail` reads the run's own `telemetry.jsonl` rather than
+polling the F1 panel itself. That was the choice, and the reason is the testing:
+the recordings ARE `telemetry.jsonl`, so the shipped watchdog and its regression
+suite consume byte-identical input, and `mission_state` — which the panel cannot
+say and the rule cannot do without — comes along for free. A run started with
+`--no-flight-record` simply has no freeze watchdog and says so once.
+
+**Verification.** Lag cannot be provoked, so the decision is a pure function over
+a stream of `(t, x, y, heading, state)` and is replayed against the real thing:
+`tools/build_freeze_fixture.py` harvests episodes out of `recordings/` into
+`tests/test_fixtures/freeze_episodes.json` (run-length encoded, 99 kB) and
+`tests/test_world_freeze.py` asserts it fires on every episode that never
+recovered and none that did — including the 111.5 s RESET, the 189 s BATTLE, the
+376 s heal and the 434 s finished mission. End to end through the shipped
+`TelemetryTail`, the three fatal recordings each fire at exactly 180 s into the
+freeze and the healthy ones never do. **The ACTION is the only part that is
+unverified live**; it can be provoked by killing the client by hand.
+
+**What is NOT covered, deliberately:** a hung *bot*. If the loop stops, telemetry
+stops, no later timestamp ever arrives and the freeze clock cannot advance. That
+is a real gap and a different one — nothing here should be tuned to paper over
+it. And a freeze shorter than 180 s still costs the run whatever the FSM spends
+on it; this catches the deaths, not the hitches.
+
 ## FM-74: the reset clicked the map page without opening the book, and the recovery of last resort failed — OPEN 2026-08-05
 
 **Live, and the log is unambiguous.** Between an `--auto` task-list refresh

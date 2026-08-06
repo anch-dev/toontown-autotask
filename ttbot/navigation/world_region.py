@@ -83,9 +83,20 @@ class Hazard:
 
 @dataclass(frozen=True)
 class Door:
-    """A building door: where it is, which way is out, where to stand."""
+    """A building door: where it is, which way is out, where to stand.
 
-    building: str
+    ``building`` is the name the GAME uses -- what a task card prints -- joined
+    to this door by block number through ``tools/building_names.py``.  ``sign``
+    is the artwork above it, reconstructed from the DNA, and is deliberately
+    NOT what anything matches on: the sign of *Paper Airplanes* reads "PAPER
+    AIRPLANES CHEAP!" and the seven cinemas have no sign text at all.
+
+    ``building`` is None for a building the game does not name.  Every such
+    door in Toontown Central has ``npcs`` empty too, so nothing can ever be
+    sent there; keeping the pair together is what makes that checkable.
+    """
+
+    building: str | None
     x: float
     y: float
     nx: float
@@ -94,6 +105,9 @@ class Door:
     code: str = ""
     block: int = -1
     building_type: str = ""
+    sign: str = ""
+    interior_zone: int | None = None
+    npcs: tuple[str, ...] = ()
 
     @property
     def position(self) -> Point:
@@ -102,7 +116,15 @@ class Door:
 
 @dataclass(frozen=True)
 class Tunnel:
-    """A zone portal.  ``label`` is inherited from the hand graph."""
+    """A zone portal.
+
+    ``dest_key`` is derived from the DNA (``linktunnel_tt_2226`` -> the zone
+    this repo extracts as ``loopylane``) and is always present.  ``label`` is
+    what the hand graphs call it, which is inconsistent by history -- Silly
+    Street says ``ttc``, Loopy Lane says ``ttc-tunnel`` for the same tunnel --
+    and falls back to ``dest_key`` where no hand graph exists, which is what
+    lets a newly extracted zone be routed to at all.
+    """
 
     label: str | None
     dest_hood: str
@@ -110,6 +132,7 @@ class Tunnel:
     x: float
     y: float
     approach: Point
+    dest_key: str | None = None
 
     @property
     def position(self) -> Point:
@@ -187,15 +210,19 @@ class WalkableRegion:
 
     @classmethod
     def from_dict(cls, data, cell=DEFAULT_CELL):
-        doors = [Door(building=d.get("building", ""), x=d["x"], y=d["y"],
+        doors = [Door(building=d.get("building") or None, x=d["x"], y=d["y"],
                       nx=d.get("nx", 0.0), ny=d.get("ny", 0.0),
                       approach=tuple(d.get("approach", (d["x"], d["y"]))),
                       code=d.get("code", ""), block=d.get("block", -1),
-                      building_type=d.get("building_type", ""))
+                      building_type=d.get("building_type", ""),
+                      sign=d.get("sign", ""),
+                      interior_zone=d.get("interior_zone"),
+                      npcs=tuple(d.get("npcs", ())))
                  for d in data.get("doors", ())]
         tunnels = [Tunnel(label=t.get("label"), dest_hood=t.get("dest_hood", ""),
                           dest_zone=t.get("dest_zone", -1), x=t["x"], y=t["y"],
-                          approach=tuple(t.get("approach", (t["x"], t["y"]))))
+                          approach=tuple(t.get("approach", (t["x"], t["y"]))),
+                          dest_key=t.get("dest_key"))
                    for t in data.get("tunnels", ())]
         return cls(key=data["key"], polygons=data["walkable"], bounds=data["bounds"],
                    cell=cell, doors=doors, tunnels=tunnels,
@@ -314,25 +341,56 @@ class WalkableRegion:
                 return best
         return None
 
-    def door_by_building(self, name: str) -> Door | None:
+    @property
+    def named_doors(self) -> tuple[Door, ...]:
+        """The doors a task can actually name.  Unnamed ones have no NPC."""
+        return tuple(d for d in self.doors if d.building)
+
+    def door_by_building(self, name: str, near: Point | None = None) -> Door | None:
+        """The door of a building, optionally the one closest to ``near``.
+
+        ``near`` is not decoration: **a building can have more than one door**,
+        and answering with whichever is first in the file is a real error, not
+        a tie.  Toontown Central's Toon HQ has two door origins 19 units apart,
+        and the one the hand graph recorded -- the one every live run has
+        walked through -- is the second.  Callers that know where the door is
+        meant to be (a leg targeting a graph node) pass it.
+        """
         want = _normalise(name)
         if not want:
             return None
-        best = None
+        exact, loose = [], []
         for door in self.doors:
             have = _normalise(door.building)
             if not have:
                 continue
             if have == want:
-                return door
-            if want in have or have in want:
-                if best is None or len(have) < len(_normalise(best.building)):
-                    best = door
-        return best
+                exact.append(door)
+            elif want in have or have in want:
+                loose.append(door)
+        if not exact and not loose:
+            return None
+        if not exact:
+            shortest = min(len(_normalise(d.building)) for d in loose)
+            exact = [d for d in loose if len(_normalise(d.building)) == shortest]
+        if near is None or len(exact) == 1:
+            return exact[0]
+        return min(exact, key=lambda d: (d.x - near[0]) ** 2 + (d.y - near[1]) ** 2)
 
     def tunnel_by_label(self, label: str) -> Tunnel | None:
+        """A tunnel by the hand graph's label OR by its derived destination.
+
+        Both, because the two vocabularies coexist for as long as the hand
+        graphs do: Loopy Lane's graph labels the way home ``ttc-tunnel`` while
+        the DNA says the destination is ``ttc``, and a caller holding either
+        one is asking the same question.  Checked in that order so an existing
+        graph label always wins.
+        """
         for tunnel in self.tunnels:
             if tunnel.label == label:
+                return tunnel
+        for tunnel in self.tunnels:
+            if tunnel.dest_key and tunnel.dest_key == label:
                 return tunnel
         return None
 

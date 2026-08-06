@@ -130,6 +130,30 @@ class ShippedZoneTests(unittest.TestCase):
         labels = {t.label for t in region.tunnels}
         self.assertIn("ttc", labels)
 
+    def test_tunnels_all_carry_a_derived_destination(self):
+        """``label`` may be inherited; ``dest_key`` is read off the DNA.
+
+        The inherited label is what left a zone with no hand graph unroutable:
+        ``linktunnel_tt_2226`` has always said where it goes.
+        """
+        for key in available_zones():
+            region = load_region(key)
+            for tunnel in region.tunnels:
+                self.assertTrue(tunnel.dest_key,
+                                f"{key}: tunnel to {tunnel.dest_zone} has no dest_key")
+                self.assertTrue(tunnel.label,
+                                f"{key}: tunnel to {tunnel.dest_zone} has no label")
+
+    def test_a_tunnel_answers_to_either_vocabulary(self):
+        """Loopy Lane's graph says ``ttc-tunnel``; the DNA says ``ttc``."""
+        region = load_region("loopylane")
+        if region is None:
+            self.skipTest("loopylane not extracted")
+        by_graph = region.tunnel_by_label("ttc-tunnel")
+        by_dna = region.tunnel_by_label("ttc")
+        self.assertIsNotNone(by_graph)
+        self.assertIs(by_graph, by_dna)
+
     def test_building_names_are_findable(self):
         region = load_region("sillystreet")
         if region is None:
@@ -137,6 +161,65 @@ class ShippedZoneTests(unittest.TestCase):
         door = region.door_by_building("All Smiles Tooth Repair")
         self.assertIsNotNone(door)
         self.assertTrue(region.contains(door.approach))
+
+    def test_the_name_is_the_games_and_the_sign_is_beside_it(self):
+        """The sign is artwork; the card prints the NAME.
+
+        ``PAPER AIRPLANES CHEAP!`` is the sign of the building the game calls
+        *Paper Airplanes*, and matching a card against the sign is what this
+        pair exists to stop.
+        """
+        region = load_region("sillystreet")
+        if region is None:
+            self.skipTest("sillystreet not extracted")
+        door = region.door_by_building("Paper Airplanes")
+        self.assertIsNotNone(door)
+        self.assertEqual(door.building, "Paper Airplanes")
+        self.assertIn("CHEAP", door.sign)
+
+    def test_two_doors_of_one_building_are_told_apart_by_position(self):
+        """Toontown Central's Toon HQ has two door origins 19 units apart.
+
+        A bare name lookup answers with whichever is first in the file, which
+        is a 19-unit error on the leg every finished task ends with -- so a
+        caller that knows where the door should be says so.
+        """
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        hq = [d for d in region.doors if d.building == "Toon HQ"]
+        self.assertEqual(len(hq), 2)
+        for door in hq:
+            self.assertIs(region.door_by_building("Toon HQ", near=door.position),
+                          door)
+
+    def test_the_playground_names_the_doors_the_graph_never_had(self):
+        """The graph gap in CLAUDE.md 0a, closed by data rather than graphing."""
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        for building in ("Toontown Library", "Toontown Bank",
+                         "Toontown School House", "Clothing Shop",
+                         "Toon Hall", "Pet Shop"):
+            door = region.door_by_building(building)
+            self.assertIsNotNone(door, building)
+            self.assertTrue(region.contains(door.approach), building)
+
+    def test_an_unnamed_door_has_nobody_behind_it(self):
+        """The whole reason no wiki lookup was needed.
+
+        A building the game gives no name is a building with no NPC in it, so
+        no VISIT, DELIVER or COMPLETE card can ever send the toon there.  An
+        unnamed door WITH an NPC would be a task the bot could not route.
+        """
+        for key in available_zones():
+            region = load_region(key)
+            for door in region.doors:
+                if not door.building:
+                    self.assertEqual(
+                        door.npcs, (),
+                        f"{key}: unnamed door at {door.position} has NPCs "
+                        f"{door.npcs} -- it needs a name from somewhere")
 
 
 class HazardPropTests(unittest.TestCase):

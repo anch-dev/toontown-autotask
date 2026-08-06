@@ -1,6 +1,6 @@
 """Tests for tools/run_bot_supervised.py -- the unattended-run watchdog.
 
-Two halves, and they fail in different ways, so they are tested separately:
+Three halves, and they fail in different ways, so they are tested separately:
 
 * the SCREEN classifier, against the committed captures of the modals and the
   toon picker.  A false positive here kills a healthy run, so the goldens
@@ -9,9 +9,15 @@ Two halves, and they fail in different ways, so they are tested separately:
   dead code -- it looked for the console line that CAUSED the park, and a
   parked bot writes a status line every tick, so nine minutes of standing
   still put 254 kB between the marker and the end of the file.  The regression
-  is pinned with a synthetic log of exactly that shape.
+  is pinned with a synthetic log of exactly that shape;
+* the TELEMETRY TAIL, which feeds the frozen-world watchdog.  The DECISION it
+  feeds is tested separately and against real recordings
+  (``tests/test_world_freeze.py``); what is tested here is the plumbing --
+  finding the run's recording from its own console output, and reading a file
+  that is being appended to while it is read.
 """
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -164,6 +170,135 @@ class StandDownTests(unittest.TestCase):
         bot = self._bot("")
         bot._path.unlink()
         self.assertFalse(bot.stood_down())
+
+
+@unittest.skipUnless(HAVE_SUP, "supervisor unavailable")
+class TelemetryTailTests(unittest.TestCase):
+    """Where the frozen-world watchdog's poses come from."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.recording = self.root / "recordings" / "20260806-061228"
+        self.recording.mkdir(parents=True)
+        self.telemetry = self.recording / "telemetry.jsonl"
+        self.telemetry.touch()
+
+    def _bot(self, console: str):
+        bot = sup.Bot([], self.root, log=lambda _msg: None)
+        bot.runs = 1
+        bot._path = self.root / "bot.log"
+        bot._path.write_text(console, encoding="utf-8")
+        return bot
+
+    def _console(self) -> str:
+        # Verbatim shape of what street_runtime.build_recorder prints, with
+        # the startup noise it lands in the middle of.
+        return (
+            "Loading graphs...\n"
+            f"Flight recording to {self.recording} (telemetry + events every "
+            "tick, ~120 s frame ring in memory, 1 keyframe / 5 s to disk). "
+            "--no-flight-record disables it; --record gives full frames.\n"
+            "Mission: ttc -> Toon HQ\n"
+        )
+
+    def _append(self, rows) -> None:
+        with open(self.telemetry, "a", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+
+    @staticmethod
+    def _row(t_ms, x=1.5, y=-2.25, heading=134.0, state="RESET"):
+        return {
+            "t_ms": t_ms,
+            "position": None if x is None else [x, y],
+            "heading": heading,
+            "mission_state": state,
+        }
+
+    def test_the_recording_is_found_in_the_runs_own_console_output(self) -> None:
+        """No flag to pass and nothing to agree on: the bot announces it."""
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        bot = self._bot(self._console())
+        self._append([self._row(1000.0)])
+        samples = tail.samples(bot)
+        self.assertEqual(tail.directory, self.recording)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0].pose, (1.5, -2.25, 134.0))
+        self.assertEqual(samples[0].state, "RESET")
+
+    def test_a_full_record_run_is_found_too(self) -> None:
+        bot = self._bot(
+            f"Recording to {self.recording} (frames at <= 15 fps, telemetry "
+            "every tick).\n"
+        )
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        self._append([self._row(1000.0)])
+        self.assertEqual(len(tail.samples(bot)), 1)
+
+    def test_a_run_that_is_not_recording_yields_nothing(self) -> None:
+        """--no-flight-record: no watchdog, and nothing that pretends."""
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        bot = self._bot("Loading graphs...\nMission: ttc -> Toon HQ\n")
+        self.assertEqual(tail.samples(bot), [])
+        self.assertIsNone(tail.directory)
+
+    def test_only_new_rows_come_back_on_each_poll(self) -> None:
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        bot = self._bot(self._console())
+        self._append([self._row(1000.0), self._row(1100.0)])
+        self.assertEqual(len(tail.samples(bot)), 2)
+        self.assertEqual(tail.samples(bot), [])
+        self._append([self._row(1200.0)])
+        self.assertEqual(len(tail.samples(bot)), 1)
+
+    def test_a_half_written_line_is_held_back_and_then_completed(self) -> None:
+        """The writer flushes every 50 ticks; a poll can land mid-line."""
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        bot = self._bot(self._console())
+        whole = json.dumps(self._row(1000.0))
+        with open(self.telemetry, "a", encoding="utf-8") as handle:
+            handle.write(whole + "\n" + whole[:20])
+        self.assertEqual(len(tail.samples(bot)), 1)
+        with open(self.telemetry, "a", encoding="utf-8") as handle:
+            handle.write(whole[20:] + "\n")
+        samples = tail.samples(bot)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0].t, 1.0)
+
+    def test_a_new_bot_run_starts_the_tail_over(self) -> None:
+        """A restart writes a new log AND a new recording; nothing may leak."""
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        bot = self._bot(self._console())
+        self._append([self._row(1000.0)])
+        self.assertEqual(len(tail.samples(bot)), 1)
+        second = self.root / "recordings" / "20260806-070000"
+        second.mkdir()
+        (second / "telemetry.jsonl").write_text(
+            json.dumps(self._row(50.0)) + "\n", encoding="utf-8")
+        bot._path = self.root / "bot-2.log"
+        bot._path.write_text(
+            f"Flight recording to {second} (telemetry + events every tick, "
+            "~120 s ring).\n", encoding="utf-8")
+        samples = tail.samples(bot)
+        self.assertEqual(tail.directory, second)
+        self.assertEqual([s.t for s in samples], [0.05])
+
+    def test_the_tail_and_the_watch_agree_on_a_frozen_run(self) -> None:
+        """End to end over the plumbing, with the real decision on top."""
+        from ttbot.recovery.world_freeze import WorldFreezeWatch
+
+        tail = sup.TelemetryTail(log=lambda _m: None)
+        watch = WorldFreezeWatch()
+        bot = self._bot(self._console())
+        # Three minutes of driving: nothing fires.
+        self._append([self._row(i * 100.0, x=1.5 + i, state="DRIVING")
+                      for i in range(1800)])
+        self.assertFalse(watch.feed_all(tail.samples(bot)).fire)
+        # Then the world stops, in RESET, exactly as 20260806-061228 did.
+        self._append([self._row(180_000.0 + i * 100.0) for i in range(2000)])
+        verdict = watch.feed_all(tail.samples(bot))
+        self.assertTrue(verdict.fire)
+        self.assertEqual(verdict.state, "RESET")
 
 
 if __name__ == "__main__":                          # pragma: no cover

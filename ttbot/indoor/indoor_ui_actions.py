@@ -618,6 +618,40 @@ class IndoorUiActions:
 # The live loop's side of it
 # ---------------------------------------------------------------------------
 
+def _emit_panel_read(panel, outcome: str) -> None:
+    """Record what an NPC's ToonTask panel actually read, and what came of it.
+
+    Choosing a task is the one action in a visit the game will not take back,
+    so it is also the one the bot is most likely to decline -- and until
+    2026-08-06 there was **no task-card telemetry of any kind, in any
+    recording**.  Settling why three consecutive Toon HQ trips came home
+    empty meant replaying pinned PNGs through the reader by hand; the answer
+    was one OCR line (`task_vocab.PLAYGROUND_SLOT`).
+
+    Emitted once per CHOOSE action, which is once per appearance of the panel,
+    not per tick.  Refusals carry the same per-card detail through
+    ``navigate_mission._card_refusal``; this is the other half -- the panel
+    that read NOTHING, the RETURN panel taken unparsed, and the card that was
+    accepted, none of which a refusal can show.  Imported lazily and wrapped,
+    because this module is meant to test with no recorder and no game.
+    """
+    try:
+        from ttbot.mission.street_runtime import emit_event
+        from ttbot.mission.navigate_mission import card_read_detail
+    except Exception:  # noqa: BLE001 - telemetry never breaks the visit
+        return
+    try:
+        emit_event("task_panel", {
+            "outcome": outcome,
+            "present": bool(panel is not None and panel.present),
+            "kind": getattr(panel, "kind", None),
+            "offers": [card_read_detail(o) for o in getattr(panel, "offers", ())],
+            "selectable": len(getattr(panel, "selectable", ())),
+        })
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class NpcUiSession:
     """Throttled reads and the action relay, for one visit to one NPC.
 
@@ -760,10 +794,14 @@ class NpcUiSession:
             # match the leniency to which mistake is recoverable.
             panel = self.actions.read_task_panel(parse=False)
             if not panel.present:
+                _emit_panel_read(None, "the task panel closed before I could pick")
                 return "NPC: the task panel closed before I could pick"
             if panel.kind == ui.TASK_RETURN:
-                return f"NPC: {self.actions.pick_task(None, panel=panel).describe()}"
+                result = self.actions.pick_task(None, panel=panel)
+                _emit_panel_read(result.panel or panel, result.describe())
+                return f"NPC: {result.describe()}"
             result = self.actions.pick_task(self.choose_predicate, parse=True)
+            _emit_panel_read(result.panel or panel, result.describe())
             return f"NPC: {result.describe()}"
 
         if action == npc_interaction.BUY_GAGS:

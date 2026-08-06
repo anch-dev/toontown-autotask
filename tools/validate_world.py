@@ -12,6 +12,11 @@ the whole map would score 100% -- so this reports both directions:
   not seen.
 * precision: the centre of every landmark building must NOT be walkable, and
   every door approach and tunnel mouth MUST be.
+* names: the extracted door names against the hand graph's, which is the only
+  independent ground truth on disk for them.  A disagreement is reported, never
+  resolved -- several of them are the GRAPH being wrong (it says "Monkey
+  Tracks" for Monkey Tricks, "Shortle Cafe" for Chortle Cafe) and the point of
+  the report is to make each one a thing somebody looked at.
 """
 
 from __future__ import annotations
@@ -29,14 +34,82 @@ from shapely.ops import unary_union
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ttbot.paths import DATA, RECORDINGS  # noqa: E402
+from ttbot.tasks import task_vocab as vocab  # noqa: E402
 from tools.plot_world import load, recorded_positions  # noqa: E402
 
 
-def _sibling_keys(key, world_dir=None):
+def _sibling_keys(key, world_dir=None, hood=None):
+    """Other extracted zones a recorded position could really have been in.
+
+    Restricted to the SAME HOOD, and that is not tidiness: every hood is its own
+    coordinate frame and they all sit around the origin, so a Donald's Dock
+    region happily "explains" a Toontown Central outlier as a zone-transition
+    frame.  The recall figure below is only honest if the zones it forgives are
+    zones the toon could actually have walked into.
+    """
     base = str(world_dir or (DATA / "world"))
-    return [os.path.splitext(os.path.basename(p))[0]
-            for p in sorted(glob.glob(os.path.join(base, "*.json")))
-            if os.path.splitext(os.path.basename(p))[0] != key]
+    out = []
+    for path in sorted(glob.glob(os.path.join(base, "*.json"))):
+        name = os.path.splitext(os.path.basename(path))[0]
+        if name == key:
+            continue
+        if hood is not None:
+            try:
+                if json.loads(open(path, encoding="utf-8").read()).get("hood") != hood:
+                    continue
+            except (OSError, ValueError):
+                continue
+        out.append(name)
+    return out
+
+
+def door_name_report(key, world, graphs):
+    """Extracted door names vs the hand graph's, matched by POSITION.
+
+    Position, never by name: the whole question is whether the two agree on
+    what to call a door, so pairing them by name would answer it by
+    construction.  Names are compared with punctuation and case removed --
+    "Dr. Pulyurleg, Chiropractor" and "Dr Pulyurleg Chiropractor" are the same
+    name, and the graph's typing conventions are not the finding here.
+    """
+    graph_doors = [n for n in graphs.get(key, {}).get("nodes", ())
+                   if n.get("type") == "door" and n.get("building")
+                   and not vocab._PLACEHOLDER.match(n["building"])]
+    if not graph_doors or not world["doors"]:
+        return
+    agree, differ, missing = 0, [], []
+    for node in graph_doors:
+        best, bd = None, 1e9
+        for d in world["doors"]:
+            dist = math.hypot(node["x"] - d["x"], node["y"] - d["y"])
+            if dist < bd:
+                best, bd = d, dist
+        if best is None or bd > 25.0:
+            missing.append((node["building"], round(bd, 1)))
+            continue
+        theirs, ours = _flat(node["building"]), _flat(best["building"])
+        if not ours:
+            missing.append((node["building"], round(bd, 1)))
+        elif theirs == ours or theirs.startswith(ours) or ours.startswith(theirs):
+            agree += 1
+        else:
+            differ.append((node["building"], best["building"], round(bd, 1)))
+    named = sum(1 for d in world["doors"] if d.get("building"))
+    peopled = sum(1 for d in world["doors"]
+                  if not d.get("building") and d.get("npcs"))
+    print(f"  names: {named}/{len(world['doors'])} extracted doors named"
+          f" ({peopled} unnamed WITH an NPC -- these would be unroutable)")
+    print(f"    vs hand graph ({len(graph_doors)} named door nodes): "
+          f"{agree} agree, {len(differ)} differ, {len(missing)} unnamed here")
+    for theirs, ours, dist in differ:
+        print(f"      graph {theirs!r} -> extracted {ours!r} ({dist} units)")
+    if missing:
+        print(f"      graph names a door the extraction does not: "
+              f"{[t for t, _d in missing]}")
+
+
+def _flat(text):
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
 
 
 def region_of(world):
@@ -69,7 +142,8 @@ def report(key, world_dir=None):
         # transition frame: graph_name still says the old zone while the F1
         # panel has already switched to the new one's numbers.  Counting
         # those as region bugs blames the geometry for a labelling lag.
-        others = {k: region_of(load(k, world_dir)) for k in _sibling_keys(key, world_dir)}
+        others = {k: region_of(load(k, world_dir))
+                  for k in _sibling_keys(key, world_dir, world.get("hood"))}
         far, transition, unexplained = [], [], []
         for d, p in outside:
             if d >= 30:
@@ -93,9 +167,21 @@ def report(key, world_dir=None):
     bad_tunnels = [t for t in world["tunnels"]
                    if not region.contains(Point(t.get("approach", (t["x"], t["y"]))))]
     print(f"  doors: {len(world['doors'])}, approach point off the walkable region: "
-          f"{len(bad_doors)} {[d['building'][:22] or d['code'] for d in bad_doors]}")
+          f"{len(bad_doors)} {[(d['building'] or d['code'])[:22] for d in bad_doors]}")
     print(f"  tunnels: {len(world['tunnels'])}, approach point off the walkable region: "
           f"{len(bad_tunnels)} {[t.get('label') or t['name'] for t in bad_tunnels]}")
+    # Walkable and unreachable at once: an approach in a pocket the barrier
+    # subtraction pinched off. The field never reaches it, so the leg falls
+    # back to the graph planner or fails outright.
+    pocketed = [d for d in world["doors"]
+                if d.get("approach_walkable") and not d.get("approach_on_main_body")]
+    if pocketed:
+        print(f"    in a walled-off pocket, not the main walkable body: "
+              f"{[(d['building'] or d['code'])[:22] for d in pocketed]}")
+    unlabelled = [t for t in world["tunnels"] if not t.get("label")]
+    if unlabelled:
+        print(f"    UNLABELLED tunnels (nothing can route to them): "
+              f"{[t['name'] for t in unlabelled]}")
     deltas = [t.get("graph_node_distance") for t in world["tunnels"]
               if t.get("graph_node_distance") is not None]
     if deltas:
@@ -110,6 +196,7 @@ def report(key, world_dir=None):
                             for d in world["doors"]) for n in gd)
             print(f"  hand graph has {len(gd)} door nodes; extracted {len(world['doors'])}; "
                   f"match distance median {ds[len(ds) // 2]:.2f} max {ds[-1]:.2f}")
+    door_name_report(key, world, graphs)
     return world, region
 
 

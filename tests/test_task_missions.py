@@ -13,7 +13,12 @@ from typing import NamedTuple
 
 from ttbot.navigation.door_avoidance import DoorGuard, apply_door_guard
 from ttbot.navigation.graph_io import load_graph
-from ttbot.mission.navigate_mission import AdjacentTarget, HomeTarget, NodeTarget
+from ttbot.mission.navigate_mission import (
+    AdjacentTarget,
+    DoorTarget,
+    HomeTarget,
+    NodeTarget,
+)
 from ttbot.navigation.navigation import (  # noqa: F401  (game_heading_to_math ensures import graph)
     GraphPlanner,
     NodeArea,
@@ -90,10 +95,11 @@ class VisitMissionTests(unittest.TestCase):
         self.assertEqual(legs[0].graph_name, "ttc")
         self.assertTrue(legs[0].drive_through)
         self.assertFalse(legs[0].avoidance)
-        # Leg 1: the door leg -- targets the door NODE, drive-through so the
-        # entry black screen advances (and WrongInteriorDetector exempts it).
+        # Leg 1: the door leg -- a DoorTarget that still carries the graph
+        # NODE, drive-through so the entry black screen advances (and
+        # WrongInteriorDetector exempts it).
         self.assertEqual(legs[1].graph_name, "loopylane")
-        self.assertIsInstance(legs[1].target, NodeTarget)
+        self.assertIsInstance(legs[1].target, DoorTarget)
         self.assertEqual(legs[1].target.node, 32)
         self.assertTrue(legs[1].drive_through)
         self.assertTrue(legs[1].avoidance)
@@ -108,6 +114,61 @@ class VisitMissionTests(unittest.TestCase):
         graph = load_graph(GRAPHS_JSON, "loopylane")
         plan = build_task_mission(_visit_dest(), start_on_street=True)
         self.assertEqual(plan.mission.legs[0].target.resolve(graph), 32)
+
+
+class PlaygroundDoorWithNoGraphNodeTests(unittest.TestCase):
+    """A door only the extracted world knows -- the Toontown Central Library.
+
+    The hand graph gives the playground two door nodes and the extraction names
+    nine, so these buildings had nowhere to be pointed at.  The leg now carries
+    the approach point instead of a node.
+    """
+
+    def _dest(self):
+        return ResolvedDestination(
+            resolvable=True, target_kind=DOOR, playground="Toontown Central",
+            street="ttc", street_name="Toontown Central",
+            door_node=None, door_point=(60.69, -29.18),
+            building="Toontown Library",
+            reason="matched door 'Toontown Library' (extracted world)",
+        )
+
+    def test_the_mission_is_the_single_door_leg(self) -> None:
+        plan = build_task_mission(self._dest(), start_on_street=False)
+        self.assertEqual(plan.kind, "VISIT")
+        self.assertIsNone(plan.door_node)
+        self.assertEqual(plan.building, "Toontown Library")
+        # No graphed interior for it, so the visit stops on the doormat and the
+        # indoor half is the user's -- exactly as before interiors were graphed.
+        self.assertEqual(plan.interiors, {})
+        (leg,) = plan.mission.legs
+        self.assertEqual(leg.graph_name, "ttc")
+        self.assertIsInstance(leg.target, DoorTarget)
+        self.assertTrue(leg.drive_through)
+
+    def test_the_target_resolves_to_itself_and_carries_its_point(self) -> None:
+        graph = load_graph(GRAPHS_JSON, "ttc")
+        (leg,) = build_task_mission(self._dest()).mission.legs
+        resolved = leg.target.resolve(graph)
+        self.assertIs(resolved, leg.target)
+        self.assertEqual(resolved.point, (60.69, -29.18))
+
+    def test_a_door_with_neither_a_node_nor_a_point_is_refused(self) -> None:
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=DOOR, street="ttc",
+            street_name="Toontown Central", building="Nowhere",
+        )
+        with self.assertRaises(UnsupportedTaskError) as cm:
+            build_task_mission(dest)
+        self.assertIn("approach point", str(cm.exception))
+
+    def test_a_graph_that_has_the_node_still_wins(self) -> None:
+        """Both sources: the node is what the leg drives to, unchanged."""
+        graph = load_graph(GRAPHS_JSON, "loopylane")
+        dest = _visit_dest()
+        dest.door_point = (-1000.0, -1000.0)
+        (leg,) = build_task_mission(dest, start_on_street=True).mission.legs
+        self.assertEqual(leg.target.resolve(graph), 32)
 
     def test_target_door_is_whitelisted_by_the_guard(self) -> None:
         # The value the live loop feeds DoorGuard.assess(target_door=) is the

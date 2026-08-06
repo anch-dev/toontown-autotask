@@ -43,11 +43,24 @@ it takes the same route back.
 order of screens is the part no capture pins down: retry-dialog, failed-dialog,
 launcher, title screen, picker, and a minute of black in between, in whatever
 order the client feels like.  Every branch is idempotent.
+
+THE THIRD WAY A NIGHT ENDS is a client that is still drawing the world and has
+simply STOPPED SERVING IT.  No modal, no picker, no stand-down: the bot is
+alive, the toon is where it was, and the FSM is in RESET waiting for a
+Shticker book icon the frozen client is not drawing -- which is the one thing
+that can never resolve, because the conditions that freeze the toon are the
+conditions that hide the icon.  ``recordings/20260805-084029-flight`` spent
+**3.98 hours** like that, 97% of its ticks in RESET, and only a restart could
+have fixed it.  So the supervisor watches the pose too: see
+:mod:`ttbot.recovery.world_freeze` for the rule and the numbers behind it, and
+:class:`TelemetryTail` for where the poses come from.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import subprocess
 import sys
 import time
@@ -57,6 +70,12 @@ import cv2 as cv
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ttbot.recovery.world_freeze import (         # noqa: E402
+    FREEZE_SECONDS,
+    WorldFreezeWatch,
+    sample_from_record,
+)
 
 def _make_dpi_aware() -> None:
     """Ask Windows for PHYSICAL pixels, or every rect here is a lie.
@@ -142,6 +161,26 @@ STAND_DOWN_GRACE_S = 420.0
 CRASH_LOOP_SECONDS = 60.0
 CRASH_BACKOFF_S = 15.0
 MAX_CRASH_BACKOFF_S = 120.0
+# WHERE THE POSES COME FROM. navigate_mission flight-records BY DEFAULT, one
+# telemetry row per tick carrying position, heading and mission_state -- the
+# exact stream `world_freeze` is written against and the exact stream the
+# recordings are made of, so the shipped rule and its tests read the same
+# thing. It announces the directory on stdout, which the supervisor already
+# tees to the run's log, so there is nothing to pass and nothing to agree on.
+RECORDING_LINE = re.compile(r"^(?:Flight r|R)ecording to (.+?) \(", re.M)
+# The announcement lands during startup, well inside this.
+LOG_HEAD_BYTES = 512_000
+# A poll that finds more than this waiting has fallen behind something worse
+# than telemetry; skip forward rather than parsing gigabytes on the watch
+# thread. At ~1 kB/tick and 20-30 Hz an ordinary 5 s poll reads ~150 kB, so
+# this is twenty minutes of arrears -- deliberately far more than the freeze
+# threshold, because SKIPPING IS THROWING THE EVIDENCE AWAY and a cap tight
+# enough to bite would silently reset the clock every time it did. It is
+# affordable: 8 MB of real telemetry parses in ~80 ms, measured.
+MAX_CATCHUP_BYTES = 64_000_000
+# How long to let the client close politely before it is terminated. A frozen
+# client is not processing messages, so this usually just expires.
+CLIENT_CLOSE_WAIT_S = 8.0
 
 
 def _win():
@@ -423,6 +462,167 @@ def click_launcher_go(log=print) -> bool:
     return True
 
 
+def kill_client(log=print, wait: float = CLIENT_CLOSE_WAIT_S) -> bool:
+    """Close the game, forcibly if it will not go.  Returns True if it is gone.
+
+    Asked politely FIRST, because a client that is merely disconnected does
+    quit on WM_CLOSE and leaves the launcher in a clean state.  A client that
+    has stopped serving the world is usually not pumping messages either, so
+    that expires and it is terminated -- which is what leaves the launcher's
+    *Gadzooks! ... crashed ... log in again?* box on top of GO, and
+    ``click_launcher_go`` already dismisses that before clicking.
+    """
+    import win32con
+    import win32gui
+
+    hwnd = _win()
+    if hwnd is None:
+        return True
+    pid = None
+    try:
+        import win32process
+
+        _thread, pid = win32process.GetWindowThreadProcessId(hwnd)
+    except Exception as exc:                       # pragma: no cover - defensive
+        log(f"supervisor: could not read the client's pid ({exc!r})")
+    try:
+        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    except Exception:                              # pragma: no cover - defensive
+        pass
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if _win() is None:
+            log("supervisor: the client closed")
+            return True
+        time.sleep(0.5)
+    if pid:
+        log(f"supervisor: the client will not close - terminating pid {pid}")
+        try:
+            import win32api
+
+            handle = win32api.OpenProcess(win32con.PROCESS_TERMINATE, 0, pid)
+            win32api.TerminateProcess(handle, 1)
+            win32api.CloseHandle(handle)
+        except Exception as exc:                   # pragma: no cover - defensive
+            log(f"supervisor: TerminateProcess failed ({exc!r}) - taskkill")
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True)
+    for _ in range(20):
+        if _win() is None:
+            return True
+        time.sleep(0.5)
+    log("supervisor: the client window is STILL there after a kill")
+    return False
+
+
+class TelemetryTail:
+    """The running bot's own per-tick telemetry, as poses, incrementally.
+
+    The supervisor owns capture and could read the F1 panel itself, and that
+    was the other option.  This is better for one reason that outweighs the
+    rest: the freeze rule is TESTED against ``telemetry.jsonl`` from the
+    recordings, so reading the same file live means the shipped watchdog and
+    its regression suite consume byte-identical input.  It also brings
+    ``mission_state`` -- which the panel cannot say and the rule cannot do
+    without -- and costs no capture, no OCR and no second opinion that could
+    disagree with the bot's own.
+
+    The cost is a dependency on the run recording at all.  Flight recording is
+    on by default in navigate_mission, so the ordinary case needs nothing; a
+    run started with ``--no-flight-record`` simply has no freeze watchdog, and
+    says so once.
+    """
+
+    def __init__(self, log=print) -> None:
+        self.log = log
+        self.directory: Path | None = None
+        self._log_path: Path | None = None
+        self._offset = 0
+        self._buffer = ""
+        self._gave_up = False
+
+    def forget(self) -> None:
+        """Start again from nothing (a new bot run, or after a restart)."""
+        self.directory = None
+        self._log_path = None
+        self._offset = 0
+        self._buffer = ""
+        self._gave_up = False
+
+    def _find_directory(self, bot: "Bot") -> Path | None:
+        """Read the recording directory off the run's own console output."""
+        path = getattr(bot, "_path", None)
+        if path is None:
+            return None
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(LOG_HEAD_BYTES).decode("utf-8", "replace")
+        except OSError:
+            return None
+        match = RECORDING_LINE.search(head)
+        if match is None:
+            # The announcement lands during startup; a log this long without
+            # one means the run is not recording at all. Stop re-reading it.
+            if len(head) >= LOG_HEAD_BYTES:
+                self._gave_up = True
+                self.log("supervisor: this run is not recording - the "
+                         "frozen-world watchdog is off for it")
+            return None
+        directory = Path(match.group(1).strip())
+        if not directory.is_absolute():
+            directory = Path(__file__).resolve().parents[1] / directory
+        return directory
+
+    def samples(self, bot: "Bot"):
+        """Every telemetry row written since the last call, as PoseSamples."""
+        log_path = getattr(bot, "_path", None)
+        if log_path != self._log_path:
+            self.forget()
+            self._log_path = log_path
+        if self.directory is None:
+            if self._gave_up:
+                return []
+            self.directory = self._find_directory(bot)
+            if self.directory is None:
+                return []
+            self.log(f"supervisor: watching {self.directory / 'telemetry.jsonl'}"
+                     " for a frozen world")
+        path = self.directory / "telemetry.jsonl"
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return []
+        if size < self._offset:                    # rotated or truncated
+            self._offset, self._buffer = 0, ""
+        if size - self._offset > MAX_CATCHUP_BYTES:
+            self.log("supervisor: telemetry ran far ahead - skipping forward")
+            self._offset, self._buffer = size - MAX_CATCHUP_BYTES, ""
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(self._offset)
+                chunk = handle.read()
+        except OSError:
+            return []
+        self._offset += len(chunk)
+        text = self._buffer + chunk.decode("utf-8", "replace")
+        lines = text.split("\n")
+        # The last piece is whatever the writer is mid-line on.
+        self._buffer = lines.pop()
+        out = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            sample = sample_from_record(record)
+            if sample is not None:
+                out.append(sample)
+        return out
+
+
 def press_any_key(log=print) -> bool:
     import pyautogui as pg
     import win32gui
@@ -626,6 +826,12 @@ def main(argv=None) -> int:
                         help="seconds between client checks (default 5)")
     parser.add_argument("--log-dir", default="runs/supervised",
                         help="where per-run bot logs are written")
+    parser.add_argument("--freeze-seconds", type=float,
+                        default=FREEZE_SECONDS,
+                        help=("restart the client after this many seconds of "
+                              "bit-identical pose, heading and mission state "
+                              "in a driving state (0 disables; default "
+                              "%(default)s)"))
     parser.add_argument("bot_args", nargs=argparse.REMAINDER,
                         help="arguments passed through to navigate_mission.py")
     args = parser.parse_args(argv)
@@ -643,6 +849,32 @@ def main(argv=None) -> int:
     dialog_polls = 0
     stand_down_since = None
     crash_backoff = 0.0
+    tail = TelemetryTail(log=log)
+    watch = (
+        WorldFreezeWatch(freeze_seconds=args.freeze_seconds)
+        if args.freeze_seconds > 0
+        else None
+    )
+    if watch is None:
+        log("supervisor: the frozen-world watchdog is off (--freeze-seconds 0)")
+    freezes = 0
+
+    def restart_everything(why: str) -> None:
+        """Bot AND client, in that order.  The only escape from a dead world."""
+        log(f"supervisor: {why} - restarting the bot and the client")
+        bot.stop()
+        kill_client(log=log)
+        if watch is not None:
+            watch.reset()
+        tail.forget()
+        time.sleep(3.0)
+        if ensure_playable(log=log):
+            bot.start()
+        else:
+            log("supervisor: could not get back in-world - waiting 60s")
+            time.sleep(60.0)
+            bot.start()
+
     try:
         while True:
             time.sleep(args.poll)
@@ -653,6 +885,9 @@ def main(argv=None) -> int:
                     f"{ran_for:.0f}s")
                 bot.stop()
                 stand_down_since = None
+                if watch is not None:
+                    watch.reset()
+                tail.forget()
                 # BACK OFF ON A CRASH LOOP, and fix the CLIENT first. Live
                 # 2026-08-05: the game client closed itself, so every restart
                 # died in `DXCamCapture` with "Window not found: Toontown
@@ -683,6 +918,20 @@ def main(argv=None) -> int:
             )
             if not dropped:
                 dialog_polls = 0
+                # THE WORLD ITSELF. Checked before the stand-down test because
+                # they are disjoint -- a frozen run sits in RESET, never in
+                # IDLE -- and because this one is the more expensive failure:
+                # a stand-down wastes the rest of the night, a frozen world
+                # wasted 3.98 hours in one sitting and would have gone on.
+                if watch is not None:
+                    verdict = watch.feed_all(tail.samples(bot))
+                    if verdict.fire:
+                        freezes += 1
+                        stand_down_since = None
+                        restart_everything(
+                            f"the world has stopped ({verdict.describe()}; "
+                            f"freeze {freezes} this session)")
+                        continue
                 # THE OTHER WAY A NIGHT ENDS: the bot is alive, the client is
                 # fine, and the run has stood down -- `--auto` out of runnable
                 # options, a task parked with a reason, the repeat guard
@@ -699,6 +948,9 @@ def main(argv=None) -> int:
                         f"{STAND_DOWN_GRACE_S / 60:.0f} min - restarting it")
                     stand_down_since = None
                     bot.stop()
+                    if watch is not None:
+                        watch.reset()
+                    tail.forget()
                     if classify(grab()) != "world":
                         ensure_playable(log=log)
                     time.sleep(2.0)
@@ -715,6 +967,9 @@ def main(argv=None) -> int:
             # A dead client is no place to be pressing keys, and the bot owns
             # the mouse while it runs.
             bot.stop()
+            if watch is not None:
+                watch.reset()
+            tail.forget()
             if ensure_playable(log=log):
                 bot.start()
             else:

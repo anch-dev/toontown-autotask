@@ -1,0 +1,2112 @@
+{
+ "source": {
+  "repo": "https://github.com/open-toontown/open-toontown",
+  "origin": "https://raw.githubusercontent.com/open-toontown/open-toontown/master/",
+  "files": [
+   "toontown/toonbase/TTLocalizerEnglish.py",
+   "toontown/toon/NPCToons.py"
+  ],
+  "tables": [
+   "zone2TitleDict",
+   "NPCToonNames",
+   "NPCToonDict"
+  ],
+  "fetched": "2026-08-06",
+  "tool": "tools/building_names.py",
+  "join": "interior zone = branch - branch % 100 + 500 + block",
+  "override_note": ""
+ },
+ "type_titles": {
+  "hq": "Toon HQ",
+  "gagshop": "Gag Shop",
+  "clotheshop": "Clothing Shop",
+  "petshop": "Pet Shop"
+ },
+ "overrides": {},
+ "titles": {
+  "1506": "Gag Shop",
+  "1507": "Toon Headquarters",
+  "1508": "Clothing Shop",
+  "1602": "Used Life Preservers",
+  "1604": "Wet Suit Dry Cleaners",
+  "1606": "Hook's Clock Repair",
+  "1608": "Luff 'N Stuff",
+  "1609": "Every Little Bait",
+  "1612": "Dime & Quarterdeck Bank",
+  "1613": "Squid Pro Quo, Attorneys at Law",
+  "1614": "Trim the Nail Boutique",
+  "1615": "Yacht's All, Folks!",
+  "1616": "Blackbeard's Beauty Parlor",
+  "1617": "Out to See Optics",
+  "1619": "Disembark! Tree Surgeons",
+  "1620": "From Fore to Aft",
+  "1621": "Poop Deck Gym",
+  "1622": "Bait and Switches Electrical Shop",
+  "1624": "Soles Repaired While U Wait",
+  "1626": "Salmon Chanted Evening Formal Wear",
+  "1627": "Billy Budd's Big Bargain Binnacle Barn",
+  "1628": "Piano Tuna",
+  "1701": "Buoys and Gulls Nursery School",
+  "1703": "Wok the Plank Chinese Food",
+  "1705": "Sails for Sale",
+  "1706": "Peanut Butter and Jellyfish",
+  "1707": "Gifts With a Porpoise",
+  "1709": "Windjammers and Jellies",
+  "1710": "Barnacle Bargains",
+  "1711": "Deep Sea Diner",
+  "1712": "Able-Bodied Gym",
+  "1713": "Art's Smart Chart Mart",
+  "1714": "Reel 'Em Inn",
+  "1716": "Mermaid Swimwear",
+  "1717": "Be More Pacific Ocean Notions",
+  "1718": "Run Aground Taxi Service",
+  "1719": "Duck's Back Water Company",
+  "1720": "The Reel Deal",
+  "1721": "All For Nautical",
+  "1723": "Squid's Seaweed",
+  "1724": "That's  a Moray!",
+  "1725": "Ahab's Prefab Sea Crab Center",
+  "1726": "Root Beer Afloats",
+  "1727": "This Oar That",
+  "1728": "Good Luck Horseshoe Crabs",
+  "1802": "Nautical But Nice",
+  "1804": "Mussel Beach Gymnasium",
+  "1805": "Tackle Box Lunches",
+  "1806": "Cap Size Hat Store",
+  "1807": "Keel Deals",
+  "1808": "Knots So Fast",
+  "1809": "Rusty Buckets",
+  "1810": "Anchor Management",
+  "1811": "What's Canoe With You?",
+  "1813": "Pier Pressure Plumbing",
+  "1814": "The Yo Ho Stop and Go",
+  "1815": "What's Up, Dock?",
+  "1818": "Seven Seas Cafe",
+  "1819": "Docker's Diner",
+  "1820": "Hook, Line, and Sinker Prank Shop",
+  "1821": "King Neptoon's Cannery",
+  "1823": "The Clam Bake Diner",
+  "1824": "Dog Paddles",
+  "1825": "Wholly Mackerel! Fish Market",
+  "1826": "Claggart's Clever Clovis Closet",
+  "1828": "Alice's Ballast Palace",
+  "1829": "Seagull Statue Store",
+  "1830": "Lost and Flounder",
+  "1831": "Kelp Around the House",
+  "1832": "Melville's Massive Mizzenmast Mart",
+  "1833": "This Transom Man Custom Tailored Suits",
+  "1834": "Rudderly Ridiculous!",
+  "2513": "Toon Hall",
+  "2514": "Toontown Bank",
+  "2516": "Toontown School House",
+  "2518": "Toontown Library",
+  "2519": "Gag Shop",
+  "2520": "Toon HQ",
+  "2521": "Clothing Shop",
+  "2522": "Pet Shop",
+  "2601": "All Smiles Tooth Repair",
+  "2603": "One-Liner Miners",
+  "2604": "Hogwash & Dry",
+  "2605": "Toontown Sign Factory",
+  "2607": "Jumping Beans",
+  "2610": "Dr. Tom Foolery",
+  "2616": "Weird Beard's Disguise Shop",
+  "2617": "Silly Stunts",
+  "2618": "All That Razz",
+  "2621": "Paper Airplanes",
+  "2624": "Happy Hooligans",
+  "2625": "House of Bad Pies",
+  "2626": "Jesse's Joke Repair",
+  "2629": "The Laughin' Place",
+  "2632": "Clown Class",
+  "2633": "Tee-Hee Tea Shop",
+  "2638": "Toontown Playhouse",
+  "2639": "Monkey Tricks",
+  "2643": "Canned Bottles",
+  "2644": "Impractical Jokes",
+  "2649": "All Fun and Games Shop",
+  "2654": "Laughing Lessons",
+  "2655": "Funny Money Savings & Loan",
+  "2656": "Used Clown Cars",
+  "2657": "Frank's Pranks",
+  "2659": "Joy Buzzers to the World",
+  "2660": "Tickle Machines",
+  "2661": "Daffy Taffy",
+  "2662": "Dr. I.M. Euphoric",
+  "2663": "Toontown Cinerama",
+  "2664": "The Merry Mimes",
+  "2665": "Mary's Go Around Travel Company",
+  "2666": "Laughing Gas Station",
+  "2667": "Happy Times",
+  "2669": "Muldoon's Maroon Balloons",
+  "2670": "Soup Forks",
+  "2704": "Movie Multiplex",
+  "2705": "Wiseacre's Noisemakers",
+  "2708": "Blue Glue",
+  "2711": "Toontown Post Office",
+  "2712": "Chortle Cafe",
+  "2713": "Laughter Hours Cafe",
+  "2714": "Kooky CinePlex",
+  "2716": "Soup and Crack Ups",
+  "2717": "Bottled Cans",
+  "2720": "Crack Up Auto Repair",
+  "2727": "Seltzer Bottles and Cans",
+  "2728": "Vanishing Cream",
+  "2729": "14 Karat Goldfish",
+  "2730": "News for the Amused",
+  "2732": "Spaghetti and Goofballs",
+  "2733": "Cast Iron Kites",
+  "2734": "Suction Cups and Saucers",
+  "2735": "The Kaboomery",
+  "2739": "Sidesplitter's Mending",
+  "2740": "Used Firecrackers",
+  "2743": "Ragtime Dry Cleaners",
+  "2747": "Visible Ink",
+  "2748": "Jest for Laughs",
+  "2801": "Sofa Whoopee Cushions",
+  "2802": "Inflatable Wrecking Balls",
+  "2803": "The Karnival Kid",
+  "2804": "Dr. Pulyurleg, Chiropractor",
+  "2809": "The Punch Line Gym",
+  "2814": "Toontown Theatre",
+  "2818": "The Flying Pie",
+  "2822": "Rubber Chicken Sandwiches",
+  "2823": "Sundae Funnies Ice Cream",
+  "2824": "Punchline Movie Palace",
+  "2829": "Phony Baloney",
+  "2830": "Zippy's Zingers",
+  "2831": "Professor Wiggle's House of Giggles",
+  "2834": "Funny Bone Emergency Room",
+  "2837": "Hardy Harr Seminars",
+  "2839": "Barely Palatable Pasta",
+  "3507": "Gag Shop",
+  "3508": "Toon HQ",
+  "3509": "Clothing Shop",
+  "3601": "Northern Lights Electric Company",
+  "3602": "Nor'easter Bonnets",
+  "3607": "The Blizzard Wizard",
+  "3608": "Nothing to Luge",
+  "3610": "Mike's Massive Mukluk Mart",
+  "3611": "Mr. Cow's Snow Plows",
+  "3612": "Igloo Design",
+  "3613": "Ice Cycle Bikes",
+  "3614": "Snowflakes Cereal Company",
+  "3615": "Fried Baked Alaskas",
+  "3617": "Cold Air Balloon Rides",
+  "3618": "Snow Big Deal! Crisis Management",
+  "3620": "Skiing Clinic",
+  "3621": "The Melting Ice Cream Bar",
+  "3623": "The Mostly Toasty Bread Company",
+  "3624": "Subzero Sandwich Shop",
+  "3625": "Auntie Freeze's Radiator Supply",
+  "3627": "St. Bernard Kennel Club",
+  "3629": "Pea Soup Cafe",
+  "3630": "Icy London, Icy France Travel Agency",
+  "3634": "Easy Chair Lifts",
+  "3635": "Used Firewood",
+  "3636": "Affordable Goosebumps",
+  "3637": "Kate's Skates",
+  "3638": "Toboggan or Not Toboggan",
+  "3641": "Fred's Red Sled Beds",
+  "3642": "Eye of the Storm Optics",
+  "3643": "Snowball Hall",
+  "3644": "Melted Ice Cubes",
+  "3647": "The Sanguine Penguin Tuxedo Shop",
+  "3648": "Instant Ice",
+  "3649": "Hambrrrgers",
+  "3650": "Antarctic Antiques",
+  "3651": "Frosty Freddy's Frozen Frankfurters",
+  "3653": "Ice House Jewelry",
+  "3702": "Winter Storage",
+  "3705": "Icicles Built for Two",
+  "3706": "Shiverin' Shakes Malt Shop",
+  "3707": "Snowplace Like Home",
+  "3708": "Pluto's Place",
+  "3710": "Dropping Degrees Diner",
+  "3712": "Go With the Floe",
+  "3713": "Chattering Teeth, Subzero Dentist",
+  "3715": "Aunt Arctic's Soup Shop",
+  "3716": "Road Salt and Pepper",
+  "3717": "Juneau What I Mean?",
+  "3718": "Designer Inner Tubes",
+  "3719": "Ice Cube on a Stick",
+  "3721": "Noggin's Toboggan Bargains",
+  "3722": "Snow Bunny Ski Shop",
+  "3723": "Shakey's Snow Globes",
+  "3724": "The Chattering Chronicle",
+  "3725": "You Sleigh Me",
+  "3726": "Solar Powered Blankets",
+  "3728": "Lowbrow Snowplows",
+  "3730": "Snowmen Bought & Sold",
+  "3731": "Portable Fireplaces",
+  "3732": "The Frozen Nose",
+  "3734": "Icy Fine, Do You? Optometry",
+  "3735": "Polar Ice Caps",
+  "3736": "Diced Ice at a Nice Price",
+  "3737": "Downhill Diner",
+  "3738": "Heat-Get It While It's Hot",
+  "3801": "Toon HQ",
+  "3806": "Alpine Chow Line",
+  "3807": "Used Groundhog Shadows",
+  "3808": "The Sweater Lodge",
+  "3809": "Ice Saw It Too",
+  "3810": "A Better Built Quilt",
+  "3811": "Your Snow Angel",
+  "3812": "Mittens for Kittens",
+  "3813": "Snowshoes You Can't Refuse",
+  "3814": "Malt in Your Mouth Soda Fountain",
+  "3815": "The Toupee Chalet",
+  "3816": "Just So Mistletoe",
+  "3817": "Winter Wonderland Walking Club",
+  "3818": "The Shovel Hovel",
+  "3819": "Clean Sweep Chimney Service",
+  "3820": "Snow Whitening",
+  "3821": "Hibernation Vacations",
+  "3823": "Precipitation Foundation",
+  "3824": "Open Fire Chestnut Roasting",
+  "3825": "Cool Cat Hats",
+  "3826": "Oh My Galoshes!",
+  "3827": "Choral Wreaths",
+  "3828": "Snowman's Land",
+  "3829": "Pinecone Zone",
+  "3830": "Wait and See Goggle Defogging",
+  "4503": "Gag Shop",
+  "4504": "Toon Headquarters",
+  "4506": "Clothing Shop",
+  "4603": "Tom-Tom's Drums",
+  "4604": "In Four-Four Time",
+  "4605": "Fifi's Fiddles",
+  "4606": "Casa De Castanets",
+  "4607": "Catchy Toon Apparel",
+  "4609": "Do, Rae, Me Piano Keys",
+  "4610": "Please Refrain",
+  "4611": "Tuning Forks and Spoons",
+  "4612": "Dr. Fret's Dentistry",
+  "4614": "Shave and a Haircut for a Song",
+  "4615": "Piccolo's Pizza",
+  "4617": "Happy Mandolins",
+  "4618": "Rests Rooms",
+  "4619": "More Scores",
+  "4622": "Chin Rest Pillows",
+  "4623": "Flats Sharpened",
+  "4625": "Tuba Toothpaste",
+  "4626": "Notations",
+  "4628": "Accidental Insurance",
+  "4629": "Riff's Paper Plates",
+  "4630": "Music Is Our Forte",
+  "4631": "Canto Help You",
+  "4632": "Dance Around the Clock Shop",
+  "4635": "Tenor Times",
+  "4637": "For Good Measure",
+  "4638": "Hard Rock Shop",
+  "4639": "Four Score Antiques",
+  "4641": "Blues News",
+  "4642": "Ragtime Dry Cleaners",
+  "4645": "Club 88",
+  "4648": "Carry a Toon Movers",
+  "4652": "Full Stop Shop",
+  "4654": "Pitch Perfect Roofing",
+  "4655": "The Treble Chef's Cooking School",
+  "4657": "Barbershop Quartet",
+  "4658": "Plummeting Pianos",
+  "4701": "The Schmaltzy Waltz School of Dance",
+  "4702": "Timbre! Equipment for the Singing Lumberjack",
+  "4703": "I Can Handel It!",
+  "4704": "Tina's Concertina Concerts",
+  "4705": "Zither Here Nor There",
+  "4707": "Doppler's Sound Effects Studio",
+  "4709": "On Ballet! Climbing Supplies",
+  "4710": "Hurry Up, Slow Polka! School of Driving",
+  "4712": "C-Flat Tire Repair",
+  "4713": "B-Sharp Fine Menswear",
+  "4716": "Four-Part Harmonicas",
+  "4717": "Sonata Your Fault! Discount Auto Insurance",
+  "4718": "Chopin Blocks and Other Kitchen Supplies",
+  "4719": "Madrigal Motor Homes",
+  "4720": "Name That Toon",
+  "4722": "Overture Understudies",
+  "4723": "Haydn Go Seek Playground Supplies",
+  "4724": "White Noise for Girls and Boys",
+  "4725": "The Baritone Barber",
+  "4727": "Vocal Chords Braided",
+  "4728": "Sing Solo We Can't Hear You",
+  "4729": "Double Reed Bookstore",
+  "4730": "Lousy Lyrics",
+  "4731": "Toon Tunes",
+  "4732": "Etude Brute? Theatre Company",
+  "4735": "Accordions, If You Want In, Just Bellow!",
+  "4736": "Her and Hymn Wedding Planners",
+  "4737": "Harp Tarps",
+  "4738": "Canticle Your Fancy Gift Shop",
+  "4801": "Marshall's Stacks",
+  "4803": "What a Mezzo! Maid Service",
+  "4804": "Mixolydian Scales",
+  "4807": "Relax the Bach",
+  "4809": "I Can't Understanza!",
+  "4817": "The Ternary Pet Shop",
+  "4819": "Yuki's Ukeleles",
+  "4821": "Anna's Cruises",
+  "4827": "Common Time Watches",
+  "4828": "Schumann's Shoes for Men",
+  "4829": "Pachelbel's Canonballs",
+  "4835": "Ursatz for Kool Katz",
+  "4836": "Reggae Regalia",
+  "4838": "Kazoology School of Music",
+  "4840": "Coda Pop Musical Beverages",
+  "4841": "Lyre, Lyre, Pants on Fire!",
+  "4842": "The Syncopation Corporation",
+  "4844": "Con Moto Cycles",
+  "4845": "Ellie's Elegant Elegies",
+  "4848": "Lotsa Lute Savings & Loan",
+  "4850": "The Borrowed Chord Pawn Shop",
+  "4852": "Flowery Flute Fleeces",
+  "4853": "Leo's Fenders",
+  "4854": "Wagner's Vocational Violin Videos",
+  "4855": "The Teli-Caster Network",
+  "4862": "Quentin's Quintessen\u0003tial Quadrilles",
+  "4867": "Mr. Costello's Yellow Cellos",
+  "4870": "Ziggy's Zoo of Zigeuner\u0003musik",
+  "4871": "Harry's House of Harmonious Humbuckers",
+  "4872": "Fast Freddie's Fretless Fingerboards",
+  "5501": "Gag Shop",
+  "5502": "Toon HQ",
+  "5503": "Clothing Shop",
+  "5601": "Eye of the Potato Optometry",
+  "5602": "Artie Choke's Neckties",
+  "5603": "Lettuce Alone",
+  "5604": "Cantaloupe Bridal Shop",
+  "5605": "Vege-tables and Chairs",
+  "5606": "Petals",
+  "5607": "Compost Office",
+  "5608": "Mom and Pop Corn",
+  "5609": "Berried Treasure",
+  "5610": "Black-eyed Susan's Boxing Lessons",
+  "5611": "Gopher's Gags",
+  "5613": "Crop Top Barbers",
+  "5615": "Bud's Bird Seed",
+  "5616": "Dew Drop Inn",
+  "5617": "Flutterby's Butterflies",
+  "5618": "Peas and Q's",
+  "5619": "Jack's Beanstalks",
+  "5620": "Rake It Inn",
+  "5621": "Grape Expectations",
+  "5622": "Petal Pusher Bicycles",
+  "5623": "Bubble Bird Baths",
+  "5624": "Mum's the Word",
+  "5625": "Leaf It Bees",
+  "5626": "Pine Needle Crafts",
+  "5701": "From Start to Spinach",
+  "5702": "Jake's Rakes",
+  "5703": "Photo Cynthia's Camera Shop",
+  "5704": "Lisa Lemon Used Cars",
+  "5705": "Poison Oak Furniture",
+  "5706": "14 Carrot Jewelers",
+  "5707": "Musical Fruit",
+  "5708": "We'd Be Gone Travel Agency",
+  "5709": "Astroturf Mowers",
+  "5710": "Tuft Guy Gym",
+  "5711": "Garden Hosiery",
+  "5712": "Silly Statues",
+  "5713": "Trowels and Tribulations",
+  "5714": "Spring Rain Seltzer Bottles",
+  "5715": "Hayseed News",
+  "5716": "Take It or Leaf It Pawn Shop",
+  "5717": "The Squirting Flower",
+  "5718": "The Dandy Lion Exotic Pets",
+  "5719": "Trellis the Truth! Private Investi\u0003gators",
+  "5720": "Vine and Dandy Menswear",
+  "5721": "Root 66 Diner",
+  "5725": "Barley, Hops, and Malt Shop",
+  "5726": "Bert's Dirt",
+  "5727": "Gopher Broke Savings & Loan",
+  "5802": "Toon HQ",
+  "5804": "Just Vase It",
+  "5805": "Snail Mail",
+  "5809": "Fungi Clown School",
+  "5810": "Honeydew This",
+  "5811": "Lettuce Inn",
+  "5815": "Grass Roots",
+  "5817": "Apples and Oranges",
+  "5819": "Green Bean Jeans",
+  "5821": "Squash and Stretch Gym",
+  "5826": "Ant Farming Supplies",
+  "5827": "Dirt. Cheap.",
+  "5828": "Couch Potato Furniture",
+  "5830": "Spill the Beans",
+  "5833": "The Salad Bar",
+  "5835": "Flower Bed and Breakfast",
+  "5836": "April's Showers and Tubs",
+  "5837": "School of Vine Arts",
+  "9501": "Lullaby Library",
+  "9503": "The Snooze Bar",
+  "9504": "Gag Shop",
+  "9505": "Toon HQ",
+  "9506": "Clothing Shop",
+  "9601": "Snuggle Inn",
+  "9602": "Forty Winks for the Price of Twenty",
+  "9604": "Ed's Red Bed Spreads",
+  "9605": "Cloud Nine Design",
+  "9607": "Big Mama's Bahama Pajamas",
+  "9608": "Cat Nip for Cat Naps",
+  "9609": "Deep Sleep for Cheap",
+  "9613": "Clock Cleaners",
+  "9616": "Lights Out Electric Co.",
+  "9617": "Crib Notes - Music to Sleep By",
+  "9619": "Relax to the Max",
+  "9620": "PJ's Taxi Service",
+  "9622": "Sleepy Time Pieces",
+  "9625": "Curl Up Beauty Parlor",
+  "9626": "Bed Time Stories",
+  "9627": "The Sleepy Teepee",
+  "9628": "Call It a Day Calendars",
+  "9629": "Silver Lining Jewelers",
+  "9630": "Rock to Sleep Quarry",
+  "9631": "Down Time Watch Repair",
+  "9633": "The Dreamland Screening Room",
+  "9634": "Mind Over Mattress",
+  "9636": "Insomniac Insurance",
+  "9639": "House of Hibernation",
+  "9640": "Nightstand Furniture Company",
+  "9642": "Sawing Wood Slumber Lumber",
+  "9643": "Shut-Eye Optometry",
+  "9644": "Pillow Fights Nightly",
+  "9645": "The All Tucked Inn",
+  "9647": "Make Your Bed! Hardware Store",
+  "9649": "Snore or Less",
+  "9650": "Crack of Dawn Repairs",
+  "9651": "For Richer or Snorer",
+  "9703": "Fly By Night Travel Agency",
+  "9704": "Night Owl Pet Shop",
+  "9705": "Asleep At The Wheel Car Repair",
+  "9706": "Tooth Fairy Dentistry",
+  "9707": "Dawn's Yawn & Garden Center",
+  "9708": "Bed Of Roses Florist",
+  "9709": "Pipe Dream Plumbers",
+  "9710": "REM Optometry",
+  "9711": "Wake-Up Call Phone Company",
+  "9712": "Counting Sheep - So You Don't Have To!",
+  "9713": "Wynken, Blynken & Nod, Attorneys at Law",
+  "9714": "Dreamboat Marine Supply",
+  "9715": "First Security Blanket Bank",
+  "9716": "Wet Blanket Party Planners",
+  "9717": "Baker's Dozin' Doughnuts",
+  "9718": "Sandman's Sandwiches",
+  "9719": "Armadillo Pillow Company",
+  "9720": "Talking In Your Sleep Voice Training",
+  "9721": "Snug As A Bug Rug Dealer",
+  "9722": "Dream On Talent Agency",
+  "9725": "Cat's Pajamas",
+  "9727": "You Snooze, You Lose",
+  "9736": "Dream Jobs Employment Agency",
+  "9737": "Waltzing Matilda's Dance School",
+  "9738": "House of Zzzzzs",
+  "9740": "Hit The Sack Fencing School",
+  "9741": "Don't Let The Bed Bugs Bite Exterminators",
+  "9744": "Rip Van Winkle's Wrinkle Cream",
+  "9752": "Midnight Oil & Gas Company",
+  "9753": "Moonbeam's Ice Creams",
+  "9754": "Sleepless in the Saddle All Night Pony Rides",
+  "9755": "Bedknobs & Broomsticks Movie House",
+  "9759": "Sleeping Beauty Parlor"
+ },
+ "npcs": {
+  "1000": [
+   "Fisherman Furball",
+   "Party Planner Patty",
+   "Party Planner Pickles"
+  ],
+  "1129": [
+   "Fisherman Barney"
+  ],
+  "1236": [
+   "Fisherman Reed"
+  ],
+  "1330": [
+   "Fisherman Shane"
+  ],
+  "1506": [
+   "Clerk Bill",
+   "Clerk Will"
+  ],
+  "1507": [
+   "HQ Officer"
+  ],
+  "1508": [
+   "Longjohn Leroy"
+  ],
+  "1510": [
+   "Clerk Barky",
+   "Clerk Bloop",
+   "Clerk Purr"
+  ],
+  "1602": [
+   "Gary Glubglub"
+  ],
+  "1604": [
+   "Mrs. Starch"
+  ],
+  "1606": [
+   "Admiral Hook"
+  ],
+  "1608": [
+   "Lisa Luff"
+  ],
+  "1609": [
+   "Charlie Chum"
+  ],
+  "1612": [
+   "Captain Carl"
+  ],
+  "1613": [
+   "Sheila Squid, Atty"
+  ],
+  "1614": [
+   "Barnacle Bessie"
+  ],
+  "1615": [
+   "Captain Yucks"
+  ],
+  "1616": [
+   "Choppy McDougal"
+  ],
+  "1617": [
+   "Doctor Squall"
+  ],
+  "1619": [
+   "Linda Landlubber"
+  ],
+  "1620": [
+   "Salty Stan"
+  ],
+  "1621": [
+   "Cal Estenicks"
+  ],
+  "1622": [
+   "Electra Eel"
+  ],
+  "1624": [
+   "Flappy Docksplinter"
+  ],
+  "1626": [
+   "Fishy Frank"
+  ],
+  "1627": [
+   "Billy Budd"
+  ],
+  "1628": [
+   "Eileen Overboard"
+  ],
+  "1629": [
+   "HQ Officer"
+  ],
+  "1701": [
+   "Professor Plank"
+  ],
+  "1703": [
+   "Gang Wei"
+  ],
+  "1705": [
+   "Wynn Bag"
+  ],
+  "1706": [
+   "Toby Tonguestinger"
+  ],
+  "1707": [
+   "Dante Dolphin"
+  ],
+  "1709": [
+   "Gusty Kate"
+  ],
+  "1710": [
+   "Barnacle Barbara"
+  ],
+  "1711": [
+   "Dinah Down"
+  ],
+  "1712": [
+   "Rocky Shores"
+  ],
+  "1713": [
+   "Art"
+  ],
+  "1714": [
+   "Rod Reel"
+  ],
+  "1716": [
+   "CC Weed"
+  ],
+  "1717": [
+   "Pacific Tim"
+  ],
+  "1718": [
+   "Brian Beachead"
+  ],
+  "1719": [
+   "Carla Canal"
+  ],
+  "1720": [
+   "Blisters McKee"
+  ],
+  "1721": [
+   "Shep Ahoy"
+  ],
+  "1723": [
+   "Sid Squid"
+  ],
+  "1724": [
+   "Emily Eel"
+  ],
+  "1725": [
+   "Ahab"
+  ],
+  "1726": [
+   "Bonzo Bilgepump"
+  ],
+  "1727": [
+   "Heave Ho"
+  ],
+  "1728": [
+   "Coral Reef"
+  ],
+  "1729": [
+   "HQ Officer"
+  ],
+  "1802": [
+   "Seafoam"
+  ],
+  "1804": [
+   "Svetlana"
+  ],
+  "1805": [
+   "Ted Tackle"
+  ],
+  "1806": [
+   "Topsy Turvey"
+  ],
+  "1807": [
+   "Ethan Keel"
+  ],
+  "1808": [
+   "William Wake"
+  ],
+  "1809": [
+   "Rusty Ralph"
+  ],
+  "1810": [
+   "Doctor Drift"
+  ],
+  "1811": [
+   "Wilma Wobble"
+  ],
+  "1813": [
+   "Paula Pylon"
+  ],
+  "1814": [
+   "Dinghy Dan"
+  ],
+  "1815": [
+   "Davey Drydock"
+  ],
+  "1818": [
+   "Ted Calm"
+  ],
+  "1819": [
+   "Dinah Docker"
+  ],
+  "1820": [
+   "Whoopie Cushion"
+  ],
+  "1821": [
+   "Stinky Ned"
+  ],
+  "1823": [
+   "Pearl Diver"
+  ],
+  "1824": [
+   "Ned Setter"
+  ],
+  "1825": [
+   "Felicia Chips"
+  ],
+  "1826": [
+   "Claggart"
+  ],
+  "1828": [
+   "Alice"
+  ],
+  "1829": [
+   "Cindy Splat"
+  ],
+  "1830": [
+   "Fred Flounder"
+  ],
+  "1831": [
+   "Shelly Seaweed"
+  ],
+  "1832": [
+   "Melville"
+  ],
+  "1833": [
+   "Porter Hole"
+  ],
+  "1834": [
+   "Rudy Rudder"
+  ],
+  "1835": [
+   "HQ Officer"
+  ],
+  "2000": [
+   "Fisherman Freddy",
+   "Party Planner Polly",
+   "Party Planner Pumpkin"
+  ],
+  "2156": [
+   "Fisherman Billy"
+  ],
+  "2236": [
+   "Fisherman Droopy"
+  ],
+  "2341": [
+   "Fisherman Punchy"
+  ],
+  "2513": [
+   "Doctor Dimm",
+   "Doctor Surlee",
+   "Professor Prepostera"
+  ],
+  "2514": [
+   "Banker Bob"
+  ],
+  "2516": [
+   "Professor Pete"
+  ],
+  "2518": [
+   "Librarian Larry"
+  ],
+  "2519": [
+   "Clerk Clara",
+   "Clerk Clark"
+  ],
+  "2520": [
+   "HQ Officer"
+  ],
+  "2521": [
+   "Tammy the Tailor"
+  ],
+  "2522": [
+   "Clerk Pappy",
+   "Clerk Peppy",
+   "Clerk Poppy"
+  ],
+  "2601": [
+   "Dentist Daniel"
+  ],
+  "2603": [
+   "Canary Coalmine"
+  ],
+  "2604": [
+   "Babbles Blowhard"
+  ],
+  "2605": [
+   "Bill Board"
+  ],
+  "2607": [
+   "Dancing Diego"
+  ],
+  "2610": [
+   "Dr. Tom"
+  ],
+  "2616": [
+   "Sneezy Kitty"
+  ],
+  "2617": [
+   "Rollo The Amazing"
+  ],
+  "2618": [
+   "Roz Berry"
+  ],
+  "2619": [
+   "Sheriff Sherry"
+  ],
+  "2621": [
+   "Patty Papercut"
+  ],
+  "2624": [
+   "Bruiser McDougal"
+  ],
+  "2625": [
+   "Ma Putrid"
+  ],
+  "2626": [
+   "Jesse Jester"
+  ],
+  "2629": [
+   "Honey Haha"
+  ],
+  "2632": [
+   "Professor Binky"
+  ],
+  "2633": [
+   "Madam Chuckle"
+  ],
+  "2639": [
+   "Harry Ape"
+  ],
+  "2643": [
+   "Spamonia Biggles"
+  ],
+  "2644": [
+   "T.P. Rolle"
+  ],
+  "2649": [
+   "Lazy Hal"
+  ],
+  "2654": [
+   "Professor Guffaw"
+  ],
+  "2655": [
+   "Woody Nickel"
+  ],
+  "2656": [
+   "Loony Louis"
+  ],
+  "2657": [
+   "Frank Furter"
+  ],
+  "2659": [
+   "Joy Buzzer"
+  ],
+  "2660": [
+   "Feather Duster"
+  ],
+  "2661": [
+   "Daffy Don"
+  ],
+  "2662": [
+   "Dr. Euphoric"
+  ],
+  "2664": [
+   "Silent Simone"
+  ],
+  "2665": [
+   "Mary"
+  ],
+  "2666": [
+   "Sal Snicker"
+  ],
+  "2667": [
+   "Happy Heikyung"
+  ],
+  "2669": [
+   "Muldoon"
+  ],
+  "2670": [
+   "Dan Dribbles"
+  ],
+  "2671": [
+   "HQ Officer"
+  ],
+  "2705": [
+   "Will Wiseacre"
+  ],
+  "2708": [
+   "Sticky Lou"
+  ],
+  "2711": [
+   "Postmaster Pete"
+  ],
+  "2712": [
+   "Charlie Chortle"
+  ],
+  "2713": [
+   "Tee Hee"
+  ],
+  "2716": [
+   "Sally Spittake"
+  ],
+  "2717": [
+   "Weird Warren"
+  ],
+  "2718": [
+   "Shirley U. Jest"
+  ],
+  "2720": [
+   "Lucy Tires"
+  ],
+  "2723": [
+   "Sam Stain"
+  ],
+  "2727": [
+   "Sid Seltzer"
+  ],
+  "2728": [
+   "Nona Seeya"
+  ],
+  "2729": [
+   "Sharky Jones"
+  ],
+  "2730": [
+   "Fanny Pages"
+  ],
+  "2732": [
+   "Chef Knucklehead"
+  ],
+  "2733": [
+   "Rick Rockhead"
+  ],
+  "2734": [
+   "Clovinia Cling"
+  ],
+  "2735": [
+   "Shorty Fuse"
+  ],
+  "2739": [
+   "Sasha Sidesplitter"
+  ],
+  "2740": [
+   "Smokey Joe"
+  ],
+  "2742": [
+   "HQ Officer"
+  ],
+  "2801": [
+   "Nancy Gas"
+  ],
+  "2802": [
+   "Big Bruce"
+  ],
+  "2804": [
+   "Dr. Pulyurleg"
+  ],
+  "2809": [
+   "Franz Neckvein"
+  ],
+  "2817": [
+   "Lucy Shirtspot"
+  ],
+  "2818": [
+   "Ned Slinger"
+  ],
+  "2822": [
+   "Chewy Morsel"
+  ],
+  "2823": [
+   "Cindy Sprinkles"
+  ],
+  "2829": [
+   "Tony Maroni"
+  ],
+  "2830": [
+   "Zippy"
+  ],
+  "2831": [
+   "Professor Wiggle"
+  ],
+  "2832": [
+   "HQ Officer"
+  ],
+  "2834": [
+   "Nurse Nancy"
+  ],
+  "2837": [
+   "Dr. Sensitive"
+  ],
+  "2839": [
+   "Crunchy Alfredo"
+  ],
+  "3000": [
+   "Fisherman Frizzy",
+   "Party Planner Penny",
+   "Party Planner Pete"
+  ],
+  "3136": [
+   "Fisherman Lucille"
+  ],
+  "3236": [
+   "Fisherman Albert"
+  ],
+  "3329": [
+   "Fisherman Fredrica"
+  ],
+  "3506": [
+   "Betty Freezes"
+  ],
+  "3507": [
+   "Clerk Lenny",
+   "Clerk Penny"
+  ],
+  "3508": [
+   "HQ Officer"
+  ],
+  "3509": [
+   "Warren Bundles"
+  ],
+  "3511": [
+   "Clerk Dip",
+   "Clerk Kipp",
+   "Clerk Skip"
+  ],
+  "3601": [
+   "Joe Shockit"
+  ],
+  "3602": [
+   "Bonnie"
+  ],
+  "3607": [
+   "Lil Oldman"
+  ],
+  "3608": [
+   "Lucy Luge"
+  ],
+  "3610": [
+   "Mike Mittens"
+  ],
+  "3611": [
+   "Mr. Cow"
+  ],
+  "3612": [
+   "Frank Lloyd Ice"
+  ],
+  "3613": [
+   "Lance Iceberg"
+  ],
+  "3614": [
+   "Colonel Crunchmouth"
+  ],
+  "3615": [
+   "Colestra Awl"
+  ],
+  "3617": [
+   "Ifalla Yufalla"
+  ],
+  "3618": [
+   "Hysterical Harry"
+  ],
+  "3620": [
+   "Henry the Hazard"
+  ],
+  "3621": [
+   "Sticky George"
+  ],
+  "3623": [
+   "Baker Bridget"
+  ],
+  "3624": [
+   "Sandy"
+  ],
+  "3625": [
+   "Auntie Freeze"
+  ],
+  "3627": [
+   "Snooty Sinjin"
+  ],
+  "3629": [
+   "Chicken Boy"
+  ],
+  "3630": [
+   "Patty Passport"
+  ],
+  "3634": [
+   "Lazy Lorenzo"
+  ],
+  "3635": [
+   "Ashy"
+  ],
+  "3636": [
+   "Gus Gooseburger"
+  ],
+  "3637": [
+   "Kate"
+  ],
+  "3638": [
+   "Toboggan Ted"
+  ],
+  "3641": [
+   "Fred"
+  ],
+  "3642": [
+   "Dr. Friezeframe"
+  ],
+  "3643": [
+   "Lounge Lassard"
+  ],
+  "3644": [
+   "Soggy Nell"
+  ],
+  "3647": [
+   "Happy Sue"
+  ],
+  "3648": [
+   "Mr. Freeze"
+  ],
+  "3649": [
+   "Chef Bumblesoup"
+  ],
+  "3650": [
+   "Granny Icestockings"
+  ],
+  "3651": [
+   "Frosty Freddy"
+  ],
+  "3653": [
+   "Creepy Carl"
+  ],
+  "3654": [
+   "HQ Officer"
+  ],
+  "3702": [
+   "Blue Lou"
+  ],
+  "3705": [
+   "Tom Tandemfrost"
+  ],
+  "3706": [
+   "Mr. Sneeze"
+  ],
+  "3707": [
+   "Frosty Fred"
+  ],
+  "3708": [
+   "Nelly Snow"
+  ],
+  "3710": [
+   "Fanny Freezes"
+  ],
+  "3712": [
+   "Walt"
+  ],
+  "3713": [
+   "Dr. Mumbleface"
+  ],
+  "3715": [
+   "Aunt Arctic"
+  ],
+  "3716": [
+   "Mindy Windburn"
+  ],
+  "3718": [
+   "Chappy"
+  ],
+  "3719": [
+   "Freida Frostbite"
+  ],
+  "3721": [
+   "Bumpy Noggin"
+  ],
+  "3722": [
+   "Vidalia VaVoom"
+  ],
+  "3723": [
+   "Shakey"
+  ],
+  "3724": [
+   "Blake Ice"
+  ],
+  "3725": [
+   "Santa Paws"
+  ],
+  "3726": [
+   "Solar Ray"
+  ],
+  "3728": [
+   "Simian Sam"
+  ],
+  "3730": [
+   "Wynne Chill"
+  ],
+  "3731": [
+   "Hernia Belt"
+  ],
+  "3732": [
+   "Grumpy Phil"
+  ],
+  "3734": [
+   "Dr. Ivanna Cee"
+  ],
+  "3735": [
+   "Balding Benjy"
+  ],
+  "3736": [
+   "Choppy"
+  ],
+  "3737": [
+   "Giggles McGhee"
+  ],
+  "3738": [
+   "Sweaty Pete"
+  ],
+  "3739": [
+   "HQ Officer"
+  ],
+  "3801": [
+   "HQ Officer"
+  ],
+  "3806": [
+   "Bjorn Bord"
+  ],
+  "3807": [
+   "Shady Sadie"
+  ],
+  "3808": [
+   "Johnny Cashmere"
+  ],
+  "3809": [
+   "Snaggletooth Stu"
+  ],
+  "3810": [
+   "Paisley Patches"
+  ],
+  "3811": [
+   "Dallas Borealis"
+  ],
+  "3812": [
+   "Mack Ramay"
+  ],
+  "3813": [
+   "March Harry"
+  ],
+  "3814": [
+   "Fizzy Lizzy"
+  ],
+  "3815": [
+   "Donald Frump"
+  ],
+  "3816": [
+   "Kissy Krissy"
+  ],
+  "3817": [
+   "Treading Ed"
+  ],
+  "3818": [
+   "Pickaxe Paul"
+  ],
+  "3819": [
+   "Flue Lou"
+  ],
+  "3820": [
+   "Blanche"
+  ],
+  "3821": [
+   "Paula Behr"
+  ],
+  "3823": [
+   "Professor Flake"
+  ],
+  "3824": [
+   "Chuck Roast"
+  ],
+  "3825": [
+   "Sam Stetson"
+  ],
+  "3826": [
+   "Bootsy"
+  ],
+  "3827": [
+   "Groovy Garland"
+  ],
+  "3828": [
+   "Eddie the Yeti"
+  ],
+  "3829": [
+   "Connie Ferris"
+  ],
+  "3830": [
+   "Dr. Peepers"
+  ],
+  "4000": [
+   "Fisherman Fanny",
+   "Party Planner Penelope",
+   "Party Planner Preston"
+  ],
+  "4148": [
+   "Fisherman Jed"
+  ],
+  "4240": [
+   "Fisherman Larry"
+  ],
+  "4345": [
+   "Fisherman Walden"
+  ],
+  "4502": [
+   "Molly Molloy"
+  ],
+  "4503": [
+   "Clerk Doe",
+   "Clerk Ray"
+  ],
+  "4504": [
+   "HQ Officer"
+  ],
+  "4506": [
+   "Tailor Harmony"
+  ],
+  "4508": [
+   "Clerk Chris",
+   "Clerk Neil",
+   "Clerk Westin Girl"
+  ],
+  "4603": [
+   "Tom"
+  ],
+  "4604": [
+   "Metra Gnome"
+  ],
+  "4605": [
+   "Fifi"
+  ],
+  "4606": [
+   "Carlos"
+  ],
+  "4607": [
+   "Tom Hum"
+  ],
+  "4609": [
+   "Fa"
+  ],
+  "4610": [
+   "Madam Manners"
+  ],
+  "4611": [
+   "Offkey Eric"
+  ],
+  "4612": [
+   "Dr. Fret"
+  ],
+  "4614": [
+   "Barbara Seville"
+  ],
+  "4615": [
+   "Piccolo"
+  ],
+  "4617": [
+   "Mandy Lynn"
+  ],
+  "4618": [
+   "Attendant Abe"
+  ],
+  "4619": [
+   "Moe Zart"
+  ],
+  "4622": [
+   "Viola Padding"
+  ],
+  "4623": [
+   "Gee Minor"
+  ],
+  "4625": [
+   "Minty Bass"
+  ],
+  "4626": [
+   "Cleff"
+  ],
+  "4628": [
+   "Lightning Ted"
+  ],
+  "4629": [
+   "Riff Raff"
+  ],
+  "4630": [
+   "Melody Wavers"
+  ],
+  "4631": [
+   "Mel Canto"
+  ],
+  "4632": [
+   "Happy Feet"
+  ],
+  "4635": [
+   "Luciano Scoop"
+  ],
+  "4637": [
+   "Tootie Twostep"
+  ],
+  "4638": [
+   "Metal Mike"
+  ],
+  "4639": [
+   "Abraham Armoire"
+  ],
+  "4641": [
+   "Lowdown Sally"
+  ],
+  "4642": [
+   "Scott Poplin"
+  ],
+  "4645": [
+   "Disco Dave"
+  ],
+  "4648": [
+   "Sluggo Songbird"
+  ],
+  "4652": [
+   "Patty Pause"
+  ],
+  "4654": [
+   "Tony Deff"
+  ],
+  "4655": [
+   "Cliff Cleff"
+  ],
+  "4657": [
+   "Harmony Swell"
+  ],
+  "4658": [
+   "Clumsy Ned"
+  ],
+  "4659": [
+   "HQ Officer"
+  ],
+  "4701": [
+   "Corny Canter"
+  ],
+  "4702": [
+   "Lumber Jack"
+  ],
+  "4703": [
+   "Carl Concerto"
+  ],
+  "4704": [
+   "Tina"
+  ],
+  "4705": [
+   "Detective Dirge"
+  ],
+  "4707": [
+   "Fran Foley"
+  ],
+  "4709": [
+   "Tina Toehooks"
+  ],
+  "4710": [
+   "Tim Tailgater"
+  ],
+  "4712": [
+   "Gummy Whistle"
+  ],
+  "4713": [
+   "Handsome Anton"
+  ],
+  "4716": [
+   "Wilma Wind"
+  ],
+  "4717": [
+   "Sid Sonata"
+  ],
+  "4718": [
+   "Curtis Finger"
+  ],
+  "4719": [
+   "Moe Madrigal"
+  ],
+  "4720": [
+   "John Doe"
+  ],
+  "4722": [
+   "Penny Prompter"
+  ],
+  "4723": [
+   "Jungle Jim"
+  ],
+  "4724": [
+   "Holly Hiss"
+  ],
+  "4725": [
+   "Barry"
+  ],
+  "4727": [
+   "Thelma Throatreacher"
+  ],
+  "4728": [
+   "Quiet Francesca"
+  ],
+  "4729": [
+   "August Winds"
+  ],
+  "4730": [
+   "Hedy"
+  ],
+  "4731": [
+   "June Loon"
+  ],
+  "4732": [
+   "Julius Wheezer"
+  ],
+  "4735": [
+   "Steffi Squeezebox"
+  ],
+  "4736": [
+   "Hedly Hymn"
+  ],
+  "4737": [
+   "Charlie Carp"
+  ],
+  "4738": [
+   "Leed Guitar"
+  ],
+  "4739": [
+   "HQ Officer"
+  ],
+  "4801": [
+   "Marshall"
+  ],
+  "4803": [
+   "Martha Mopp"
+  ],
+  "4804": [
+   "Sea Shanty"
+  ],
+  "4807": [
+   "Moe Saj"
+  ],
+  "4809": [
+   "Dumb Dolph"
+  ],
+  "4817": [
+   "Dana Dander"
+  ],
+  "4819": [
+   "Yuki"
+  ],
+  "4821": [
+   "Anna"
+  ],
+  "4827": [
+   "Karen Clockwork"
+  ],
+  "4828": [
+   "Tim Tango"
+  ],
+  "4829": [
+   "Stubby Toe"
+  ],
+  "4835": [
+   "Tabitha"
+  ],
+  "4836": [
+   "Bob Marlin"
+  ],
+  "4838": [
+   "Rinky Dink"
+  ],
+  "4840": [
+   "Cammy Coda"
+  ],
+  "4841": [
+   "Luke Lute"
+  ],
+  "4842": [
+   "Randy Rythm"
+  ],
+  "4844": [
+   "Hanna Hogg"
+  ],
+  "4845": [
+   "Ellie"
+  ],
+  "4848": [
+   "Banker Bran"
+  ],
+  "4850": [
+   "Fran Fret"
+  ],
+  "4852": [
+   "Flim Flam"
+  ],
+  "4853": [
+   "Leo"
+  ],
+  "4854": [
+   "Wagner"
+  ],
+  "4855": [
+   "Telly Prompter"
+  ],
+  "4862": [
+   "Quentin"
+  ],
+  "4867": [
+   "Mellow Costello"
+  ],
+  "4870": [
+   "Ziggy"
+  ],
+  "4871": [
+   "Harry"
+  ],
+  "4872": [
+   "Fast Freddie"
+  ],
+  "4873": [
+   "HQ Officer"
+  ],
+  "5000": [
+   "Fisherman Flora",
+   "Party Planner Peggy",
+   "Party Planner Pierce"
+  ],
+  "5139": [
+   "Fisherman Sally"
+  ],
+  "5245": [
+   "Fisherman Lily"
+  ],
+  "5318": [
+   "Fisherman Rose"
+  ],
+  "5501": [
+   "Clerk Herb",
+   "Clerk Peaches"
+  ],
+  "5502": [
+   "HQ Officer"
+  ],
+  "5503": [
+   "Bonnie Blossom"
+  ],
+  "5505": [
+   "Clerk Bo Tanny",
+   "Clerk Doug Wood",
+   "Clerk Tom A. Dough"
+  ],
+  "5601": [
+   "Dr. Spud"
+  ],
+  "5602": [
+   "Artie"
+  ],
+  "5603": [
+   "Wilt"
+  ],
+  "5604": [
+   "Honey Dew"
+  ],
+  "5605": [
+   "Vegetable Vern"
+  ],
+  "5606": [
+   "Petal"
+  ],
+  "5607": [
+   "Postman Felipe"
+  ],
+  "5608": [
+   "Pop Corn"
+  ],
+  "5609": [
+   "Barry Medly"
+  ],
+  "5610": [
+   "Susan"
+  ],
+  "5611": [
+   "Gopher"
+  ],
+  "5613": [
+   "Barber Bjorn"
+  ],
+  "5615": [
+   "Bud"
+  ],
+  "5616": [
+   "Innkeeper Janet"
+  ],
+  "5617": [
+   "Flutterby"
+  ],
+  "5618": [
+   "Paula Peapod"
+  ],
+  "5619": [
+   "Jack"
+  ],
+  "5620": [
+   "Leif Pyle"
+  ],
+  "5621": [
+   "Diane Vine"
+  ],
+  "5622": [
+   "Soggy Bottom"
+  ],
+  "5623": [
+   "Sanjay Splash"
+  ],
+  "5624": [
+   "Madam Mum"
+  ],
+  "5625": [
+   "Polly Pollen"
+  ],
+  "5626": [
+   "Shoshanna Sap"
+  ],
+  "5627": [
+   "HQ Officer"
+  ],
+  "5701": [
+   "Big Galoot"
+  ],
+  "5702": [
+   "Jake"
+  ],
+  "5703": [
+   "Cynthia"
+  ],
+  "5704": [
+   "Lisa"
+  ],
+  "5705": [
+   "Itchie Bumps"
+  ],
+  "5706": [
+   "Tammy Tuber"
+  ],
+  "5707": [
+   "Stinky Jim"
+  ],
+  "5708": [
+   "Greg Greenethumb"
+  ],
+  "5709": [
+   "Rocky Raspberry"
+  ],
+  "5710": [
+   "Lars Bicep"
+  ],
+  "5711": [
+   "Lacy Underalls"
+  ],
+  "5712": [
+   "Pink Flamingo"
+  ],
+  "5713": [
+   "Whiny Wilma"
+  ],
+  "5714": [
+   "Wet Will"
+  ],
+  "5715": [
+   "Uncle Bumpkin"
+  ],
+  "5716": [
+   "Pamela Puddle"
+  ],
+  "5717": [
+   "Sofie Squirt"
+  ],
+  "5718": [
+   "Dan D. Lion"
+  ],
+  "5719": [
+   "Samantha Spade"
+  ],
+  "5720": [
+   "Vine Green"
+  ],
+  "5721": [
+   "Pete Moss"
+  ],
+  "5725": [
+   "Begonia Biddlesmore"
+  ],
+  "5726": [
+   "Bert"
+  ],
+  "5727": [
+   "Digger Mudhands"
+  ],
+  "5728": [
+   "HQ Officer"
+  ],
+  "5802": [
+   "HQ Officer"
+  ],
+  "5804": [
+   "Crystal"
+  ],
+  "5805": [
+   "S. Cargo"
+  ],
+  "5809": [
+   "Fun Gus"
+  ],
+  "5810": [
+   "Naggy Nell"
+  ],
+  "5811": [
+   "Ro Maine"
+  ],
+  "5815": [
+   "Timothy"
+  ],
+  "5817": [
+   "Judge McIntosh"
+  ],
+  "5819": [
+   "Eugene"
+  ],
+  "5821": [
+   "Coach Zucchini"
+  ],
+  "5826": [
+   "Aunt Hill"
+  ],
+  "5827": [
+   "Uncle Mud"
+  ],
+  "5828": [
+   "Uncle Spud"
+  ],
+  "5830": [
+   "Detective Lima"
+  ],
+  "5833": [
+   "Caesar"
+  ],
+  "5835": [
+   "Rose"
+  ],
+  "5836": [
+   "April"
+  ],
+  "5837": [
+   "Professor Ivy"
+  ],
+  "8501": [
+   "Anita Winn",
+   "Graham Pree",
+   "Ivona Race",
+   "Phil Errup"
+  ],
+  "9000": [
+   "Fisherman Freud",
+   "Party Planner Pearl",
+   "Party Planner Pebbles"
+  ],
+  "9153": [
+   "Fisherman Taylor"
+  ],
+  "9255": [
+   "Fisherman Jung"
+  ],
+  "9501": [
+   "Drowsy Dennis"
+  ],
+  "9502": [
+   "Sleeping Tom"
+  ],
+  "9503": [
+   "Snoozin' Susan"
+  ],
+  "9504": [
+   "Clerk Jill",
+   "Clerk Phil"
+  ],
+  "9505": [
+   "HQ Officer"
+  ],
+  "9506": [
+   "Worn Out Waylon"
+  ],
+  "9508": [
+   "Clerk Kat Knap",
+   "Clerk R. V. Winkle",
+   "Clerk Sarah Snuze"
+  ],
+  "9601": [
+   "Snuggles"
+  ],
+  "9602": [
+   "Winky Wilbur"
+  ],
+  "9604": [
+   "Ed"
+  ],
+  "9605": [
+   "Dreamy Daphne"
+  ],
+  "9607": [
+   "Big Mama"
+  ],
+  "9608": [
+   "Kathy Nip"
+  ],
+  "9609": [
+   "Professor Yawn"
+  ],
+  "9616": [
+   "Powers Erge"
+  ],
+  "9617": [
+   "Lullaby Lou"
+  ],
+  "9619": [
+   "Max"
+  ],
+  "9620": [
+   "P.J."
+  ],
+  "9622": [
+   "Jacques Clock"
+  ],
+  "9625": [
+   "Smudgy Mascara"
+  ],
+  "9626": [
+   "Babyface MacDougal"
+  ],
+  "9627": [
+   "Dances with Sheep"
+  ],
+  "9628": [
+   "Afta Hours"
+  ],
+  "9629": [
+   "Starry Knight"
+  ],
+  "9630": [
+   "Rocco"
+  ],
+  "9631": [
+   "Sarah Slumber"
+  ],
+  "9634": [
+   "Serena Shortsheeter"
+  ],
+  "9636": [
+   "Puffy Ayes"
+  ],
+  "9639": [
+   "Teddy Blair"
+  ],
+  "9640": [
+   "Nina Nitelight"
+  ],
+  "9642": [
+   "Sweet Slumber"
+  ],
+  "9643": [
+   "Dr. Bleary"
+  ],
+  "9644": [
+   "Wyda Wake"
+  ],
+  "9645": [
+   "Tabby Tucker"
+  ],
+  "9647": [
+   "Hardy O'Toole"
+  ],
+  "9649": [
+   "Bertha Bedhog"
+  ],
+  "9650": [
+   "Charlie Chamberpot"
+  ],
+  "9651": [
+   "Susan Siesta"
+  ],
+  "9652": [
+   "HQ Officer"
+  ],
+  "9703": [
+   "Orville"
+  ],
+  "9704": [
+   "Claire de Loon"
+  ],
+  "9705": [
+   "Drowsy Dave"
+  ],
+  "9706": [
+   "Dr. Floss"
+  ],
+  "9707": [
+   "Dawn"
+  ],
+  "9708": [
+   "Rose Petals"
+  ],
+  "9709": [
+   "Jane Drain"
+  ],
+  "9710": [
+   "Dr. Blinky"
+  ],
+  "9711": [
+   "Rooster Rick"
+  ],
+  "9712": [
+   "The Countess"
+  ],
+  "9713": [
+   "Lawful Linda"
+  ],
+  "9714": [
+   "Mark the Lark"
+  ],
+  "9715": [
+   "William Teller"
+  ],
+  "9716": [
+   "Grumpy Gordon"
+  ],
+  "9717": [
+   "Fidgety Bridget"
+  ],
+  "9718": [
+   "Sandy Sandman"
+  ],
+  "9719": [
+   "Tex"
+  ],
+  "9720": [
+   "Whispering Willow"
+  ],
+  "9721": [
+   "Bed Head Ted"
+  ],
+  "9722": [
+   "Harry Hammock"
+  ],
+  "9725": [
+   "Cat"
+  ],
+  "9727": [
+   "Skinny Ginny"
+  ],
+  "9736": [
+   "Zen Glen"
+  ],
+  "9737": [
+   "Waltzing Matilda"
+  ],
+  "9738": [
+   "Zari"
+  ],
+  "9740": [
+   "Master Mike"
+  ],
+  "9741": [
+   "Nat"
+  ],
+  "9744": [
+   "Rip"
+  ],
+  "9752": [
+   "Bernie"
+  ],
+  "9753": [
+   "Moonbeam"
+  ],
+  "9754": [
+   "Cowboy George"
+  ],
+  "9756": [
+   "HQ Officer"
+  ],
+  "9759": [
+   "Honey Moon"
+  ]
+ }
+}

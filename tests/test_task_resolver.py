@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import unittest
 from pathlib import Path
 
@@ -17,7 +18,18 @@ from ttbot.tasks.task_reader import Location, Task
 _FIXTURE = Path(__file__).with_name("test_fixtures") / (
     "graphs_resolver_fixture.json"
 )
-_resolve = functools.partial(tres.resolve, graphs_path=_FIXTURE)
+# The extracted world is a second source of door names and the goldens below
+# are about the GRAPH's, so the default resolve points at a directory that does
+# not exist -- i.e. "no zone has been extracted".  Without this the live
+# data/world/ leaks in and "Silly Street is not graphed" stops being true, for
+# exactly the reason the graphs fixture exists.
+_NO_WORLD = _FIXTURE.parent / "world_none"
+# A hand-cut slice of the real extraction, for the tests that ARE about it.
+_WORLD = _FIXTURE.parent / "world"
+_resolve = functools.partial(tres.resolve, graphs_path=_FIXTURE,
+                             world_dir=_NO_WORLD)
+_resolve_with_world = functools.partial(tres.resolve, graphs_path=_FIXTURE,
+                                        world_dir=_WORLD)
 
 
 class TestResolveVisit(unittest.TestCase):
@@ -60,6 +72,119 @@ class TestResolveVisit(unittest.TestCase):
         task = Task(kind="VISIT", location=Location(street="Loopy Lane"))
         dest = _resolve(task)
         self.assertFalse(dest.resolvable)
+
+
+class TestDoorLookupCaching(unittest.TestCase):
+    """The door tables are read once, and re-read when graphs.json changes.
+
+    Nothing here is extraction -- that is offline, in ``tools/`` -- but a
+    search with no street pinned asks every zone, and re-parsing the whole
+    15-graph graphs.json once per zone cost 15 ms of every resolve.
+    """
+
+    def test_graphs_json_is_parsed_once_per_search(self):
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "graphs.json")
+            shutil.copy(_FIXTURE, path)
+            calls = []
+            real = tres._graph_doors.__globals__["_PLACEHOLDER"]
+            self.assertIsNotNone(real)  # module wiring sanity
+
+            from ttbot.navigation import graph_io
+            original = graph_io.load_graph
+
+            def counting(p, name):
+                calls.append(name)
+                return original(p, name)
+
+            graph_io.load_graph = counting
+            try:
+                tres._GRAPH_DOOR_CACHE.clear()
+                tres._graph_doors(path, "loopylane")
+                tres._graph_doors(path, "loopylane")
+                tres._graph_doors(path, "loopylane")
+                self.assertEqual(calls, ["loopylane"])
+
+                # ... and a Graph Studio rewrite mid-run is picked up: the
+                # cache is keyed on the file's mtime, not just its path.
+                os.utime(path, (0, 0))
+                tres._graph_doors(path, "loopylane")
+                self.assertEqual(calls, ["loopylane", "loopylane"])
+            finally:
+                graph_io.load_graph = original
+                tres._GRAPH_DOOR_CACHE.clear()
+
+    def test_a_missing_graphs_file_is_empty_rather_than_fatal(self):
+        self.assertEqual(tres._graph_doors(Path("no_such_graphs.json"), "ttc"), [])
+
+
+class TestResolveVisitFromExtractedWorld(unittest.TestCase):
+    """Door NAMES come from data/world/*.json, positions from either source."""
+
+    def test_playground_door_the_graph_never_had(self):
+        # The Toontown Central hand graph has two door nodes; the extraction
+        # names nine. A card for the Library used to resolve to nothing at all.
+        task = Task(kind="VISIT", npc="Librarian Larry",
+                    location=Location(building="Toontown Library",
+                                      playground="Toontown Central"))
+        dest = _resolve_with_world(task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.street, "ttc")
+        self.assertEqual(dest.building, "Toontown Library")
+        # No graph node exists for it -- the leg is driven to the approach.
+        self.assertIsNone(dest.door_node)
+        self.assertEqual(dest.door_point, (60.69, -29.18))
+
+    def test_extracted_name_beats_the_graphs_typo_and_keeps_its_node(self):
+        # The graph calls it "Shortle Cafe" 1.5 units away. The card says what
+        # the GAME says, so the extracted name must be the one matched -- and
+        # the graph node must still be adopted, or the indoor pipeline and the
+        # door guard lose their handle on the door.
+        task = Task(kind="VISIT",
+                    location=Location(street="Loopy Lane",
+                                      building="Chortle Cafe"))
+        dest = _resolve_with_world(task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.building, "Chortle Cafe")
+        self.assertEqual(dest.door_node, 36)
+        self.assertEqual(dest.door_point, (-377.0, -47.5))
+
+    def test_a_node_goes_to_the_nearest_door_not_the_first_one(self):
+        """Toontown Central's Toon HQ has two doors 19 units apart.
+
+        Pairing door-by-door in file order let the first one claim the graph
+        node that the second sits 1.5 units from, which put the Toon HQ leg --
+        every finished task's last drive -- 19 units off the door the graph
+        recorded.
+        """
+        cands = tres._door_candidates(_FIXTURE, "ttc", _WORLD)
+        hq = [c for c in cands if c.name == "Toon HQ"]
+        self.assertEqual(len(hq), 2)
+        # Node 21 is at (22.8, 20.8): 1.8 units from the second door and 21.4
+        # from the first, which is listed FIRST in the file.
+        self.assertEqual([c.point for c in hq if c.node == 21], [(21.81, 22.03)])
+        self.assertEqual([c.node for c in hq if c.point == (40.2, 40.42)], [None])
+
+    def test_the_toon_hq_turn_in_uses_that_door(self):
+        task = Task(kind="COMPLETE", location=Location(toon_hq=True))
+        dest = _resolve_with_world(task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.door_node, 21)
+        self.assertEqual(dest.door_point, (21.81, 22.03))
+
+    def test_graph_only_door_still_resolves(self):
+        # Most of Loopy Lane is in both sources; a door only the graph knows
+        # (the extraction fixture holds two) must be unaffected.
+        task = Task(kind="VISIT",
+                    location=Location(street="Loopy Lane",
+                                      building="Visible Ink"))
+        dest = _resolve_with_world(task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.building, "Visible Ink")
+        self.assertEqual(dest.door_node, 23)
+        self.assertIsNone(dest.door_point)
 
 
 class TestResolveCog(unittest.TestCase):

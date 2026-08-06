@@ -420,6 +420,41 @@ class TestApplyLocation(unittest.TestCase):
         self.assertTrue(tr._apply_location(loc2, 'Cashbot HQ'))
         self.assertEqual(loc2.playground, 'Cashbot HQ')
 
+    def test_playground_is_a_location_line_not_part_of_the_building(self):
+        """The street slot of a card for a building IN the playground.
+
+            VISIT / Professor Pete / Toontown School House / Playground /
+            Toontown Central
+
+        Unrecognised, the bottom-up location scan stops at "Playground" and
+        `claim_building` swallows it as the last body line -- which is exactly
+        what happened live on 2026-08-06: the card read
+        ``building='Toonfown School House Playground'``, 75.5 against the real
+        name and two and a half points under the 78 cutoff, so the bot refused
+        it at Toon HQ three runs running and stood down on the repeat guard.
+
+        It sets nothing: the playground's own name is the line below it.  It
+        must NOT set ``street``, which is a graphs.json key downstream.
+        """
+        loc = tr.Location()
+        self.assertTrue(tr._apply_location(loc, 'Playground'))
+        self.assertIsNone(loc.street)
+        self.assertIsNone(loc.playground)
+        self.assertTrue(tr._apply_location(loc, 'Toontown Central'))
+        self.assertEqual(loc.playground, 'Toontown Central')
+
+    def test_the_school_house_card_resolves_end_to_end(self):
+        """The live card, with its OCR damage, all the way to a destination."""
+        from ttbot.tasks.task_resolver import resolve
+        loc = tr.Location(building='Toonfown School House')
+        for text in ('Playground', 'Toontown Central'):
+            self.assertTrue(tr._apply_location(loc, text))
+        task = tr.Task(kind='VISIT', npc='Professor Pete', location=loc)
+        dest = resolve(task)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.building, 'Toontown School House')
+        self.assertEqual(dest.street, 'ttc')
+
     def test_unknown(self):
         self.assertFalse(tr._apply_location(tr.Location(), 'Blake Ice'))
 

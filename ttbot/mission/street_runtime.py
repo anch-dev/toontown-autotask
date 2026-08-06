@@ -1480,6 +1480,13 @@ EVENT_KINDS = (
     "battle_end",
     "mission",
     "auto",
+    # An NPC's ToonTask panel as it was READ: every card's raw OCR lines and
+    # what the reader made of them, once per appearance.  Choosing is the one
+    # action in a visit the game will not take back, so it is the one the bot
+    # most often declines -- and there was no task-card telemetry of any kind
+    # until 2026-08-06, when working out why three Toon HQ trips came home
+    # empty meant replaying pinned PNGs through the reader by hand.
+    "task_panel",
     "user_mark",
     "pin",
     "recorder_start",

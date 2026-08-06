@@ -234,6 +234,67 @@ Perception → planning → keys, one tick at a time:
   metric this was built to settle — did NOT separate** (0 in 2 311 units
   against 1 in 2 143): battles are rare events and would need dozens of runs.
   Say that plainly rather than quoting the battle count.
+  **The door NAMES come from the game's own table, not from the sign**
+  (2026-08-06, docs/DOOR_NAMES_HANDOFF.md). `tools/building_names.py` pulls
+  `TTLocalizer.zone2TitleDict` out of open-toontown into
+  `data/building_names.json`, and `extract_world` joins it to a door
+  ARITHMETICALLY — `interior zone = branch - branch % 100 + 500 + block`, the
+  block being the integer in the DNA element's own id — so nothing is matched
+  by position or string similarity. The sign is kept beside it as `sign` and is
+  never what `task_resolver` matches: "PAPER AIRPLANES CHEAP!" is the sign of
+  the building *Paper Airplanes*, and the seven cinemas have no sign text at
+  all. `ttr_dna._block_of` therefore had to stop insisting on a `tb` prefix —
+  a playground's buildings are `sz18:...`, and reading that as "no block" is
+  why the whole TTC playground had no name and no route.
+  Against the hand graph's 88 door names: 65 agree, 15 differ and **every
+  difference is the graph being wrong** (Monkey Tracks/Tricks, Shortle/Chortle
+  Cafe, Sandwhiches, and seven cinemas graphed as their marquee), and TTC gains
+  the six buildings §0a is about. **An unnamed building has nobody in it** —
+  15 of TTC's 101 landmarks have no title, and not one of those interior zones
+  appears in `NPCToons`, so `building` is None rather than guessed and the
+  wiki fallback the handoff planned turned out to have nothing to do;
+  `validate_world` counts unnamed-doors-with-an-NPC every run and it is 0.
+  Tunnels carry a derived `dest_key` (`linktunnel_tt_2226` -> `loopylane`)
+  beside the hand graph's inconsistent `label`, so a zone with no graph is
+  routable at all. `task_resolver` searches the extracted doors first and joins
+  them to graph nodes **closest-pair-first, never by name** — a building can
+  have two doors (TTC's Toon HQ has two, 19 units apart) and file order put the
+  Toon HQ leg 19 units off the door the graph recorded. A resolved DOOR carries
+  a `door_point` as well as a `door_node`, and `task_missions` builds a
+  `DoorTarget` that **resolves to the NODE whenever the graph has one**, so a
+  door both sources know is driven byte-for-byte as before; only a door the
+  graph never recorded (the TTC Library and its neighbours) resolves to the
+  target object itself, which `_target_point` reads coordinates off, the door
+  guard whitelists by POSITION, and `--nav graph` refuses by name.
+  **Nothing here happens at run time except reading committed JSON.** No
+  `ttbot/` module imports `tools.*`, panda3d or shapely — extraction and the
+  name refresh are offline, once per game patch. What a resolve DOES read is
+  cached: the world doors per zone, the extracted-zone list, and the graph
+  doors **keyed on graphs.json's mtime** (not merely its path — Graph Studio
+  rewrites that file while the bot runs, and a plain cache would serve deleted
+  doors for the rest of the session). A no-street-pinned search asks fifteen
+  zones and was re-parsing the whole 15-graph file once per zone: 15 ms a
+  resolve, now 2.6.
+  **"Playground" is a LOCATION LINE, and not knowing that cost the whole
+  feature** (live 2026-08-06, found by replaying the refused panel out of
+  `recordings/20260806-094810`). A card for a building in the playground puts
+  the bare word in its STREET slot — `VISIT / Professor Pete / Toontown School
+  House / Playground / Toontown Central` — and it was in no vocabulary, so the
+  bottom-up location scan stopped there and `claim_building` swallowed it as
+  the last body line: `building='Toonfown School House Playground'`, which
+  scores **75.5** against the real name and misses the 78 cutoff by two and a
+  half points. (`Toonfown` is ordinary OCR damage and scores 95 on its own —
+  the trailing word is the whole failure.) `vocab.PLAYGROUND_SLOT` fixes it and
+  `_apply_location` consumes it setting NOTHING, since the playground's own
+  name is the line below; it must never set `street`, which is a graphs.json
+  key downstream. One word, and it gates the School House, the Library, the
+  Bank, the Clothing Shop, the Pet Shop and Toon Hall at once — the extracted
+  door names above are necessary for those cards and were not sufficient.
+  **A refused card now says WHY** (`_task_card_is_routable`): it is a bool and
+  `pick_task` reports only "no offered card matched", so the three Toon HQ
+  trips of §0a stood the run down with no way to tell a card that failed to
+  READ from one that merely had nowhere to go — different fixes entirely. One
+  deduped `NPC: card refused -- <card>: <reason>` line per distinct pair.
   Two things the extraction gets wrong if you are not careful, both found by
   measuring rather than reasoning. **A playground's terrain is a PROP in the
   DNA** (`toontown_central` at (0,0,0) heading **-90**), so loading the same
@@ -251,6 +312,25 @@ Perception → planning → keys, one tick at a time:
   than chosen — `fix.raw.z` is the F1 panel's third number, the extracted
   floors predict it to a median **0.03**, the deepest dry ground ever recorded
   is the road at -0.50 and no street pose has ever read below -1.0.
+  A third, found 2026-08-06 by naming the playground doors and then trying to
+  drive to them: **a walkable approach is not automatically a REACHABLE one.**
+  `resolve_approaches` took the nearest standoff inside the region, and for
+  Toon Hall that was a 77 sq unit porch the barrier subtraction had pinched
+  off — a field seeded there is infinite everywhere, so the visit resolved and
+  could not be driven. Approaches now prefer the zone's largest walkable
+  component, **within the chosen direction only**, because preferring it across
+  the outward/inward sign flip answers "the front of this building is walled
+  off" with a point round the BACK. Over all five zones that moves exactly one
+  door and no street door; the two gag shops are pocketed too and are
+  deliberately left alone (no outward standoff reaches the main body, their
+  pockets ARE connected at raster resolution, which is what the follower uses,
+  and TTC's is the live-tested detour). `evaluate_field_nav` over TTC: 41/44
+  simulated drives arrived before, 45/48 after.
+  **A second playground is a `ZONES` entry and a re-run** — `donaldsdock` is
+  extracted and passes every zone-generic test, all 5 doors named. Nothing
+  routes there: `street_playgrounds`/`supported_streets` still read
+  `graphs.json` and there is no inter-playground router, so
+  `build_task_mission` refuses it by name.
 - **Cog avoidance + homing (VFH)**: `ttbot/navigation/gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
   steering targets the free gap nearest the route pull. A locked homing target
@@ -1408,7 +1488,50 @@ Perception → planning → keys, one tick at a time:
   It also restarts a bot that has STOOD DOWN (`auto: standing down`,
   `executor: task NOT acked`, `Parking in IDLE:`) and stayed that way for
   7 minutes: nothing inside the process ever un-parks it, a fresh INIT clears
-  the repeat guard, and the world has moved on. Its own DPI-awareness call is
+  the repeat guard, and the world has moved on.
+  **And it restarts the CLIENT when the WORLD stops** (2026-08-06, FM-75):
+  the third way a night ends is a client still drawing the world and no longer
+  serving it — no modal, no picker, no stand-down, the bot alive and the FSM in
+  RESET holding for a Shticker book icon the frozen client is not drawing.
+  Nothing inside the process can fix that, because the conditions that freeze
+  the toon are the conditions that hide the escape;
+  `recordings/20260805-084029-flight` spent **3.98 hours** that way, 97% of its
+  424 752 ticks in RESET, bit-identical at `(23.951, 23.562)`.
+  `ttbot/recovery/world_freeze.py` is the rule and it is pure: bit-identical
+  `x`, `y` **and heading** plus an unchanged `mission_state` for
+  `FREEZE_SECONDS` 180, in a state the bot is trying to MOVE in. Every clause
+  was measured rather than reasoned. **Heading** is what leaves the wedge path
+  alone for free — 21 of 23 recorded wedges free themselves in a median 8.1 s
+  through RECOVER_STUCK, and a wedged toon still TURNS, so it never looks
+  frozen. **The parked states** (IDLE, DONE, FAILED, BATTLE, RECOVER LAFF) are
+  excluded because standing still is what the bot is for in them: over all 128
+  recordings a bit-identical pose is held 434 s in DONE, 382 s healing, 191 s
+  in a fight and hours in IDLE, so any threshold clearing THOSE would sit above
+  seven minutes and catch almost nothing. **180 s** sits in a real gap — the
+  longest constant `(pose, heading, state)` run in a driving state that
+  RECOVERED is 111.5 s and the shortest that never did is 262 s — and it is
+  wildly generous against the ~5.7 s server hitches (20 of 26 hard freezes)
+  that it must ignore. An unreadable pose is NEUTRAL: the panel reads fine
+  through a freeze, so a blind tick is an OCR event, and a clock any OCR gap
+  reset would never fire while one that ADVANCED on gaps would fire on a blind
+  toon that was walking.
+  The poses come from the RUN'S OWN telemetry (`TelemetryTail`), not from a
+  second look at the F1 panel: flight recording is on by default, the run
+  prints its directory on the stdout the supervisor already tees, the rows
+  carry `mission_state` — which no panel can say and the rule cannot do without
+  — and, decisively, `recordings/` IS `telemetry.jsonl`, so the shipped
+  watchdog and its regression suite read byte-identical input.
+  `--no-flight-record` therefore means no freeze watchdog, said once;
+  `--freeze-seconds 0` turns it off. Lag cannot be provoked, so the decision is
+  a pure function over `(t, x, y, heading, state)` replayed against the real
+  thing: `tools/build_freeze_fixture.py` -> `tests/test_fixtures/freeze_episodes.json`
+  -> `tests/test_world_freeze.py`, which must fire on every episode that never
+  recovered and none that did. **Only the ACTION is unverified live** (stop the
+  bot, WM_CLOSE then terminate the client, `ensure_playable` back in through
+  the launcher, restart) and it is provoked by killing the client by hand.
+  A hung BOT is deliberately not covered: telemetry stops, no later timestamp
+  arrives, the clock cannot advance — a different gap, and not one to tune this
+  around. Its own DPI-awareness call is
   load-bearing — an unaware process reads the game's 822x656 window as 548x437
   and every detector fails on a perfectly good screen.
   **`TOON_CARD_FRAC` names WHICH toon, and it named the wrong one** (live
@@ -1442,7 +1565,8 @@ Docs index: docs/MILESTONE.md (**the goal tracker — keep it updated**),
 docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
 docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
 docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md, docs/COORDINATE_DETECTOR.md,
-docs/FISHING.md, docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
+docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
+table; the extracted world vs the hand graph), docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
 sheets an AI agent can read off any recording).
 
 ## Load-bearing conventions
@@ -1528,24 +1652,28 @@ Next, in order:
    that actually answers the question — but it also spends a task SLOT on
    something that does not advance the story, so it is the user's call, not a
    fix to apply unattended.
-   **The bigger half of it is a GRAPH GAP, found 2026-08-05 and it is data, not
-   code.** Named door nodes per graph: sillystreet **43**, loopylane **30**,
-   punchlineplace **23** — and the TTC **playground 2**, `Toon HQ` and
-   `Gag Shop`. Everything else in the playground is ungraphed: the School
-   House, the Library, the Bank, the Clothing Shop, the Pet Shop, Toon Hall.
-   So a VISIT or DELIVER card naming one of them is unroutable. Watched live:
-   three consecutive HQ trips offered `VISIT Professor Wiggle`,
-   `VISIT Professor Pete` (Toontown School House) and a garbled cog card, all
-   refused, and `auto` parked on the repeat guard —
+   **The bigger half of it was a GRAPH GAP, and it is CLOSED as of 2026-08-06
+   — by data, without graphing anything.** Named door nodes per graph:
+   sillystreet **43**, loopylane **30**, punchlineplace **23** — and the TTC
+   **playground 2**, `Toon HQ` and `Gag Shop`. Everything else in the
+   playground was ungraphed: the School House, the Library, the Bank, the
+   Clothing Shop, the Pet Shop, Toon Hall. So a VISIT or DELIVER card naming
+   one of them was unroutable. Watched live: three consecutive HQ trips offered
+   `VISIT Professor Wiggle`, `VISIT Professor Pete` (Toontown School House) and
+   a garbled cog card, all refused, and `auto` parked on the repeat guard —
    *"started 'Pick up a task from Toon HQ' 3 times and the task list never
-   changed"* — which is the guard working, not a bug. Graphing the remaining
-   playground doors (`tools/graph_studio.py`) closes that gap and needs no
-   code. **It is a SMALL win, though, not a priority** — only about two tasks
-   in the game ever send a toon to one of those buildings (user, 2026-08-06,
-   correcting an earlier note here that called it "the single highest-value
-   piece of work for task throughput"; that ranking was invented and no
-   measurement ever supported it). Check this BEFORE reading a quiet night as
-   a failure.
+   changed"* — which is the guard working, not a bug.
+   The extraction now names **9/9** TTC playground doors and `task_resolver`
+   matches against those, so all six route today (docs/DOOR_NAMES_HANDOFF.md).
+   Two caveats. The indoor half is still `graphs.json`, so a visit to one of
+   them stops on the DOORMAT and the conversation is the user's, exactly as
+   before interiors were graphed — graphing those interiors is what is left,
+   and it is still the SMALL win it was called (only about two tasks in the
+   game ever send a toon to one of these buildings; user, 2026-08-06,
+   correcting an earlier note that called it the highest-value work for
+   throughput, a ranking that was invented and never measured). And **nothing
+   here has run live** — the first watched run should be a VISIT to a TTC
+   playground building. Check this BEFORE reading a quiet night as a failure.
 
 0. **COORDS_LOST on a street is usually a WEDGE, and it goes straight to the
    book reset** (live 2026-08-05, four times in an hour on Silly Street). The

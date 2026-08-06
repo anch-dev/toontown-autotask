@@ -9,7 +9,11 @@ from ttbot.navigation.field_follower import FieldFollower
 from ttbot.navigation.gap_planner import GapPlanner
 from ttbot.navigation.graph_io import load_graph
 from ttbot.navigation.navigation import GraphPlanner, PathFollower
-from ttbot.navigation.world_region import WalkableRegion, available_zones
+from ttbot.navigation.world_region import (
+    WalkableRegion,
+    available_zones,
+    load_region,
+)
 from ttbot.paths import GRAPHS_JSON
 
 POSITION = (-200.0, -350.0)
@@ -88,6 +92,74 @@ class PlanLegModeTests(unittest.TestCase):
         nav_mission.plan_leg(nav, _leg(), 0, drive, _controller(), log=lambda m: None)
         self.assertIsInstance(drive.follower, PathFollower)
         self.assertIsNotNone(drive.route)
+
+
+class DoorTargetTests(unittest.TestCase):
+    """A door the hand graph never recorded, driven off the extracted point.
+
+    Toontown Central graphs two doors and the extraction names nine, so the
+    Library, the Bank, the School House, Toon Hall, the Clothing Shop and the
+    Pet Shop have an approach point and no node.  The field plans to a point,
+    so it needs neither -- but everything that reaches for ``graph.nodes[...]``
+    on the way does.
+    """
+
+    def setUp(self):
+        if "ttc" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self.graph = load_graph(GRAPHS_JSON, "ttc")
+        self.region = load_region("ttc")
+        self.door = self.region.door_by_building("Toontown Library")
+        self.target = nav_mission.DoorTarget(
+            building="Toontown Library", node=None,
+            point=tuple(self.door.approach))
+
+    def _nav(self, mode="model", planners=None):
+        return nav_mission.NavigationResources(
+            graphs={"ttc": self.graph}, planners=planners or {},
+            targets=[self.target.resolve(self.graph)], mode=mode)
+
+    def test_it_resolves_to_itself_when_the_graph_has_no_such_door(self):
+        self.assertIs(self.target.resolve(self.graph), self.target)
+
+    def test_the_field_seeds_on_the_extracted_approach(self):
+        nav = self._nav()
+        leg = SimpleNamespace(graph_name="ttc", arrival_radius=None)
+        self.assertEqual(nav_mission._target_point(nav, leg, 0, self.region),
+                         tuple(self.door.approach))
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = (0.0, 0.0), 270.0
+        nav_mission.plan_leg(nav, leg, 0, drive, _controller(), log=lambda m: None)
+        self.assertIsInstance(drive.follower, FieldFollower)
+        self.assertIsNone(drive.plan_failure)
+
+    def test_graph_mode_refuses_it_by_name_instead_of_crashing(self):
+        """--nav graph cannot route to a door the graph does not have.
+
+        It has to SAY so: GraphPlanner would otherwise raise a "target is not
+        in this graph", which reads like a corrupt mission rather than like a
+        destination that only exists in the extracted world.
+        """
+        nav = self._nav("graph", {"ttc": GraphPlanner(self.graph)})
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = (0.0, 0.0), 270.0
+        nav_mission.plan_leg(nav, SimpleNamespace(graph_name="ttc",
+                                                  arrival_radius=None),
+                             0, drive, _controller(), log=lambda m: None)
+        self.assertIsNotNone(drive.plan_failure)
+        self.assertIn("Toontown Library", drive.plan_failure.message)
+        self.assertIn("extracted world", drive.plan_failure.message)
+
+    def test_the_door_guard_whitelists_it_by_position(self):
+        """No node to name, so the approach POINT is the whitelist."""
+        from ttbot.navigation.door_avoidance import DoorGuard
+        guard = DoorGuard()
+        state = guard.assess(self.graph, (self.door.approach[0] + 2.0,
+                                          self.door.approach[1]), 270.0,
+                             target=self.target,
+                             target_door=self.target.point)
+        self.assertNotIn("Toontown Library",
+                         [t.building for t in state.threats])
 
 
 class SteeringSeamTests(unittest.TestCase):

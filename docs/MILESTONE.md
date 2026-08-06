@@ -9,6 +9,38 @@ Figure out where to go, go there, repeat — with task OCR deciding the
 destination, graph navigation getting there, cog detection avoiding (or
 seeking) fights, and a state machine noticing when anything goes wrong.
 
+## The supervisor now restarts a frozen CLIENT (2026-08-06, FM-75)
+
+The longest single loss on record was not the bot: `20260805-084029-flight`
+spent **3.98 hours** — 411 073 of 424 752 ticks, 97% — in RESET, bit-identical
+at `(23.951, 23.562)`, because a client that stops serving the world also stops
+drawing the Shticker book icon that RESET is waiting for. None of the
+supervisor's three triggers could see it: the client is in the world, the bot
+has not exited, and the status line reads RESETTING rather than IDLE. Two
+shorter deaths the same way (`20260806-044210`, 727 s; `20260806-061228`,
+262 s).
+
+`ttbot/recovery/world_freeze.py` is the fourth trigger and it is a pure
+function over `(t, x, y, heading, state)`: bit-identical pose **and heading**
+plus an unchanged `mission_state` for 180 s, in a state the bot is trying to
+move in. Heading is what leaves the (solved) wedge path alone — 21 of 23
+recorded wedges free themselves in a median 8.1 s and a wedged toon still turns
+— and excluding the deliberate parks (IDLE, DONE, FAILED, BATTLE, RECOVER LAFF,
+which hold a pose for 434 s, 382 s, 191 s and hours respectively) is what makes
+a three-minute threshold possible at all. Over all 128 recordings on disk the
+longest such run that RECOVERED is 111.5 s and the shortest that never did is
+262 s, so 180 sits mid-gap at 1.6× the worst healthy episode.
+
+Poses come from the run's own flight-recorded `telemetry.jsonl`
+(`TelemetryTail`), which is the same stream the tests replay, so shipped code
+and regression suite read byte-identical input.
+`tools/build_freeze_fixture.py` harvests the episodes into
+`tests/test_fixtures/freeze_episodes.json` and `tests/test_world_freeze.py`
+asserts every fatal one fires and no self-clearing one does.
+**Still to confirm live: the ACTION** — stop the bot, close-then-terminate the
+client, `ensure_playable` back in through the launcher, restart. Provoke it by
+killing the client by hand.
+
 ## Two perception faults found in one 6-minute supervised run (2026-08-05, live)
 
 The run reached Punchline Place, banked three real cog defeats, and then broke
@@ -2445,6 +2477,73 @@ only DRAG in the bot and nobody has made one:
   one throws the fish back, and only the bucket count would ever say so.
 
 Offline: `tests/test_fishing_session.py` (30) + `tests/test_fishing_pipeline.py` (33).
+
+## Door names came off the hand graph and onto the game's own table (2026-08-06, offline)
+
+Executed docs/DOOR_NAMES_HANDOFF.md end to end. A task card prints the
+building's NAME, and until today the bot matched that against hand-typed
+`graphs.json` door labels — which are wrong in 15 of 88 places and, in the
+Toontown Central playground, absent for six buildings out of eight.
+
+`tools/building_names.py` pulls `TTLocalizer.zone2TitleDict` (plus
+`NPCToons`) out of open-toontown into `data/building_names.json`;
+`tools/extract_world.py` joins it to a door **arithmetically** — interior zone
+= `branch - branch % 100 + 500 + block`, the block being the integer in the DNA
+element's own id — and writes the name into `data/world/*.json`, with the
+reconstructed sign kept beside it as `sign` and never matched on. Nothing on
+the driving path reads a name at runtime.
+
+Measured against the hand graph, which is the only independent ground truth on
+disk: 65 agree, 15 differ, **every difference is the graph being wrong** —
+`Monkey Tracks` → *Monkey Tricks*, `Shortle Cafe` → *Chortle Cafe*, `Rubber
+Chicken Sandwhiches`, `Phoney Baloney`, and seven cinemas graphed as their
+marquee (`Now Playing Steamboat Willie` is the *Toontown Playhouse*). Toontown
+Central goes from 2 named doors to 9, which closes the §0a graph gap by data
+rather than by graphing: the Library, the Bank, the School House, Toon Hall,
+the Clothing Shop and the Pet Shop now route.
+
+**The wiki fallback the handoff planned turned out to have nothing to do.** 15
+of TTC's 101 landmarks have no title in the table, and not one of those interior
+zones appears in `NPCToons` — no NPC, so no card can ever name them. `building`
+is `None` there rather than guessed, `npcs` travels beside it so the claim stays
+checkable, and `validate_world` counts unnamed-doors-with-an-NPC on every run
+(0 everywhere).
+
+Three pieces of plumbing came with it:
+
+- **Tunnel labels are derived**, not inherited positionally: every tunnel
+  carries a `dest_key` off its own DNA name (`linktunnel_tt_2226` → `loopylane`)
+  beside the hand graph's inconsistent `label`, so a zone with no graph is
+  routable at all. `tunnel_by_label` answers to either vocabulary.
+- **`DoorTarget`** — `task_resolver` now emits `door_point` as well as
+  `door_node`, and the leg target resolves to the NODE whenever the graph has
+  one, so a door both sources know is driven byte-for-byte as before. Only an
+  ungraphed door resolves to the target object; `_target_point` reads its
+  coordinates, the door guard whitelists by POSITION, and `--nav graph` refuses
+  it by name instead of raising something that reads like a corrupt mission.
+- **A defect the naming exposed**: three door approaches were *walkable and
+  unreachable at once*, sitting in pockets the barrier subtraction pinched off.
+  Toon Hall's was a 77 sq unit porch, so a visit resolved and could not be
+  driven. Approaches now prefer the zone's largest walkable component within
+  the chosen direction — across the sign flip it would answer "the front is
+  walled off" with a point round the back. `evaluate_field_nav` over TTC:
+  41/44 simulated drives arrived before, 45/48 after.
+
+`donaldsdock` is extracted as the proof that a second playground is a list
+entry, not code: 5 doors, all named, 4 tunnels, and it passes every
+zone-generic test. Nothing routes there — `street_playgrounds` still reads
+`graphs.json` and there is no inter-playground router.
+
+Offline: `tests/test_building_names.py` (new), plus additions to
+`test_task_resolver`, `test_task_missions`, `test_model_nav_integration` and
+`test_world_region`. Suite 2591, same four known-broken inherited failures.
+
+**Wants a live read**, one thing above all: **a VISIT to a Toontown Central
+playground building** (the Library or the School House). It is the first leg
+ever driven to a door with no graph node — no squared door entry, no interior
+spawn table, so it should walk to the doormat and park for the user. The
+Toon HQ leg also moved, from the wrong one of that building's two doors to the
+one the graph recorded, which every finished task ends on.
 
 ## M1 — Hardened navigation + cog avoidance, stress-tested  ← CURRENT
 

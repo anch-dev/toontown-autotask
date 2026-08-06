@@ -409,6 +409,46 @@ class NodeTarget:
 
 
 @dataclass(frozen=True)
+class DoorTarget:
+    """A building door named by the GAME, which the hand graph may not know.
+
+    The door names and approach points come from ``data/world/<key>.json``
+    (``tools/extract_world.py``), which covers every landmark in a zone --
+    where the hand graph covers whatever somebody walked up to.  The Toontown
+    Central playground is the case that forced this: it graphs two doors and
+    the extraction names nine, so a card sending the toon to the Library, the
+    Bank, the School House, Toon Hall, the Clothing Shop or the Pet Shop had
+    nowhere to be pointed at.
+
+    ``node`` is kept WHENEVER the graph has one, and :meth:`resolve` returns it
+    in preference to the point, so a door both sources know is driven exactly
+    as it was before: the same target id, the same door-guard whitelist, the
+    same interior spawn table.  Only a door the graph does not have resolves to
+    this object itself, which ``_target_point`` reads the coordinates off and
+    the graph planner cannot route to at all (it is a flow-field destination,
+    and ``--nav graph`` says so rather than failing obscurely).
+
+    Frozen, so it is hashable and can BE the resolved target id.
+    """
+
+    building: str
+    node: int | None = None
+    point: tuple[float, float] | None = None
+
+    def resolve(self, graph: nx.Graph):
+        if self.node is not None and self.node in graph.nodes:
+            return self.node
+        if self.point is None:
+            raise ValueError(
+                f'"{self.building}" is not a door in this graph and the '
+                f"extracted world has no approach point for it")
+        return self
+
+    def describe(self) -> str:
+        return self.building or "a door"
+
+
+@dataclass(frozen=True)
 class HomeTarget:
     """Cog-homing spec carried by a leg (armed while the leg is active).
 
@@ -458,7 +498,7 @@ class Leg:
     """
 
     graph_name: str
-    target: LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget
+    target: LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget | DoorTarget
     drive_through: bool = False
     avoidance: bool = True
     home_target: HomeTarget | None = None
@@ -701,8 +741,20 @@ def _target_point(nav, leg, leg_index, region=None):
     infinite everywhere -- an unreachable goal seven units from a perfectly
     good doormat.  The extracted approach is chosen to be walkable (all 105
     of them are, by construction and by test), so it always seeds.
+
+    **A building can have two doors, so the name is never asked on its own.**
+    Toontown Central's Toon HQ has two door origins 19 units apart, and a bare
+    ``door_by_building`` answers with whichever is first in the file.  A leg
+    carrying a :class:`DoorTarget` already knows which one it meant (the
+    resolver paired door to node closest-pair-first), and every other leg has
+    the graph node's own position to disambiguate with.
     """
+    door = getattr(leg, "target", None)
+    if isinstance(door, DoorTarget) and door.point is not None:
+        return door.point
     target = nav.target_for(leg_index)
+    if isinstance(target, DoorTarget):
+        return target.point
     graph = nav.graphs.get(leg.graph_name)
     if graph is None or target not in graph.nodes:
         return None
@@ -710,7 +762,9 @@ def _target_point(nav, leg, leg_index, region=None):
     if region is not None:
         building = node.get("building")
         if building:
-            door = region.door_by_building(building)
+            pos = node.get("pos")
+            door = region.door_by_building(
+                building, near=(float(pos[0]), float(pos[1])) if pos else None)
             if door is not None:
                 return door.approach
         label = node.get("label")
@@ -848,6 +902,22 @@ def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
         # a run that the old path would have driven.
         log("model nav: falling back to the graph planner for this leg")
 
+    target = nav.target_for(leg_index)
+    if isinstance(target, DoorTarget):
+        # A door only the extracted world knows.  There is no node to route to
+        # and inventing one would be worse than saying so: GraphPlanner would
+        # raise a "target is not in this graph" that reads like a corrupt
+        # mission rather than like the actual situation.
+        controller.stop()
+        drive.route = None
+        drive.plan_failure = PlanFailure(
+            message=(f"'{target.building}' is a door only the extracted world "
+                     f"knows; the graph planner cannot route to it "
+                     f"(drop --nav graph, or graph the door)"),
+            graph=leg.graph_name, leg_index=leg_index, position=drive.position)
+        log(f"Plan refused: {drive.plan_failure.describe()}")
+        return
+
     try:
         route = nav.planner_for_leg(leg).plan(
             drive.position, target_id=nav.target_for(leg_index)
@@ -904,9 +974,18 @@ def steer_leg(
     # leg-keyed mirror of navigate_street's --target-door flow.
     graph = nav.graph_for(leg)
     leg_target = nav.target_for(leg_index)
-    leg_target_door = (
-        leg_target if graph.nodes[leg_target].get("type") == "door" else None
-    )
+    # A DoorTarget that resolved to ITSELF is a door with no graph node, so the
+    # whitelist is given as a world POSITION instead -- `assess` takes either,
+    # and the extracted approach is a better answer than nothing: a graphed
+    # door a few units along the same façade would otherwise veto the walk into
+    # the one the task actually named.
+    if isinstance(leg_target, DoorTarget):
+        leg_target_door = leg_target.point
+    else:
+        leg_target_door = (
+            leg_target if leg_target in graph.nodes
+            and graph.nodes[leg_target].get("type") == "door" else None
+        )
     drive.door_state = door_guard.assess(
         graph,
         drive.position,
@@ -1154,8 +1233,17 @@ def tunnel_tick(nav, directive, drive, controller) -> str | None:
         return None
     graph = nav.graph_for(directive.leg)
     target = nav.target_for(directive.leg_index)
-    node = graph.nodes[target]
-    target_position = tuple(node["pos"])
+    if isinstance(target, DoorTarget):
+        # A door only the extracted world knows.  Its approach point is what to
+        # hold into, and it takes the PLAIN hold: the squared-entry sequencer
+        # derives its standoff from the graph node's street-side perpendicular,
+        # which there is no node to compute.  No loss today -- every ungraphed
+        # door is a playground one, and ``door_entry_applies`` excludes those
+        # anyway.
+        node, target_position = {}, target.point
+    else:
+        node = graph.nodes[target]
+        target_position = tuple(node["pos"])
     status = None
     if node.get("type", "waypoint") == "door" and door_entry_applies(
         directive.leg.graph_name, graph
@@ -3762,15 +3850,96 @@ def _task_card_is_routable(offer: object, graph_path: object) -> bool:
     right one here for the same reason the gag badge read is strict: an
     under-accept costs another lap past the NPC, an over-accept spends the
     toon's one task slot on something the bot cannot finish.
+
+    **It SAYS why it refused, and RECORDS WHAT IT READ.**  This is a bool, and
+    `pick_task` reports only "no offered card matched", so three consecutive
+    Toon HQ trips on 2026-08-05 stood the run down with no way to tell from the
+    log whether the cards had failed to READ or merely had nowhere to go -- and
+    the two want completely different fixes.  Settling it needed replaying the
+    pinned PNGs through the reader by hand, and the answer when it came was in
+    a single OCR line: a card for a playground building prints ``Playground``
+    in its street slot, no vocabulary knew the word, and it ended up glued to
+    the building name (`vocab.PLAYGROUND_SLOT`).
+
+    So a refusal carries the card's **raw OCR lines** and everything the reader
+    made of them into `refusal` telemetry, where the flight recorder pins the
+    frame beside it.  That is the one thing no artifact held: there was no
+    `task_reader` telemetry of any kind, in any recording.
     """
     from ttbot.tasks import task_resolver
+    what = offer.describe() if hasattr(offer, "describe") else repr(offer)
     task = getattr(offer, "task", None)
-    if task is None or not getattr(task, "supported", False):
+    if task is None:
+        _card_refusal(what, "the card did not parse", offer)
+        return False
+    if not getattr(task, "supported", False):
+        _card_refusal(what, "the reader read it but marked it unsupported", offer)
         return False
     try:
-        return bool(task_resolver.resolve(task, graph_path).resolvable)
-    except Exception:
+        dest = task_resolver.resolve(task, graph_path)
+    except Exception as error:
+        _card_refusal(what, f"the resolver raised {type(error).__name__}: {error}",
+                      offer)
         return False
+    if not dest.resolvable:
+        _card_refusal(what, dest.reason or "no destination", offer)
+    return bool(dest.resolvable)
+
+
+_CARD_REFUSALS: set[tuple[str, str]] = set()
+
+
+def card_read_detail(offer: object) -> dict:
+    """Everything the reader made of one task card, for telemetry.
+
+    ``raw_lines`` first and always: it is the OCR's own output, and every
+    card-reading bug so far has been visible in it and in nothing else --
+    ``['VISIT', 'Professor Pete', 'Toonfown School House', 'Playground',
+    'Toontown Central']`` says both what went wrong (a location line read as
+    part of the building) and what did not (``Toonfown`` is ordinary damage the
+    fuzzy match absorbs).  Duck-typed and exception-free: this runs on the tick
+    a card was REFUSED, and a telemetry helper that raises there would take the
+    diagnosis down with the decision.
+    """
+    detail: dict = {"index": getattr(offer, "index", None),
+                    "just_for_fun": getattr(offer, "just_for_fun", None)}
+    task = getattr(offer, "task", None)
+    if task is None:
+        return detail
+    for attr in ("kind", "npc", "cog", "item", "activity", "summary",
+                 "count", "min_level", "supported", "raw_lines"):
+        value = getattr(task, attr, None)
+        if value is not None:
+            detail[attr] = value
+    location = getattr(task, "location", None)
+    if location is not None:
+        detail["location"] = {
+            name: getattr(location, name, None)
+            for name in ("building", "street", "playground", "anywhere",
+                         "any_street", "any_neighborhood", "toon_hq")
+            if getattr(location, name, None)
+        }
+    return detail
+
+
+def _card_refusal(what: str, why: str, offer: object = None) -> None:
+    """Say it once on the console; record it every time in telemetry.
+
+    The console is deduped because the predicate re-runs on every throttled
+    panel read and three identical paragraphs help nobody.  The EVENT is not:
+    `emit_refusal` already coalesces a burst into one record with a count, and
+    it keeps the first occurrence's detail, which is the read that has not yet
+    been contaminated by whatever the run did about it.
+    """
+    try:
+        emit_refusal("task_card", why,
+                     dict(card=what, **card_read_detail(offer)) if offer is not None
+                     else {"card": what})
+    except Exception:  # noqa: BLE001 - telemetry never breaks the decision
+        pass
+    if (what, why) not in _CARD_REFUSALS:
+        _CARD_REFUSALS.add((what, why))
+        print(f"NPC: card refused -- {what}: {why}")
 
 
 def auto_requested(args) -> bool:
@@ -4334,6 +4503,8 @@ def main() -> None:
         """Building name when the current leg's target node is a shop door."""
         try:
             node_id = nav.target_for(runner.leg_index)
+            if isinstance(node_id, DoorTarget):
+                return f"{node_id.building} (extracted world)"
             data = nav.graph_for(runner.leg).nodes[node_id]
         except (IndexError, KeyError):
             return None

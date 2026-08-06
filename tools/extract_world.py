@@ -59,7 +59,7 @@ from shapely.ops import unary_union  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tools import ttr_dna  # noqa: E402
+from tools import building_names, ttr_dna  # noqa: E402
 from ttbot.paths import DATA, REPO_ROOT  # noqa: E402
 
 WORLD_DIR = DATA / "world"
@@ -76,11 +76,29 @@ WALL_DOT = 0.30
 DOOR_STANDOFF = 4.0
 
 ZONES = [
-    {"key": "ttc", "dna": "toontown_central_sz.xml", "hood": "TT", "kind": "playground"},
-    {"key": "sillystreet", "dna": "toontown_central_2100.xml", "hood": "TT", "kind": "street"},
-    {"key": "loopylane", "dna": "toontown_central_2200.xml", "hood": "TT", "kind": "street"},
-    {"key": "punchlineplace", "dna": "toontown_central_2300.xml", "hood": "TT", "kind": "street"},
+    {"key": "ttc", "dna": "toontown_central_sz.xml", "hood": "TT",
+     "kind": "playground", "zone": 2000},
+    {"key": "sillystreet", "dna": "toontown_central_2100.xml", "hood": "TT",
+     "kind": "street", "zone": 2100},
+    {"key": "loopylane", "dna": "toontown_central_2200.xml", "hood": "TT",
+     "kind": "street", "zone": 2200},
+    {"key": "punchlineplace", "dna": "toontown_central_2300.xml", "hood": "TT",
+     "kind": "street", "zone": 2300},
+    # A SECOND HOOD, and it needed no code: ``HOOD_STORAGE`` already covers
+    # TT/DD/MM/DG/BR/DL and the names come out of the same table, so this is a
+    # list entry and a re-run.  Nothing routes here yet -- there is no
+    # inter-playground router and no hand graph -- but the doors, the names and
+    # the walkable region are all real, which is what makes the next
+    # playground a data question rather than a code one.
+    {"key": "donaldsdock", "dna": "donalds_dock_sz.xml", "hood": "DD",
+     "kind": "playground", "zone": 1000},
 ]
+
+# Branch zone -> the key this extractor writes it under.  Declared rather than
+# derived from the DNA filename, and cross-checked against ``scene.zone`` at
+# extraction time, because it is what turns a tunnel's ``dest_zone`` into a
+# destination the router can name (see ``label_tunnels``).
+ZONE_KEYS = {spec["zone"]: spec["key"] for spec in ZONES}
 
 
 # --------------------------------------------------------------------------
@@ -389,24 +407,42 @@ def low_ground(floors, region, threshold=WATER_Z):
 # --------------------------------------------------------------------------
 
 
-def door_origins(scene, resolver):
+def door_origins(scene, resolver, names=None):
     """Every landmark door: world position, outward normal, building name.
 
     A landmark's front faces local -Y, so the outward normal is that
     direction turned by the building's heading.  Geometry only -- no region
     needed -- because these double as reachability seeds.
+
+    **``building`` is the game's own name for it, and ``sign`` is the artwork.**
+    The name comes from the block number through
+    ``building_names.interior_zone`` -- an arithmetic join, not a match -- and
+    the reconstructed sign is kept beside it because it is what the player sees
+    and it is how a suspicious name gets cross-checked.  ``task_resolver`` must
+    match on ``building``: "PAPER AIRPLANES CHEAP!" is the sign of the building
+    *Paper Airplanes*, and the seven cinemas have no sign text at all.
+
+    ``building`` is None when the game gives the building no name.  That is a
+    real answer, not a gap: every such building in Toontown Central is also
+    empty of NPCs, so no task card can name one (see ``building_names``).
     """
+    names = names if names is not None else building_names.load()
+    branch = scene.zone - scene.zone % 100
     doors = []
     for lm in scene.landmarks:
         node = resolver.node(lm.code)
         if node is None:
             continue
+        zone = building_names.interior_zone(branch, lm.block)
+        title = names.title(zone, lm.building_type)
         for origin in node.find_all_matches("**/*door_origin*"):
             local = origin.get_pos(node)
             dx, dy = ttr_dna.rotate(local[0], local[1], lm.heading)
             nx, ny = ttr_dna.rotate(0.0, -1.0, lm.heading)
             doors.append({
-                "building": lm.title, "block": lm.block, "code": lm.code,
+                "building": title, "sign": lm.sign,
+                "block": lm.block, "interior_zone": zone, "code": lm.code,
+                "npcs": list(names.npc_names(zone)),
                 "origin_node": origin.get_name(), "building_type": lm.building_type,
                 "x": round(lm.pos[0] + dx, 2), "y": round(lm.pos[1] + dy, 2),
                 "nx": round(nx, 4), "ny": round(ny, 4),
@@ -420,37 +456,79 @@ def door_origins(scene, resolver):
 _STANDOFFS = (4.0, 5.0, 3.0, 6.0, 7.0, 2.5, 8.0, 9.0, 10.0)
 
 
-def resolve_approaches(doors, region):
+def main_body(region):
+    """The zone's largest walkable component -- everything drives on it.
+
+    A region has dozens of components: the street, plus every scrap of pavement
+    the barrier subtraction pinched off behind a wall.  A door whose approach
+    lands in one of those scraps is walkable and unreachable at once, which is
+    the worst of both -- ``FieldFollower`` builds a field that never reaches it
+    and the leg silently falls back to the graph planner (or, with no graph
+    node, fails).
+    """
+    parts = list(getattr(region, "geoms", [region]))
+    return max(parts, key=lambda g: g.area) if parts else region
+
+
+def resolve_approaches(doors, region, body=None, verbose=True):
     """Give each door a point in front of it that is actually walkable.
 
-    Searches outward along the normal, then inward in case the building's
-    local frame is mirrored.  A door with no walkable approach keeps its
-    nominal point and is FLAGGED rather than dropped -- a door the region
-    cannot reach is a finding about the region, and silently discarding it
-    would hide exactly the buildings worth looking at.
+    Searches outward along the normal, then inward in case the building's local
+    frame is mirrored.  A door with no walkable approach keeps its nominal
+    point and is FLAGGED rather than dropped -- a door the region cannot reach
+    is a finding about the region, and silently discarding it would hide
+    exactly the buildings worth looking at.
+
+    **Within a direction, a standoff on the zone's main body beats a nearer one
+    in a pocket** -- and only within: preferring the main body across the sign
+    flip would answer "the front of this building is walled off" with a point
+    round the BACK.  Measured over all five extracted zones this moves exactly
+    one door, Toon Hall's, from a 77-square-unit porch (unreachable from
+    anywhere, so a visit there resolved and could not be driven) out to a
+    10-unit standoff on the playground proper.  The two gag shops also sit in
+    pockets and are deliberately left where they are: no OUTWARD standoff
+    reaches the main body, their pockets are connected at raster resolution
+    (which is what the follower actually uses), and the Toontown Central one is
+    the live-tested gag-shop detour.
     """
+    body = body if body is not None else main_body(region)
+    pocketed = []
     for d in doors:
         found = None
         for sign in (1.0, -1.0):
-            for dist in _STANDOFFS:
-                cand = (d["x"] + d["nx"] * dist * sign, d["y"] + d["ny"] * dist * sign)
-                if region.contains(Point(cand)):
-                    found = (cand, sign, dist)
-                    break
-            if found:
-                break
+            walkable = [
+                (dist, (d["x"] + d["nx"] * dist * sign,
+                        d["y"] + d["ny"] * dist * sign))
+                for dist in _STANDOFFS
+                if region.contains(Point((d["x"] + d["nx"] * dist * sign,
+                                          d["y"] + d["ny"] * dist * sign)))
+            ]
+            if not walkable:
+                continue
+            on_body = [pair for pair in walkable if body.contains(Point(pair[1]))]
+            dist, cand = (on_body or walkable)[0]
+            found = (cand, sign, dist, bool(on_body))
+            break
         if found:
-            (cand, sign, dist) = found
+            (cand, sign, dist, on_body) = found
             if sign < 0:
                 d["nx"], d["ny"] = -d["nx"], -d["ny"]
             d["approach"] = [round(cand[0], 2), round(cand[1], 2)]
             d["standoff"] = dist
             d["approach_walkable"] = True
+            d["approach_on_main_body"] = on_body
+            if not on_body:
+                pocketed.append(d)
         else:
             d["approach"] = [round(d["x"] + d["nx"] * DOOR_STANDOFF, 2),
                              round(d["y"] + d["ny"] * DOOR_STANDOFF, 2)]
             d["standoff"] = DOOR_STANDOFF
             d["approach_walkable"] = False
+            d["approach_on_main_body"] = False
+    if verbose and pocketed:
+        print(f"    NOTE {len(pocketed)} door approach(es) in a walled-off "
+              f"pocket rather than on the main walkable body: "
+              f"{[(d['building'] or d['code'])[:24] for d in pocketed]}")
     return doors
 
 
@@ -545,19 +623,55 @@ def extract_tunnels(scene, resolver, region):
     return out
 
 
-def label_tunnels(tunnels, graph_key):
-    """Inherit the hand graph's tunnel LABELS.
+def destination_key(tunnel):
+    """Where a tunnel goes, as a key -- derived, never inherited.
 
-    The geometry is derived, but the names downstream already uses
-    (``task_resolver``, ``street_playgrounds``) are hand-chosen and
-    inconsistent between graphs -- sillystreet calls it ``ttc`` where
-    loopylane calls the same thing ``ttc-tunnel``.  Renaming them is a
-    separate change; matching on position inherits them for free.
+    ``linktunnel_tt_2226`` names hood ``tt`` and zone 2226, and 2226's branch
+    is 2200, which this extractor writes as ``loopylane``.  A destination in a
+    zone nothing has extracted has no such key and falls back to
+    ``<hood>_<branch>`` -- ``dd_1100``.
+
+    NOT the bare hood abbreviation, which is what the hand graphs happen to
+    call those tunnels and was the first thing tried: Donald's Dock's
+    playground has three street tunnels (1101, 1225, 1301) and they would all
+    have come out ``dd``, which collapses three destinations into one the
+    moment anything looks a tunnel up by name.  The branch keeps them apart and
+    costs nothing, since a hand-graphed tunnel keeps its own label anyway.
     """
+    zone = tunnel.get("dest_zone", -1)
+    hood = (tunnel.get("dest_hood") or "").lower()
+    if isinstance(zone, int) and zone >= 0:
+        branch = zone - zone % 100
+        return ZONE_KEYS.get(branch) or (f"{hood}_{branch}" if hood else None)
+    return hood or None
+
+
+def label_tunnels(tunnels, graph_key):
+    """Give every tunnel a ``dest_key``, and a ``label`` the graphs still know.
+
+    The destination has always been free -- ``linktunnel_tt_2226`` says so
+    outright -- but the NAME downstream keys on (``street_playgrounds``,
+    ``shuttle_labels``, ``_return_leg``, ``_target_point``) was inherited from
+    the nearest hand-graphed tunnel node, so a zone with no hand graph got
+    ``label=None`` and could not be routed to at all.
+
+    Both are now written, and they are different questions:
+
+    * ``dest_key`` is derived from the DNA and is always present.  It is what a
+      newly extracted zone routes on.
+    * ``label`` is what THIS repo's graphs call the tunnel, which is
+      inconsistent by history -- Silly Street labels the way home ``ttc``,
+      Loopy Lane labels the same tunnel ``ttc-tunnel`` -- so it is still
+      inherited by position where a hand graph exists.  Renaming those is a
+      graph migration, not this change; falling back to ``dest_key`` where no
+      graph exists is what makes the migration unnecessary for new zones.
+    """
+    for tun in tunnels:
+        tun["dest_key"] = destination_key(tun)
     try:
         graphs = json.loads((DATA / "graphs.json").read_text())
     except Exception:
-        return
+        graphs = {}
     nodes = [n for n in graphs.get(graph_key, {}).get("nodes", [])
              if n.get("type") == "tunnel"]
     for tun in tunnels:
@@ -566,7 +680,8 @@ def label_tunnels(tunnels, graph_key):
             d = math.hypot(tun["x"] - n["x"], tun["y"] - n["y"])
             if d < best_d:
                 best, best_d = n, d
-        tun["label"] = best.get("label") if (best and best_d <= 20.0) else None
+        inherited = best.get("label") if (best and best_d <= 20.0) else None
+        tun["label"] = inherited or tun["dest_key"]
         tun["graph_node_distance"] = round(best_d, 2) if best else None
 
 
@@ -589,7 +704,12 @@ def region_to_json(region, precision=2):
     return polys
 
 
-def extract_zone(spec, resolver, scene, verbose=True):
+def extract_zone(spec, resolver, scene, verbose=True, names=None):
+    # The declared zone is what ``ZONE_KEYS`` turns a tunnel's destination into,
+    # so a wrong one silently mislabels every tunnel that points here.
+    if spec.get("zone") is not None and spec["zone"] != scene.zone:
+        raise ValueError(f"{spec['key']}: ZONES says zone {spec['zone']} but "
+                         f"{os.path.basename(scene.path)} is zone {scene.zone}")
     if verbose:
         print(f"  {spec['key']}: {len(scene.streets)} street tiles, "
               f"{len(scene.landmarks)} landmarks, {len(scene.flats)} flats, "
@@ -597,7 +717,7 @@ def extract_zone(spec, resolver, scene, verbose=True):
     ground, barrier, obstacles, floors = build_region(
         scene, spec, resolver, verbose=verbose)
 
-    doors = door_origins(scene, resolver)
+    doors = door_origins(scene, resolver, names)
     seeds = [Point(x, y) for (kind, x, y, _z, _b) in scene.suit_points.values()
              if kind == "STREET_POINT"]
     seeds += [Point(t.pos[0], t.pos[1]) for t in scene.tunnels]
@@ -605,7 +725,8 @@ def extract_zone(spec, resolver, scene, verbose=True):
     region = keep_reachable(ground, barrier, seeds, verbose=verbose)
     region = region.simplify(0.01, preserve_topology=True)
 
-    resolve_approaches(doors, region)
+    body = main_body(region)
+    resolve_approaches(doors, region, body, verbose=verbose)
     tunnels = extract_tunnels(scene, resolver, region)
     hazards = extract_hazards(scene)
     water = low_ground(floors, region)
@@ -618,7 +739,8 @@ def extract_zone(spec, resolver, scene, verbose=True):
         "hood": spec["hood"],
         "source": {"dna": os.path.basename(scene.path), "tool": "tools/extract_world.py",
                    "toon_radius": TOON_RADIUS, "door_standoff": DOOR_STANDOFF,
-                   "water_z": WATER_Z},
+                   "water_z": WATER_Z,
+                   "names": (names or building_names.load()).source.get("fetched", "")},
         "bounds": [round(v, 2) for v in region.bounds],
         "area": round(region.area, 1),
         "walkable": region_to_json(region),
@@ -651,10 +773,24 @@ def extract_zone(spec, resolver, scene, verbose=True):
         bad = [d for d in doors if not d["approach_walkable"]]
         if bad:
             print(f"    NOTE {len(bad)} door approach point(s) not on walkable ground: "
-                  f"{[d['building'][:24] or d['code'] for d in bad]}")
+                  f"{[(d['building'] or d['code'])[:24] for d in bad]}")
+        # An unnamed door is expected, not a failure -- but an unnamed door with
+        # an NPC behind it would be a task the bot could never route, so the two
+        # are counted apart.
+        unnamed = [d for d in doors if not d["building"]]
+        peopled = [d for d in unnamed if d["npcs"]]
+        print(f"    named {len(doors) - len(unnamed)}/{len(doors)} doors"
+              + (f"; {len(unnamed)} unnamed" if unnamed else "")
+              + (f", of which {len(peopled)} HAVE an NPC -- these need a name "
+                 f"from somewhere: {[d['block'] for d in peopled]}" if peopled else ""))
+        off = [t for t in tunnels if not body.contains(Point(t["approach"]))]
+        if off:
+            print(f"    NOTE {len(off)} tunnel approach(es) off the main "
+                  f"walkable body: {[t.get('label') or t['name'] for t in off]}")
         for t in tunnels:
             print(f"    tunnel -> {t['dest_hood']}/{t['dest_zone']} at "
-                  f"({t['x']}, {t['y']}) label={t.get('label')} "
+                  f"({t['x']}, {t['y']}) dest_key={t.get('dest_key')} "
+                  f"label={t.get('label')} "
                   f"graph_delta={t.get('graph_node_distance')}")
     return payload
 
@@ -673,6 +809,8 @@ def main(argv=None):
     ttr_dna.extract_dna(str(DNA_CACHE), args.ttr)
 
     os.makedirs(args.out, exist_ok=True)
+    names = building_names.load()
+    print(f"Building names: {names} ({names.source.get('origin', 'MISSING')})")
     resolvers: dict[str, CodeResolver] = {}
     written = []
     for spec in ZONES:
@@ -683,7 +821,7 @@ def main(argv=None):
             files = [str(DNA_CACHE / n) for n in ttr_dna.HOOD_STORAGE[hood]]
             resolvers[hood] = CodeResolver(ttr_dna.Storage(files))
         scene = ttr_dna.parse_scene(str(DNA_CACHE / spec["dna"]))
-        payload = extract_zone(spec, resolvers[hood], scene)
+        payload = extract_zone(spec, resolvers[hood], scene, names=names)
         path = os.path.join(args.out, spec["key"] + ".json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, separators=(",", ":"))

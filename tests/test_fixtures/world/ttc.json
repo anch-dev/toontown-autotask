@@ -1,0 +1,26 @@
+{
+  "key": "ttc",
+  "zone": 2000,
+  "kind": "playground",
+  "hood": "TT",
+  "_comment": "Hand-cut slice of data/world/ttc.json: only the fields task_resolver reads. Real coordinates, so a graph node really does or does not sit within DOOR_NODE_MATCH_UNITS of each door. The Library is the point: the hand graph has no node for it at all.",
+  "doors": [
+    {"building": "Toontown Library", "block": 18, "interior_zone": 2518,
+     "x": 60.69, "y": -33.18, "approach": [60.69, -29.18],
+     "npcs": ["Librarian Larry"], "sign": "toontown Library"},
+    {"building": "Toon Hall", "block": 13, "interior_zone": 2513,
+     "x": 110.82, "y": 0.97, "approach": [106.82, 0.97],
+     "npcs": ["Doctor Dimm", "Doctor Surlee", "Professor Prepostera"],
+     "sign": "mickey TOON HALL"},
+    {"building": "Gag Shop", "block": 19, "interior_zone": 2519,
+     "x": -82.82, "y": -91.61, "approach": [-83.86, -95.47],
+     "npcs": ["Clerk Clara", "Clerk Clark"], "sign": ""},
+    {"building": "Toon HQ", "block": 20, "interior_zone": 2520,
+     "x": 37.37, "y": 37.59, "approach": [40.2, 40.42],
+     "npcs": ["HQ Officer"], "sign": ""},
+    {"building": "Toon HQ", "block": 20, "interior_zone": 2520,
+     "x": 24.64, "y": 24.86, "approach": [21.81, 22.03],
+     "npcs": ["HQ Officer"], "sign": ""}
+  ],
+  "tunnels": []
+}

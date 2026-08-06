@@ -81,7 +81,24 @@ ANYWHERE = 'Anywhere'
 ANY_STREET = 'Any Street'
 ANY_NEIGHBORHOOD = 'Any Neighborhood'
 TOON_HQ = 'Toon HQ'
-LOCATION_LITERALS = [ANYWHERE, ANY_STREET, ANY_NEIGHBORHOOD, TOON_HQ]
+# What a card prints in its STREET slot when the building is in the playground
+# itself rather than on a street:
+#
+#     VISIT / Professor Pete / Toontown School House / Playground /
+#     Toontown Central
+#
+# Missing from this list, "Playground" is not a location, so the bottom-up
+# location scan stops at it and `claim_building` swallows it as the last body
+# line -- the card read `building='Toonfown School House Playground'`, which
+# scores 75.5 against the real *Toontown School House* and misses the 78
+# cutoff by two and a half points. Live, 2026-08-06: the bot walked to Toon HQ,
+# was offered that card, refused it and stood down on the repeat guard, three
+# runs running. Every card for a playground building has this shape, so this
+# one word gates the School House, the Library, the Bank, the Clothing Shop,
+# the Pet Shop and Toon Hall at once.
+PLAYGROUND_SLOT = 'Playground'
+LOCATION_LITERALS = [ANYWHERE, ANY_STREET, ANY_NEIGHBORHOOD, TOON_HQ,
+                     PLAYGROUND_SLOT]
 
 IN_PLAYGROUND = {f'In {p}': p for p in PLAYGROUNDS}
 

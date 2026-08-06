@@ -1297,6 +1297,14 @@ def _apply_location(loc: Location, text: str) -> bool:
         loc.any_neighborhood = True
     elif text == vocab.TOON_HQ:
         loc.toon_hq = True
+    elif text == vocab.PLAYGROUND_SLOT:
+        # The street slot saying "the building is in the playground". It sets
+        # nothing: the playground's own NAME is the line below it and fills
+        # `loc.playground` on the next pass. Recognising it is the whole job --
+        # unrecognised, the location scan stops here and the word ends up glued
+        # to the building name (see vocab.PLAYGROUND_SLOT). It must NOT set
+        # `loc.street`, which is a graphs.json key everywhere downstream.
+        pass
     elif text in vocab.IN_PLAYGROUND:
         loc.playground = vocab.IN_PLAYGROUND[text]
     elif text in vocab.PLAYGROUNDS:

@@ -149,7 +149,7 @@ telemetry's `t_ms` so the two join directly.
 
 **Reserved kinds** (`street_runtime.EVENT_KINDS`): `fsm_transition`,
 `handler_outcome`, `refusal`, `reset`, `battle_start`, `battle_end`,
-`mission`, `auto`, `user_mark`, `pin`, plus `recorder_start` /
+`mission`, `auto`, `task_panel`, `user_mark`, `pin`, plus `recorder_start` /
 `recorder_stop`, which the recorder emits for itself and which bracket every
 run. The list is a spelling agreement between emit sites, never a filter.
 
@@ -175,6 +175,7 @@ cost exactly that. So their edges are *observed* from the loop instead.
 | `mission` | `{"event": "leg_advance"\|"done"\|"failed", "leg": int, "detail": str\|null}` | `_advance` and `_fail`. |
 | `executor` | `{"phase": str, "task": str\|null, "detail": str\|null}` | the loop's `note_executor_phase`, on a `(phase, phase_text)` change. A park lands as `phase: "PARKED"` with the give-up reason. |
 | `auto` | `{"decision": str, "reason": str\|null}` | the loop's `auto_tick`, once per `AutoDecision` (which is already an edge — `auto_pilot` returns None on the ticks it decides nothing). |
+| `task_panel` | `{"outcome": str, "present": bool, "kind": "CHOICE"\|"RETURN"\|null, "selectable": int, "offers": [<card read>]}` | `indoor_ui_actions._emit_panel_read`, once per CHOOSE action — i.e. once per APPEARANCE of the panel, not per tick. A `<card read>` is `{"index", "just_for_fun", "kind", "npc"/"cog"/"item"/…, "supported", "raw_lines", "location": {...}}` (`navigate_mission.card_read_detail`); **`raw_lines` is the OCR's own output and is the field that matters** — every card-reading bug so far has been visible there and nowhere else. This is the only record of a panel that read NOTHING, of a RETURN panel taken unparsed, and of the card that was ACCEPTED; a refusal covers the rest. |
 | `refusal` | see below | reader call sites in the loop. |
 
 `gags_spent` is asked of the `BattleReport` first and falls back to the battle
@@ -241,6 +242,7 @@ kept from the burst's first occurrence anyway. Wired today, all from
 | `gag_reader` | `page read failed` / `no stock parsed` / `tracks unread` | the error, or the silent track names |
 | `bot_init` | `survey failed` | the error |
 | `book_reset` | `location unresolved` | — |
+| `task_card` | the resolver's own reason (`building 'X' not found`, `street 'Y' is not graphed yet`, …) or `the card did not parse` / `the reader read it but marked it unsupported` | the whole card read, `card_read_detail` — **`raw_lines` above all**. From `navigate_mission._card_refusal`, one per offered card the run declined. Reason strings come straight from `ResolvedDestination.reason`, so they carry the building name and are NOT bounded coalescing keys; that is deliberate here, since a card is refused a handful of times per visit and the name IS the finding. |
 
 **Not observable from the loop today** (future work — each needs the reader or
 detector to publish its abstention, which is a change to a module the loop

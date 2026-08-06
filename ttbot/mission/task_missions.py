@@ -24,6 +24,15 @@ Leg shapes
   frame; the door leg is drive-through, so the ``WrongInteriorDetector`` exempts
   it (its black screen is the intended entry, not an accident).
 
+  The target is a :class:`~navigate_mission.DoorTarget`, which carries the
+  graph node when the hand graph has one AND the extracted approach point when
+  ``data/world/`` does, and resolves to the NODE in preference -- so a door
+  both sources know is driven exactly as it always was.  A door only the
+  extracted world knows (Toontown Central's Library and its neighbours, which
+  the playground graph never recorded) is driven to its point instead, and
+  carries no interior spawn table, so the visit stops on the doormat and the
+  indoor half is the user's.
+
   **The indoor half is two more missions, built later, not legs on this one.**
   Which interior the toon walked into cannot be known when the visit is
   planned: a street's buildings share a handful of layouts rather than having
@@ -90,6 +99,7 @@ from ttbot.navigation.graph_io import (
 from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     AnyLabelTarget,
+    DoorTarget,
     HomeTarget,
     LabelTarget,
     Leg,
@@ -327,6 +337,29 @@ def build_exit_mission(interior: str) -> Mission:
 # Fishing
 # ---------------------------------------------------------------------------
 
+def _door_target(dest: "tr.ResolvedDestination") -> DoorTarget:
+    """The resolved door as a leg target.
+
+    Carries the graph node when the hand graph has one AND the extracted
+    approach point when the world does, and :meth:`DoorTarget.resolve` prefers
+    the node -- so a door both sources know is driven byte-for-byte as it was,
+    and only a door the graph never recorded (the Toontown Central Library and
+    its neighbours) is driven off the point.
+    """
+    return DoorTarget(
+        building=dest.building or "",
+        node=dest.door_node,
+        point=tuple(dest.door_point) if dest.door_point else None,
+    )
+
+
+def _no_door(dest: "tr.ResolvedDestination", what: str) -> None:
+    """Refuse a door task that resolved to nowhere to stand."""
+    if dest.door_node is None and not dest.door_point:
+        raise UnsupportedTaskError(
+            f"{what} resolved without a door node or an extracted approach point")
+
+
 def _stand_leg(playground: str, node: Any, what: str) -> Leg:
     """Walk to a node in a playground and STOP on it.
 
@@ -499,8 +532,7 @@ def build_task_mission(
     # already in that coordinate frame, so there is no tunnel to take and no
     # playground approach leg -- just drive to the door.
     if dest.target_kind == tr.DOOR and street in PLAYGROUND_GRAPHS:
-        if dest.door_node is None:
-            raise UnsupportedTaskError("door task resolved without a door node")
+        _no_door(dest, "door task")
         # A toon out on a street still has to get back into the playground
         # before a playground door leg means anything -- by the book where it
         # can (see _return_leg), on foot otherwise.
@@ -509,11 +541,11 @@ def build_task_mission(
             if _playground_of(current_graph, graphs_path) == street:
                 approach = (_return_leg(current_graph, street),)
         mission = Mission(
-            name=f"task-visit-{dest.door_node}",
+            name=f"task-visit-{dest.door_node or dest.building}",
             legs=approach + (
                 Leg(
                     street,
-                    NodeTarget(dest.door_node, dest.building or ""),
+                    _door_target(dest),
                     drive_through=True,
                     # Playgrounds have no cogs, and toon nametags false-positive
                     # the detector (same reasoning as _PLAYGROUND_LEG).
@@ -573,16 +605,15 @@ def build_task_mission(
     prefix = _prefix(street, start_on_street, current_graph, graphs_path)
 
     if dest.target_kind == tr.DOOR:
-        if dest.door_node is None:
-            raise UnsupportedTaskError("visit task resolved without a door node")
+        _no_door(dest, "visit task")
         door_leg = Leg(
             street,
-            NodeTarget(dest.door_node, dest.building or ""),
+            _door_target(dest),
             drive_through=True,
             avoidance=True,
         )
         mission = Mission(
-            name=f"task-visit-{dest.door_node}",
+            name=f"task-visit-{dest.door_node or dest.building}",
             legs=prefix + (door_leg,),
             cycle_from=None,
         )

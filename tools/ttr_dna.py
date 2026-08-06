@@ -196,7 +196,10 @@ class Landmark:
     building_type: str
     pos: tuple
     heading: float
-    title: str
+    # What the SIGN says -- artwork, slogan and all, and empty for the seven
+    # cinemas whose name is painted into the texture.  It is NOT the building's
+    # name; that comes from the block number via ``tools/building_names.py``.
+    sign: str
     zone: int
 
 
@@ -226,11 +229,22 @@ class Scene:
 
 
 def _block_of(dna_id):
-    if dna_id and dna_id.startswith("tb") and ":" in dna_id:
-        head = dna_id.split(":", 1)[0][2:].rstrip("abcdefghijklmnopqrstuvwxyz")
-        if head.isdigit():
-            return int(head)
-    return -1
+    """The building BLOCK number out of a DNA element id, or -1.
+
+    Any letter prefix, not just ``tb``: a street's buildings are
+    ``tb1:toon_landmark_TT_A3`` but a playground's are
+    ``sz18:toon_landmark_TT_library``, and the number means the same thing in
+    both -- it is what ``DNAStorage.storeBlock`` is keyed on, and therefore the
+    only join between a door and the building NAME the game prints on a task
+    card (``tools/building_names.py``).  Reading ``sz`` as "no block" is why
+    the whole Toontown Central playground -- Library, Bank, School House, Toon
+    Hall, Clothing Shop, Pet Shop -- had no name and no route.
+    """
+    if not dna_id or ":" not in dna_id:
+        return -1
+    head = dna_id.split(":", 1)[0].lstrip("abcdefghijklmnopqrstuvwxyz")
+    head = head.rstrip("abcdefghijklmnopqrstuvwxyz")
+    return int(head) if head.isdigit() else -1
 
 
 def _zone(value, default):
@@ -289,7 +303,7 @@ def parse_scene(path: str) -> Scene:
                 scene.landmarks.append(Landmark(
                     block=_block_of(child.get("id")), code=child.get("code"),
                     building_type=child.get("type", ""), pos=_xyz(child),
-                    heading=_heading(child), title=_sign_text(child), zone=zone))
+                    heading=_heading(child), sign=_sign_text(child), zone=zone))
             elif tag == "flat_building":
                 scene.flats.append((_block_of(child.get("id")),
                                     float(child.get("width", 0)),

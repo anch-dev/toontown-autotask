@@ -8,12 +8,33 @@ shop DOOR (node id + building name), a COG spec to farm, a TUNNEL, or NONE.
 Resolution rules
 ----------------
 * **VISIT / DELIVER** -- ``task.location`` carries the street + building.  The
-  street is mapped to a graphs.json key; the building is fuzzy-matched
-  (task_vocab conventions) against that graph's door-node ``building`` names.  A
-  decisive match -> DOOR.  When the task has a building but no street, every
-  graphed street's doors are searched.  A delivery is a visit that happens to be
-  carrying something: the destination is the same door, and handing the item
-  over is part of the NPC conversation, which is the user's half either way.
+  street is mapped to a zone key; the building is fuzzy-matched (task_vocab
+  conventions) against the doors that zone is known to have.  A decisive match
+  -> DOOR.  When the task has a building but no street, every known zone's
+  doors are searched.  A delivery is a visit that happens to be carrying
+  something: the destination is the same door, and handing the item over is
+  part of the NPC conversation, which is the user's half either way.
+
+  **The door names come from the EXTRACTED WORLD first, the hand graph second**
+  (``data/world/<key>.json``, written by ``tools/extract_world.py`` from the
+  game's own building table -- see ``tools/building_names.py``).  The graph's
+  names are a human's typing against a shop sign and they are wrong in places
+  the card is not: "Monkey Tracks" for *Monkey Tricks*, "Shortle Cafe" for
+  *Chortle Cafe*, "Rubber Chicken Sandwhiches", and "Now Playing Steamboat
+  Willie" -- a marquee -- for the building the game calls *Toontown Playhouse*.
+  They are also INCOMPLETE: the Toontown Central playground hand-graphs two
+  doors, and the extraction names nine, which is what makes the Library, the
+  Bank, the School House, Toon Hall, the Clothing Shop and the Pet Shop
+  routable at all.  A graph door the extraction does not know is still searched
+  and still wins on its own merits, so nothing that resolved before stops
+  resolving.
+
+  A matched door carries BOTH a ``door_point`` (the extracted approach, which
+  is by construction somewhere the toon can stand) and, when the hand graph has
+  a node within :data:`DOOR_NODE_MATCH_UNITS` of it, that node.  The node is
+  what the indoor pipeline keys its spawn table on and what the door guard
+  whitelists, so it is kept wherever it exists; the point is what lets a door
+  with no node be driven to at all.
 * **DEFEAT_COG** -- if the task pins a street, use it; otherwise pick the best
   Toontown Central street for the cog's department from ``street_cog_spawns.json``
   (e.g. a Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.
@@ -45,7 +66,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ttbot.paths import GRAPHS_JSON, REPO_ROOT, SPAWNS_JSON
+from ttbot.paths import DATA, GRAPHS_JSON, REPO_ROOT, SPAWNS_JSON
 from typing import TYPE_CHECKING, Any, Optional
 
 from ttbot.tasks import task_vocab as vocab
@@ -149,6 +170,21 @@ PLAYGROUND_GRAPH_NAMES: dict[str, str] = {"ttc": "Toontown Central"}
 # The building a finished task is handed in at, as graphs.json names its door.
 TOON_HQ_BUILDING = "Toon HQ"
 
+# Where ``tools/extract_world.py`` writes its zones.  Kept local, and read with
+# plain ``json``, for the same reason PLAYGROUND_GRAPH_NAMES is kept local: the
+# resolver stays import-light.  ``world_region.WalkableRegion`` is the runtime
+# view of the same files and it rasterises the whole zone on construction --
+# several megabytes and a distance transform to answer "what is this door
+# called".
+WORLD_DIR = DATA / "world"
+
+# How far a hand-graphed door node may sit from an extracted door and still be
+# the same door.  Measured over every graphed Toontown Central zone: the worst
+# pairing is 7.1 units (Loopy Lane) and the medians are 1.4-3.0, so 25 is loose
+# enough to survive a re-graph and far tighter than the ~40-unit spacing
+# between neighbouring shop fronts.
+DOOR_NODE_MATCH_UNITS = 25.0
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -186,6 +222,10 @@ class ResolvedDestination:
     street: str | None = None          # graphs.json graph key (e.g. 'loopylane')
     street_name: str | None = None     # human street name ('Loopy Lane')
     door_node: Any | None = None       # graph node id for a DOOR target
+    # World coordinates to stand at, from the extracted door's approach point.
+    # Additive and independent of ``door_node``: a door the hand graph never
+    # recorded has a point and no node, and the leg is driven to the point.
+    door_point: tuple[float, float] | None = None
     building: str | None = None        # matched door building name
     cog_spec: CogSpec | None = None
     # DOCK: the board to stand on and the NPC who buys the bucket. Additive,
@@ -242,18 +282,142 @@ def _available_graphs(graphs_path: Path) -> set[str]:
 
 def _door_nodes(graphs_path: Path, name: str) -> list[tuple[Any, str]]:
     """(node_id, building) for every named (non-placeholder) door node."""
-    from ttbot.navigation.graph_io import load_graph
+    return [(node, building) for node, building, _pos in
+            _graph_doors(graphs_path, name)]
+
+
+_GRAPH_DOOR_CACHE: dict[tuple[str, float], dict[str, list]] = {}
+
+
+def _graph_doors(graphs_path: Path,
+                 name: str) -> list[tuple[Any, str, tuple[float, float] | None]]:
+    """(node_id, building, position) for every named door node in one graph.
+
+    Reads graphs.json ONCE per file mtime rather than once per zone per
+    resolve.  A search with no street pinned asks fifteen zones, each of which
+    was re-reading and re-parsing the whole 15-graph file through
+    ``graph_io.load_graph`` -- 15 ms a resolve, all of it the same parse.
+
+    Keyed on the modification time, not merely on the path, because
+    ``graphs.json`` is the user's live working data: Graph Studio rewrites it
+    while the bot is running, and a plain cache would serve doors that no
+    longer exist for the rest of the session.
+    """
+    path = Path(graphs_path)
     try:
-        graph = load_graph(Path(graphs_path), name)
-    except (OSError, ValueError):
+        key = (str(path), path.stat().st_mtime)
+    except OSError:
         return []
-    out: list[tuple[Any, str]] = []
-    for node, data in graph.nodes(data=True):
-        if data.get("type") != "door":
+    if key not in _GRAPH_DOOR_CACHE:
+        _GRAPH_DOOR_CACHE.clear()
+        _GRAPH_DOOR_CACHE[key] = {}
+    cache = _GRAPH_DOOR_CACHE[key]
+    if name not in cache:
+        from ttbot.navigation.graph_io import load_graph
+        try:
+            graph = load_graph(path, name)
+        except (OSError, ValueError):
+            cache[name] = []
+        else:
+            cache[name] = [
+                (node, data["building"],
+                 (float(data["pos"][0]), float(data["pos"][1]))
+                 if data.get("pos") else None)
+                for node, data in graph.nodes(data=True)
+                if data.get("type") == "door" and data.get("building")
+                and not _PLACEHOLDER.match(data["building"])
+            ]
+    return cache[name]
+
+
+_WORLD_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def _world_doors(key: str, world_dir: Path | str = WORLD_DIR) -> list[dict[str, Any]]:
+    """Named doors out of ``data/world/<key>.json``, or [] when there is none.
+
+    Read as plain JSON rather than through ``world_region``: this needs three
+    fields per door and that module builds an occupancy raster for the whole
+    zone.  Cached because a resolve searches every zone.
+    """
+    ck = f"{world_dir}|{key}"
+    if ck not in _WORLD_CACHE:
+        try:
+            data = json.loads(Path(world_dir, f"{key}.json").read_text(
+                encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        _WORLD_CACHE[ck] = [d for d in data.get("doors", ()) if d.get("building")]
+    return _WORLD_CACHE[ck]
+
+
+_WORLD_KEYS: dict[str, set[str]] = {}
+
+
+def _world_keys(world_dir: Path | str = WORLD_DIR) -> set[str]:
+    """Which zones have been extracted.  Cached: the directory is committed
+    data that only ``tools/extract_world.py`` writes, and it is offline."""
+    if str(world_dir) not in _WORLD_KEYS:
+        try:
+            keys = {p.stem for p in Path(world_dir).glob("*.json")}
+        except OSError:
+            keys = set()
+        _WORLD_KEYS[str(world_dir)] = keys
+    return _WORLD_KEYS[str(world_dir)]
+
+
+@dataclass(frozen=True)
+class _DoorCandidate:
+    """One door a card could be naming, however this repo happens to know it."""
+    name: str
+    node: Any | None = None
+    point: tuple[float, float] | None = None
+    from_world: bool = False
+
+
+def _door_candidates(graphs_path: Path, key: str,
+                     world_dir: Path | str = WORLD_DIR) -> list[_DoorCandidate]:
+    """Every door of one zone, extracted world first, hand graph for the rest.
+
+    The two are joined by POSITION -- an extracted door adopts the hand-graph
+    node within :data:`DOOR_NODE_MATCH_UNITS` of it -- because joining them by
+    name would defeat the point: the names disagree, and the extraction's is
+    the one the game prints.  A graph door no extracted door claimed is kept as
+    its own candidate, so a zone with no extracted world (every interior, and
+    any zone the extractor has not covered) resolves exactly as it always did.
+
+    The pairing is CLOSEST-PAIR-FIRST, not door-by-door in file order.  A
+    building can have two doors -- Toontown Central's Toon HQ has two, 19 units
+    apart -- and taking each door's nearest free node as it comes lets the
+    first one claim a node 19 units away that the second one is 1.5 units from.
+    """
+    graph_doors = _graph_doors(graphs_path, key)
+    world_doors = _world_doors(key, world_dir)
+
+    pairs = sorted(
+        (((pos[0] - door["x"]) ** 2 + (pos[1] - door["y"]) ** 2) ** 0.5, i, gnode)
+        for i, door in enumerate(world_doors)
+        for gnode, _building, pos in graph_doors
+        if pos is not None
+    )
+    adopted: dict[int, Any] = {}
+    claimed: set[Any] = set()
+    for dist, i, gnode in pairs:
+        if dist > DOOR_NODE_MATCH_UNITS:
+            break
+        if i in adopted or gnode in claimed:
             continue
-        building = data.get("building")
-        if building and not _PLACEHOLDER.match(building):
-            out.append((node, building))
+        adopted[i], _ = gnode, claimed.add(gnode)
+
+    out: list[_DoorCandidate] = []
+    for i, door in enumerate(world_doors):
+        approach = door.get("approach") or (door["x"], door["y"])
+        out.append(_DoorCandidate(name=door["building"], node=adopted.get(i),
+                                  point=(float(approach[0]), float(approach[1])),
+                                  from_world=True))
+    for gnode, building, _pos in graph_doors:
+        if gnode not in claimed:
+            out.append(_DoorCandidate(name=building, node=gnode))
     return out
 
 
@@ -275,6 +439,35 @@ def _fuzzy_best(text: str, candidates: list[str],
             return None, 0.0
         ratio = difflib.SequenceMatcher(None, text, got[0]).ratio() * 100.0
         return got[0], ratio
+
+
+def _ratio(text: str, other: str) -> float:
+    """task_vocab's similarity, one pair at a time (0-100)."""
+    try:
+        from rapidfuzz import fuzz
+        return float(fuzz.ratio(text, other))
+    except ImportError:
+        import difflib
+        return difflib.SequenceMatcher(None, text, other).ratio() * 100.0
+
+
+def _best_candidate(building: str, candidates: list[_DoorCandidate],
+                    cutoff: float = 78.0) -> tuple[_DoorCandidate | None, float]:
+    """Best door for a card's building name; the extracted name breaks ties.
+
+    Ties happen because a door is often known twice over -- once from the
+    extraction and once from a hand graph that agrees with it -- and preferring
+    the extracted one is what carries the approach point through.
+    """
+    best, best_score = None, 0.0
+    for cand in candidates:
+        score = _ratio(building, cand.name)
+        if score < cutoff:
+            continue
+        if best is None or score > best_score or (
+                score == best_score and cand.from_world and not best.from_world):
+            best, best_score = cand, score
+    return best, best_score
 
 
 def _dept_of(task: "Task") -> str | None:
@@ -335,36 +528,49 @@ def _unresolvable(kind: str, reason: str) -> ResolvedDestination:
     return ResolvedDestination(resolvable=False, target_kind=kind, reason=reason)
 
 
-def _resolve_visit(task: "Task", graphs_path: Path) -> ResolvedDestination:
+def _zone_display_name(key: str) -> str | None:
+    """Human name for a zone key -- a street's, or a playground's."""
+    return _street_name(key) or PLAYGROUND_GRAPH_NAMES.get(key)
+
+
+def _resolve_visit(task: "Task", graphs_path: Path,
+                   world_dir: Path | str = WORLD_DIR) -> ResolvedDestination:
     building = (task.location.building or "").strip()
     street = task.location.street
     available = _available_graphs(graphs_path)
+    known = available | _world_keys(world_dir)
 
     if not building:
         return _unresolvable(
             NONE, f"{task.kind or 'VISIT'} task has no building name to match")
 
-    # candidate streets to search: the pinned one, else every graphed street
+    # Candidate zones to search: the pinned street, else everything this repo
+    # knows the doors of -- graphed or extracted.  A playground key is in that
+    # set, which is what lets a card naming the Toontown Library resolve at all:
+    # such a card pins ``location.playground``, never a street.
     if street:
         key = graph_key(street)
-        if key not in available:
+        if key not in known:
             return ResolvedDestination(
                 resolvable=False, target_kind=DOOR, playground=_playground(street),
                 street=key, street_name=street,
                 reason=f"street '{street}' is not graphed yet")
         search = [(street, key)]
     else:
-        search = [(_street_name(k), k) for k in sorted(available)]
+        search = [(_zone_display_name(k), k) for k in sorted(known)]
 
-    best: tuple[float, str, Any, str, str] | None = None  # score,key,node,bldg,street
+    best: tuple[float, str, _DoorCandidate, str | None] | None = None
     for sname, key in search:
-        doors = _door_nodes(graphs_path, key)
-        match, score = _fuzzy_best(building, [b for _, b in doors])
-        if match is None:
+        cand, score = _best_candidate(
+            building, _door_candidates(graphs_path, key, world_dir))
+        if cand is None:
             continue
-        node = next(n for n, b in doors if b == match)
-        if best is None or score > best[0]:
-            best = (score, key, node, match, sname)
+        # Ties prefer a zone that is actually graphed: an extracted zone with no
+        # graph cannot be routed to yet, and refusing there while an equally
+        # good graphed match exists would be a regression for nothing.
+        if best is None or score > best[0] or (
+                score == best[0] and key in available and best[1] not in available):
+            best = (score, key, cand, sname)
 
     if best is None:
         where = f" on {street}" if street else ""
@@ -373,14 +579,18 @@ def _resolve_visit(task: "Task", graphs_path: Path) -> ResolvedDestination:
             street=graph_key(street) if street else None, street_name=street,
             reason=f"building '{building}' not found{where}")
 
-    _score, key, node, bldg, sname = best
+    score, key, cand, sname = best
+    where = _playground(sname) or PLAYGROUND_GRAPH_NAMES.get(key)
+    source = "extracted world" if cand.from_world else "hand graph"
     return ResolvedDestination(
-        resolvable=True, target_kind=DOOR, playground=_playground(sname),
-        street=key, street_name=sname, door_node=node, building=bldg,
-        reason=f"matched door '{bldg}' (fuzzy {_score:.0f})")
+        resolvable=True, target_kind=DOOR, playground=where,
+        street=key, street_name=sname or _zone_display_name(key),
+        door_node=cand.node, door_point=cand.point, building=cand.name,
+        reason=f"matched door '{cand.name}' ({source}, fuzzy {score:.0f})")
 
 
-def _resolve_complete(task: "Task", graphs_path: Path) -> ResolvedDestination:
+def _resolve_complete(task: "Task", graphs_path: Path,
+                      world_dir: Path | str = WORLD_DIR) -> ResolvedDestination:
     """A FINISHED task: drive to wherever it is handed in.
 
     The card's own "Return to:" block says where.  Two shapes exist:
@@ -401,7 +611,7 @@ def _resolve_complete(task: "Task", graphs_path: Path) -> ResolvedDestination:
     parks inside with controls off and acks once the toon walks back out.
     """
     if task.location.building:
-        dest = _resolve_visit(task, graphs_path)
+        dest = _resolve_visit(task, graphs_path, world_dir)
         if dest.resolvable:
             dest.reason = f"turn the finished task in at '{dest.building}'"
             return dest
@@ -426,9 +636,12 @@ def _resolve_complete(task: "Task", graphs_path: Path) -> ResolvedDestination:
             continue
         name = PLAYGROUND_GRAPH_NAMES[key]
         who = f" ({task.npc})" if task.npc else ""
+        hq = next((c for c in _door_candidates(graphs_path, key, world_dir)
+                   if c.node == node), None)
         return ResolvedDestination(
             resolvable=True, target_kind=DOOR, playground=name,
             street=key, street_name=name, door_node=node,
+            door_point=hq.point if hq else None,
             building=TOON_HQ_BUILDING,
             reason=f"turn the finished task in at {name}'s Toon HQ{who}")
     return _unresolvable(
@@ -645,7 +858,8 @@ def _street_name(key: str) -> str | None:
 
 def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
             spawns_path: Path | str = SPAWNS_JSON, *,
-            current_graph: str | None = None) -> ResolvedDestination:
+            current_graph: str | None = None,
+            world_dir: Path | str = WORLD_DIR) -> ResolvedDestination:
     """Resolve one Task into a :class:`ResolvedDestination`.
 
     ``current_graph`` (a graphs.json key -- ``CurrentArea.graph_key``) is only
@@ -659,7 +873,7 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     spawns_path = Path(spawns_path)
     kind = task.kind
     if kind in ("VISIT", "DELIVER"):
-        return _resolve_visit(task, graphs_path)
+        return _resolve_visit(task, graphs_path, world_dir)
     if kind in ("DEFEAT_COG", "WANTED", "RECOVER"):
         return _resolve_cog(task, graphs_path, spawns_path)
     if kind == "RECOVER_ACTIVITY":
@@ -667,5 +881,5 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":
-        return _resolve_complete(task, graphs_path)
+        return _resolve_complete(task, graphs_path, world_dir)
     return _unresolvable(NONE, f"unhandled task kind '{kind}'")

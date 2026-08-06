@@ -1,0 +1,16 @@
+{
+  "key": "loopylane",
+  "zone": 2200,
+  "kind": "street",
+  "hood": "TT",
+  "_comment": "Hand-cut slice of data/world/loopylane.json. Chortle Cafe is the case that matters: the hand graph spells it 'Shortle Cafe' 1.5 units away, so the extracted name must win AND the graph node must still be adopted.",
+  "doors": [
+    {"building": "Chortle Cafe", "block": 12, "interior_zone": 2712,
+     "x": -373.0, "y": -47.5, "approach": [-377.0, -47.5],
+     "npcs": ["Barista Bert"], "sign": "CHORTLE CAFE"},
+    {"building": "Jest for Laughs", "block": 48, "interior_zone": 2748,
+     "x": -313.0, "y": 87.5, "approach": [-317.0, 87.5],
+     "npcs": ["Chef Chuckles"], "sign": "Jest for laughs"}
+  ],
+  "tunnels": []
+}
