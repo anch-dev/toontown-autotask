@@ -544,14 +544,22 @@ class CoordinateReader:
         profile: str = DEFAULT_COORD_PROFILE,
     ) -> None:
         self.filter = FilterApplier("coord-detector").filters[0]
-        # `CoordDetectorOCR` builds the shipped detector for itself, which is
-        # what every non-mission caller (indoor_ui, the filter studio) wants.
-        # A run that asked for another profile swaps it here, in ONE place, so
+        # The run's reader is installed here UNCONDITIONALLY, in one place, so
         # the relocation search below and the fast path cannot end up asking
         # different detectors the same question.
+        #
+        # Unconditionally, and not "only when the profile is not the default",
+        # which is what this used to say: `CoordDetectorOCR.__init__` builds a
+        # bare `CoordinateDetector()`, whose own defaults are deliberately the
+        # SHIPPED ones (see the module -- `indoor_ui.coordinate_panel_score` is
+        # calibrated against them and must not be recalibrated by a flag it
+        # cannot see).  So the moment `DEFAULT_COORD_PROFILE` moved to `v2`,
+        # skipping the swap would have left every default run reading with the
+        # binary matcher while the flag, the manifest and the console all said
+        # otherwise -- the one bug shape that survives a test suite, because
+        # every test that names a profile passes.
         self.profile = profile
-        if profile != DEFAULT_COORD_PROFILE:
-            self.filter.detector = detector_for_profile(profile)
+        self.filter.detector = detector_for_profile(profile)
         crops = self.filter.config["crops"]
         self.default_roi = (
             min(crop["top_left"][0] for crop in crops),
@@ -1579,6 +1587,7 @@ class RunRecorder:
         graph_snapshots: dict[str, dict] | None = None,
         mission: str | None = None,
         panel_roi: tuple[int, int, int, int] | None = None,
+        coord_detector: str | None = None,
         coordinate_frame_size: tuple[int, int] = COORDINATE_FRAME_SIZE,
         queue_size: int = 32,
         frame_writer=None,
@@ -1601,6 +1610,12 @@ class RunRecorder:
         self.graph_snapshots = dict(graph_snapshots or {})
         self.mission = mission
         self.panel_roi = tuple(panel_roi) if panel_roi is not None else None
+        # WHICH F1 reader produced this recording's `coords` rows.  It used to
+        # be inferable from `argv` -- the flag was only ever passed to opt IN
+        # -- and stopped being so the day `v2` became the default, which is
+        # exactly when a recording from before and one from after start looking
+        # identical and comparing them stops meaning anything.
+        self.coord_detector = coord_detector
         self.coordinate_frame_size = tuple(coordinate_frame_size)
         self.clock = clock
         self.mode = "flight" if str(mode).lower() == "flight" else "full"
@@ -2192,6 +2207,7 @@ class RunRecorder:
             "mean_overhead_ms": round(self.mean_overhead_ms, 3),
             "git_rev": git_revision(),
             # ---- additive keys (absent in pre-flight-recorder manifests) ----
+            "coord_detector": self.coord_detector,
             "mode": self.mode,
             "event_schema": EVENT_SCHEMA_VERSION,
             "events_written": self.events_written,
@@ -2429,6 +2445,7 @@ def build_recorder(
     graph_snapshots: dict[str, dict] | None = None,
     mission: str | None = None,
     panel_roi: tuple[int, int, int, int] | None = None,
+    coord_detector: str | None = None,
     allow_flight: bool = False,
 ) -> RunRecorder | None:
     """Construct a RunRecorder from parsed args.
@@ -2463,6 +2480,7 @@ def build_recorder(
         graph_snapshots=graph_snapshots,
         mission=mission,
         panel_roi=panel_roi,
+        coord_detector=coord_detector,
         mode="flight" if flight else "full",
     )
     if flight:

@@ -86,7 +86,20 @@ COORD_DETECTOR_PROFILES = {
         "verify_row_keys": True,
     },
 }
-DEFAULT_COORD_PROFILE = "shipped"
+# **`v2` IS THE DEFAULT** (2026-08-06, after the live session in FM-79).
+# `--coord-detector shipped` restores the old reader for a run.
+#
+# What the constructor defaults do NOT do is follow it: a bare
+# `CoordinateDetector()` is still the shipped reader, because two callers build
+# one for a question that is not "where is the toon" and were calibrated
+# against its numbers -- `indoor_ui.coordinate_panel_score` (0.000 for every
+# speech balloon against 0.715/0.846/0.895 for thought bubbles, which is how a
+# balloon reader tells the F1 bubble apart) and the filter studio's
+# `CoordDetectorOCR`.  A profile is a property of a RUN's coordinate reading;
+# quietly recalibrating someone else's detector from a flag it cannot see is
+# how a fix becomes two bugs.  `CoordinateReader` installs the run's choice
+# explicitly, which is the seam that keeps both true.
+DEFAULT_COORD_PROFILE = "v2"
 
 
 def detector_for_profile(name: str, **overrides) -> "CoordinateDetector":

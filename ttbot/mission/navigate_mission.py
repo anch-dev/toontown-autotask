@@ -3623,11 +3623,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord-detector",
         choices=sorted(COORD_DETECTOR_PROFILES),
         default=DEFAULT_COORD_PROFILE,
-        help="which F1-panel reader to run. 'shipped' is the binary glyph "
-        "matcher every recording on disk was made with; 'v2' is the grey, "
-        "paper-aware, sub-pixel-aligned one plus the tolerant decimal anchor "
-        "(ttbot/perception/glyph_matcher.py). Offline A/B: "
-        "python -m tools.ab_coordinate_detector truth",
+        help="which F1-panel reader to run (default: %(default)s). 'v2' is the "
+        "grey, paper-aware, sub-pixel-aligned glyph matcher plus the tolerant "
+        "decimal anchor and the row-key check "
+        "(ttbot/perception/glyph_matcher.py, FM-76/77/79); 'shipped' restores "
+        "the binary matcher every recording before 2026-08-06 was made with. "
+        "Offline A/B: python -m tools.ab_coordinate_detector truth",
     )
     parser.add_argument(
         "--dead-reckoning",
@@ -4344,9 +4345,7 @@ def main() -> None:
         },
         mission=mission.name,
         panel_roi=perception.reader.roi,
-        # WHICH reader produced the coordinates is already on disk: the
-        # manifest records `argv`, so `--coord-detector v2` is in it verbatim.
-        # `build_recorder` takes a fixed keyword set, not **kwargs.
+        coord_detector=perception.reader.profile,
         # Flight recording is ON unless --record asked for full frames or
         # --no-flight-record turned it off.  `build_recorder` also publishes
         # the result via `street_runtime.set_active_recorder`, which is how

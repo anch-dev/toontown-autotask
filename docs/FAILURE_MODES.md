@@ -28,7 +28,7 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
-## FM-79: the ROI's TOP edge ate the x row, and the pose shifted up a key for 56 straight ticks — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+## FM-79: the ROI's TOP edge ate the x row, and the pose shifted up a key for 56 straight ticks — FIXED 2026-08-06
 
 **Found LIVE**, in the first watched run of `--coord-detector v2`, driving into
 a Loopy Lane tunnel. `recordings/20260806-150210-flight` tick 1663: the panel
@@ -89,7 +89,7 @@ FM-42's "structure found, value refused" and holds the ROI where it is.
 relocation search. It would be right when the window is genuinely misplaced and
 wrong for the transient tunnel case, and nothing on disk separates the two yet.
 
-## FM-77: a decimal point that rasterised 4x2 DROPPED its row, and every row below moved up a key — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+## FM-77: a decimal point that rasterised 4x2 DROPPED its row, and every row below moved up a key — FIXED 2026-08-06
 
 `recordings/20260805-150731-flight/rec_81075765.jpg` (eval tag **A00**) reads
 `(-106.507 / -27.247 / -1.422) H: 200.519` in crisp 15-px ink. The shipped
@@ -126,7 +126,7 @@ else. `tests/test_glyph_matcher.py::DroppedRowTests` pins the frame, and
 attributes the fix to the anchor alone (the shipped glyph matcher reads every
 digit on it correctly once the row is registered at all).
 
-## FM-76: a plainly legible row refused on a 0.008 margin — for 284 ticks, then the run teleported home — MITIGATED 2026-08-06 (behind `--coord-detector v2`)
+## FM-76: a plainly legible row refused on a 0.008 margin — for 284 ticks, then the run teleported home — FIXED 2026-08-06
 
 **The user's report: "coordinates lost while I can clearly see them in the
 dashboard, along with their detection outlines."** That is exactly what this
@@ -199,11 +199,13 @@ closes against the bowl at HUD sizes. A quarter of all sixes is not a
 tie-break. (The shipped matcher blends that same count in at weight 0.15, which
 is where its own 6/8 confusions come from.)
 
-**Off by default.** `--coord-detector v2` opts a run in; `shipped` is what
-every recording on disk was made with and stays the default until the A/B has
-been watched live. `tools/ab_coordinate_detector.py` runs all of the above
-offline (`truth`, `replay`, `calibrate`, and `--isolate` to move one knob at a
-time). **Nothing here has run live.**
+**It is the default** as of 2026-08-06, after the watched session in FM-79
+(three door-to-door VISITs and a won cog battle; on the runs' own telemetry,
+driving ticks with x or y blank while the panel was found **32.9% -> 6.4%**).
+`--coord-detector shipped` restores the old reader per run, and which one made
+a recording is `coord_detector` in its manifest.
+`tools/ab_coordinate_detector.py` runs all of the above offline (`truth`,
+`replay`, `calibrate`, and `--isolate` to move one knob at a time).
 
 ## FM-75: the CLIENT froze, and the escape from a frozen client is the one thing a frozen client hides — MITIGATED 2026-08-06
 

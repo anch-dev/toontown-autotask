@@ -980,17 +980,47 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         # RELOCATE_EVERY_S, so the clock must have advanced between searches.
         self.assertLessEqual(reader._last_search - searches[0], 2.0)
 
-    def test_one_parsed_row_holds_the_window(self) -> None:
+    def test_one_refused_row_holds_the_window(self) -> None:
         # A row rejected for its own reasons -- a weak glyph (FM-4), an
         # unclassifiable sign (FM-42) -- is not evidence the window is in the
         # wrong place, and moving it on that would chase OCR noise.
+        #
+        # The fixture nicks ONE DIGIT out of the y row, which is what "refused"
+        # means: all four rows are still there and still register, and only y's
+        # value is lost. It used to erase the x and y rows outright, which is a
+        # different failure entirely (the rows are GONE, so the ones below move
+        # up a key) and is now covered by the test below.
+        reader = self.reader()
+        partial = self.normal.copy()
+        partial[98:121, 470:486] = (70, 130, 190)
+        result = self.pump(reader, partial, 30)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertEqual(result.lines[1], "", "y should be refused, not read")
+        self.assertEqual(len(result.baselines), 4, "the row still registers")
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+
+    def test_rows_lost_off_the_top_are_refused_not_re_keyed(self) -> None:
+        """FM-79: a window holding only the panel's LOWER rows reads a shift.
+
+        Erasing x and y leaves z and h, and keys are assigned top-down, so the
+        old reader published `x = 4.025` (z's value) and `y = 66.0` (h's) --
+        a complete, plausible, wrong pose that nothing downstream can refuse.
+        The default reader now checks the panel's own labels: the row that
+        CLOSES with `)` is z and must sit at index 2, and here it is at 0.
+        """
         reader = self.reader()
         partial = self.normal.copy()
         partial[78:120, 411:537] = (70, 130, 190)   # erase the x and y rows
         result = self.pump(reader, partial, 30)
-        self.assertTrue(result.coordinates)
-        self.assertEqual(reader.relocations, 0)
-        self.assertEqual(reader.roi, reader.default_roi)
+        self.assertEqual(result.coordinates, {})
+        # Refused, not blind: the structure is still reported, so this behaves
+        # like any other refused row and does not by itself move the window.
+        self.assertEqual(len(result.baselines), 2)
+
+        # ...and the shipped reader is still the shipped reader.
+        old = self.reader(profile="shipped")
+        self.assertEqual(self.pump(old, partial, 30).coordinates.get("x"), 4.025)
 
     def test_it_comes_home_when_the_panel_does(self) -> None:
         # The calibrated ROI is always among the candidates, so a camera that

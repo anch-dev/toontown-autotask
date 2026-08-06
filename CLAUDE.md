@@ -264,11 +264,28 @@ Perception → planning → keys, one tick at a time:
   shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
   camera pulled back) before anyone chooses between rendering the digit bank
   down to 9 px and upscaling behind a margin test.
-  **THE READER HAS A SECOND IMPLEMENTATION AND IT IS OFF BY DEFAULT** —
-  `--coord-detector v2`, 2026-08-06, `ttbot/perception/glyph_matcher.py`,
-  docs/COORDINATE_DETECTOR.md "Two readers". Only step 6 differs (*which digit
-  is this*); the ROI, the thresholding, the baselines, the anchors, FM-42's
-  sign window, FM-69's descent rule and FM-59's keying are one code path.
+  **THE READER WAS REPLACED AND THE NEW ONE IS THE DEFAULT** (2026-08-06,
+  `ttbot/perception/glyph_matcher.py`, docs/COORDINATE_DETECTOR.md "Two
+  readers"; `--coord-detector shipped` restores the old one per run). Only the
+  *which digit is this* step differs; the ROI, the thresholding, the
+  baselines, the anchors, FM-42's sign window and FM-69's descent rule are one
+  code path.
+  **Two things deliberately do NOT follow the default and both are
+  load-bearing.** A bare `CoordinateDetector()` is still the SHIPPED reader,
+  because `indoor_ui.coordinate_panel_score` and the filter studio build one
+  for a different question (is this white blob the F1 bubble or a speech
+  balloon?) and were calibrated on its numbers — a profile is a property of a
+  RUN, and recalibrating someone else's detector from a flag it cannot see is
+  how one fix becomes two bugs. And `CoordinateReader` installs the run's
+  profile UNCONDITIONALLY rather than "only when it differs from the default":
+  the latter was harmless while the default matched what `CoordDetectorOCR`
+  builds for itself and would have become a silent lie the moment the default
+  moved — every run reading with the binary matcher while the flag, the
+  manifest and the console all said `v2`. Every test that names a profile
+  passes straight through that bug, which is why the regression test names the
+  DEFAULT. Which reader wrote a recording is now `coord_detector` in its
+  manifest; `argv` answered it only while the flag was the thing you passed to
+  opt IN.
   **The user's report was "coordinates lost while I can clearly see them in
   the dashboard, along with their detection outlines", and that is exactly
   what FM-76 is**: the shipped matcher normalises a THRESHOLDED glyph onto a
@@ -348,9 +365,12 @@ Perception → planning → keys, one tick at a time:
   **32.9% -> 6.4%**, COORDINATES LOST with the panel on screen **6.7% -> 3.0%**,
   ticks on the dead-reckoning bridge **14.6% -> 7.2%**. **The cost did not
   surface**: 26-30 fps against the 30 cap and `bot` 6.8-10.3 ms, the same band
-  the shipped reader runs in. `shipped` is still the default — one session is
-  not fishing, is not an interior other than `indoor1`, and did not get a
-  second cog defeat);
+  the shipped reader runs in. On that evidence it became the DEFAULT the same
+  day; what the session did NOT cover is the list to watch, and
+  `--coord-detector shipped` is the fallback for any of it — fishing (the
+  dock's low camera), an interior other than `indoor1`, a playground leg, and
+  the second cog defeat plus the book VERIFY trip that the server outage cut
+  short);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -1900,18 +1920,19 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
-000. **`--coord-detector v2` has had its watched run and it held; what is left
-   is COVERAGE, not doubt** (2026-08-06, FM-76/77/79,
-   docs/COORDINATE_DETECTOR.md). Live: three door-to-door VISITs and a won cog
-   battle with a gag-shop detour, x-or-y blank on driving ticks **32.9% ->
-   6.4%**, LOST-with-the-panel-on-screen **6.7% -> 3.0%**, and the cost never
-   surfaced (26-30 fps, `bot` 6.8-10.3 ms — the shipped reader's own band).
-   The session also FOUND a bug, FM-79, which is now fixed and tested. What
-   the session did not cover is the list to work through before making it the
-   default: **fishing** (`--fishing-live`, where the panel is read from the
-   dock's low camera), **an interior other than `indoor1`**, a **second cog
-   defeat and the book VERIFY trip** (a TTR server outage ended the run first),
-   and any **playground** leg. Each is one injected task.
+000. **`v2` is the coordinate reader now; what is left is COVERAGE, not doubt**
+   (2026-08-06, FM-76/77/79, docs/COORDINATE_DETECTOR.md). Live: three
+   door-to-door VISITs and a won cog battle with a gag-shop detour, x-or-y
+   blank on driving ticks **32.9% -> 6.4%**, LOST-with-the-panel-on-screen
+   **6.7% -> 3.0%**, and the cost never surfaced (26-30 fps, `bot`
+   6.8-10.3 ms — the shipped reader's own band). The session also FOUND a bug,
+   FM-79, now fixed and tested. Four things it did NOT exercise, each one
+   injected task, and `--coord-detector shipped` is the fallback if any of
+   them misbehaves: **fishing** (`--fishing-live`, where the panel is read
+   from the dock's low camera and the FM-70 small-bubble case lives),
+   **an interior other than `indoor1`**, a **playground** leg, and the
+   **second cog defeat plus the book VERIFY trip** that a TTR server outage
+   cut short.
 
 00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
    2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot

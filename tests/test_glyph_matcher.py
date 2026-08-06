@@ -40,21 +40,29 @@ def read(name: str, roi, detector):
 
 
 class ProfileTests(unittest.TestCase):
-    """The switch itself: shipped must stay shipped."""
+    """The switch itself, and the two things that must NOT move with it."""
 
-    def test_default_profile_is_the_shipped_reader(self) -> None:
-        self.assertEqual(DEFAULT_COORD_PROFILE, "shipped")
+    def test_v2_is_the_default_profile(self) -> None:
+        self.assertEqual(DEFAULT_COORD_PROFILE, "v2")
+
+    def test_shipped_still_reproduces_the_old_reader_exactly(self) -> None:
         detector = detector_for_profile("shipped")
         self.assertEqual(detector.matcher, "binary")
         self.assertEqual(detector.decimal_aspect, DECIMAL_ASPECT)
+        self.assertFalse(detector.verify_row_keys)
+        self.assertEqual(detector.minimum_score, 0.28)
+        self.assertEqual(detector.minimum_margin, 0.015)
 
-    def test_a_bare_detector_is_the_shipped_one(self) -> None:
-        # Every caller that does not know about profiles -- indoor_ui, the
-        # filter studio, the CLI -- must keep the behaviour it was calibrated
-        # against.
+    def test_a_bare_detector_does_NOT_follow_the_default(self) -> None:
+        # `indoor_ui.coordinate_panel_score` and the filter studio build one of
+        # these for a question that is not "where is the toon", and both were
+        # calibrated on the shipped numbers. A profile is a property of a RUN;
+        # recalibrating someone else's detector from a flag it cannot see is
+        # how one fix becomes two bugs.
         detector = CoordinateDetector()
         self.assertEqual(detector.matcher, "binary")
         self.assertEqual(detector.decimal_aspect, DECIMAL_ASPECT)
+        self.assertFalse(detector.verify_row_keys)
         self.assertEqual(detector.minimum_score, 0.28)
         self.assertEqual(detector.minimum_margin, 0.015)
 
@@ -79,6 +87,46 @@ class ProfileTests(unittest.TestCase):
 
     def test_profiles_are_the_cli_choices(self) -> None:
         self.assertEqual(sorted(COORD_DETECTOR_PROFILES), ["shipped", "v2"])
+
+
+class ReaderInstallsItsProfileTests(unittest.TestCase):
+    """The run's reader must be the one the run ASKED for -- including the default.
+
+    `CoordinateReader` used to swap the detector only when the profile differed
+    from `DEFAULT_COORD_PROFILE`, which was harmless while the default matched
+    what `CoordDetectorOCR` builds for itself and became a silent lie the
+    moment the default moved: every default run would have read with the binary
+    matcher while the flag, the manifest and the console all said `v2`.  Every
+    test that names a profile explicitly still passes through that bug, so this
+    is the one that has to name the DEFAULT.
+    """
+
+    def test_the_default_run_really_gets_v2(self) -> None:
+        from ttbot.mission.street_runtime import CoordinateReader
+
+        reader = CoordinateReader()
+        self.assertEqual(reader.profile, DEFAULT_COORD_PROFILE)
+        self.assertEqual(reader.filter.detector.matcher, "grey")
+        self.assertTrue(reader.filter.detector.verify_row_keys)
+
+    def test_asking_for_shipped_gets_the_old_reader(self) -> None:
+        from ttbot.mission.street_runtime import CoordinateReader
+
+        reader = CoordinateReader(profile="shipped")
+        self.assertEqual(reader.filter.detector.matcher, "binary")
+        self.assertFalse(reader.filter.detector.verify_row_keys)
+
+    def test_the_reader_reads_the_live_fixture_by_default(self) -> None:
+        # End to end through the seam: the frame from FM-76 whose x row the
+        # shipped matcher refuses. A default reader must now return it.
+        from ttbot.mission.street_runtime import CoordinateReader
+
+        image = cv.imread(
+            str(FIXTURES / "fm76_thin_margin_refuses_a_legible_row.png")
+        )
+        self.assertIsNotNone(image)
+        _, result = CoordinateReader().read(image)
+        self.assertEqual(result.coordinates.get("x"), -390.741)
 
 
 class ThinMarginTests(unittest.TestCase):

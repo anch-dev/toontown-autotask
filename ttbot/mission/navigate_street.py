@@ -239,8 +239,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord-detector",
         choices=sorted(COORD_DETECTOR_PROFILES),
         default=DEFAULT_COORD_PROFILE,
-        help="which F1-panel reader to run ('v2' is the grey glyph matcher; "
-        "see navigate_mission --help and tools/ab_coordinate_detector.py)",
+        help="which F1-panel reader to run (default: %(default)s; 'shipped' "
+        "restores the pre-2026-08-06 binary glyph matcher -- see "
+        "navigate_mission --help and tools/ab_coordinate_detector.py)",
     )
     add_record_arguments(parser)
     return parser
@@ -332,6 +333,7 @@ def main() -> None:
         # geometry for the gap planner's SteeringContext.
         graph_snapshots={args.street: serialise_graph(graph)},
         panel_roi=perception.reader.roi,
+        coord_detector=perception.reader.profile,
     )
     # World-space keep-out around every non-target shop door (recording
     # 20260722-110407: a doormat auto-opened and pulled the toon inside).

@@ -32,20 +32,38 @@ The debug image labels every matched glyph. To run the regression tests:
 .\venv\Scripts\python.exe -m unittest tests/test_coordinate_detector.py
 ```
 
-## Two readers: `--coord-detector shipped | v2`
+## Two readers: `--coord-detector v2 | shipped`
 
-Step 6 above — *which digit is this* — has a second implementation, off by
-default, selected per run with `--coord-detector v2` on `navigate_mission` and
-`navigate_street`. Everything else is shared: the ROI, the thresholding, the
-row baselines, the decimal anchors, FM-42's sign window, FM-69's descent rule
-and FM-59's row keying are one code path with one behaviour.
+Step 6 above — *which digit is this* — has a second implementation, and since
+2026-08-06 **it is the default**. `--coord-detector shipped` restores the old
+reader for a run, on `navigate_mission` and `navigate_street`. Everything else
+is shared: the ROI, the thresholding, the row baselines, the decimal anchors,
+FM-42's sign window and FM-69's descent rule are one code path.
 
-| | `shipped` (default) | `v2` |
+Two things deliberately did NOT follow the default, and both are load-bearing.
+**A bare `CoordinateDetector()` is still the shipped reader** — `indoor_ui.coordinate_panel_score`
+and the filter studio's `CoordDetectorOCR` build one for a question that is not
+"where is the toon" (is this white blob the F1 bubble or a speech balloon?) and
+were calibrated on its numbers; a profile is a property of a RUN, and quietly
+recalibrating someone else's detector from a flag it cannot see is how one fix
+becomes two bugs. And **`CoordinateReader` installs the run's profile
+unconditionally**, not only when it differs from the default — it used to do
+the latter, which was harmless while the default matched what
+`CoordDetectorOCR` builds and would have become a silent lie the moment the
+default moved: every run reading with the binary matcher while the flag, the
+manifest and the console all said `v2`. Every test that names a profile passes
+through that bug, so `ReaderInstallsItsProfileTests` names the DEFAULT.
+
+Which reader made a recording is in its manifest as `coord_detector` (it used
+to be inferable from `argv`, and stopped being so the day the flag became the
+thing you pass to opt OUT).
+
+| | `v2` (default) | `shipped` |
 |---|---|---|
-| glyph matcher | binary mask on a 40x40 canvas, blend of correlation+IoU / aspect / fill / hole count | grey ink **and the paper around it**, template slid over the crop, Pearson correlation (`ttbot/perception/glyph_matcher.py`) |
-| decimal anchor aspect | 0.45..1.8 | 0.40..2.4 |
-| row keys | assigned top-down, always | checked against the panel's own `(` and `)` |
-| per detect, 800x600 | ~2.1 ms | ~2.9 ms |
+| glyph matcher | grey ink **and the paper around it**, template slid over the crop, Pearson correlation (`ttbot/perception/glyph_matcher.py`) | binary mask on a 40x40 canvas, blend of correlation+IoU / aspect / fill / hole count |
+| decimal anchor aspect | 0.40..2.4 | 0.45..1.8 |
+| row keys | checked against the panel's own `(` and `)` | assigned top-down, always |
+| per detect, 800x600 | ~2.9 ms | ~2.1 ms |
 
 ### Why
 
@@ -134,9 +152,10 @@ recordings do not contain.
 
 ### What is still open
 
-- **One session, and it did not cover everything.** No fishing, no indoor
-  interiors other than `indoor1`, and the server died before a second cog
-  defeat. `shipped` is still the default.
+- **The live session did not cover everything**, and `--coord-detector shipped`
+  is the fallback if any of it misbehaves: no fishing (the dock's low camera),
+  no indoor interior other than `indoor1`, no playground leg, and a TTR server
+  outage ended the run before a second cog defeat and the book VERIFY trip.
 - The one remaining `v2` error on the hand-read set is a 6-vs-8 at 12 px of
   ink, worth 2 degrees of heading. Splitting that pair needs something the
   correlation does not have; hole counting was tried and rejected (17 of 68
