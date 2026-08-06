@@ -21,13 +21,16 @@ from pathlib import Path
 from ttbot.paths import GRAPHS_JSON
 
 import numpy as np
-import pyautogui as pg
 import win32api
 import win32con
 import cv2 as cv
 
 from ttbot.capture.apply_filter import FilterApplier
-from ttbot.capture.dxcam_capture import DXCamCapture
+from ttbot.capture.backends import BACKENDS, DEFAULT_BACKEND, create_capture
+from ttbot.input import backends as input_backends
+from ttbot.input.backends import create_input
+from ttbot.input.backends import BACKENDS as INPUT_BACKENDS
+from ttbot.input.backends import DEFAULT_BACKEND as DEFAULT_INPUT_BACKEND
 from ttbot.navigation.graph_io import load_graph
 from ttbot.navigation.navigation import ControlCommand, GraphPlanner, PathFollower
 from ttbot.dashboard.navigation_visualizer import GraphVisualizer
@@ -40,21 +43,31 @@ def circular_mean(values: list[float]) -> float:
 
 
 class KeyController:
-    def __init__(self, *, enabled: bool) -> None:
+    def __init__(self, *, enabled: bool, input=None) -> None:
         self.enabled = enabled
         self.state = {"up": False, "left": False, "right": False}
+        self._input = input
+
+    @property
+    def input(self):
+        """The process's input backend, resolved late (see street_runtime)."""
+        return self._input if self._input is not None else input_backends.current()
 
     def _set(self, key: str, pressed: bool) -> None:
         if self.state[key] == pressed:
             # F1 refresh can clear Toontown's internal held-key state. Re-send
             # KEYDOWN after every refresh even when our desired state did not
-            # change.
+            # change -- and the posted backend needs it for a second reason:
+            # the game releases every held button on WM_KILLFOCUS.
             if pressed and self.enabled:
-                pg.keyDown(key)
+                self.input.key_down(key, repeat=True)
             return
         self.state[key] = pressed
         if self.enabled:
-            (pg.keyDown if pressed else pg.keyUp)(key)
+            if pressed:
+                self.input.key_down(key)
+            else:
+                self.input.key_up(key)
 
     def apply(self, command: ControlCommand) -> None:
         self._set("up", command.forward)
@@ -96,6 +109,33 @@ def main() -> None:
     target.add_argument("--node", type=int)
     parser.add_argument("--graph", type=Path, default=GRAPHS_JSON)
     parser.add_argument("--window", default="Toontown Rewritten")
+    parser.add_argument(
+        "--capture-backend",
+        choices=BACKENDS,
+        default=DEFAULT_BACKEND,
+        help=(
+            "how to read the screen (default: %(default)s). 'wgc' reads the "
+            "game window's own frames and keeps working with other windows on "
+            "top of it; 'dxcam' duplicates a rectangle of the desktop and goes "
+            "blind when anything covers the game. Neither can read a MINIMISED "
+            "window"
+        ),
+    )
+    parser.add_argument(
+        "--input-backend",
+        choices=INPUT_BACKENDS,
+        default=DEFAULT_INPUT_BACKEND,
+        help=(
+            "how synthetic keys and clicks reach the game (default: "
+            "%(default)s). 'posted' addresses the game's window directly, so "
+            "the run never has to hold the foreground and you can use the "
+            "computer while it plays; 'foreground' is pyautogui, which lands "
+            "in whatever window has focus and is what every run before "
+            "2026-08-06 used. With 'posted', keep the MOUSE off the game "
+            "window: real pointer motion still reaches it and can move the "
+            "click target out from under a click"
+        ),
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--f1-settle",
@@ -120,7 +160,12 @@ def main() -> None:
     graph = load_graph(args.graph, "ttc")
     planner = GraphPlanner(graph)
     visualizer = None if args.no_visualization else GraphVisualizer(graph)
-    capture = DXCamCapture(args.window)
+    capture = create_capture(args.capture_backend, args.window)
+    # One backend per PROCESS: a run that posted its arrow keys and
+    # clicked with pyautogui would drive a background window and click
+    # at the foreground. Installed here because it needs the hwnd.
+    input_backends.install(create_input(
+        args.input_backend, capture.hwnd, dry_run=args.dry_run))
     detector = FilterApplier("coord-detector")
     controller = KeyController(enabled=not args.dry_run)
     heading_cache = HeadingCache()
@@ -144,13 +189,12 @@ def main() -> None:
         print(f"Starting in {remaining}...")
         time.sleep(1)
 
-    pg.PAUSE = 0
     frame_period = 1.0 / max(args.fps, 1.0)
     try:
         while not escape_pressed():
             started = time.perf_counter()
             if not args.no_f1_refresh:
-                pg.press("f1")
+                input_backends.current().press("f1")
                 if args.f1_settle > 0:
                     time.sleep(args.f1_settle)
             frame = capture.get_screenshot()

@@ -58,6 +58,145 @@ No memory reading or injection, ever.
 
 Perception → planning → keys, one tick at a time:
 
+- **Capture is BACKGROUND-CAPABLE and that is the default** (2026-08-06,
+  `--capture-backend dxcam` restores the old path). `ttbot/capture/wgc_capture.py`
+  binds Windows.Graphics.Capture to the game's HWND instead of duplicating a
+  rectangle of the desktop, and the difference is the whole feature: duplication
+  returns the COMPOSITED desktop, so a window with anything on top of it is
+  simply not in the output. Measured live over 5 s phases, distinct frames/s:
+  covered by another window, dxcam **24.5 → 0.6 → 24.8** against WGC
+  **25.1 → 38.7 → 26.2**; end-to-end through the real `CoordinateReader`
+  (`tools/probe_capture_backends.py`), coordinate reads while covered are
+  **42/42** on WGC and **0/43** on dxcam. It is also cheaper — iGPU 3D over an
+  idle 17.6%: dxcam **+10.7** points, WGC **+4.2**; our own CPU 9.8% of a core
+  → 4.7%, because frames are PUSHED and there is no polling loop; ~52 delivered
+  a second where duplication only ever exposed ~30.
+  **FOCUS was never what blinded it, OCCLUSION was** — TTR does not throttle
+  when unfocused (26.0 f/s unfocused against 25.1 focused), which contradicts
+  docs/PERF_HANDOFF.md §1 and is why the old note should not be trusted.
+  Three things are load-bearing. **A MINIMISED window presents nothing**:
+  frames keep arriving ~1.5 s into the minimise animation and then stop dead,
+  so covered / behind the editor / dragged half off-screen are all fine and
+  iconified is not — and serving the last frame forever looks exactly like an
+  OCR failure, so `_note_if_starved` says so once rather than letting the
+  coords watchdog escalate into a reset that cannot help. **DPI awareness is
+  not optional and is easy to lose**: the frame arrives in PHYSICAL pixels
+  while an unaware process is told the game's 822x656 window is 548x437, and
+  the dxcam path never had to think about it because `import dxcam` calls
+  `SetProcessDpiAwareness(2)` as an import side effect (`dxcam/core/output.py`)
+  — this module imports no dxcam, so it asks for itself, before it reads a
+  rectangle. And **the client crop is DERIVED, not assumed**: WGC hands back
+  the window's DWM *extended frame bounds*, which is not `GetWindowRect` (rect
+  (0,0,822,656) against bounds (9,0,813,647), so assuming the rect puts every
+  crop 9 px out), and `ClientToScreen` against that origin reproduces dxcam's
+  hardcoded 11 px border / 45 px titlebar exactly — which are right for this
+  window at 150% scaling and a coincidence anywhere else. A resize changes the
+  frame SHAPE, so the crop is re-derived on a shape change, where dxcam's
+  fixed-at-construction region would keep returning stale pixels.
+  `ttbot/capture/backends.py` is the one place the name is spelled, and the
+  imports there stay lazy for the DPI side effect above.
+  `ttbot/capture/window_focus.py` holds `focus_window` / `is_window_foreground`
+  (incl. the stray-ALT foreground workaround) for both backends.
+- **INPUT is POSTED at the window, and that is the default** (2026-08-06,
+  `--input-backend foreground` restores pyautogui). `ttbot/input/posted_input.py`
+  sends `WM_KEYDOWN` / `WM_LBUTTONDOWN` to the game's HWND instead of
+  synthesising at the device level, so the foreground is free and the bot stops
+  taking over the machine. `ttbot/input/foreground_input.py` is the old path,
+  `ttbot/input/backends.py` picks and HOLDS the one this process uses — a
+  module-level install, because "where does input land" is a property of the
+  process and a run that posted its arrows while clicking with pyautogui would
+  drive a background window and click at the foreground.
+  **Why it works here specifically**: `TTREngine64.exe` imports `USER32` and
+  `OPENGL32` and no `dinput8`/`dxgi`/raw input, so every key and click arrives
+  through the window procedure, and Panda3D's `WinGraphicsWindow::window_proc`
+  reads `wparam` for keys and `lParam` for the pointer with **no focus test
+  anywhere**. Measured live with another window holding the foreground: posting
+  F9 (TTR's screenshot bind) wrote a PNG while `pyautogui.press("f9")` did
+  nothing — a filesystem side effect, so nothing was inferred from pixels; a
+  held arrow key turned the toon **77°** each way, read off the F1 panel; and a
+  posted click opened and closed the Shticker book twice over
+  (`tools/probe_input_backends.py` runs all four checks in ~90 s).
+  **A BARE MOVE IS NOT RELIABLE AND A BUTTON MESSAGE IS**, and knowing which is
+  which is the difference between this working and quietly not. Hovering the
+  book icon: real cursor OFF the window, delta **0.000**; real cursor ON it,
+  **25.442**; clicks with the cursor off, 2 of 2 toggles. So a posted
+  `WM_MOUSEMOVE` only reaches Panda3D's mouse watcher while the physical
+  pointer is inside the client area — once `WM_MOUSELEAVE` says it left, posted
+  motion does not bring it back — while a posted BUTTON works either way,
+  because Panda3D takes the press position out of that message's own `lParam`.
+  Hence `click` never trusts the moves it posts first, and `mouse_down`
+  re-asserts the point: `move_to` then `mouse_down` is how the fishing cast
+  BEGINS, and it would otherwise press wherever the game's pointer already was.
+  What genuinely does not work is a pure hover — `move_to` alone, which the bot
+  uses only to PARK the pointer off a button it just clicked. That is a no-op
+  here and harmlessly so: **FM-46 is dead**, because it was the OS cursor
+  graphic covering a button and a WGC capture with `cursor_capture=False` has
+  no cursor in it at all.
+  **The real cursor still wins while it is over the game window**, the other
+  way round: Windows keeps delivering genuine motion, which interleaves with
+  the posted messages and can move the watcher out from under a click between
+  the move and the press — that is how the first two live click tests failed,
+  before the cursor was parked. The precondition is that the pointer belongs
+  somewhere else, which in the background case it is by definition.
+  Three seams are load-bearing. **The F1 gate had to learn the difference**:
+  `Perception._keys_land` gated on `capture.is_foreground`, and keeping that
+  would have suppressed the coordinate refresh for exactly the state the
+  feature exists for AND told dead reckoning the keys were not landing while
+  the toon drove on — so the gate is now the run's `foreground_only` preference
+  AND `backend.needs_foreground`. **Coordinates stay SCREEN coordinates** in
+  every backend method, identical to pyautogui, so not one call site changed
+  how it converts a frame point; `ScreenToClient` does the last step, per call,
+  so a window dragged mid-run still aims true. And **a held key is re-sent
+  every tick** — `KeyController` already did that because an F1 refresh clears
+  Toontown's held-key state, and it turns out to cover a second case for free:
+  Panda3D releases every held button on `WM_KILLFOCUS`, so a focus change
+  mid-drive would otherwise silently drop the steering keys.
+  The pyautogui fail-safe now lives in one place (`ForegroundInput.press` /
+  `.click` return False rather than raising) instead of being re-implemented at
+  four click sites, and `pg.PAUSE = 0` moved there too — it is a property of
+  that backend, meaningless to the posted one.
+  **`escape_pressed` is deliberately still a DEVICE-level read**
+  (`GetAsyncKeyState`): it is the human's abort, so it must work from wherever
+  the human is, which is now by definition not the game window.
+  **A POSTED KEY CANCELS A POSTED CLICK**, and it is the hardest thing about
+  this backend. Clicking the book toggle and sampling `detect_book_state` every
+  250 ms (`.` closed, `O` open): no key traffic `.OOOOOOO`; F1 posted at 30 Hz
+  `........`; **F2** at 30 Hz `........`; F1 at **2 Hz** `........`; F1 at 30 Hz
+  paused round the click `OOOOOOOO`. So it is not F1, and it is not message
+  INTERLEAVING either — a mutex making the gesture atomic did not help, and 2 Hz
+  cannot land inside a 140 ms click. A key arriving up to ~1 s AFTER the release
+  undoes the button; real input never shows it because the OS input queue
+  serialises device events with the click that produced them.
+  `KEY_QUIET_AFTER_CLICK` (1.0 s) holds key output back, armed by every click
+  AND every drag step. Safe because the caller already handles it: a refused
+  `press` is the designed "the panel goes stale rather than absent" path.
+  `key_up` is exempt — a skipped key-DOWN is a key the game is already holding,
+  a skipped key-UP is a movement key stuck down and a toon that runs off.
+  Live symptom before the fix: the book made its click sound and flickered open
+  for a frame, INIT never read a location, and `auto` stood the run down.
+  **`PRESS_DWELL` is 0.0 and has to be**: `press_key` sends the F1 refresh on
+  the LOOP THREAD ~30x a second, so a 20 ms dwell between key-down and key-up
+  was 20 ms of a 33 ms budget — 21 fps posted against 27 through pyautogui.
+  Zero costs 0.07 ms a press and the panel still reads. The dashboard was the
+  wrong suspect (`--dashboard-fps 5` recovered 1-2 fps); `--input-backend
+  foreground` recovering 6 is what pointed at the backend.
+  **FISHING IS THE ONE THING THIS CANNOT DO** and it is gated
+  (`task_missions._refuse_unverified_cast`, refusing a `DOCK` destination with
+  a dashboard reason). The cast is the only DRAG in the bot: posted moves with
+  the cursor parked away are a 0.000 no-op, so the drag collapses to a press
+  and release at one point — a click on Cast, no pull, no cast; moves with the
+  BUTTON HELD are the same no-op; borrowing the real cursor with `SetCursorPos`
+  plus posted buttons moves the mouse visibly and lands no click; and routing
+  the drag verbs to the DEVICE inside an otherwise posted run still does not
+  cast. Confirmed background-specific: the same task under `--input-backend
+  foreground` fishes normally. The mechanism of that last case is OPEN — do not
+  guess at it.
+  **THE GAME SCREEN IS GROUND TRUTH.** Every real finding today came from
+  watching it (a click sound and a one-frame flicker → keys cancel clicks; a
+  book icon absent from the corner → the detector was right), and the one wrong
+  claim came from reading `fishing: cast (...)` out of the log and calling the
+  drag verified — that line is what the session COMMANDED, never what the game
+  did. Assert nothing about the game that no pixel confirmed.
 - **Capture / perception**: `ttbot/capture/dxcam_capture.py`, `ttbot/capture/window_capture.py`;
   `ttbot/perception/coordinate_detector.py` (OCR of the F1 panel → position + heading —
   works indoors too, in the interior's own coordinate frame. **The sign is

@@ -34,11 +34,11 @@ from ttbot.paths import REPO_ROOT
 import cv2 as cv
 import networkx as nx
 import numpy as np
-import pyautogui as pg
 import win32api
 import win32con
 
 from ttbot.capture.apply_filter import FilterApplier
+from ttbot.input import backends as input_backends
 from ttbot.navigation.cog_avoidance import AvoidanceState, CogAvoider
 from ttbot.perception.cog_identity_log import CogIdentityLog
 from ttbot.perception.cog_tracker import CogTracker, CogTrackerError
@@ -279,20 +279,36 @@ class KeyController:
     # along, so it must not appear there.
     JUMP_KEY = "ctrl"
 
-    def __init__(self, *, enabled: bool) -> None:
+    def __init__(self, *, enabled: bool, input=None) -> None:
         self.enabled = enabled
         self.state = {"up": False, "left": False, "right": False}
         self.jump = False
+        self._input = input
+
+    @property
+    def input(self):
+        """The process's input backend, resolved late.
+
+        Late so that a KeyController built before ``main()`` installs one still
+        picks it up, and so tests can hand in their own.
+        """
+        return self._input if self._input is not None else input_backends.current()
 
     def _set(self, key: str, pressed: bool) -> None:
         if self.state[key] == pressed:
-            # F1 refresh can clear Toontown's internal held-key state.
+            # F1 refresh can clear Toontown's internal held-key state. The
+            # posted backend needs the re-press for a second reason: the game
+            # releases every held button on WM_KILLFOCUS, so any focus change
+            # during a drive would otherwise drop the steering keys silently.
             if pressed and self.enabled:
-                pg.keyDown(key)
+                self.input.key_down(key, repeat=True)
             return
         self.state[key] = pressed
         if self.enabled:
-            (pg.keyDown if pressed else pg.keyUp)(key)
+            if pressed:
+                self.input.key_down(key)
+            else:
+                self.input.key_up(key)
 
     @property
     def motion(self) -> dict[str, bool]:
@@ -328,11 +344,14 @@ class KeyController:
         """
         if self.jump == pressed:
             if pressed and self.enabled:
-                pg.keyDown(self.JUMP_KEY)
+                self.input.key_down(self.JUMP_KEY, repeat=True)
             return
         self.jump = pressed
         if self.enabled:
-            (pg.keyDown if pressed else pg.keyUp)(self.JUMP_KEY)
+            if pressed:
+                self.input.key_down(self.JUMP_KEY)
+            else:
+                self.input.key_up(self.JUMP_KEY)
 
     def stop(self) -> None:
         for key in self.state:
@@ -354,51 +373,22 @@ class KeyController:
 
 
 
-def press_key(key: str) -> bool:
-    """One synthetic key press; False if pyautogui's fail-safe refused it.
+def press_key(key: str, *, input=None) -> bool:
+    """One synthetic key press; False if the backend refused it.
 
-    **A run must not die because the USER's mouse is in a screen corner.**
-    pyautogui checks `FAILSAFE_POINTS` -- all four corners -- at the start of
-    every call including keyboard ones, and raises `FailSafeException` if the
-    cursor is sitting on one.  That is its abort channel, and it is a good one
-    for a script somebody is watching; here it is a hazard, because the F1
-    refresh runs 30x a second on the loop thread with nothing above it to
-    catch anything.  Live 2026-08-05 the game window sat flush against the
-    screen's top-left, so its OWN top-left corner IS `(0, 0)` -- a user
-    reaching for the game with the mouse ends the run, which is what happened:
-    the fishing click and its pointer park both completed and printed, and the
-    next tick's F1 press raised.
-
-    Nothing is disabled globally.  This bot already has a deliberate abort
-    (Escape, `escape_pressed`), so the corner is redundant as a stop; what it
-    must not be is a crash.  A refused press degrades to exactly the path the
-    not-foreground case already takes -- the panel goes stale rather than
-    absent -- which is a designed, tested behaviour rather than a new one.
+    A refusal is only possible on the pyautogui backend (its screen-corner
+    fail-safe, which once ended a live run); the posted backend has no abort
+    channel and always reports True.  Callers treat False as "the panel goes
+    stale rather than absent", which is the same path the not-foreground case
+    already takes.
     """
-    try:
-        pg.press(key)
-        return True
-    except Exception as exc:                 # pragma: no cover - live only
-        if type(exc).__name__ != "FailSafeException":
-            raise
-        global _failsafe_noted
-        if not _failsafe_noted:
-            _failsafe_noted = True
-            print(
-                "note: the pointer is in a screen corner, so pyautogui is "
-                "refusing synthetic input -- the coordinate panel will go "
-                "stale until it moves. Press Escape to stop the bot."
-            )
-        return False
-
-
-# Printed once per run: a corner the user is resting the mouse in would
-# otherwise say it every tick.
-_failsafe_noted = False
+    backend = input if input is not None else input_backends.current()
+    return backend.press(key)
 
 
 def tap_key(
-    key: str, times: int = 1, *, interval: float = 0.06, dry_run: bool = False
+    key: str, times: int = 1, *, interval: float = 0.06, dry_run: bool = False,
+    input=None,
 ) -> int:
     """Press and release ``key`` ``times``; returns how many were sent.
 
@@ -423,7 +413,7 @@ def tap_key(
         # sends some of a cycle and dies leaves the camera at an angle the
         # exit's Tab x3 cannot correct. Reporting the count lets the caller
         # see a short cycle instead of assuming it landed.
-        if press_key(key):
+        if press_key(key, input=input):
             sent += 1
     return sent
 
@@ -1024,15 +1014,34 @@ class Perception:
         except Exception:                    # pragma: no cover - defensive
             return True
 
+    def _keys_land(self) -> bool:
+        """Will a key pressed right now reach the game?
+
+        DEVICE-level input goes to whatever window has focus, so it is only
+        pressed while the game is the foreground app -- alt-tabbing out
+        otherwise sprays a key per tick into the user's browser or editor. The
+        panel then goes stale rather than absent, which is honest: the toon is
+        not moving either, since the movement keys are landing in that other
+        window too. One probe, two consumers: the same fact decides whether F1
+        is worth pressing and whether the dead-reckoning bridge may believe the
+        keys.
+
+        **A POSTED backend makes the question moot**, and asking it anyway is
+        the bug that would have made background operation useless: messages go
+        to the window whatever holds the foreground, so gating on focus would
+        suppress the F1 refresh for exactly the state the feature exists for --
+        and would tell dead reckoning the keys were not landing while the toon
+        drove on. So the gate is the run's ``foreground_only`` preference AND
+        the backend actually needing it.
+        """
+        if not self.foreground_only:
+            return True
+        if not input_backends.current().needs_foreground:
+            return True
+        return self._game_has_focus()
+
     def read(self) -> PerceptionState:
-        # F1 goes to whatever window has focus, so it is only pressed while the
-        # game is the foreground app -- alt-tabbing out otherwise sprays a key
-        # per tick into the user's browser or editor. The panel then goes stale
-        # rather than absent, which is honest: the toon is not moving either,
-        # since the movement keys are landing in that other window too.
-        # One probe, two consumers: the same fact decides whether F1 is worth
-        # pressing and whether the dead-reckoning bridge may believe the keys.
-        focused = not self.foreground_only or self._game_has_focus()
+        focused = self._keys_land()
         refresh = self.f1_refresh and focused
         if refresh:
             pressed_at = time.perf_counter()

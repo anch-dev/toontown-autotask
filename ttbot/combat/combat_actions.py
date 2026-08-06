@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import time
 
+from ttbot.input import backends as input_backends
 from ttbot.combat.combat_vision import (
     _ACC_PANEL, _ACC_W, _ACC_H,
     GRID_X0, GRID_Y0, GRID_DX, GRID_DY, CELL_W, CELL_H,
@@ -134,20 +135,14 @@ class CombatActions:
         if self.dry_run:
             self.log(f"[dry-run] click {label} at frame={point} screen=({sx},{sy})")
             return
-        import pyautogui                     # deferred: game-only dependency
         self.log(f"click {label} at screen=({sx},{sy})")
-        try:
-            pyautogui.click(sx, sy)
-        except Exception as exc:
-            # A pointer resting in a screen CORNER makes pyautogui refuse every
-            # call, keyboard ones included -- and the game window sat flush
-            # against the screen's top-left live on 2026-08-05, so the game's
-            # own corner IS a fail-safe point and a user reaching for it ended
-            # a run. A refused click is treated as a click that did not land,
-            # which every caller here already retries; see
-            # `street_runtime.press_key` for the same guard on the F1 refresh.
-            if type(exc).__name__ != "FailSafeException":
-                raise
+        # A refused click is treated as a click that did not land, which every
+        # caller here already retries. Only the pyautogui backend can refuse
+        # (its screen-corner fail-safe, which ended a live run on 2026-08-05
+        # because the game window sat flush against the screen's top-left, so
+        # the game's OWN corner is a fail-safe point); the posted backend has
+        # no such abort channel.
+        if not input_backends.current().click(sx, sy):
             self.log(f"click {label} REFUSED - the pointer is in a screen corner")
         if self.click_delay > 0:
             time.sleep(self.click_delay)

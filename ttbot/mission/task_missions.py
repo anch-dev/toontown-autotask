@@ -509,6 +509,49 @@ def _prefix(
     return (_return_leg(current_graph, home), _playground_leg(street, graphs_path))
 
 
+def _refuse_unverified_cast() -> None:
+    """Refuse a fishing task while input is POSTED.
+
+    The cast is the only DRAG in the bot and it is the one thing posted input
+    cannot do.  Measured live 2026-08-06, in order:
+
+      * posted moves with the real cursor parked away -- the game's pointer
+        never moves, so the drag collapses to a press and a release at one
+        point: a click on Cast, no pull, no cast.
+      * posted moves with the BUTTON HELD -- the same 0.000 no-op.  (A posted
+        BUTTON always lands, because Panda3D takes its position from that
+        message's own lParam; a posted MOVE never does unless the physical
+        cursor is inside the client area.)
+      * the real cursor borrowed with ``SetCursorPos`` plus posted buttons --
+        the mouse visibly travels to the Cast button and no click lands.
+      * the drag routed to the real device (pyautogui) while the rest of the
+        run stays posted -- still no cast.
+
+    **And it is background-specific, confirmed**: the identical task under
+    ``--input-backend foreground`` casts and fishes normally.  So this is a
+    real limitation of posted input rather than a cast that never worked --
+    which is what an earlier version of this docstring wrongly left open.
+
+    The mechanism behind the last case is NOT established: the drag verbs
+    already go to the device and the key-quiet window already holds the F1
+    refresh back across the gesture, so why a device drag inside an otherwise
+    posted run still fails is open.  Do not guess at it -- watch the screen,
+    which is the only thing that has settled any of this.
+
+    Refusing beats driving: the toon otherwise walks to the pond, casts twelve
+    times at nothing and walks back, which reads as a working feature.
+    """
+    from ttbot.input import backends as input_backends
+
+    if input_backends.current().needs_foreground:
+        return
+    raise UnsupportedTaskError(
+        "fishing needs --input-backend foreground: the cast drag does not "
+        "land under posted input, and does under foreground (measured "
+        "2026-08-06; see ttbot/input/posted_input.py)"
+    )
+
+
 def build_task_mission(
     dest: "tr.ResolvedDestination", *, start_on_street: bool = False,
     current_graph: str | None = None,
@@ -526,6 +569,8 @@ def build_task_mission(
     """
     if not getattr(dest, "resolvable", False):
         raise UnsupportedTaskError(dest.reason or "task could not be resolved")
+    if dest.target_kind == tr.DOCK:
+        _refuse_unverified_cast()
     street = dest.street
 
     # A door in the playground itself (Toon HQ, later the gag shop): the toon is
