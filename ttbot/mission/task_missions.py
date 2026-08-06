@@ -512,26 +512,31 @@ def _prefix(
 def _refuse_unverified_cast() -> None:
     """Refuse a fishing task while input is POSTED.
 
-    The cast is the only DRAG in the bot and it is the one gesture that has
-    never been seen to land.  Measured live 2026-08-06, in order:
+    The cast is the only DRAG in the bot and it is the one thing posted input
+    cannot do.  Measured live 2026-08-06, in order:
 
       * posted moves with the real cursor parked away -- the game's pointer
         never moves, so the drag collapses to a press and a release at one
         point: a click on Cast, no pull, no cast.
-      * posted moves with the BUTTON HELD -- the same 0.000 no-op.
+      * posted moves with the BUTTON HELD -- the same 0.000 no-op.  (A posted
+        BUTTON always lands, because Panda3D takes its position from that
+        message's own lParam; a posted MOVE never does unless the physical
+        cursor is inside the client area.)
       * the real cursor borrowed with ``SetCursorPos`` plus posted buttons --
-        the mouse visibly travels to the Cast button and no click lands,
-        because genuine pointer motion then interferes with the posted
-        messages.
-      * a real device drag (pyautogui) -- still no cast.
+        the mouse visibly travels to the Cast button and no click lands.
+      * the drag routed to the real device (pyautogui) while the rest of the
+        run stays posted -- still no cast.
 
-    That last one matters for how this is labelled: a device drag is what the
-    bot did before posted input existed, so the cast may well never have
-    worked and this is NOT proof of a background-mode limitation.  It is
-    refused here rather than under ``--input-backend foreground`` only because
-    that is the configuration it has been observed failing in; whoever picks
-    this up should first run the foreground control on a focused window, which
-    separates "the branch broke it" from "it never worked".
+    **And it is background-specific, confirmed**: the identical task under
+    ``--input-backend foreground`` casts and fishes normally.  So this is a
+    real limitation of posted input rather than a cast that never worked --
+    which is what an earlier version of this docstring wrongly left open.
+
+    The mechanism behind the last case is NOT established: the drag verbs
+    already go to the device and the key-quiet window already holds the F1
+    refresh back across the gesture, so why a device drag inside an otherwise
+    posted run still fails is open.  Do not guess at it -- watch the screen,
+    which is the only thing that has settled any of this.
 
     Refusing beats driving: the toon otherwise walks to the pond, casts twelve
     times at nothing and walks back, which reads as a working feature.
@@ -541,8 +546,9 @@ def _refuse_unverified_cast() -> None:
     if input_backends.current().needs_foreground:
         return
     raise UnsupportedTaskError(
-        "fishing needs --input-backend foreground: the cast drag has not been "
-        "seen to land under posted input (docs/FISHING.md, the cast)"
+        "fishing needs --input-backend foreground: the cast drag does not "
+        "land under posted input, and does under foreground (measured "
+        "2026-08-06; see ttbot/input/posted_input.py)"
     )
 
 
