@@ -1,0 +1,165 @@
+"""The --nav model seam: plan_leg, the steering context, and the fallback."""
+
+import unittest
+from types import SimpleNamespace
+
+import ttbot.mission.navigate_mission as nav_mission
+from ttbot.mission.street_runtime import build_steering_context
+from ttbot.navigation.field_follower import FieldFollower
+from ttbot.navigation.gap_planner import GapPlanner
+from ttbot.navigation.graph_io import load_graph
+from ttbot.navigation.navigation import GraphPlanner, PathFollower
+from ttbot.navigation.world_region import WalkableRegion, available_zones
+from ttbot.paths import GRAPHS_JSON
+
+POSITION = (-200.0, -350.0)
+HEADING = 270.0
+
+
+def _leg():
+    return SimpleNamespace(graph_name="sillystreet", arrival_radius=None)
+
+
+def _controller():
+    return SimpleNamespace(stop=lambda: None)
+
+
+class PlanLegModeTests(unittest.TestCase):
+    def setUp(self):
+        if "sillystreet" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self.graph = load_graph(GRAPHS_JSON, "sillystreet")
+        self.target = next(n for n, d in self.graph.nodes(data=True)
+                           if d.get("label") == "ttc")
+
+    def _plan(self, mode, planners):
+        nav = nav_mission.NavigationResources(
+            graphs={"sillystreet": self.graph}, planners=planners,
+            targets=[self.target], mode=mode)
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = POSITION, HEADING
+        nav_mission.plan_leg(nav, _leg(), 0, drive, _controller(), log=lambda m: None)
+        return drive
+
+    def test_model_mode_builds_a_field_follower_and_no_route(self):
+        drive = self._plan("model", {})
+        self.assertIsInstance(drive.follower, FieldFollower)
+        # No Route object: there is no polyline.  Everything downstream that
+        # touches drive.route already guards for None.
+        self.assertIsNone(drive.route)
+        self.assertIsNone(drive.plan_failure)
+
+    def test_graph_mode_is_untouched(self):
+        drive = self._plan("graph", {"sillystreet": GraphPlanner(self.graph)})
+        self.assertIsInstance(drive.follower, PathFollower)
+        self.assertIsNotNone(drive.route)
+
+    def test_model_mode_falls_back_when_the_zone_has_no_world(self):
+        """A zone with no extracted world must still be driven, not refused."""
+        nav = nav_mission.NavigationResources(
+            graphs={"sillystreet": self.graph},
+            planners={"sillystreet": GraphPlanner(self.graph)},
+            targets=[self.target], mode="model")
+        nav.regions["sillystreet"] = None  # pretend it was never extracted
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = POSITION, HEADING
+        nav_mission.plan_leg(nav, _leg(), 0, drive, _controller(), log=lambda m: None)
+        self.assertIsInstance(drive.follower, PathFollower)
+        self.assertIsNotNone(drive.route)
+
+
+class SteeringSeamTests(unittest.TestCase):
+    """What GapPlanner is handed, in each mode."""
+
+    def setUp(self):
+        if "sillystreet" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self.graph = load_graph(GRAPHS_JSON, "sillystreet")
+        self.target = next(n for n, d in self.graph.nodes(data=True)
+                           if d.get("label") == "ttc")
+
+    def _context(self, mode, planners):
+        nav = nav_mission.NavigationResources(
+            graphs={"sillystreet": self.graph}, planners=planners,
+            targets=[self.target], mode=mode)
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = POSITION, HEADING
+        nav_mission.plan_leg(nav, _leg(), 0, drive, _controller(), log=lambda m: None)
+        command = drive.follower.update(drive.position, drive.heading)
+        return command, build_steering_context(
+            drive.follower, command, drive.position, drive.heading, None)
+
+    def test_model_mode_hands_the_gap_planner_the_region(self):
+        _command, context = self._context("model", {})
+        self.assertEqual([type(a).__name__ for a in context.walkable],
+                         ["WalkableRegion"])
+
+    def test_graph_mode_still_hands_it_corridors(self):
+        _command, context = self._context(
+            "graph", {"sillystreet": GraphPlanner(self.graph)})
+        self.assertIn("CorridorArea",
+                      [type(a).__name__ for a in context.walkable])
+
+    def test_the_bias_identity_holds_in_model_mode(self):
+        """bias := chosen_target_bearing - route_heading_error, unchanged."""
+        _command, context = self._context("model", {})
+        decision = GapPlanner().plan([], context)
+        bias = decision.target_bearing - context.route_heading_error
+        self.assertAlmostEqual(context.route_heading_error + bias,
+                               decision.target_bearing, places=6)
+
+    def test_the_region_leaves_the_gap_planner_real_gaps(self):
+        _command, context = self._context("model", {})
+        decision = GapPlanner().plan([], context)
+        self.assertTrue(decision.context_used)
+        self.assertGreater(len(decision.gaps), 0)
+
+
+class FollowerAttributeProtocolTests(unittest.TestCase):
+    """Everything street_runtime reads off a follower, on both followers.
+
+    ``apply_heading_bias`` re-derives the keys after the avoidance merge and
+    reads ``stop_to_turn_angle`` / ``steering_deadband`` off the follower
+    object.  A follower missing either crashes the first tick a cog bias
+    fires -- which is exactly what happened on the first live model-nav leg,
+    ~90 seconds in, on Loopy Lane.
+    """
+
+    NEEDED = ("steering_deadband", "stop_to_turn_angle", "walkable_areas")
+
+    def test_field_follower_has_them(self):
+        poly = {"exterior": [[0, 0], [80, 0], [80, 80], [0, 80]], "holes": []}
+        region = WalkableRegion("t", [poly], [0, 0, 80, 80])
+        follower = FieldFollower(region, (60.0, 60.0))
+        for name in self.NEEDED:
+            self.assertTrue(hasattr(follower, name), name)
+        self.assertIsInstance(follower.steering_deadband, float)
+        self.assertIsInstance(follower.stop_to_turn_angle, float)
+
+    def test_the_bias_merge_runs_against_a_field_follower(self):
+        from dataclasses import replace as _replace
+        from ttbot.mission.street_runtime import apply_heading_bias
+        poly = {"exterior": [[0, 0], [80, 0], [80, 80], [0, 80]], "holes": []}
+        region = WalkableRegion("t", [poly], [0, 0, 80, 80])
+        follower = FieldFollower(region, (60.0, 60.0))
+        command = follower.update((10.0, 10.0), 0.0)
+        avoidance = SimpleNamespace(heading_bias=25.0, forward_allowed=True,
+                                    hold_turn=False, away_direction=1.0)
+        merged = apply_heading_bias(follower, command, avoidance)
+        self.assertAlmostEqual(merged.heading_error,
+                               command.heading_error + 25.0, places=6)
+
+
+class WalkableAreasProtocolTests(unittest.TestCase):
+    """Both followers answer the one question build_steering_context asks."""
+
+    def test_field_follower_answers_with_its_region(self):
+        poly = {"exterior": [[0, 0], [80, 0], [80, 80], [0, 80]], "holes": []}
+        region = WalkableRegion("t", [poly], [0, 0, 80, 80])
+        follower = FieldFollower(region, (60.0, 60.0))
+        command = follower.update((10.0, 10.0), 0.0)
+        self.assertEqual(follower.walkable_areas(command), (region,))
+
+
+if __name__ == "__main__":
+    unittest.main()

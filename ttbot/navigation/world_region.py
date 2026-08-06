@@ -1,0 +1,310 @@
+"""The zone's real walkable area, as a thing steering can ask questions of.
+
+Loads ``data/world/<key>.json`` (written offline by ``tools/extract_world.py``
+from the game's own collision geometry) and answers the two questions the
+steering layers already ask of a ``CorridorArea``:
+
+    area.contains(point)        -> bool
+    area.boundary_margin(point) -> float
+
+That is the whole integration surface.  ``GapPlanner._wall_blocks`` builds its
+per-bin wall histogram out of ``any(area.contains(p) for area in
+context.walkable)`` and never looks inside an area, so handing it a
+``WalkableRegion`` instead of a tuple of drawn rectangles changes what the
+histogram SEES without changing a line of the histogram.  Cog avoidance,
+``AvoidanceState``, the recorder, replay and the visualizer are all untouched.
+
+**Why a raster and not the polygon.**  A shapely ``contains`` on a 3 000-vertex
+multipolygon costs ~40 us; VFH probes two points per bearing bin, and the bins
+plus the follower's cruise gate come to ~90 queries a tick, which is 4 ms of
+the loop's ~33 ms budget spent asking where the pavement is.  A 1-unit
+occupancy grid answers in a numpy index -- ~1 us -- and a Silly Street grid is
+400x610, under a megabyte.  The cost of the raster is quantisation: a point
+within half a cell of the boundary can read either way, which is far below the
+OCR's own noise and an order of magnitude below the toon radius the region is
+already inset by.
+
+``clearance`` comes free with it: one ``cv2.distanceTransform`` over the mask
+gives the distance to the nearest blocked cell at every point, which is what
+``boundary_margin`` returns and what the flow field's wall-avoidance cost is
+shaped by.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from ttbot.paths import DATA
+
+WORLD_DIR = DATA / "world"
+
+# One world unit per cell.  The toon walks ~20 units/s and the tightest real
+# gap on any TTC street is a ~10-unit doorway, so a 1-unit cell resolves every
+# passage that matters while keeping the biggest zone under a megabyte.
+DEFAULT_CELL = 1.0
+# Cells of margin around the zone's bounds, so a query just outside the world
+# still lands in the array instead of raising.
+PAD_CELLS = 4
+
+
+Point = tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Door:
+    """A building door: where it is, which way is out, where to stand."""
+
+    building: str
+    x: float
+    y: float
+    nx: float
+    ny: float
+    approach: Point
+    code: str = ""
+    block: int = -1
+    building_type: str = ""
+
+    @property
+    def position(self) -> Point:
+        return (self.x, self.y)
+
+
+@dataclass(frozen=True)
+class Tunnel:
+    """A zone portal.  ``label`` is inherited from the hand graph."""
+
+    label: str | None
+    dest_hood: str
+    dest_zone: int
+    x: float
+    y: float
+    approach: Point
+
+    @property
+    def position(self) -> Point:
+        return (self.x, self.y)
+
+
+class WalkableRegion:
+    """Occupancy + clearance raster for one zone."""
+
+    def __init__(self, key, polygons, bounds, cell=DEFAULT_CELL,
+                 doors=(), tunnels=(), obstacles=(), battle_cells=(), zone=0, kind=""):
+        self.key = key
+        self.zone = zone
+        self.kind = kind
+        self.cell = float(cell)
+        self.polygons = polygons
+        self.doors = tuple(doors)
+        self.tunnels = tuple(tunnels)
+        self.obstacles = tuple(obstacles)
+        self.battle_cells = tuple(battle_cells)
+
+        x0, y0, x1, y1 = bounds
+        self.origin = (x0 - PAD_CELLS * self.cell, y0 - PAD_CELLS * self.cell)
+        width = int(math.ceil((x1 - x0) / self.cell)) + 2 * PAD_CELLS
+        height = int(math.ceil((y1 - y0) / self.cell)) + 2 * PAD_CELLS
+        self.shape = (height, width)
+
+        mask = np.zeros(self.shape, dtype=np.uint8)
+        for poly in polygons:
+            ext = self._to_px(poly["exterior"])
+            if len(ext) >= 3:
+                cv2.fillPoly(mask, [ext], 1)
+            for hole in poly["holes"]:
+                px = self._to_px(hole)
+                if len(px) >= 3:
+                    cv2.fillPoly(mask, [px], 0)
+        self.mask = mask
+        # Distance (in cells) from every walkable cell to the nearest blocked
+        # one; scaled to world units on read.
+        self._clearance = cv2.distanceTransform(mask, cv2.DIST_L2, 5) * self.cell
+
+    # -- construction ------------------------------------------------------
+
+    def _to_px(self, points):
+        ox, oy = self.origin
+        return np.array([[int(round((x - ox) / self.cell)),
+                          int(round((y - oy) / self.cell))] for x, y in points],
+                        dtype=np.int32)
+
+    @classmethod
+    def load(cls, key, world_dir=None, cell=DEFAULT_CELL):
+        path = Path(world_dir or WORLD_DIR) / f"{key}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_dict(data, cell=cell)
+
+    @classmethod
+    def from_dict(cls, data, cell=DEFAULT_CELL):
+        doors = [Door(building=d.get("building", ""), x=d["x"], y=d["y"],
+                      nx=d.get("nx", 0.0), ny=d.get("ny", 0.0),
+                      approach=tuple(d.get("approach", (d["x"], d["y"]))),
+                      code=d.get("code", ""), block=d.get("block", -1),
+                      building_type=d.get("building_type", ""))
+                 for d in data.get("doors", ())]
+        tunnels = [Tunnel(label=t.get("label"), dest_hood=t.get("dest_hood", ""),
+                          dest_zone=t.get("dest_zone", -1), x=t["x"], y=t["y"],
+                          approach=tuple(t.get("approach", (t["x"], t["y"]))))
+                   for t in data.get("tunnels", ())]
+        return cls(key=data["key"], polygons=data["walkable"], bounds=data["bounds"],
+                   cell=cell, doors=doors, tunnels=tunnels,
+                   obstacles=data.get("obstacles", ()),
+                   battle_cells=data.get("battle_cells", ()),
+                   zone=data.get("zone", 0), kind=data.get("kind", ""))
+
+    # -- grid <-> world ----------------------------------------------------
+
+    def to_cell(self, point) -> tuple[int, int]:
+        ox, oy = self.origin
+        return (int((point[1] - oy) / self.cell), int((point[0] - ox) / self.cell))
+
+    def to_world(self, row, col) -> Point:
+        ox, oy = self.origin
+        return (ox + (col + 0.5) * self.cell, oy + (row + 0.5) * self.cell)
+
+    def in_bounds(self, row, col) -> bool:
+        return 0 <= row < self.shape[0] and 0 <= col < self.shape[1]
+
+    # -- the CorridorArea surface -----------------------------------------
+
+    def with_keepout(self, circles):
+        """A copy with ``(x, y, radius)`` discs cut out of the walkable mask.
+
+        Used for hazards that are walkable ground the toon must not choose to
+        stand on -- the FISHING DOCK above all.  Stepping onto the boards
+        raises the fishing UI, which covers the F1 panel, and the bot then
+        reads a toon it cannot locate: the graph corridors never came near the
+        pond, but a region is the WHOLE playground and the dock is part of it.
+
+        Cut from the mask rather than merely priced up in the field, because
+        the mask is also what ``GapPlanner`` builds its wall histogram from --
+        so a dock becomes a wall the cog avoider will not steer into either,
+        not just a cell the route prefers to skip.  A leg that is TARGETING
+        the dock (a fishing task) simply does not apply the keepout.
+        """
+        circles = [c for c in circles if c and c[2] > 0]
+        if not circles:
+            return self
+        clone = object.__new__(WalkableRegion)
+        clone.__dict__.update(self.__dict__)
+        mask = self.mask.copy()
+        for (x, y, radius) in circles:
+            row, col = self.to_cell((x, y))
+            rad = max(1, int(round(radius / self.cell)))
+            cv2.circle(mask, (col, row), rad, 0, -1)
+        clone.mask = mask
+        clone._clearance = cv2.distanceTransform(mask, cv2.DIST_L2, 5) * self.cell
+        clone.keepout = tuple(circles)
+        return clone
+
+    def contains(self, point, *, longitudinal_inset: float = 0.0) -> bool:
+        """Whether the toon's CENTRE may be here.
+
+        ``longitudinal_inset`` exists on ``CorridorArea`` to shrink a corridor
+        along its own axis; a region has no axis, so it is accepted (callers
+        pass it positionally nowhere, but the protocol includes it) and has no
+        effect.
+        """
+        row, col = self.to_cell(point)
+        if not self.in_bounds(row, col):
+            return False
+        return bool(self.mask[row, col])
+
+    def boundary_margin(self, point) -> float:
+        """Distance from ``point`` to the nearest non-walkable cell, in units."""
+        row, col = self.to_cell(point)
+        if not self.in_bounds(row, col):
+            return 0.0
+        return float(self._clearance[row, col])
+
+    # ``clearance`` reads better at the call sites that are asking about room
+    # rather than about a boundary; same number.
+    clearance = boundary_margin
+
+    # -- helpers -----------------------------------------------------------
+
+    def nearest_walkable(self, point, max_radius: float = 30.0) -> Point | None:
+        """The closest place the toon could actually be.
+
+        Used when a pose reads just outside the region -- OCR noise, a wedge
+        against geometry, the half-cell quantisation -- so the planner has
+        somewhere to plan FROM instead of refusing the tick.  The old
+        graph-based planner's answer to that situation was ``OffGraphError``
+        and a trip through RECOVER_LOCALIZATION.
+        """
+        if self.contains(point):
+            return point
+        row, col = self.to_cell(point)
+        steps = int(math.ceil(max_radius / self.cell))
+        best, best_d2 = None, None
+        for radius in range(1, steps + 1):
+            for dr in range(-radius, radius + 1):
+                for dc in (-radius, radius) if abs(dr) != radius else range(-radius, radius + 1):
+                    r, c = row + dr, col + dc
+                    if not self.in_bounds(r, c) or not self.mask[r, c]:
+                        continue
+                    world = self.to_world(r, c)
+                    d2 = (world[0] - point[0]) ** 2 + (world[1] - point[1]) ** 2
+                    if best_d2 is None or d2 < best_d2:
+                        best, best_d2 = world, d2
+            if best is not None:
+                return best
+        return None
+
+    def door_by_building(self, name: str) -> Door | None:
+        want = _normalise(name)
+        if not want:
+            return None
+        best = None
+        for door in self.doors:
+            have = _normalise(door.building)
+            if not have:
+                continue
+            if have == want:
+                return door
+            if want in have or have in want:
+                if best is None or len(have) < len(_normalise(best.building)):
+                    best = door
+        return best
+
+    def tunnel_by_label(self, label: str) -> Tunnel | None:
+        for tunnel in self.tunnels:
+            if tunnel.label == label:
+                return tunnel
+        return None
+
+    def __repr__(self):
+        return (f"<WalkableRegion {self.key} zone={self.zone} "
+                f"{self.shape[1]}x{self.shape[0]} cells @{self.cell} "
+                f"doors={len(self.doors)} tunnels={len(self.tunnels)}>")
+
+
+def _normalise(text: str) -> str:
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+_CACHE: dict[tuple[str, float], WalkableRegion] = {}
+
+
+def load_region(key, world_dir=None, cell=DEFAULT_CELL) -> WalkableRegion | None:
+    """Cached loader.  Returns None when the zone has no extracted world."""
+    ck = (key, cell)
+    if ck not in _CACHE:
+        try:
+            _CACHE[ck] = WalkableRegion.load(key, world_dir, cell)
+        except (OSError, KeyError, ValueError):
+            return None
+    return _CACHE[ck]
+
+
+def available_zones(world_dir=None) -> list[str]:
+    base = Path(world_dir or WORLD_DIR)
+    if not base.exists():
+        return []
+    return sorted(p.stem for p in base.glob("*.json"))

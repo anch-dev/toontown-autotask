@@ -250,17 +250,59 @@ class ScriptedTaskProvider:
             self._reload()
         return self._queue[0] if self._queue else None
 
+    @staticmethod
+    def _same_task(left: "Task", right: "Task") -> bool:
+        """Is this the same injected task, allowing for a rebuilt instance?
+
+        Identity and ``==`` both fail across a reload or a dashboard round
+        trip: the option the picker started was rebuilt by
+        ``tasks_from_document`` (or carries a confidence the original did
+        not), so the acked object is a different one describing the same job.
+        Kind plus destination is what actually names an injected task.
+        """
+        if left is right or left == right:
+            return True
+        if getattr(left, "kind", None) != getattr(right, "kind", None):
+            return False
+        return getattr(left, "location", None) == getattr(right, "location", None)
+
     def ack(self, task: "Task") -> None:
+        """Consume the acked task.  The queue ALWAYS advances.
+
+        The old version popped only on ``is`` or ``==`` against the head and
+        silently did nothing otherwise, which is how an injected VISIT looped:
+        the executor completed it, the ack matched nothing, the file was never
+        retired, and the next INIT survey offered the very same task again --
+        three times, until ``--auto``'s repeat guard stood the run down.  A
+        provider that cannot be told a task is finished is a provider that can
+        only ever serve one task.
+
+        So: match the head, else match anywhere in the queue, else pop the
+        head if the KIND at least agrees -- a rebuilt instance of the same
+        kind of job is the case that was looping.  A task of a different kind
+        entirely is still a no-op, which is the older guarantee and worth
+        keeping: that one really is a foreign ack.
+        """
         if not self._queue:
             return
-        head = self._queue[0]
-        if head is task or head == task:
+        if self._same_task(self._queue[0], task):
             self._queue.popleft()
-            if not self._queue:
-                # Whole file consumed: retire it so it is not reloaded and a
-                # fresh drop at the same path is noticed on the next poll.
-                self._quarantine(".consumed")
-                self._loaded_mtime_ns = None
+        else:
+            for index, queued in enumerate(self._queue):
+                if self._same_task(queued, task):
+                    del self._queue[index]
+                    break
+            else:
+                head = self._queue[0]
+                if getattr(head, "kind", None) == getattr(task, "kind", None):
+                    self._queue.popleft()
+                else:
+                    return
+        if not self._queue:
+            # Whole file consumed: retire it so it is not reloaded and a
+            # fresh drop at the same path is noticed on the next poll.
+            self._quarantine(".consumed")
+            self._loaded_mtime_ns = None
 
     def pending(self) -> "list[Task]":
         """Every un-acked task, without consuming any (dashboard listing).

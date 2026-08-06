@@ -1,0 +1,9 @@
+{
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Cast Iron Kites",   "street": "Loopy Lane"},      "slot": 1},
+        {"kind": "VISIT", "location": {"building": "All Smiles Tooth Repair", "street": "Silly Street"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"},   "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Joy Buzzers To The World", "street": "Silly Street"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Muldoon's Maroon Balloons", "street": "Silly Street"}, "slot": 1}
+    ]
+}

@@ -166,3 +166,63 @@ class TestScriptedProvider(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAckAdvancesTheQueue(unittest.TestCase):
+    """An injected task the executor finished must never come back.
+
+    Live 2026-08-06: a VISIT completed, the ack matched neither ``is`` nor
+    ``==`` (the task had been rebuilt by the dashboard round trip), the file
+    was never retired, and the next INIT survey offered the same building
+    again -- three laps in and out of Cast Iron Kites before ``--auto``'s
+    repeat guard stood the run down.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+
+    def tearDown(self):
+        for f in self.dir.glob("*"):
+            try: f.unlink()
+            except OSError: pass
+        try: self.dir.rmdir()
+        except OSError: pass
+
+    def _write_two(self):
+        doc = {"tasks": [
+            {"kind": "VISIT", "location": {"building": "Cast Iron Kites",
+                                           "street": "Loopy Lane"}},
+            {"kind": "VISIT", "location": {"building": "The Laughin' Place",
+                                           "street": "Silly Street"}},
+        ]}
+        self.path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_a_rebuilt_instance_still_consumes_the_head(self):
+        self._write_two()
+        provider = st.ScriptedTaskProvider(self.path)
+        first = provider.poll()
+        self.assertEqual(first.location.building, "Cast Iron Kites")
+        # A separately parsed copy: same job, different object.
+        rebuilt = st.tasks_from_document(
+            json.loads(self.path.read_text(encoding="utf-8"))
+        )[0]
+        provider.ack(rebuilt)
+        second = provider.poll()
+        self.assertIsNotNone(second)
+        self.assertEqual(second.location.building, "The Laughin' Place")
+
+    def test_the_queue_advances_even_when_nothing_matches(self):
+        self._write_two()
+        provider = st.ScriptedTaskProvider(self.path)
+        provider.poll()
+        provider.ack(Task(kind="VISIT"))     # same kind, no location at all
+        second = provider.poll()
+        self.assertEqual(second.location.building, "The Laughin' Place")
+
+    def test_a_foreign_kind_is_still_a_noop(self):
+        self._write_two()
+        provider = st.ScriptedTaskProvider(self.path)
+        provider.poll()
+        provider.ack(Task(kind="RECOVER"))
+        self.assertEqual(len(provider), 2)

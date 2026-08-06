@@ -189,20 +189,19 @@ def build_steering_context(
 ) -> SteeringContext:
     """World-space context for the gap planner, one per driving tick.
 
-    The walkable set is the active corridor plus the next one and the node
-    areas around them, so an avoidance arc may use the junction square it
-    is entering but never leave the street. ``route_heading_error`` MUST be
+    The walkable set comes from the FOLLOWER (``walkable_areas``), which is
+    what makes the two navigation modes interchangeable here: the graph
+    follower answers with the active corridor plus the next one and the node
+    squares around them, and the field follower answers with the zone's whole
+    walkable region.  The gap planner never looks inside an area -- it only
+    calls ``contains`` -- so widening what counts as walkable widens the
+    histogram's idea of the street without touching the histogram. ``route_heading_error`` MUST be
     the same (unbiased) command the merge later adds the bias to — the
     bias-is-target-minus-route identity depends on it. Door positions come
     from the DoorGuard's already-assessed threats (non-target doors within
     its radius).
     """
-    segment = min(command.segment_index, len(follower.corridors) - 1)
-    walkable = tuple(follower.corridors[segment : segment + 2]) + tuple(
-        area
-        for area in follower.node_areas[segment : segment + 3]
-        if area.half_size > 0.0
-    )
+    walkable = follower.walkable_areas(command)
     return SteeringContext(
         position=position,
         heading=heading,
@@ -1236,6 +1235,15 @@ def command_record(command: ControlCommand | None) -> dict | None:
         "heading_error": float(command.heading_error),
         "distance_to_target": float(command.distance_to_target),
         "segment_index": int(command.segment_index),
+        # ADDITIVE (old recordings replay unchanged).  This is the number the
+        # runner's no-progress fail-stop actually reads, and it was invisible
+        # in every recording ever made: ``.get`` on an absent key returns None,
+        # which reads exactly like "the follower had no route distance" and
+        # cost an evening of diagnosing the wrong thing.
+        "route_distance_remaining": (
+            None if command.route_distance_remaining is None
+            else float(command.route_distance_remaining)
+        ),
     }
 
 

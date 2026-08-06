@@ -21,3 +21,6 @@ labels_out/
 # Scratch capture dumps.
 debug.bmp
 demo_output.mp4
+
+# Offline world extraction scratch (tools/extract_world.py)
+build/
