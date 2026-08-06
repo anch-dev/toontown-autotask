@@ -820,6 +820,57 @@ class PlaygroundResetLocalizationTests(unittest.TestCase):
         self.assertEqual(runner.leg.graph_name, "ttc")
         self.assertTrue(directive.graph_changed)
 
+    def test_a_reset_inside_the_playground_keeps_the_playground(self) -> None:
+        """The 49-reset wipe: a DONE reset must never blank a good area.
+
+        Measured over ``recordings/`` on 2026-08-06: 49 completed resets left
+        ``current_area.graph`` None.  Every one fired while the toon was
+        ALREADY in ``ttc``, so ``playground_of('ttc')`` returned ``'ttc'`` --
+        equal to the current key, which ``_reset_landing_fallback`` answers
+        with None meaning "nothing to swap".  The caller wrote that None
+        straight over the area, and the run then read as ungraphed: ``survey
+        named no graphed playground`` and ``START refused: the toon is in no
+        graphed area (unknown)``, which never recovers because the next reset
+        starts from None too.
+        """
+        handler = ScriptedHandler([HandlerResult.done("returned", reset_graph=None)])
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[OneShotDetector(AnomalyKind.COORDS_LOST)],
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: "ttc" if key in ("ttc", "loopylane") else None,
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner._set_current_area("ttc", source="transition", now=0.5)
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        directive = runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+        self.assertIsNone(directive.failure)
+        self.assertEqual(runner.current_area.graph_key, "ttc")
+
+    def test_a_named_but_ungraphed_landing_still_clears_the_graph(self) -> None:
+        # The other half: the book POSITIVELY read a place the graph cannot
+        # key. That is evidence, not silence, so the stale key must go and the
+        # name must carry the display -- otherwise the runner claims to be in
+        # a playground the toon has left.
+        handler = ScriptedHandler(
+            [HandlerResult.done("returned", reset_graph=None,
+                                reset_area="Donald's Dock")]
+        )
+        runner = MissionRunner(
+            loopylane_loop(),
+            detectors=[OneShotDetector(AnomalyKind.COORDS_LOST)],
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: "ttc" if key in ("ttc", "loopylane") else None,
+        )
+        runner.update(obs(0.0, ready=True), snap(0.0, ready=True))
+        runner._set_current_area("ttc", source="transition", now=0.5)
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        runner.update(obs(2.0), snap(2.0, state="RESET"))
+        self.assertIsNone(runner.current_area.graph_key)
+        self.assertEqual(runner.current_area.name, "Donald's Dock")
+
     def test_the_fallback_never_overrides_a_location_that_did_read(self) -> None:
         handler = ScriptedHandler(
             [HandlerResult.done("returned", reset_graph="ttc")]

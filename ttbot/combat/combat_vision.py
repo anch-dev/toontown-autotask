@@ -603,8 +603,25 @@ class GlyphReader:
         return text, min(scores)
 
 
+# The game's own ceiling.  A cog is levels 1-12 -- v2.0 Cog HQ bosses are the
+# top of it and nothing on a street comes close (TTC is 1-3, its buildings up
+# to ~6).  The gate used to be 20, which is not a level the game can draw, so
+# every two-digit misread the plate produced was ACCEPTED: swept over the
+# frames inside recorded battle windows, 5 of 38 level reads came back **11**
+# on Toontown Central streets, and ``battle_end`` events carry ``levels=[11]``
+# twice in recordings/20260806-032824.
+#
+# Why a wrong level costs more than an abstained one, in BOTH directions:
+# ``battle_report.hunt_verdict`` is deliberately LENIENT -- only a level
+# actually READ below the task's floor rejects a defeat (FM-18/FM-20) -- so a
+# plate misread HIGH banks a defeat the task never earned, and one misread LOW
+# throws away a real one.  An unread plate is the safe answer and already has a
+# path; a fabricated one does not.
+MAX_COG_LEVEL = 12
+
+
 def _parse_level(text: str) -> int | None:
-    """Cog level (1..20) from a possibly junk-suffixed digit read.
+    """Cog level (1..12) from a possibly junk-suffixed digit read.
 
     The metal plate's right-edge rivet occasionally reads as a trailing
     stray digit ("Level 2" -> "24"); accept the longest leading run that
@@ -613,7 +630,7 @@ def _parse_level(text: str) -> int | None:
     if not text or not text.isdigit():
         return None
     for cand in (text, text[:2], text[:1]):
-        if cand.isdigit() and 1 <= int(cand) <= 20:
+        if cand.isdigit() and 1 <= int(cand) <= MAX_COG_LEVEL:
             return int(cand)
     return None
 

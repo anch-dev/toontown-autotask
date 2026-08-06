@@ -2530,9 +2530,36 @@ class MissionRunner:
                 # mission has no leg there (the exact live complaint). The name
                 # is set even when the playground is ungraphed (reset_graph
                 # None) so the dashboard can show "area: <name> (ungraphed)".
-                landed = result.reset_graph or self._reset_landing_fallback()
+                #
+                # THREE cases, and the middle one is why this is not a plain
+                # ``or`` chain. The handler read a graphed playground -> use
+                # it. The handler read a place it could NOT key (an ungraphed
+                # playground: reset_area set, reset_graph None) -> that is a
+                # positive reading and it says the toon is somewhere the graph
+                # cannot name, so None is the honest answer and the name
+                # carries the display. The handler read NOTHING at all -> fall
+                # back, and the fallback now answers with the key the runner
+                # already holds rather than with None (see
+                # _reset_landing_fallback: answering None there wiped 49
+                # completed resets' areas on disk).
+                if result.reset_graph:
+                    landed = result.reset_graph
+                elif result.reset_area:
+                    landed = None
+                else:
+                    landed = self._reset_landing_fallback()
+                # WHERE the toon is and WHICH LEG to resume are two questions
+                # and only the first may keep the key it already had. A
+                # reset that read nothing, fired from a playground, has
+                # landed the toon in that same playground -- so the area
+                # stands rather than being overwritten with None, which is
+                # what wiped 49 completed resets on disk.
+                area_key = landed
+                if (area_key is None and not result.reset_area
+                        and self._current_area_is_playground()):
+                    area_key = self.current_area.graph_key
                 self._set_current_area(
-                    landed,
+                    area_key,
                     name=result.reset_area,
                     source=CurrentArea.SOURCE_RESET,
                     now=now,
@@ -2728,6 +2755,10 @@ class MissionRunner:
         Deliberately silent about ungraphed playgrounds and unknown keys: the
         callback returns None and the caller falls back to the old
         park-with-no-swap.
+
+        None means "I cannot say", NEVER "the area is unknown" -- see
+        :meth:`_current_area_is_playground`, which is what stops the caller
+        turning this abstention into a wiped ``CurrentArea``.
         """
         if self.playground_of is None:
             return None
@@ -2745,6 +2776,41 @@ class MissionRunner:
             f"through Back to Playground, so localizing to {landed!r}"
         )
         return landed
+
+    def _current_area_is_playground(self) -> bool:
+        """Is the graph the runner already holds a PLAYGROUND graph?
+
+        The narrow question :meth:`_reset_landing_fallback` cannot answer,
+        because its None conflates "the toon is already in the playground, so
+        there is nothing to swap" with "I have no idea".  The two need
+        opposite handling at the RESET landing, and telling them apart is the
+        whole of a live failure measured over the recordings on 2026-08-06:
+        **49 completed resets set ``current_area.graph`` to None**.
+
+        Every one fired from ``ttc`` itself, so ``playground_of('ttc')`` came
+        back ``'ttc'`` -- equal to the current key, which the fallback answers
+        with None.  The caller then passed that None straight to
+        ``_set_current_area``, which overwrote a perfectly good ``ttc`` with
+        nothing.  Downstream that reads as an ungraphed toon -- ``survey named
+        no graphed playground``, ``START refused: the toon is in no graphed
+        area (unknown)`` -- and it never recovers, because once the key is
+        None every LATER reset starts from None and the fallback has nothing
+        left to map (the recordings show ``ttc -> None`` once and then
+        ``None -> None`` for the rest of the run).  Seven ``auto`` stand-downs
+        on disk are that.
+
+        Only the CurrentArea write consults this.  ``_localize_to_playground``
+        deliberately does not: it swaps the active LEG onto the playground
+        graph, and a toon already standing in that playground has no leg swap
+        owing to it.
+        """
+        key = self.current_area.graph_key
+        if not key or self.playground_of is None:
+            return False
+        try:
+            return self.playground_of(key) == key
+        except Exception:                     # pragma: no cover - defensive
+            return False
 
     def _localize_to_playground(self, graph_name: str | None, now: float) -> None:
         """Switch the active leg onto the playground graph after a reset.
@@ -4383,6 +4449,12 @@ def main() -> None:
     # would not build): don't retry every tick. Re-armed whenever a battle
     # folds fresh stock in -- the only way the bag's state advances.
     midrun_restock_denied = False
+    # --auto answered a HEAL verdict by book-teleporting the toon to a
+    # playground, and must not do it again while that answer is still standing.
+    # One shot per waiting episode: cleared the moment auto stops waiting (a
+    # START went through, or the run parked), so a second low-laff START later
+    # in the session gets its own trip.
+    heal_trip_sent = False
     # The last START gate verdict (preflight.PreflightResult), kept because a
     # bool cannot say WHY a start was refused and --auto answers "the toon is
     # still healing" differently from every other refusal.
@@ -5844,6 +5916,19 @@ def main() -> None:
             detail = {"rows": sorted(fix.raw), "status": fix.status}
         emit_refusal("coordinate_detector", reason, detail)
 
+    def _in_a_playground(graph_key: str | None) -> bool:
+        """Is the toon standing in a playground graph (not a street)?
+
+        The GRAPH KEY, never the display name: ``CurrentArea`` calls a
+        Toontown Central street "Toontown Central" too, so a name test says
+        yes on a street and the caller waits out a street forever -- the
+        distinction ``laff_recovery`` documents and pays for. An unknown key
+        counts as NOT here, which is the safe direction: it costs one book
+        trip that then reads the location for real.
+        """
+        return bool(graph_key) and _playground_of_graph(
+            graph_key, args.graph) == graph_key
+
     def auto_tick(last_failure):
         """--auto: press INIT / select / START when nobody is there to.
 
@@ -5856,6 +5941,7 @@ def main() -> None:
         dashboard's own buttons call, unchanged. Returns the failure reason it
         has already reported, which is the edge the next tick diffs against.
         """
+        nonlocal heal_trip_sent
         reason = executor.failure_reason
         if reason != last_failure:
             last_failure = reason
@@ -5899,11 +5985,39 @@ def main() -> None:
             if window is None or not window.select_option(decision.option):
                 auto.note_started(False, reason="the picker lost that option")
             elif request_start():
+                # The wait (if there was one) is over: re-arm the heal trip so
+                # a later low-laff START gets its own book ride home.
+                heal_trip_sent = False
                 auto.note_started(True)
             elif getattr(last_preflight, "needs_laff", False):
                 # Not a failed attempt: the toon is below the laff floor and
                 # laff comes back on its own. Waiting is the whole fix -- see
                 # AutoPilot.note_waiting and laff_recovery (FM-34).
+                #
+                # BUT WAITING ONLY HEALS IN A PLAYGROUND, and this branch is
+                # reachable from anywhere. Live 2026-08-06: the toon won a
+                # fight on a street, the executor acked the task, auto picked
+                # the next one, and the console printed "preflight heal: laff 5
+                # is below the floor of 10" while the toon was still standing
+                # where the cog left it. Nothing then drove it home --
+                # ``note_waiting``'s own docstring says so -- and the LOW_LAFF
+                # watchdog could not help either, because ``_poll_detectors``
+                # runs in DRIVING only and the bot is parked in IDLE. The run
+                # spent the whole 15-minute heal budget on a street and stood
+                # down. So the FIRST thing a street-side HEAL does is take the
+                # book home; the wait then happens somewhere it works.
+                #
+                # This is exactly what ``laff_recovery`` does with a low
+                # reading taken off a street (one escalation into the reset
+                # chain, then wait on the far side of it) -- it is only
+                # unreachable from here, which is what made this a hole rather
+                # than a missing feature.
+                if not heal_trip_sent and not _in_a_playground(
+                        runner.current_area.graph_key):
+                    heal_trip_sent = True
+                    print("auto: below the laff floor and not in a playground "
+                          "-- taking the book home to heal")
+                    runner.request_reset("low laff away from a playground")
                 auto.note_waiting(last_preflight.reason)
             else:
                 auto.note_started(
