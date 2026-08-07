@@ -348,9 +348,25 @@ class BattleHandler(BaseStateHandler):
         exit_check_fn: Optional[Callable[[], bool]] = None,
         coords_probe: Optional[Callable[[Any], bool]] = None,
         max_attempts: int = 3,
+        battle_ui: Optional[str] = None,
+        identify_cogs: bool = True,
     ) -> None:
         self._capture = capture
         self.dry_run = dry_run
+        # Which battle UI reader/driver this run fights with.  "v2" (the
+        # default since 2026-08-07) reads the target-selection panel, so it
+        # FIGHTS a multi-cog battle, tracks each cog's identity and hit points,
+        # holds its target until that cog falls and reports every defeat rather
+        # than the one the caller assumed; "v1" is the single-cog stack that
+        # shipped 2026-07-26 and runs from a 2+ cog battle.  See COMBAT.md.
+        #
+        # None means "whatever combat_controller.DEFAULT_BATTLE_UI says", and it
+        # is resolved in _start_attempt rather than here so that the default
+        # stays in ONE place without this module importing the cv2-backed combat
+        # stack at construction time -- the lazy-import discipline the rest of
+        # the file follows.
+        self.battle_ui = str(battle_ui) if battle_ui else None
+        self.identify_cogs = bool(identify_cogs)
         self.battle_timeout_s = battle_timeout_s
         # How many fight attempts one BATTLE state may spend on a fight that
         # did NOT resolve while the battle UI is still on screen, before it
@@ -469,14 +485,39 @@ class BattleHandler(BaseStateHandler):
         :class:`combat_controller.BattleMachine` advanced one cycle per step.
         """
         from ttbot.combat.combat_actions import CombatActions
-        from ttbot.combat.combat_controller import BattleMachine, run_battle as default_run
-        from ttbot.combat.combat_policy import ThrowSquirtPolicy
+        from ttbot.combat.combat_controller import (
+            DEFAULT_BATTLE_UI, BattleMachine, run_battle as default_run)
+        from ttbot.combat.combat_policy import MultiCogPolicy, ThrowSquirtPolicy
 
+        # Resolved on first use, not in __init__: the default lives in
+        # combat_controller and importing it there would drag cv2 in at
+        # construction time (see the note on self.battle_ui).
+        if self.battle_ui is None:
+            self.battle_ui = DEFAULT_BATTLE_UI
         self._attempt += 1
         if self._flee_reason is not None:
             base_policy = _FleePolicy()
+        elif self._policy is not None:
+            base_policy = self._policy
+        elif self.battle_ui == "v2":
+            # The default v2 policy fights a multi-cog battle and aims at the
+            # leftmost living cog.  Every other policy still plugs in through
+            # the same ``choose`` contract -- what v2 changed is that the
+            # contract can now express a target the controller can actually
+            # click.
+            base_policy = MultiCogPolicy()
         else:
-            base_policy = self._policy or ThrowSquirtPolicy()
+            base_policy = ThrowSquirtPolicy()
+        # An INJECTED policy is one object for the whole run, where the default
+        # ones are constructed fresh right here -- so without this its per-battle
+        # state (the throw/squirt parity, the low-laff and empty-bag streaks)
+        # would accumulate across every fight, and two unreadable-bag frames in
+        # one fight plus one in the next would add up to a RUN.  Resetting on
+        # every attempt reproduces exactly what building a new policy did,
+        # including on the unresolved-fight retry, which also built a new one.
+        reset = getattr(base_policy, "reset", None)
+        if callable(reset):
+            reset()
         self._wrapped_policy = _RunTrackingPolicy(base_policy)
         if self._actions_factory is not None:
             self._actions = self._actions_factory(self._capture)
@@ -515,6 +556,7 @@ class BattleHandler(BaseStateHandler):
         else:
             self._machine = BattleMachine(
                 self._capture, vision=self._vision, time_fn=self._time_fn,
+                battle_ui=self.battle_ui, identify_cogs=self.identify_cogs,
                 **common
             )
 

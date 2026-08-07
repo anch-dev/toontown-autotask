@@ -33,6 +33,7 @@ from ttbot.combat.combat_vision import (
 from ttbot.combat.combat_actions import CombatActions
 from ttbot.combat.combat_policy import (
     CombatAction, SimpleTTCPolicy, ThrowSquirtPolicy,
+    SoundFirstPolicy, SoundFirstMultiCogPolicy,          # TEMPORARY: sound-first
     TOON_UP, THROW, SQUIRT, SOUND, DROP,
     ABSENT, EMPTY, STOCKED, UNKNOWN,
     attack_stock, cog_max_hit, plausible_laff, track_stock,
@@ -48,8 +49,6 @@ REF = os.path.join(str(REFERENCE_UI), "combat")
 TTR = os.path.join(REF, "ttr_screenshot_accurate.png")
 COG_INFO = os.path.join(REF, "cog_info_panel.png")
 RUN_DIALOG = os.path.join(REF, "run_back_to_pg_are_you_sure.png")
-MULTICOGS = os.path.join(REF, "multicogs_multitoons_example.png")
-MULTITOONS = os.path.join(REF, "multitoons_example.png")
 
 
 def _analyze(path):
@@ -354,40 +353,12 @@ class TotalGagsTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Realms widescreen: cross-resolution GAG-GRID transfer only
-
-
-class RealmsGridTransferTests(unittest.TestCase):
-    """The panel-relative gag-grid fractions calibrated on the 800x600 TTR
-    shot must still parse the ~1950x1035 Realms panels (same 2.3-ish aspect).
-    Only phase + grid are asserted -- Realms cogs/buttons/timer/laff geometry
-    is retired (see module docstring)."""
-
-    def test_multicogs_grid(self):
-        s = _analyze(MULTICOGS)
-        self.assertEqual(s.phase, CHOOSING)
-        for name in ("TOON-UP", "TRAP", "LURE", "SOUND", "DROP"):
-            self.assertFalse(s.track(name).unlocked, name)
-        self.assertEqual(s.track("THROW").xp, (14, 50))
-        self.assertEqual([sl.count for sl in s.track("THROW").slots],
-                         [4, 3, None, None, None, None, None])
-        self.assertEqual(s.track("SQUIRT").xp, (59, 400))
-        self.assertEqual([sl.count for sl in s.track("SQUIRT").slots],
-                         [4, 0, 3, None, None, None, None])
-
-    def test_multitoons_grid(self):
-        s = _analyze(MULTITOONS)
-        self.assertEqual(s.phase, CHOOSING)
-        self.assertEqual(s.track("THROW").xp, (11, 50))
-        self.assertEqual([sl.count for sl in s.track("THROW").slots],
-                         [5, 5, None, None, None, None, None])
-        self.assertEqual(s.track("SQUIRT").xp, (43, 50))
-        self.assertEqual([sl.count for sl in s.track("SQUIRT").slots],
-                         [10, 4, None, None, None, None, None])
-
-
-# ---------------------------------------------------------------------------
-# Phase detection
+# Realms widescreen cross-resolution transfer -- REMOVED 2026-08-07 with its
+# captures.  multitoons_example.png and multicogs_multitoons_example.png were
+# the last two Realms images in the tree; COMBAT.md had already retired every
+# assertion about their cog lights, buttons, timer and toon panels as
+# Realms-specific, leaving only the gag-grid fractions -- and the TTR captures
+# cover those at the resolution the bot actually runs at.
 
 
 class PhaseTests(unittest.TestCase):
@@ -664,6 +635,38 @@ class ThrowSquirtPolicyTests(unittest.TestCase):
         state = _state({THROW: [3], SQUIRT: [3, 3]}, [_cog(0, level=1)])
         self.assertEqual(self.policy.choose(state).track, THROW)
 
+    def test_the_level_match_beats_the_track_preference(self):
+        """A THROW round with no level-2 throw takes the level-2 SQUIRT.
+
+        The user's case, 2026-08-07. A gag of the wrong level is the wrong
+        amount of damage every round it is used; the alternation's only job is
+        to spend the two tracks evenly, so it is the cheaper thing to bend.
+        """
+        # level-2 cog wants slot 1: THROW has 0 and 2, SQUIRT has 1.
+        state = _state({THROW: [3, 0, 3], SQUIRT: [0, 3, 0]}, [_cog(0, level=2)])
+        action = self.policy.choose(state)
+        self.assertEqual((action.track, action.slot), (SQUIRT, 1))
+        self.assertIn("no level-2 gag", action.fallback_reason)
+
+    def test_a_stocked_desired_track_still_wins_a_tie(self):
+        """The alternation is untouched when both tracks can match."""
+        state = _state({THROW: [0, 3, 0], SQUIRT: [0, 3, 0]}, [_cog(0, level=2)])
+        action = self.policy.choose(state)
+        self.assertEqual((action.track, action.slot), (THROW, 1))
+        self.assertIsNone(action.fallback_reason)
+
+    def test_an_equally_wrong_level_stays_on_the_desired_track(self):
+        """Neither track matches, so nothing has been learned -- keep THROW."""
+        state = _state({THROW: [3, 0, 3], SQUIRT: [3, 0, 3]}, [_cog(0, level=2)])
+        action = self.policy.choose(state)
+        self.assertEqual(action.track, THROW)
+
+    def test_an_empty_desired_track_still_says_UNAVAILABLE(self):
+        """Two different deviations, two different sentences in the log."""
+        state = _state({SQUIRT: [3, 3, 3]}, [_cog(0, level=2)])
+        self.assertIn("unavailable this round",
+                      self.policy.choose(state).fallback_reason)
+
     def test_zero_count_slot_skipped(self):
         # level-2 cog wants slot 1 but it is out of stock -> nearest is slot 0
         state = _state({THROW: [3, 0]}, [_cog(0, level=2)])
@@ -748,6 +751,94 @@ class ThrowSquirtPolicyTests(unittest.TestCase):
         # After reset the next round is THROW again (parity back to 0).
         self.assertEqual(
             self.policy.choose(_state(tracks, [_cog(0, level=1)])).track, THROW)
+
+
+# ---------------------------------------------------------------------------
+# TEMPORARY (2026-08-07): --gag-policy sound-first.  Delete this class with the
+# policies it covers; what it pins is that PREFERRING a track is not the same as
+# putting it in the alternation, and that the fallback is the shipped behaviour
+# byte for byte.
+
+
+class SoundFirstPolicyTests(unittest.TestCase):
+    STOCKED_ALL = {SOUND: [3, 3], THROW: [5, 5], SQUIRT: [5, 5]}
+
+    def test_sound_every_round_while_it_is_stocked(self):
+        # NOT every third round, which is what joining the rotation would give.
+        policy = SoundFirstPolicy()
+        for _round in range(4):
+            action = policy.choose(_state(self.STOCKED_ALL, [_cog(0, level=2)]))
+            self.assertEqual(action.track, SOUND)
+            self.assertIsNone(action.fallback_reason)
+            policy.commit()
+
+    def test_level_matched_column(self):
+        action = SoundFirstPolicy().choose(
+            _state(self.STOCKED_ALL, [_cog(0, level=2)]))
+        self.assertEqual(action.slot, 1)          # level 2 -> column 1
+
+    def test_falls_back_to_the_shipped_alternation(self):
+        empty_sound = {**self.STOCKED_ALL, SOUND: [0, 0]}
+        policy = SoundFirstPolicy()
+        tracks = []
+        for _round in range(4):
+            action = policy.choose(_state(empty_sound, [_cog(0, level=1)]))
+            self.assertIn("SOUND unavailable", action.fallback_reason or "")
+            tracks.append(action.track)
+            policy.commit()
+        self.assertEqual(tracks, [THROW, SQUIRT, THROW, SQUIRT])
+
+    def test_a_toon_without_sound_just_fights_as_before(self):
+        # The track reads ABSENT rather than empty, and that must not be an exit
+        # -- there is a full throw bag right there.
+        no_sound = {THROW: [5, 5], SQUIRT: [5, 5]}
+        policy = SoundFirstPolicy()
+        for expected in (THROW, SQUIRT, THROW):
+            action = policy.choose(_state(no_sound, [_cog(0, level=1)]))
+            self.assertEqual(action.track, expected)
+            policy.commit()
+
+    def test_empty_sound_alone_is_not_an_empty_bag(self):
+        # The shipped exit judges ``track_order``; widening it to the tracks the
+        # policy actually attacks with is what stops this RUNning from a
+        # winnable fight.
+        empty_sound = {**self.STOCKED_ALL, SOUND: [0, 0]}
+        policy = SoundFirstPolicy()
+        for _read in range(5):
+            self.assertEqual(
+                policy.choose(_state(empty_sound, [_cog(0, level=1)])).kind, "gag")
+
+    def test_runs_when_every_attack_track_reads_empty(self):
+        nothing = {SOUND: [0], THROW: [0], SQUIRT: [0]}
+        policy = SoundFirstPolicy()
+        kinds = [policy.choose(_state(nothing, [_cog(0, level=1)])).kind
+                 for _read in range(3)]
+        self.assertEqual(kinds, ["retry", "retry", "run"])
+
+    def test_sound_names_no_target_however_many_cogs(self):
+        # A group gag raises no "WHICH COG?" panel, so naming one would leave
+        # BattleMachine._target_step waiting on a panel that never comes.
+        cogs = [_cog(0, level=2), _cog(1, level=2), _cog(2, level=1)]
+        action = SoundFirstMultiCogPolicy().choose(_state(self.STOCKED_ALL, cogs))
+        self.assertEqual(action.track, SOUND)
+        self.assertIsNone(action.target)
+
+    def test_the_throw_fallback_still_names_a_target(self):
+        cogs = [_cog(0, level=2), _cog(1, level=2)]
+        empty_sound = {**self.STOCKED_ALL, SOUND: [0, 0]}
+        action = SoundFirstMultiCogPolicy().choose(_state(empty_sound, cogs))
+        self.assertEqual(action.track, THROW)
+        self.assertEqual(action.target, 0)
+
+    def test_shipped_policies_ignore_a_stocked_sound_track(self):
+        # The seam the sound-first policy hangs off must change nothing here.
+        policy = ThrowSquirtPolicy()
+        tracks = []
+        for _round in range(4):
+            tracks.append(
+                policy.choose(_state(self.STOCKED_ALL, [_cog(0, level=1)])).track)
+            policy.commit()
+        self.assertEqual(tracks, [THROW, SQUIRT, THROW, SQUIRT])
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1233,13 @@ class ControllerTests(unittest.TestCase):
         kw.setdefault(
             "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
         kw.setdefault("exit_coords_reads", 3)
+        # These exercise the ROUND LOOP, which both battle-UI stacks share,
+        # against a scripted vision that emits no v2 state at all.  Pinned to
+        # v1 now that v2 is the default: a v2 machine would also run the
+        # identity pass over these fake plates, whose info panel never opens,
+        # so what they measure would become "how long does identity give up
+        # after".  v2's own loop is tests/test_battle_ui_v2.py.
+        kw.setdefault("battle_ui", "v1")
         summary = run_battle(
             _FakeCapture(), policy or SimpleTTCPolicy(), actions,
             vision=vision, agreement=agreement, tick=0,
@@ -1354,6 +1452,7 @@ class EmptyBagEndsTheFightTests(unittest.TestCase):
         summary = run_battle(
             _FakeCapture(), policy, actions, vision=_EmptyBagVision(),
             tick=0, coords_probe=lambda _f: False, max_wait_ticks=40,
+            battle_ui="v1",
             escape_fn=lambda: False, log=lambda *_: None)
         return summary, actions
 
@@ -1391,6 +1490,7 @@ class SpentGagBookkeepingTests(unittest.TestCase):
         kw.setdefault(
             "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
         kw.setdefault("exit_coords_reads", 3)
+        kw.setdefault("battle_ui", "v1")     # round-loop test; see above
         return run_battle(
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0, escape_fn=lambda: False,
@@ -1460,6 +1560,7 @@ class SnapshotChoiceMachineTests(unittest.TestCase):
         kw.setdefault(
             "coords_probe", lambda _f: vision.last_phase == NOT_IN_BATTLE)
         kw.setdefault("exit_coords_reads", 3)
+        kw.setdefault("battle_ui", "v1")     # round-loop test; see above
         return run_battle(
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0, escape_fn=lambda: False,
@@ -1535,6 +1636,8 @@ class ClickRetryTests(unittest.TestCase):
 
     def _machine(self, clock, actions, **kw):
         vision = _ScriptedVision([CHOOSING] * 60)   # phase never leaves CHOOSING
+        # Round-loop test, so v1 -- see the note on ControllerTests._run.
+        kw.setdefault("battle_ui", "v1")
         return BattleMachine(
             _FakeCapture(), ThrowSquirtPolicy(), actions, vision=vision,
             agreement=2, tick=0, coords_probe=lambda _f: False,
@@ -1593,6 +1696,7 @@ class ClickRetryTests(unittest.TestCase):
             agreement=2, tick=0, coords_probe=lambda _f: False,
             escape_fn=lambda: False, log=lambda *_: None,
             time_fn=lambda: clock[0], click_confirm_s=3.0,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             max_click_retries=2, max_wait_ticks=100, act_below_timer=6)
         m.advance(); m.advance()
         self.assertEqual(len(actions.clicks), 1)
@@ -1610,6 +1714,7 @@ class ClickRetryTests(unittest.TestCase):
             agreement=2, tick=0, coords_probe=lambda _f: False,
             escape_fn=lambda: False, log=lambda *_: None,
             time_fn=lambda: clock[0], click_confirm_s=3.0,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             max_click_retries=2, max_wait_ticks=100, act_below_timer=6)
         m.advance(); m.advance()
         clock[0] = 4.0
@@ -1691,16 +1796,17 @@ class SceneryIsNotTheGagPanelTests(unittest.TestCase):
                          NOT_IN_BATTLE)
 
     def test_every_reference_battle_capture_still_finds_its_panel(self):
-        """The gates must not cost a real panel -- including the 16:9
-        multi-toon captures, whose window aspect differs from every other."""
+        """The gates must not cost a real panel.
+
+        The three Realms widescreen captures were dropped from this list on
+        2026-08-07 with the images themselves, so every entry left is 800x600
+        -- which is the one thing this no longer covers.
+        """
         import cv2
 
         for name, expected in (
             ("ttr_screenshot_accurate.png", (54, 133, 694, 312)),
             ("cog_info_panel.png", (54, 133, 694, 312)),
-            ("tt_realms_all_gags_buttons.png", (94, 144, 615, 259)),
-            ("multitoons_example.png", (446, 248, 1062, 450)),
-            ("multicogs_multitoons_example.png", (450, 251, 1060, 449)),
             ("ttr_waiting_for_other_toons.png", (237, 260, 319, 117)),
         ):
             path = os.path.join(str(REFERENCE_UI), "combat", name)
@@ -1727,6 +1833,7 @@ class BattleMachineTickTests(unittest.TestCase):
             _CountingCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0.5, coords_probe=lambda _f: False,
             escape_fn=lambda: False, log=lambda *_: None,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             time_fn=lambda: clock[0], max_wait_ticks=100)
         self.assertEqual(m.advance(), BattleMachine.BUSY)   # first cycle runs
         self.assertEqual(calls["shots"], 1)
@@ -1747,6 +1854,7 @@ class BattleMachineTickTests(unittest.TestCase):
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0, coords_probe=lambda _f: True,
             escape_fn=lambda: False, log=lambda *_: None,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             exit_coords_reads=3)
         for _ in range(6):
             m.advance()
@@ -1759,6 +1867,7 @@ class BattleMachineTickTests(unittest.TestCase):
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0, coords_probe=lambda _f: True,
             escape_fn=lambda: False, log=lambda *_: None,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             exit_coords_reads=3)
         for _ in range(10):
             m.advance()
@@ -1770,6 +1879,7 @@ class BattleMachineTickTests(unittest.TestCase):
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=vision, tick=0, coords_probe=lambda _f: True,
             escape_fn=lambda: False, log=lambda *_: None,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             exit_coords_reads=3)
         outcomes = [m.advance() for _ in range(6)]
         self.assertIn("exited", outcomes)
@@ -1875,6 +1985,7 @@ class BattleExitDebounceTests(unittest.TestCase):
             _FakeCapture(), SimpleTTCPolicy(), _CountingActions(),
             vision=_ScriptedVision([IN_BATTLE_WAITING] * 40), tick=0,
             coords_probe=probe, escape_fn=lambda: False, log=lambda *_: None,
+            battle_ui="v1",   # round-loop test; see ControllerTests._run
             max_wait_ticks=30, **kw)
 
     def test_three_consecutive_partial_reads_exit(self):

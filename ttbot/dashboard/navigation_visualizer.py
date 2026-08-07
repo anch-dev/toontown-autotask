@@ -770,18 +770,47 @@ def draw_battle_panel(
             cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1, cv.LINE_AA,
         )
         text_y += 20
+    target = getattr(debug, "chosen_target", None)
     for cog in cogs:
         level = getattr(cog, "level", None)
         colour_name = getattr(cog, "health_color", None)
         frac = getattr(cog, "health_fraction", None)
         frac_text = "-" if frac is None else f"{frac:.0%}"
+        index = getattr(cog, "index", "?")
+        # Battle UI v2 fills these in; under v1 they are None and the row reads
+        # exactly as it always did.
+        name = getattr(cog, "name", None)
+        hp, max_hp = getattr(cog, "hp", None), getattr(cog, "max_hp", None)
+        health = f"{hp}/{max_hp}hp" if hp is not None and max_hp else frac_text
+        aim = ">" if target is not None and target == index else " "
         cv.putText(
             image,
-            f"  #{getattr(cog, 'index', '?')}  "
-            f"L{level if level is not None else '?'}  "
-            f"{colour_name or '?'}  {frac_text}",
+            f" {aim}#{index}  L{level if level is not None else '?'}  "
+            f"{colour_name or '?'}  {health}"
+            + (f"  {name}" if name else ""),
             (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, cog_col, 1,
             cv.LINE_AA,
+        )
+        text_y += 20
+
+    # --- v2: what this fight has already killed, and any identity read in
+    # flight.  Both are the only visible sign that v2 is doing its extra work,
+    # which is the whole point of watching the first live run.
+    roster = getattr(debug, "roster", None)
+    down = tuple(getattr(roster, "defeated", None) or ()) if roster else ()
+    if down:
+        cv.putText(
+            image, "  down: " + ", ".join(
+                (c.name or f"L{c.level}") for c in down)[:34],
+            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1,
+            cv.LINE_AA,
+        )
+        text_y += 20
+    identifying = getattr(debug, "identifying", None)
+    if identifying:
+        cv.putText(
+            image, f"  naming {identifying}"[:40], (panel_x, text_y),
+            cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1, cv.LINE_AA,
         )
         text_y += 20
 

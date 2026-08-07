@@ -22,12 +22,15 @@ or SOS button (gags fire on click).  Two auxiliary flows:
   ``click_info_close`` closes it -- since TTR hides the overworld nametag in
   battle, this click-face -> read-panel flow is the identity-confirmation path.
 
-UNVERIFIED / TODO -- target selection:
-    After picking a single-target gag with 2+ cogs, TTR shows a cog-choice
-    step.  There is NO reference screenshot of that UI state yet.
-    ``click_cog_target`` is built on the ASSUMPTION that clicking the cog's
-    status plate selects it; the exact clickable region needs a capture
-    before live use.  See COMBAT.md TODO list.
+Target selection (battle UI v2, calibrated 2026-08-06 from
+``reference_ui/combat/2_cogs/``): after picking a single-target gag with 2+
+cogs, TTR replaces the gag panel with a "WHICH COG?" panel carrying one orange
+button per cog.  ``click_target_button`` clicks the button
+``combat_vision.detect_target_selection`` actually found, so nothing here is
+guessed -- and it is a click on a DETECTED point rather than a stored fraction
+because the button row is laid out per battle (two buttons sit where three
+would not).  ``click_cog_target`` is the old, still-unverified plate-clicking
+stub and is only reached when no target panel was detected.
 """
 
 from __future__ import annotations
@@ -215,14 +218,49 @@ class CombatActions:
         point = close_point or self._frame_point(INFO_CLOSE_FRAC)
         self._click(tuple(point), "info panel close X")
 
-    def click_cog_target(self, cog_index: int, plate_bbox=None) -> None:
-        """Select a cog in the target-choice step.
+    # -- target selection (battle UI v2) -----------------------------------
 
-        TODO / UNVERIFIED: the post-gag target-selection UI has never been
-        captured.  This ASSUMES clicking the cog's status plate selects it.
-        Until a screenshot of that state exists, treat this as a stub:
-        it logs loudly and clicks the plate center (or, without a bbox,
-        an evenly-spaced upper-screen position for ``cog_index``).
+    def click_target_button(self, selection, cog_index: int) -> bool:
+        """Pick cog ``cog_index`` on the "WHICH COG?" panel.
+
+        ``selection`` is a ``combat_vision.TargetSelection``.  Its buttons are
+        sorted left to right, the same order ``read_cogs`` returns the roster
+        in, so the roster index IS the button index.  Returns False when the
+        panel has no button at that index -- which is a real case rather than a
+        bug: a cog that died since the gag was chosen takes its button with it,
+        and clicking a neighbour's instead would aim the gag at the wrong cog.
+        The caller re-chooses.
+        """
+        point = selection.point_for(cog_index) if selection is not None else None
+        if point is None:
+            count = getattr(selection, "count", 0)
+            self.log(f"combat: no target button for cog {cog_index} "
+                     f"({count} button(s) on the panel)")
+            return False
+        self._click(tuple(point), f"target cog {cog_index}")
+        return True
+
+    def click_target_back(self, selection) -> bool:
+        """Cancel a target pick (puts the gag back in the bag).
+
+        Only for the case where the panel is up and the machine no longer has an
+        action for it -- otherwise the round sits on this panel until the timer
+        runs out and the turn is lost.
+        """
+        point = getattr(selection, "back_button", None) if selection else None
+        if point is None:
+            return False
+        self._click(tuple(point), "target BACK")
+        return True
+
+    def click_cog_target(self, cog_index: int, plate_bbox=None) -> None:
+        """Select a cog in the target-choice step -- the pre-v2 GUESS.
+
+        Superseded by :meth:`click_target_button`, which clicks a button that
+        was actually detected.  This remains only as the fallback for a frame
+        where the target panel did not read: it ASSUMES clicking the cog's
+        status plate selects it, which no capture has ever confirmed, so it
+        still logs loudly.
         """
         self.log("WARNING: click_cog_target is UNVERIFIED -- the "
                  "target-selection UI has no reference capture yet")

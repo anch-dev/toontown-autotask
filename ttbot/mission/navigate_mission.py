@@ -3774,6 +3774,52 @@ def build_parser() -> argparse.ArgumentParser:
         "session. The global --dry-run still overrides this to no-clicks",
     )
     parser.add_argument(
+        "--battle-ui",
+        choices=("v1", "v2"),
+        # Spelled out rather than imported: combat_controller pulls cv2, and
+        # this module keeps the whole combat stack behind lazy imports inside
+        # main().  ``combat_controller.DEFAULT_BATTLE_UI`` is the source of
+        # truth for anything constructing a machine directly.
+        default="v2",
+        help="which battle-UI stack to fight with (default: %(default)s). 'v2' "
+        "reads the 'WHICH COG?' target-selection panel, so it FIGHTS multi-cog "
+        "battles instead of running from them, names each cog off the top-right "
+        "info panel, tracks every cog's hit points ((level+1)*(level+2) x the "
+        "health bar's fill), holds its target until that cog falls, and reports "
+        "every cog it defeated rather than assuming one per fight. '--battle-ui "
+        "v1' restores the single-cog stack that shipped 2026-07-26, which reads "
+        "levels and health and RUNS from any battle with 2+ cogs. See "
+        "docs/COMBAT.md 'Battle UI v2'",
+    )
+    parser.add_argument(
+        "--battle-focus",
+        choices=("left", "right", "weakest", "strongest"),
+        default="left",
+        help="which cog --battle-ui v2 LOCKS ONTO first (default: left). The "
+        "target is then held until that cog falls, so this picks the opening "
+        "cog and each re-target after a kill, not the aim every round -- what "
+        "kills cogs one at a time is the lock, not the choice. It has to be, "
+        "because a joining cog always arrives on the LEFT and would otherwise "
+        "steal the aim from a cog already half-killed. 'weakest' and "
+        "'strongest' are worth trying for that reason: they no longer flip the "
+        "aim as two health bars cross. Ignored under v1",
+    )
+    # ---- TEMPORARY: sound-first (2026-08-07) -- see combat_policy's
+    # "PREFER SOUND" block. Delete this argument and the construction below
+    # to go back to plain throw/squirt.
+    parser.add_argument(
+        "--gag-policy",
+        choices=("default", "sound-first"),
+        default="default",
+        help="TEMPORARY. 'default' is the shipped throw/squirt alternation. "
+        "'sound-first' throws SOUND every round it is stocked and falls back to "
+        "the same throw/squirt alternation the moment it is not -- a group gag, "
+        "so it hits the whole roster and needs no target pick. Note the START "
+        "gate and the mid-run restock still measure THROW/SQUIRT only, so they "
+        "cannot see sound running down; --no-gag-check if the shop detour gets "
+        "in the way",
+    )
+    parser.add_argument(
         "--npc-live",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -4291,11 +4337,33 @@ def main() -> None:
         # In dry-run the fight can never progress (clicks only log), so the
         # 180s live timeout would just freeze the bot; 30s logs a few rounds
         # of intended actions and moves on to the reset.
+        battle_policy = None
+        if args.battle_ui == "v2":
+            from ttbot.combat.combat_policy import MultiCogPolicy
+            battle_policy = MultiCogPolicy(focus=args.battle_focus)
+            print(f"Battle UI v2: multi-cog fighting on, aiming "
+                  f"{args.battle_focus}. Target selection, cog identity and "
+                  "per-cog hit points are LIVE-UNVERIFIED -- watch the run.")
+        # ---- TEMPORARY: sound-first (2026-08-07). Delete this block and the
+        # --gag-policy argument to go back to plain throw/squirt.
+        if args.gag_policy == "sound-first":
+            from ttbot.combat.combat_policy import (
+                SoundFirstMultiCogPolicy, SoundFirstPolicy)
+            if args.battle_ui == "v2":
+                battle_policy = SoundFirstMultiCogPolicy(focus=args.battle_focus)
+            else:
+                battle_policy = SoundFirstPolicy()
+            print("Gag policy: SOUND FIRST (temporary). Sound every round it is "
+                  "stocked, then the ordinary throw/squirt alternation. The "
+                  "START gate still measures throw/squirt only.")
+        # ---- TEMPORARY: sound-first ends
         handlers[MissionRunner.BATTLE] = BattleHandler(
             capture,
             dry_run=battle_dry_run,
             battle_timeout_s=30.0 if battle_dry_run else 180.0,
             coords_probe=battle_coords_probe,
+            battle_ui=args.battle_ui,
+            policy=battle_policy,
         )
     # ----------------- wave-2 registrations: END ------------------------
     runner = MissionRunner(

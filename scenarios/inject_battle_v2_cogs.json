@@ -1,0 +1,13 @@
+{
+    "_about": "Live shakedown for --battle-ui v2 (docs/COMBAT.md 'Battle UI v2', live checklist). A GENERIC hunt on purpose: a named cog arms homing on that name and the toon walks PAST the groups, and groups are the whole point here -- v2 exists to fight a 2+ cog roster instead of running from it. The count is high so the run keeps fighting rather than acking after one battle; expect to stop it by hand. Change the street freely -- 2026-08-06 ran Punchline Place (where reference_ui/combat/2_cogs was captured) and then Loopy Lane, and BOTH were empty of cogs for 40 minutes because the district was on its way into a TTR server outage. If threat reads 0.00 on every driving tick and no battle starts, look at the game screen before looking at the bot.",
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "count": 8,
+            "progress": [0, 8],
+            "location": {"street": "Loopy Lane"},
+            "slot": 1
+        }
+    ]
+}

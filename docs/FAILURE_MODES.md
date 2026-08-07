@@ -28,6 +28,61 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-81: a won fight is RE-ENTERED two or three times, and every echo banks another defeat — OPEN 2026-08-06
+
+**Seen:** 2026-08-06, the first `--battle-ui v2` live run
+(`recordings/20260806-233809-flight`). Two real fights on Punchline Place
+produced **eight banked defeats**, which acked an 8-cog hunt after two battles.
+
+The event log says exactly what happens:
+
+```
+BATTLE -> ACQUIRING  battle won (rounds=1 | levels=2,2 | actions=gag THROW[1])
+ACQUIRING -> BATTLE  battle signal confirmed
+BATTLE -> ACQUIRING  battle won (rounds=0 | levels=2,2 | no legible gag panel)
+ACQUIRING -> BATTLE  battle signal confirmed
+BATTLE -> ACQUIRING  battle won (rounds=0 | levels=2,2 | no legible gag panel)
+```
+
+The battle UI does not vanish the instant a fight ends, so the runner's battle
+signal fires again from ACQUIRING and the SAME fight is entered twice or three
+times more. Each echo reads the identical roster (`levels=2,2`, and `2,1` on the
+next lap — the fingerprint that it is one fight, not three), acts in **0
+rounds**, never sees a legible gag panel, exits on the coordinate probe eight
+reads later, and is reported as a **win**. Both laps of the run show the same
+shape.
+
+**This is NOT a v2 bug.** v1 banks one phantom defeat per echo through the same
+path — `hunt_verdict` answers 1, and FM-68's `saw_battle_ui` guard is satisfied
+because leftover cog plates ARE battle UI. All v2 did was make the over-count
+legible by counting per cog instead of per fight. **Any cog hunt run before
+today has been over-counting its tally**, with the executor's VERIFY phase (the
+book's N/M overriding the tally) as the only thing catching it.
+
+**Mitigated in v2's own tally, not at the root.** `cog_roster.CogRoster.fought`
+gates the survivors-are-defeats rule on our toon having been offered a **turn**.
+Deliberately NOT `rounds > 0`: FM-68 rejected that test because a real fight
+another toon finishes while ours is still choosing acts in no round — but that
+toon *did* have a panel in front of it, and an echo never does. A turn means a
+gag GRID rather than a red rectangle (FM-68's façade matched `find_panel`, and
+`read_grid` returns seven `TrackState`s for any bbox, so only a track reading
+`unlocked` is evidence); the flag is sticky, so one good frame per fight is
+enough. `BattleReport.roster_tracked` then makes `hunt_verdict` branch on
+"this fight counted its cogs" rather than on the defeat list being non-empty —
+otherwise an echo, which is won and defeats nobody, falls into the legacy
+one-per-won-battle path and banks 1 after all. The roster also only observes
+frames carrying battle UI the plates are not part of, since `read_cogs`
+false-positives a roster on ~8% of ordinary street frames.
+
+**What is still open is the entry itself.** The right fix is at the runner's
+battle signal — a fight that has just ended should hold the detector down until
+the battle UI has actually gone, rather than letting ACQUIRING re-enter it. That
+is a change to the recovery chain (`BattleEnteredDetector` re-arming, and
+whatever re-enters BATTLE from ACQUIRING), so it wants its own watched run;
+note that BATTLE-from-ACQUIRING is also what legitimately catches a battle the
+toon is dumped into. Until then, every consumer of `battles_resolved` sees
+phantom edges — the gag-survey refresh as well as the hunt tally.
+
 ## FM-80: an NPC serving ANOTHER toon left the visit parked on "MISSION COMPLETE" for ever — MITIGATED 2026-08-06
 
 **Reported by the user**, who watched it happen indoors: the bot walks in,

@@ -60,8 +60,16 @@ NUM_SLOTS = 7
 
 # Battle phases
 CHOOSING = "CHOOSING"                    # red gag panel on screen
+CHOOSING_TARGET = "CHOOSING_TARGET"      # "WHICH COG?" panel (v2 only)
 IN_BATTLE_WAITING = "IN_BATTLE_WAITING"  # cog plates visible, no panel
 NOT_IN_BATTLE = "NOT_IN_BATTLE"
+
+# The phases in which the round's decision is still being made -- CHOOSING is
+# the gag pick and CHOOSING_TARGET is the cog pick that a single-target gag
+# raises after it.  Both are "the click has not been committed yet": pressing
+# BACK on the target panel puts the gag back in the bag, so a commit on the
+# CHOOSING -> CHOOSING_TARGET edge would bill a gag that may never be spent.
+DECIDING_PHASES = (CHOOSING, CHOOSING_TARGET)
 
 # ---------------------------------------------------------------------------
 # Calibration constants.
@@ -197,6 +205,27 @@ class TrackState:
     slots: list[SlotState] = field(default_factory=list)
 
 
+def cog_hit_points(level: int | None) -> int | None:
+    """Maximum hit points of a level-N cog: ``(N + 1) * (N + 2)``.
+
+    Toontown's own table -- level 1 has 6 hp, level 2 has 12, level 3 has 20,
+    level 4 has 30, level 12 has 182.  Nothing on screen prints a cog's hit
+    points, so this closed formula plus the health bar's fill fraction is the
+    ONLY way to turn "the bar is a third full" into "4 hp left", which is what a
+    policy needs to know whether one more gag finishes the cog.
+
+    Returns None for an unread level -- an unknown maximum is not 0, and a
+    caller that treated it as one would think every unread cog was already
+    dead.
+    """
+    if level is None:
+        return None
+    level = int(level)
+    if level < 1:
+        return None
+    return (level + 1) * (level + 2)
+
+
 @dataclass
 class CogState:
     index: int = 0                          # roster position, left to right
@@ -209,6 +238,41 @@ class CogState:
     # shrink as the cog is damaged; health_fraction carries the fill.
     bar_bbox: tuple[int, int, int, int] | None = None
     light_center: tuple[int, int] | None = None          # health-bar center
+    # --- v2 identity + hit points (additive; v1 leaves them all None).
+    #
+    # ``name``/``department`` are filled in by the caller, not by read_cogs:
+    # naming a cog costs a CLICK on its plate and a read of the top-right info
+    # panel (``read_cog_info_panel``), which is the controller's business, not a
+    # frame reader's.  ``max_hp``/``hp`` are pure arithmetic off the level and
+    # the bar fill and so are computed here.
+    name: str | None = None
+    name_confidence: float = 0.0
+    department: str | None = None
+    # This cog's STABLE identity for the length of the battle
+    # (``cog_roster.TrackedCog.key``), stamped by ``cog_roster.annotate``.
+    #
+    # ``index`` cannot do this job: it is the position in the row, so it shifts
+    # whenever a cog beside this one dies OR a cog joins to its left -- and a
+    # joining cog always DOES arrive on the left.  A policy that wants to keep
+    # hitting one cog until it falls therefore has to remember this, not the
+    # index.  None under v1 and on any frame the roster did not annotate, which
+    # every reader must treat as "no stable identity available".
+    roster_key: int | None = None
+    max_hp: int | None = None               # (level+1)*(level+2)
+    # Remaining hit points, floored at 1: a plate ON SCREEN is a cog that is
+    # still alive, whatever a 2-px fill rounds to, so this field never says
+    # "dead".  Defeat is the plate VANISHING and is judged one layer up, by
+    # cog_roster, which is the only thing that sees more than one frame.
+    hp: int | None = None                   # max(1, round(max_hp * fraction))
+
+    def describe(self) -> str:
+        who = self.name or f"cog {self.index}"
+        lvl = f"L{self.level}" if self.level is not None else "L?"
+        if self.hp is not None and self.max_hp:
+            return f"{who} {lvl} {self.hp}/{self.max_hp}hp"
+        if self.health_fraction is not None:
+            return f"{who} {lvl} {self.health_fraction:.0%}"
+        return f"{who} {lvl}"
 
 
 @dataclass
@@ -258,6 +322,12 @@ class BattleState:
     # Multi-toon battles only: our gag is locked in and the "Waiting for other
     # Toons..." box is up in place of the gag panel (see is_waiting_panel).
     waiting_for_toons: bool = False
+    # v2 only: the "WHICH COG?" panel raised by a single-target gag with 2+
+    # cogs.  ``analyze`` only looks for it when asked (``detect_targets=True``),
+    # so a v1 run is bit-identical to what it always was -- and, since a
+    # targeting frame carries no gag grid, phase is CHOOSING_TARGET whenever
+    # this is present.
+    target_selection: TargetSelection | None = None
 
     def track(self, name: str) -> TrackState | None:
         for t in self.tracks:
@@ -792,6 +862,228 @@ def is_waiting_panel(frame: np.ndarray, panel_bbox) -> bool:
     return biggest / float(w * h) >= WAITING_WHITE_BLOB_FRACTION
 
 
+# ---------------------------------------------------------------------------
+# Target selection -- the "WHICH COG?" panel (v2)
+#
+# Captured 2026-08-06 (reference_ui/combat/2_cogs/), which is the screenshot
+# COMBAT.md TODO 1 had been waiting for since the module was written.  After a
+# single-target gag is picked with 2+ cogs on screen, the gag panel is replaced
+# by a red panel carrying ONE orange button per cog in a horizontal row, a blue
+# BACK arrow on its left and a yellow "WHICH COG?" caption.
+#
+# What is detected is the BUTTONS, not the panel, for two reasons.  The buttons
+# are what has to be clicked, so finding them IS the answer rather than a step
+# toward it; and the panel itself is not distinctive -- it measures aspect 2.93
+# against the gag panel's 2.13, i.e. just outside ``find_panel``'s 1.9-2.9 band,
+# so keying on it would be keying on a boundary.
+#
+# The button's signature is an orange rounded box CONTAINING a blue arrow.  Both
+# halves are load-bearing: the panel's BACK arrow is the same blue and would be
+# clicked as a target (it CANCELS the pick), and it is rejected because no
+# orange box surrounds it; while orange alone is the gag pie icon, the alarm
+# clock and every sunlit wall on the street.  Measured on the capture, the two
+# real buttons are (296,231,78,40) and (426,231,77,40) at 800x600 -- aspect
+# 1.95, fill 0.65 -- and every other orange blob in the frame is either
+# near-square (the pie 0.98, the clock 0.88) or a sliver of scenery whose fill
+# is under 0.05.
+TARGET_BTN_HUE = (8, 27)
+TARGET_BTN_SAT_MIN, TARGET_BTN_VAL_MIN = 110, 140
+TARGET_BTN_W_FRAC = (0.055, 0.170)      # of frame width  (measured 0.098)
+TARGET_BTN_H_FRAC = (0.038, 0.115)      # of frame height (measured 0.067)
+TARGET_BTN_ASPECT = (1.30, 2.80)        # measured 1.95
+TARGET_BTN_FILL_MIN = 0.40              # measured 0.65
+# The blue arrow inside, as a fraction of the button's box area (measured 0.37
+# for the glyph's bbox, 0.22 for its ink).
+TARGET_ARROW_HUE = (96, 134)
+TARGET_ARROW_SAT_MIN, TARGET_ARROW_VAL_MIN = 110, 90
+TARGET_ARROW_AREA_MIN = 0.08
+# Buttons sit in one horizontal row, like the cog plates they stand for.
+TARGET_ROW_TOLERANCE = 0.03             # of frame height
+# A LONE button is never this panel, and requiring two is what makes the
+# detector safe (live 2026-08-06).  The panel exists to disambiguate BETWEEN
+# cogs, so TTR does not raise it for a single cog -- a single-target gag with one
+# cog fires straight away.  Over the 832 frames of the first live v2 run the
+# detector fired 12 times: the 5 real ones all carried exactly two buttons at
+# (296,231,78,42) and (426,231,78,42) -- the reference geometry to the pixel --
+# and all 7 false ones were singletons scattered anywhere in the frame.
+#
+# The cost of a false positive here is not a stray click, it is a STALLED ROUND:
+# ``analyze`` checks for this panel ABOVE the gag-panel branch, so a phantom
+# button hides the gag grid and the machine waits for a target it will never be
+# asked for.  Two of those 7 frames did have a red panel underneath.
+TARGET_MIN_BUTTONS = 2
+# The buttons are copies of one UI widget, so they measure the same; a pair that
+# does not agree is two unrelated things that happened to line up.  BOTH
+# dimensions, because scenery pairs off often enough on one alone: the real pair
+# is 78x40 and 77x40, and a survivor of the width test measured 88x36 beside
+# 94x59.  Generous because a JPEG-compressed frame moves an edge.
+TARGET_SIZE_AGREEMENT = 0.25
+# ...and the row they form is a CENTRED HUD BLOCK, the same thing FM-68 had to
+# teach ``find_panel`` about a red rectangle.  Swept over all 188 645 recorded
+# frames -- none of which any bot could have reached the real panel in, since v1
+# runs from every multi-cog battle -- the two-button rule alone leaves 19 false
+# positives, and every one of them is a pair sitting against a frame edge, in
+# the bottom strip, or spanning the whole screen.  The real row is centred to
+# within 0.0006 of frame width, sits at 0.385 of frame height, and spans 0.26.
+TARGET_ROW_CENTRE_MAX = 0.08        # |row centre - 0.5|, of frame width
+TARGET_ROW_BAND = (0.15, 0.60)      # button top, of frame height
+TARGET_ROW_SPAN_MAX = 0.62          # row width, of frame width (panel is 0.64)
+
+
+@dataclass
+class TargetSelection:
+    """The post-gag "WHICH COG?" panel: one button per targetable cog.
+
+    ``buttons`` are the orange button boxes sorted LEFT TO RIGHT, which is the
+    same order ``read_cogs`` returns the roster in, so index i selects cog i.
+    ``points`` are their centres in frame pixels -- what ``CombatActions``
+    clicks.  ``back_button`` is the blue BACK arrow (cancels the pick) when it
+    was found; it is never required, since a panel is proven by its buttons.
+    """
+
+    present: bool = False
+    buttons: list[tuple[int, int, int, int]] = field(default_factory=list)
+    points: list[tuple[int, int]] = field(default_factory=list)
+    back_button: tuple[int, int] | None = None
+
+    @property
+    def count(self) -> int:
+        return len(self.points)
+
+    def point_for(self, index: int) -> tuple[int, int] | None:
+        """Click point for roster index ``index``, or None if out of range."""
+        if index is None or not (0 <= int(index) < len(self.points)):
+            return None
+        return self.points[int(index)]
+
+
+def _target_row(boxes):
+    """Keep the largest horizontal ROW of candidate buttons.
+
+    The panel lays its buttons out in one row, so anything on another row is
+    something else that happened to be an orange box with a blue thing in it.
+    Same rule and the same reason as :func:`_one_plate_row`.
+    """
+    if len(boxes) < 2:
+        return boxes
+    rows: list[list] = []
+    for box in sorted(boxes, key=lambda b: b[1]):
+        for row in rows:
+            if abs(box[1] - row[0][1]) <= max(4, box[3]):
+                row.append(box)
+                break
+        else:
+            rows.append([box])
+    return max(rows, key=lambda r: (len(r), -r[0][1]))
+
+
+def _agreeing_sizes(boxes):
+    """Keep the largest group of boxes that agree on BOTH width and height.
+
+    The buttons are copies of one UI widget, so they measure the same; a pair
+    that does not agree is two unrelated things that happened to share a row.
+    """
+    if len(boxes) < 2:
+        return boxes
+    best: list = []
+    for anchor in boxes:
+        group = [b for b in boxes
+                 if abs(b[2] - anchor[2]) <= TARGET_SIZE_AGREEMENT * anchor[2]
+                 and abs(b[3] - anchor[3]) <= TARGET_SIZE_AGREEMENT * anchor[3]]
+        if len(group) > len(best):
+            best = group
+    return best
+
+
+def _row_is_a_hud_block(boxes, fw: int, fh: int) -> bool:
+    """Is this button row where a centred HUD panel would put one?
+
+    The same question FM-68 had to make ``find_panel`` ask, for the same reason:
+    colour and size alone pair up scenery often enough to matter, and WHERE is
+    what scenery cannot fake.  See the constants for the measurement.
+    """
+    left = min(b[0] for b in boxes)
+    right = max(b[0] + b[2] for b in boxes)
+    span = right - left
+    if span > TARGET_ROW_SPAN_MAX * fw:
+        return False
+    if abs((left + right) / 2.0 / fw - 0.5) > TARGET_ROW_CENTRE_MAX:
+        return False
+    top = min(b[1] for b in boxes) / float(fh)
+    return TARGET_ROW_BAND[0] <= top <= TARGET_ROW_BAND[1]
+
+
+def detect_target_selection(frame: np.ndarray) -> TargetSelection:
+    """Find the "WHICH COG?" target buttons, left to right.
+
+    Returns ``TargetSelection(present=False)`` when the panel is not up.  See
+    the calibration note above for why this keys on the buttons rather than on
+    the panel, and why the orange box AND the blue arrow are both required.
+    """
+    fh, fw = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    h_, s_, v_ = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    orange = ((h_ >= TARGET_BTN_HUE[0]) & (h_ <= TARGET_BTN_HUE[1])
+              & (s_ >= TARGET_BTN_SAT_MIN)
+              & (v_ >= TARGET_BTN_VAL_MIN)).astype(np.uint8)
+    blue = ((h_ >= TARGET_ARROW_HUE[0]) & (h_ <= TARGET_ARROW_HUE[1])
+            & (s_ >= TARGET_ARROW_SAT_MIN)
+            & (v_ >= TARGET_ARROW_VAL_MIN))
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(orange)
+    boxes: list[tuple[int, int, int, int]] = []
+    for i in range(1, n):
+        x, y, w, h, area = (int(t) for t in stats[i])
+        if not (TARGET_BTN_W_FRAC[0] * fw <= w <= TARGET_BTN_W_FRAC[1] * fw):
+            continue
+        if not (TARGET_BTN_H_FRAC[0] * fh <= h <= TARGET_BTN_H_FRAC[1] * fh):
+            continue
+        if not (TARGET_BTN_ASPECT[0] <= w / max(h, 1) <= TARGET_BTN_ASPECT[1]):
+            continue
+        if area < TARGET_BTN_FILL_MIN * w * h:
+            continue
+        # The arrow: a blue blob INSIDE the box.  Without this the alarm clock's
+        # gold rim and the gag pie pass, and so does the BACK arrow's own
+        # surround on some backgrounds.
+        inner = blue[y:y + h, x:x + w]
+        if inner.size == 0 or inner.sum() < TARGET_ARROW_AREA_MIN * w * h:
+            continue
+        boxes.append((x, y, w, h))
+    boxes = _target_row(boxes)
+    boxes = _agreeing_sizes(boxes)
+    if len(boxes) < TARGET_MIN_BUTTONS:
+        return TargetSelection(present=False)
+    if not _row_is_a_hud_block(boxes, fw, fh):
+        return TargetSelection(present=False)
+    boxes.sort(key=lambda b: b[0])
+    points = [(b[0] + b[2] // 2, b[1] + b[3] // 2) for b in boxes]
+    return TargetSelection(present=True, buttons=boxes, points=points,
+                           back_button=_target_back_button(blue, boxes, fw, fh))
+
+
+def _target_back_button(blue: np.ndarray, boxes, fw: int, fh: int):
+    """The blue BACK arrow: a blue blob LEFT of and BELOW the button row.
+
+    Best-effort -- nothing requires it, and it is only ever clicked to abandon
+    a target pick the machine no longer has an action for.
+    """
+    if not boxes:
+        return None
+    row_y = boxes[0][1] + boxes[0][3]
+    left_x = boxes[0][0]
+    n, _lab, stats, cent = cv2.connectedComponentsWithStats(
+        blue.astype(np.uint8))
+    best = None
+    for i in range(1, n):
+        x, y, w, h, area = (int(t) for t in stats[i])
+        if area < 0.0015 * fw * fh or y < row_y:
+            continue
+        if x + w > left_x:              # must sit left of the first button
+            continue
+        if best is None or area > best[1]:
+            best = ((int(cent[i][0]), int(cent[i][1])), area)
+    return best[0] if best else None
+
+
 def _bar_color(bgr: np.ndarray) -> str | None:
     """Dominant health-bar colour of a filled bar crop, or None."""
     if bgr.size == 0:
@@ -1119,12 +1411,15 @@ def read_cogs(frame: np.ndarray, suit_reader: GlyphReader,
         # Plate bbox from bar geometry: bar is the bottom-right of the plate.
         plate = (int(bx - 1.3 * bw), int(by - 3.6 * bh),
                  int(2.6 * bw), int(5.3 * bh))
+        max_hp = cog_hit_points(level)
+        hp = None if max_hp is None else max(1, int(round(max_hp * frac)))
         cogs.append(CogState(
             index=len(cogs), level=level,
             level_confidence=conf if level is not None else 0.0,
             health_color=color, health_fraction=frac,
             plate_bbox=plate, bar_bbox=(bx, by, bw, bh),
-            light_center=(int(bx + bw / 2), int(by + bh / 2))))
+            light_center=(int(bx + bw / 2), int(by + bh / 2)),
+            max_hp=max_hp, hp=hp))
     for i, c in enumerate(cogs):
         c.index = i
     return cogs
@@ -1676,23 +1971,55 @@ def _biggest_center(mask, ox, oy, min_area=120):
 
 
 class CombatVision:
-    """Reusable analyzer holding the glyph caches for both game fonts."""
+    """Reusable analyzer holding the glyph caches for both game fonts.
 
-    def __init__(self) -> None:
+    ``detect_targets`` turns on the v2 "WHICH COG?" reader for every analysis
+    this instance performs, so the controller sets it once instead of threading
+    a keyword through the tick loop.  Off by default: a v1 machine must read
+    exactly what it always read.
+    """
+
+    def __init__(self, *, detect_targets: bool = False) -> None:
         self.ui_reader = GlyphReader(FONT_IMPRESS)        # toon UI text
         self.suit_reader = GlyphReader(FONT_REMINGTON)    # cog plate text
+        self.detect_targets = bool(detect_targets)
 
-    def analyze(self, frame: np.ndarray) -> BattleState:
-        return analyze(frame, self)
+    def analyze(self, frame: np.ndarray, *,
+                detect_targets: bool | None = None) -> BattleState:
+        if detect_targets is None:
+            detect_targets = self.detect_targets
+        return analyze(frame, self, detect_targets=detect_targets)
 
 
-def analyze(frame: np.ndarray, vision: CombatVision | None = None) -> BattleState:
-    """Frame (BGR) -> BattleState."""
+def analyze(frame: np.ndarray, vision: CombatVision | None = None,
+            *, detect_targets: bool = False) -> BattleState:
+    """Frame (BGR) -> BattleState.
+
+    ``detect_targets`` additionally looks for the v2 target-selection panel;
+    when it is up the phase is :data:`CHOOSING_TARGET` and there is no gag grid
+    to read (the panel replaced it).
+    """
     vision = vision or CombatVision()
     reader = vision.ui_reader
     state = BattleState()
     state.panel_bbox = find_panel(frame)
     state.cogs = read_cogs(frame, vision.suit_reader, vision.ui_reader)
+    if detect_targets:
+        targets = detect_target_selection(frame)
+        if targets.present:
+            # Checked FIRST, above the gag-panel branch: the target panel is red
+            # too, and reading a frame with no gag grid on it as CHOOSING is how
+            # the controller decides its click failed and re-clicks (which here
+            # would land on BACK and cancel the pick -- the same shape of bug
+            # ``is_waiting_panel`` exists to prevent).
+            state.target_selection = targets
+            state.panel_bbox = None
+            state.phase = CHOOSING_TARGET
+            own, own_conf, party = read_laff(frame, reader)
+            state.own_laff, state.own_laff_confidence = own, own_conf
+            state.party_laff = party
+            state.timer_seconds, state.timer_confidence = read_timer(frame, reader)
+            return state
     if state.panel_bbox is not None and is_waiting_panel(frame, state.panel_bbox):
         # Our gag IS chosen; the other toons are still picking. Not CHOOSING --
         # nothing to click, and the controller must not treat the still-red

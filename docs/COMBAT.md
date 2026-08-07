@@ -134,10 +134,26 @@ cog present → immediately RUN** (multi-cog needs the still-unverified
 target-selection UI). One cog → **alternate track each round** (round 1
 THROW, round 2 SQUIRT, round 3 THROW, …) of a gag whose *level* matches the
 cog's level, falling back to the other track when the desired one is
-depleted; within a track it picks the stocked slot nearest the level-matched
-column. Mapping is `slot = cog_level + level_slot_offset` (default `-1`, i.e.
+depleted. Mapping is `slot = cog_level + level_slot_offset` (default `-1`, i.e.
 column N-1 for a level-N cog, since column index k is gag level k+1) with the
-offset a constructor parameter. Alternation parity lives on the policy
+offset a constructor parameter.
+
+**The level match outranks the track preference** (2026-08-07). The round used
+to take the first track of `_round_order` holding anything and then search that
+track alone for the nearest column — so a THROW round against a level-2 cog
+with no level-2 throw threw a level-3 one while a level-2 SQUIRT sat unused.
+`_best_gag` now ranks every clickable slot of **both** tracks by
+
+    (distance from the matched column, track preference, -slot)
+
+instead of the first two the other way round. A gag of the wrong level is the
+wrong damage on every round it is used; the alternation's only job is spending
+the two tracks evenly, so the alternation is the cheaper thing to bend. With
+both tracks stocked at the right level the desired track still wins on the
+second key, so an ordinary fight is unchanged — and the two deviations report
+themselves differently in `fallback_reason` (`SQUIRT unavailable this round`
+against `SQUIRT has no level-2 gag; THROW[1] matches the cog`), because they
+want different fixes when you read them in a log. Alternation parity lives on the policy
 (`_round`, `reset()` clears it) and persists across the attack movie because
 one instance runs the whole battle.
 
@@ -289,6 +305,397 @@ only). In-battle cog *names* are still not read (battle hides the overworld
 nametags; `read_cog_info_panel` is not wired into the fight loop), so the
 roster carries level + health + count only — see the dashboard note.
 
+## Battle UI v2 (`--battle-ui v2`, 2026-08-06)
+
+**THE DEFAULT since 2026-08-07**, on the user's live runs.
+`combat_controller.DEFAULT_BATTLE_UI` is the one place it is spelled;
+`--battle-ui v1` restores everything described above, which is the stack every
+recording on disk was made with. v2 is the same stack with four things added,
+all of which hang off one capture that did not exist until now.
+
+Note for anyone reading the tests: the round loop (phase agreement, the
+click-confirm retry, grid-retry → best-guess, the empty-bag exit) is shared by
+both stacks and its tests in `test_combat.py` pin `battle_ui="v1"` explicitly.
+Not laziness — those fixtures script a vision that emits no v2 state, so a v2
+machine would run the identity pass over fake plates whose info panel never
+opens, and what they measure would quietly become "how long does identity take
+to give up". v2's own loop is `tests/test_battle_ui_v2.py`.
+
+**The capture is `reference_ui/combat/2_cogs/`** — six live 800x600 frames of a
+two-cog Punchline Place battle, two of which show the post-gag **"WHICH COG?"
+target-selection panel**. That is TODO 1 below, which had blocked multi-cog
+fighting *and* TODO 1b (cog names) since the module was written, and it is now
+closed. The set also supplies the first multi-cog plate goldens (TODO 3): the
+existing reader parses them correctly with no change — `L2 green 98%` beside
+`L1 orange 36%`, and a second frame reading `L3 / L3`.
+
+### 1. Target selection — `combat_vision.detect_target_selection`
+
+After a single-target gag is picked with 2+ cogs up, the gag panel is replaced
+by a red panel carrying **one orange button per cog** in a horizontal row, a
+blue BACK arrow at its left and a yellow "WHICH COG?" caption.
+`TargetSelection` reports the buttons **sorted left to right**, which is the
+same order `read_cogs` returns the roster in, so **button i selects roster cog
+i** — that ordering is the entire contract and `CombatActions.click_target_button`
+does nothing but honour it.
+
+What is detected is the **buttons, not the panel**, for two reasons. The buttons
+are what has to be clicked, so finding them *is* the answer. And the panel is
+not distinctive: it measures aspect **2.93** against the gag panel's 2.13, i.e.
+just outside `find_panel`'s 1.9–2.9 band, so keying on it would be keying on a
+boundary.
+
+The button's signature is **an orange box CONTAINING a blue arrow**, and both
+halves are load-bearing. The panel's own BACK arrow is the same blue and
+*cancels the pick*, and it is rejected only because no orange box surrounds it;
+orange alone is the gag pie, the alarm clock and every sunlit wall on the
+street. Measured on the capture the two real buttons are `(296,231,78,40)` and
+`(426,231,77,40)` — aspect 1.95, fill 0.65 — while every other orange blob in
+that frame is either near-square (the pie 0.98, the clock 0.88) or a scenery
+sliver with fill under 0.05. A one-row filter (`_target_row`, the same rule and
+the same reason as `_one_plate_row`) drops anything that is not in the button
+line.
+
+`analyze(..., detect_targets=True)` reports phase `CHOOSING_TARGET` and **no
+gag grid** for such a frame — reading one as CHOOSING is how the controller
+decides its click failed and re-clicks, which here would land on BACK and cancel
+the pick (the same shape of bug `is_waiting_panel` exists to prevent). v1 never
+asks, so v1 is bit-identical.
+
+#### A GROUP gag skips this panel, and which gags those are is not a track
+
+A group gag hits the whole roster, so TTR has nothing to ask and draws no panel.
+Getting this wrong costs a round in both directions: claim a group gag is
+single-target and `_target_step` waits for a panel that never comes; claim a
+single-target one is a group gag and the panel comes up unanswered.
+
+**It is a property of the GAG, not of the track** — every track except SOUND and
+TOON-UP mixes the two — so `combat_policy` transcribes the game's own table
+rather than reasoning about it. Source: open-toontown
+`toontown/toonbase/ToontownBattleGlobals.py` (the repository
+`tools/building_names.py` already takes the building titles from):
+
+```python
+def isGroup(track, level):
+    return AvPropTargetCat[AvPropTarget[track]][level]
+```
+
+`_AV_PROP_TARGET` / `_AV_PROP_TARGET_CAT` are copied verbatim and
+`is_group_gag` is a literal transliteration, so it can be diffed against the
+source instead of re-derived. Per track, columns 0–6 (= gag levels 1–7):
+
+| track | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| TOON-UP | S | G | S | G | S | G | G |
+| TRAP | S | S | S | S | S | S | **G** (Railroad) |
+| LURE | S | G | S | G | S | G | G |
+| **SOUND** | **G** | **G** | **G** | **G** | **G** | **G** | **G** |
+| THROW | S | S | S | S | S | S | **G** (Wedding Cake) |
+| SQUIRT | S | S | S | S | S | S | **G** (Geyser) |
+| DROP | S | S | S | S | S | S | **G** (Toontanic) |
+
+`needs_cog_target(track, slot)` is the one question the controller and every
+policy asks; both shipped policies null `CombatAction.target` on it. An unknown
+track/slot answers "needs a target", which is the recoverable direction — a
+panel that does come up gets answered, where the other way round loses the round
+to the timer. `SINGLE_TARGET_TRACKS` is kept as published surface but is
+superseded: it is right for THROW/SQUIRT columns 0–5, which is every gag the
+shipped policies attack with, and wrong for the level-7 column of all four of
+its tracks and for four of LURE's seven.
+
+TOON-UP is the odd one: its single-target levels raise a *"which TOON?"* panel,
+which nothing here reads, so `needs_cog_target` answers False for the whole
+track and a policy picking a single-target toon-up in a multi-toon battle is on
+its own.
+
+**If the panel comes up anyway, the round is not thrown away.** `_target_step`
+distinguishes "no gag of ours is pending" (→ BACK, which is the stray-panel
+case) from "a gag is pending that asked for no target" (→ aim at cog 0). The
+gag is already committed by the time this panel exists, so BACK would put it
+back in the bag and lose the round; any live cog spends it. Reaching that branch
+means `needs_cog_target` disagreed with the game about a gag, so it logs saying
+exactly that.
+
+### 2. Hit points — `combat_vision.cog_hit_points`
+
+`max_hp = (level + 1) * (level + 2)` (Toontown's own table: 6 / 12 / 20 / 30 /
+42 …), and `CogState.hp = max(1, round(max_hp * health_fraction))`. Nothing on
+screen prints a cog's hit points, so this plus the bar's fill is the only way to
+turn "the bar is a third full" into "4 hp left", which is what a policy needs to
+know whether one more gag finishes a cog.
+
+The floor at 1 is deliberate: **a plate on screen is a cog that is alive**,
+whatever a 2-px fill rounds to at level 3, so this field never says "dead".
+Defeat is the plate *vanishing*, and that is judged one layer up.
+
+### 3. The roster — `ttbot/combat/cog_roster.py` (pure, stdlib-only)
+
+One `CogRoster` per battle, fed every frame that parsed a roster. Three rules,
+each of which is a bug it prevents:
+
+* **Identity is the position in the ROW, matched — not the index.** A surviving
+  cog's index SHIFTS the moment one beside it dies (index 1 of round 4 is index
+  2 of round 3), so a tally keyed on the raw index counts one cog twice and
+  loses another. What does not change is the left-to-right ORDER, so each
+  observation is aligned to the tracked roster as a **monotone assignment**
+  (`align`, a Needleman-Wunsch over two ≤4-length sequences) scored on name,
+  level, hit points and bar position. A cog dying in the middle costs one gap
+  instead of relabelling everything after it. A bar that came back *fuller* is
+  scored against the match, because cogs do not heal — that is what a
+  left-shift looks like.
+* **Because the alignment is monotone, `CogRoster.alive` must be in SCREEN
+  order, not insertion order** (fixed 2026-08-07, found by tracing a
+  cog-joins-mid-battle scenario). `_adopt` appends, so the two orders agree only
+  until a cog JOINS on the **left** of one already tracked — after which they
+  disagree for the rest of the fight, every frame adopts a fresh duplicate of
+  the joiner, and each previous duplicate goes missing and is banked. Measured
+  on a two-cog fight whose joiner arrived from the left: **13 tracked cogs and
+  13 defeats**, a six-fold inflation of the hunt tally. `alive` now sorts on
+  `bar_x`.
+  **A joining cog always arrives on the LEFT** (user, 2026-08-07), so this is
+  the hot path for every reinforced fight and the joiner-on-the-right case —
+  the one that happened to work — is the one that never occurs. Which is
+  exactly why it needed a test per side rather than one.
+
+  **The same fact broke `MultiCogPolicy(focus=LEFT)`'s premise — now fixed with
+  a target LOCK.** LEFT was chosen because "the leftmost living cog" names the
+  *same* cog every round with nothing else read: true while the only way the
+  roster changes is a death, false once every joiner arrives on the left.
+  Simulated over a bloodsucker taken to 70% before a cold caller joins:
+
+  | round | roster (left → right) | before | after |
+  |---|---|---|---|
+  | 1 | Bloodsucker 56/56 | — | — |
+  | 2 | **Cold Caller 12/12**, Bloodsucker 39/56 | Cold Caller | **Bloodsucker** |
+  | 3 | **Cold Caller 12/12**, Bloodsucker 22/56 | Cold Caller | **Bloodsucker** |
+
+  The default was abandoning a half-killed cog for a fresh one the moment
+  reinforcements arrived — precisely the damage-spreading LEFT exists to avoid.
+  The policy now locks onto a `cog_roster` **key** (`CogState.roster_key`,
+  stamped by `annotate` whenever the roster knows a cog, name or no name) rather
+  than a roster **index**, since the index is exactly what a joiner shifts, and
+  holds it until that cog is gone from the roster. `focus` therefore decides the
+  opening target and each re-target after a kill, not every round — which is
+  what makes `WEAKEST`/`STRONGEST` worth trying, since they no longer flip the
+  aim as two bars cross. `lock_target=False` restores the old per-round choice,
+  and a frame with no key (v1, or one the roster did not annotate) falls back to
+  plain `focus` rather than pretending to hold a lock it has no identity for.
+* **A cog is defeated by VANISHING**, and only after `DEFEAT_AFTER` (2)
+  consecutive roster-bearing observations. One miss is a camera swing.
+* **An EMPTY read is ignored outright.** The plates are world-attached and leave
+  the frame together during every attack movie; counting that as a wipe is the
+  obvious bug.
+
+`finish(won=True)` banks the survivors, because a Toontown battle ends when its
+last cog is gone and the killing blow's movie hides the plates — so the last cog
+is never *observed* to vanish. **The machine deliberately does not call it**: a
+successful RUN reports `exited` exactly like a win, and only
+`battle_report.report_from_summary` knows `ran_away`. It is closed there and
+nowhere else.
+
+### 4. Identity — the info-panel click, at last wired in
+
+`read_cog_info_panel` has been TTR-verified since 2026-07-24; what never existed
+was anything to *open* it. `BattleMachine._identity_step` clicks a cog's plate on
+one tick and reads (and dismisses) the panel on the next — two ticks per cog,
+never a blocking wait, so the mission loop keeps running at 30 fps through it.
+Once per cog, not once per round: names do not change, and `identity_attempts`
+bounds an unreadable plate to `identity_attempts` (2) tries and then leaves it
+alone. **The roster is not fed while a panel is open** — it is drawn over the
+top right, where a fourth cog's plate sits, and two frames of that in a row
+would bank a defeat for a living cog.
+
+**Naming cogs must never cost the round, and it is bounded twice** because the
+two guards fail in different conditions. `identity_min_timer` (14 s) abandons
+the pass once the round clock is confidently that low — the good guard, and the
+one that matters in a real fight. But it can only fire while the timer is
+*readable*, and with an unreadable clock plus a plate click that raises nothing,
+each attempt costs `identity_timeout_s` and four cogs at two attempts is 12 s of
+a ~28 s round with nothing stopping it. `identity_budget_s` (8 s) is a hard
+wall-clock ceiling on the whole fight's identity work, needing nothing off the
+screen. Live the entire pass cost ~1.6 s for two cogs, so neither fires on a
+working panel.
+
+**The plate click itself was the guess it always was, and it works** — live
+2026-08-06 it raised the panel on the first try for both cogs. Nothing depends
+on it either way: a cog that will not name is fought unnamed.
+
+### What v2 changes downstream
+
+* `combat_policy.MultiCogPolicy` — `ThrowSquirtPolicy` with two methods
+  overridden (`_refuse_roster`, `_pick_target`, both extracted from `choose` for
+  this and both keeping the v1 bodies). It **fights** a 2+ cog roster and names
+  a target. Everything else is inherited unchanged: throw/squirt alternation
+  with commit-on-confirm parity (FM-13), level-matched columns (matched to the
+  TARGET's level), the low-laff and empty-bag exits, retry-never-a-silent-PASS.
+  `focus=` picks `left` (default) / `right` / `weakest` / `strongest`.
+  **Left, not weakest**, because it is the only choice that names the same cog
+  every round with nothing else read — the roster is ordered, a dead cog is
+  removed, survivors keep their order — and killing cogs one at a time is what
+  removes attackers fastest. Aiming at the lowest health makes the target flip
+  as two bars cross, which spreads damage and finishes nothing.
+* **The commit gate moved from `CHOOSING` to `DECIDING_PHASES`.** BACK on the
+  target panel puts the gag back in the bag, so billing on the
+  CHOOSING → CHOOSING_TARGET edge would charge for a gag that may never be spent
+  and advance the parity for a round that never happened — FM-13's shape, one
+  step later.
+* **The target is clicked from `_target_step`, not from `_execute`.** The panel
+  does not exist at the moment the gag is clicked; it is the game's *response*
+  to that click. A target whose button is gone (the cog died to another toon's
+  gag between the two clicks) falls back to the last live button rather than
+  losing the round to the timer.
+* `BattleReport.cogs_defeated` — every cog this fight killed, with level, name
+  and department. `hunt_verdict` judges each on its own and returns
+  `count`, so `task_executor` banks `+2` for a fight that finished two cogs.
+  The branch is taken on **`roster_tracked`, not on the list being non-empty**,
+  and that is FM-81's last mile: a *tracked* fight that killed nothing means
+  **zero**, where falling through to the legacy path would bank the phantom
+  re-entry's defeat after all. **A v1 report is untracked and `count` is 1**,
+  exactly as before.
+* `BattleHandler._start_attempt` now **resets the policy** at the top. It never
+  had to before: the defaults are constructed right there, so every attempt got
+  a fresh one. An injected policy (`--battle-focus`) is one object for the whole
+  run, and without this its per-battle state — the throw/squirt parity, the
+  low-laff and empty-bag streaks — accumulates, so two unreadable-bag frames in
+  one fight plus one in the next would add up to a RUN.
+* The dashboard's battle panel shows hit points, the name, a `>` on the aimed-at
+  cog, a `down:` line of this fight's kills and any identity read in flight.
+
+### Tests
+
+`tests/test_battle_ui_v2.py` (46): the detector on both goldens (two buttons,
+ordered, points inside their own boxes, BACK left of them) and abstaining on
+every other combat reference; the phase only appearing when asked; the hit-point
+table and the 1-hp floor; `align` on a middle death, a joiner and a fuller bar;
+the roster ignoring empty reads, needing the streak, and banking survivors only
+on a win; `MultiCogPolicy`'s four focus modes and its inherited exits;
+`hunt_verdict` counting per cog with the v1 fallback at 1; and the controller
+doing gag-then-target, clicking the target once, not billing the gag until the
+cog is picked, backing out of a stray panel, and never entering the target state
+under v1.
+
+### Live, 2026-08-06 — the whole chain ran, and the run found two bugs
+
+First watched run: `--battle-ui v2 --input-backend posted` on an injected
+generic cog hunt on Punchline Place (`scenarios/inject_battle_v2_cogs.json`).
+
+**Everything the feature adds worked, including the one click no capture could
+confirm.** A real two-cog fight, end to end, out of the run's own log:
+
+```
+click cog face (open info panel) at screen=(327,136)
+combat: cog 0 is Cold Caller (Sellbot)
+click info panel close X at screen=(800,285)
+click cog face (open info panel) at screen=(479,136)
+combat: cog 1 is Short Change (Cashbot)
+combat: round 1: gag THROW[1] -> cog 0
+click gag THROW[1] at screen=(272,375)
+click target cog 0 at screen=(346,297)
+```
+
+So the **plate click does raise the info panel** (TODO 1b's missing half), the
+suit-font name reader works on it live, the **target panel is detected and its
+button lands** — frame (335,252) is the left button's exact centre on
+`recordings/20260806-233809-flight/rec_198185953.jpg` — and a cog seen to
+vanish was tallied (`combat: cogs down this fight -- a cog (L2)`). Cost did not
+surface: 26.7–28.9 fps against the 30 cap with `bot` 7.6–10.4 ms, the same band
+the shipped stack runs in; the identity pass costs two ticks per cog, once.
+
+**Bug 1 — a lone button is not this panel.** Over the run's 832 recorded frames
+`detect_target_selection` fired 12 times: the 5 real ones all carried **two**
+buttons at `(296,231,78,42)`/`(426,231,78,42)`, the reference geometry to the
+pixel, and all 7 false ones were **singletons** scattered anywhere in the frame
+(and the bot dutifully clicked BACK at (81,435) on three of them). The panel
+exists to disambiguate *between* cogs and TTR does not raise it for one, so
+`TARGET_MIN_BUTTONS` is 2. This mattered more than a stray click: `analyze`
+checks this panel *above* the gag-panel branch, so a phantom button hides the
+grid and the machine waits for a target nobody asked for — and two of the seven
+frames did have a red panel underneath.
+
+**Measured at scale, and two buttons alone are not enough.** Swept over **all
+188 645 recorded frames** — none of which any bot could have reached the real
+panel in, since v1 runs from every multi-cog battle, so *every* positive is
+false:
+
+| gate | positives | of frames |
+|---|---|---|
+| orange box + blue arrow, one row | 9 039 | 4.79% |
+| + `TARGET_MIN_BUTTONS` 2 | 44 | 0.023% |
+| + `TARGET_SIZE_AGREEMENT` on w **and** h | 19 | 0.010% |
+| + `_row_is_a_hud_block` | **0** | **0%** |
+
+Size agreement is on both dimensions because one survivor measured 88x36 beside
+94x59. The last gate is the FM-68 lesson applied to this widget: the row is a
+**centred HUD block**, and *where* is what scenery cannot fake — every one of
+those 19 was a pair hard against a frame edge, down in the bottom strip, or
+spanning the whole screen, while the real row is centred to within 0.0006 of
+frame width, sits at 0.385 of frame height and spans 0.26 of it
+(`TARGET_ROW_CENTRE_MAX` / `TARGET_ROW_BAND` / `TARGET_ROW_SPAN_MAX`). The two
+real capture frames and the live run's five still detect unchanged.
+
+**Bug 2 — the runner re-enters a finished fight, and every echo banked a full
+roster.** The event log is unambiguous:
+
+```
+BATTLE -> ACQUIRING  battle won (rounds=1 | levels=2,2 | actions=gag THROW[1])
+ACQUIRING -> BATTLE  battle signal confirmed
+BATTLE -> ACQUIRING  battle won (rounds=0 | levels=2,2 | no legible gag panel)
+ACQUIRING -> BATTLE  battle signal confirmed
+BATTLE -> ACQUIRING  battle won (rounds=0 | levels=2,2 | no legible gag panel)
+```
+
+The battle UI stays on screen for a beat after a win, so the runner's battle
+signal fires again from ACQUIRING and the *same* fight is entered two or three
+more times, each echo reporting the identical roster. Eight defeats were banked
+for two fights.
+
+**This is not a v2 bug** — v1 banks one phantom defeat per echo the same way,
+and only the per-cog tally made it legible. **It is still open, and it is the
+most valuable thing this run found**; see FAILURE_MODES.md. What v2 does about
+its own tally is `CogRoster.fought`: survivors are banked on `finish(won=True)`
+only if our toon was ever offered a **turn**. Deliberately not `rounds > 0`,
+which FM-68 rejected for a good reason — a real fight another toon finishes
+while ours is choosing acts in no round at all, but that toon *did* have a panel
+in front of it. Every echo logged "no legible gag panel in the battle".
+
+A turn means a **gag GRID, not a red rectangle**: FM-68's orange façade matched
+`find_panel`, and `read_grid` hands back its seven `TrackState`s for any bbox
+you give it, so the panel bbox is geometry rather than evidence — but a track
+only reads `unlocked` off real occupancy plus a real XP bar, which a wall does
+not have. The flag is sticky across the fight, so one good frame out of the many
+a fight gives is enough, and a fight whose grid never parses at all is exactly
+the one that must not bank a roster.
+
+The roster also only *observes* frames carrying battle UI the plates are not
+part of, because `read_cogs` false-positives a roster on ~8% of ordinary street
+frames and a roster fed those would tally defeats for scenery.
+
+### Live checklist — what is still unrun
+
+The verification run for the fixes above **did not happen, and the reason was
+the game**: three further runs (two on Punchline Place, one on Loopy Lane) drove
+for ~40 minutes with `threat=0.00` on every single driving tick and not one cog
+on screen, and the client then put up *"The server appears to be temporarily
+unavailable, still trying…"*. The district had been emptying the whole time.
+Same ending as the `--coord-detector v2` session — check the game screen before
+reading a quiet run as a bot failure. So:
+
+1. ~~Does the plate click raise the info panel?~~ **Yes**, 2026-08-06.
+2. ~~Does the target button land?~~ **Yes**, 2026-08-06.
+3. **Does the tally now match what died on screen?** The `fought` /
+   `roster_tracked` gates are unit-tested against the exact recorded shape but
+   have not seen a live fight. Before them it was 8 defeats for 2 fights;
+   the check is that a lap of `scenarios/inject_battle_v2_cogs.json` banks one
+   defeat per cog that actually goes down. **This is the first thing to run.**
+4. **Three and four cogs.** Everything here is written for 1–4 and has been seen
+   with 2.
+5. **A cog dying mid-fight in a 3+ roster** — the `align` monotone-assignment
+   path is the part with no live exercise at all; the two-cog fights ended
+   before anyone in them died separately.
+6. **The identity pass under time pressure** — `identity_min_timer` (14 s)
+   abandons it so a plate that will not open cannot cost the round. Unexercised:
+   every live plate click so far raised its panel first try.
+
 ## Calibration provenance
 
 2026-07-24 (recalibration): the user confirmed the **TTR battle UI differs
@@ -322,13 +729,16 @@ Old Realms → new TTR constants (800×600):
   UI-font text (Impress) read on the blackness map
 * new: `TOTAL_GAGS_BOX` (sticky note), info-panel + run-dialog fractions
 
-**Cross-resolution transfer only** — the two Realms widescreen examples
-(`multicogs_multitoons_example.png`, `multitoons_example.png`, ~1950×1035,
-renamed old `tt_realms_all_gags_buttons.png`). Their panels measure the same
-~2.3 aspect, so the panel-relative **gag-grid** fractions still parse them
-(`RealmsGridTransferTests` asserts phase + THROW/SQUIRT xp + counts). Their
-cog lights, button layout, timer position and toon-panel geometry are
-Realms-specific and are **no longer asserted** (retired).
+**Cross-resolution transfer — RETIRED 2026-08-07, captures and tests removed.**
+The three Realms widescreen images (`multicogs_multitoons_example.png`,
+`multitoons_example.png`, `tt_realms_all_gags_buttons.png`) and
+`RealmsGridTransferTests` are gone. Everything about them except the
+panel-relative gag-grid fractions had already been retired as Realms-specific —
+cog lights, button layout, timer position, toon-panel geometry — and the TTR
+captures exercise those fractions at the resolution the bot actually runs at.
+What is genuinely lost is the only ~1950×1035 sample in the tree, so the
+grid fractions are no longer checked at any resolution but 800×600; if a
+widescreen regression is ever suspected, that is the gap.
 
 **Font provenance**: `fonts/impress-bt.ttf` (toon UI) and
 `fonts/vtRemingtonPortable.ttf` (suit font, extracted from the game's
@@ -369,16 +779,23 @@ while the round timer is confidently counting down.
 
 Remaining gaps:
 
-1. **Target-selection UI capture** — the post-gag cog-choice state (2+ cogs)
-   has NO screenshot. `CombatActions.click_cog_target` is a clearly-marked
-   UNVERIFIED stub and there is no vision hook. `ThrowSquirtPolicy` sidesteps
-   this by running away from multi-cog battles; capture + calibrate to fight
-   them. **The same missing capture blocks item 1b below**, which is the more
-   valuable half.
+1. ~~**Target-selection UI capture**~~ — **CAPTURED AND CALIBRATED 2026-08-06**,
+   see "Battle UI v2" above. `reference_ui/combat/2_cogs/` holds two frames of
+   the "WHICH COG?" panel; `combat_vision.detect_target_selection` reads its
+   buttons and `CombatActions.click_target_button` clicks them, so
+   `MultiCogPolicy` fights multi-cog battles instead of fleeing.
+   `click_cog_target` survives only as the unreached pre-v2 guess.
+   **Not live-verified**: `--battle-ui v2` is off by default until it has a
+   watched run.
 
 1b. **In-battle identity confirmation → the task handler** (user-requested
    2026-07-27, FAILURE_MODES.md FM-20) — **the channel and the LEVEL half
-   landed 2026-07-27; the NAME half still waits on the click.**
+   landed 2026-07-27; the NAME half is WIRED as of 2026-08-06 under
+   `--battle-ui v2` (`BattleMachine._identity_step` → `CogRoster.note_identity`
+   → `BattleReport.cog_names`/`cogs_defeated`) and is the one part of v2 that
+   no capture confirms — the plate CLICK that raises the panel is still the
+   guess it always was, and the first live run is what settles it.** The text
+   below describes the pre-v2 state.
 
    What exists now: every resolved fight publishes a
    `battle_report.BattleReport` on `BattleHandler.last_battle_report`, carrying
@@ -435,9 +852,10 @@ Remaining gaps:
    0.33 orange (4/12). Regression-tested in `DamagedHealthBarTests` off the
    golden frame (no recording needed) — including the phantom-second-cog guard,
    since an un-deduped hue sliver would make the policy RUN from a solo fight.
-3. **2+ cog plate goldens** — the plate reader is written to scan 1–4
-   horizontally-arranged bars, but every reference shows exactly one cog.
-   No multi-cog plate golden exists (level ordering, left-to-right roster).
+3. ~~**2+ cog plate goldens**~~ — **SUPPLIED 2026-08-06**,
+   `reference_ui/combat/2_cogs/`: two cogs at `L2 green 98%` / `L1 orange 36%`
+   and a second battle at `L3 / L3`, both read correctly by the existing plate
+   scanner with no change. Three- and four-cog goldens are still missing.
 4. **Two-digit levels (10+)** and the **sad/exploded cog** state never appear
    in the set; `_parse_level` accepts 1–20 but only 2/3 are exercised.
 5. **Reward screen** — the end-of-battle gag-XP screen is not detected as

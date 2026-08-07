@@ -17,6 +17,35 @@ implement this one method.
 
 ``SimpleTTCPolicy`` below is a deliberately dumb placeholder good enough
 for Toontown Central street cogs.
+
+WHAT A POLICY CAN SEE AND SAY UNDER ``--battle-ui v2``
+------------------------------------------------------
+The contract is unchanged -- one ``choose(state) -> CombatAction`` -- but both
+sides of it got richer, and neither addition needs a new method:
+
+* every ``state.cogs[i]`` now carries ``name`` / ``department`` (read off the
+  top-right info panel, remembered across the rounds so it is there on every
+  frame after the first, not only the one the panel was up), ``max_hp``
+  (``(level+1)*(level+2)``) and ``hp`` (that times the health bar's fill).
+  ``hp`` is floored at 1 -- a plate on screen is a cog that is alive -- so it
+  never says "dead"; a defeated cog is simply gone from the roster.  All of
+  them are None under v1 and on any cog whose level did not read, so a policy
+  that uses them must tolerate None, exactly as it already does for ``level``.
+* ``CombatAction.target`` is now ACTIONABLE.  It was always in the shape but
+  nothing could click it; under v2 the controller answers the game's "WHICH
+  COG?" panel with it, so a multi-cog policy names its target by roster index
+  (left to right, the order ``state.cogs`` is in).  Set it to None whenever the
+  game will not ask -- with a single cog (nothing to choose between) and for a
+  GROUP gag such as any of the sound gags, which hits the whole roster.  Ask
+  :func:`needs_cog_target` rather than deciding per track; both shipped policies
+  do, and a target the game never offers leaves the controller waiting for a
+  panel that will not come.
+
+:class:`MultiCogPolicy` is the shipped v2 default and is written to be the
+example: it is :class:`ThrowSquirtPolicy` with exactly two methods overridden,
+``_refuse_roster`` (fight a 2+ roster instead of fleeing it) and
+``_pick_target``.  Subclass either one and override those two rather than
+re-implementing the alternation, the level matching and the two exits.
 """
 
 from __future__ import annotations
@@ -35,8 +64,102 @@ GAG_DAMAGE = {
     SQUIRT: (4, 8, 12, 21, 30, 80, 105),
 }
 
-# Single-target tracks need a cog pick after the gag pick (target-selection
-# UI still UNVERIFIED, see combat_actions.click_cog_target).
+# ---------------------------------------------------------------------------
+# WHICH GAGS RAISE THE "WHICH COG?" PANEL
+#
+# A GROUP gag hits the whole roster, so TTR has nothing to ask and draws no
+# target-selection panel; a SINGLE-target one does.  Getting this wrong is not
+# cosmetic in either direction.  Claim a group gag is single-target and
+# ``BattleMachine._target_step`` waits for a panel the game will never draw,
+# spending the round on the timer; claim a single-target one is a group gag and
+# the panel comes up unanswered.
+#
+# **This is not a property of the TRACK**, which is what ``SINGLE_TARGET_TRACKS``
+# below assumed: every track except SOUND and TOON-UP mixes the two.  It is a
+# property of the GAG, i.e. of (track, level) -- so it is transcribed from the
+# game's own table rather than reasoned about.
+#
+# Source: open-toontown ``toontown/toonbase/ToontownBattleGlobals.py`` (the same
+# repository ``tools/building_names.py`` takes the building titles from):
+#
+#     ATK_SINGLE_TARGET = 0
+#     ATK_GROUP_TARGET  = 1
+#     def isGroup(track, level):
+#         return AvPropTargetCat[AvPropTarget[track]][level]
+#
+# Both tables are copied verbatim below and :func:`is_group_gag` is a literal
+# transliteration of ``isGroup``, so this can be diffed against the source
+# instead of re-derived.  ``level`` there is the 0-based COLUMN, which is
+# exactly this module's ``slot``.
+#
+# What it works out to, per track, columns 0-6 (= gag levels 1-7):
+#
+#     TOON-UP   S G S G S G G     (targets TOONS, not cogs -- see below)
+#     TRAP      S S S S S S G     (level 7, Railroad)
+#     LURE      S G S G S G G
+#     SOUND     G G G G G G G     <- every sound gag, which is the user's point
+#     THROW     S S S S S S G     (level 7, Wedding Cake)
+#     SQUIRT    S S S S S S G     (level 7, Geyser)
+#     DROP      S S S S S S G     (level 7, Toontanic)
+#
+# So the shipped policies' THROW/SQUIRT columns 0-2 are all single-target and
+# nothing about their behaviour changes; SOUND takes no target at any level; and
+# the level-7 gags a developed toon owns would have been got wrong by a
+# track-level rule.
+#
+# TOON-UP is the one track whose single-target gags raise a panel that is NOT
+# the "WHICH COG?" one -- it asks which TOON to heal, which nothing here reads.
+# :func:`needs_cog_target` therefore answers False for it, and a policy that
+# picks a single-target toon-up in a multi-toon battle is on its own.
+_AV_PROP_TARGET = (0, 3, 0, 2, 3, 3, 3)          # track -> category
+_AV_PROP_TARGET_CAT = (                          # category -> per level
+    (0, 1, 0, 1, 0, 1, 1),
+    (0, 0, 0, 0, 0, 0, 0),                       # unused by any track
+    (1, 1, 1, 1, 1, 1, 1),
+    (0, 0, 0, 0, 0, 0, 1),
+)
+
+
+def is_group_gag(track: int | None, slot: int | None) -> bool:
+    """Does this gag hit EVERY cog?  (open-toontown ``isGroup``.)
+
+    Unknown track/slot answers False -- "assume it needs a target" is the
+    recoverable direction, since a panel that does come up is then answered,
+    where the other way round is a round lost to the timer.
+    """
+    if track is None or slot is None:
+        return False
+    try:
+        track, slot = int(track), int(slot)
+    except (TypeError, ValueError):
+        return False
+    if not (0 <= track < len(_AV_PROP_TARGET)):
+        return False
+    row = _AV_PROP_TARGET_CAT[_AV_PROP_TARGET[track]]
+    if not (0 <= slot < len(row)):
+        return False
+    return bool(row[slot])
+
+
+def targets_cogs(track: int | None) -> bool:
+    """Is this track aimed at the cogs at all?  (Everything but TOON-UP.)"""
+    return track is not None and int(track) != TOON_UP
+
+
+def needs_cog_target(track: int | None, slot: int | None) -> bool:
+    """Will this gag raise the "WHICH COG?" panel?
+
+    The one question the controller and every policy should ask.  True only for
+    a gag that is aimed at the cogs AND hits one of them.
+    """
+    return targets_cogs(track) and not is_group_gag(track, slot)
+
+
+# SUPERSEDED by :func:`needs_cog_target`, which is per GAG rather than per
+# track and comes from the game's own table.  Kept because it is part of the
+# module's published surface; it is right for THROW/SQUIRT columns 0-5, which is
+# every gag the shipped policies attack with, and wrong for the level-7 column
+# of all four of its tracks and for four of LURE's seven.
 SINGLE_TARGET_TRACKS = {TRAP, LURE, THROW, SQUIRT, DROP}
 
 # Health-light ranking: lower = closer to destruction (standard Toontown
@@ -298,8 +421,10 @@ class SimpleTTCPolicy(CombatPolicy):
         if attack is not None and state.cogs:
             _damage, track, slot = attack
             target = self._pick_target(state)
-            if track in SINGLE_TARGET_TRACKS and len(state.cogs) <= 1:
-                target = None       # no choice step with a single cog
+            if len(state.cogs) <= 1 or not needs_cog_target(track, slot):
+                # No choice step: one cog leaves nothing to choose between, and
+                # a GROUP gag hits them all so the game never asks.
+                target = None
             return CombatAction(kind="gag", track=track, slot=slot,
                                 target=target)
         return CombatAction(kind="pass")
@@ -318,8 +443,11 @@ class ThrowSquirtPolicy(CombatPolicy):
     * **Nothing left to throw -> run away.**  Likewise.
     * One cog, each round: **alternate track** -- round 1 THROW, round 2
       SQUIRT, round 3 THROW, ... -- of a gag whose *level* matches the cog's
-      level (or the nearest stocked level).  If the round's desired track is
-      out of gags, it falls back to the other track for that round.
+      level.  If the round's desired track is out of gags, it falls back to the
+      other track for that round; and **if the desired track cannot match the
+      cog's level but the other track can, the level wins** -- a level-2 SQUIRT
+      is taken over a level-3 THROW on a THROW round against a level-2 cog
+      (:meth:`_best_gag`).
     * **Never a silent PASS.**  If the panel is up but no attack gag can be
       read/clicked (the gag grid failed to parse after an attack movie, or no
       cog plate parsed this frame), it returns ``CombatAction(kind="retry")``
@@ -346,10 +474,12 @@ class ThrowSquirtPolicy(CombatPolicy):
     -------------------------------
     Gags in a track are ordered by level left-to-right, so column index k is
     gag level k+1.  A level-N cog is matched by the gag in column N-1
-    (``slot = level + level_slot_offset``, default offset ``-1``); if that
-    exact slot is not stocked, the nearest clickable slot is used.  The offset
-    is a constructor parameter so the mapping can be shifted (e.g. 0 to always
-    over-level the cog) without code changes.
+    (``slot = level + level_slot_offset``, default offset ``-1``); if that exact
+    slot is not stocked, the nearest clickable slot is used -- **searched across
+    both tracks, nearest column first, with the round's desired track only
+    breaking the tie** (:meth:`_best_gag`).  The offset is a constructor
+    parameter so the mapping can be shifted (e.g. 0 to always over-level the
+    cog) without code changes.
 
     Leaving a fight
     ---------------
@@ -442,9 +572,20 @@ class ThrowSquirtPolicy(CombatPolicy):
                 f"level-{level if level is not None else '?'} cog can hit for "
                 "in one round -- running rather than trading another"))
 
+    def _attack_tracks(self) -> tuple[int, ...]:
+        """Tracks "the bag is empty" is judged over (the ones this policy attacks with).
+
+        Its own ``track_order``, which is the whole story for a policy whose
+        preference list is that rotation.  Split out as a hook because a policy
+        that PREFERS a track outside the rotation (see the sound-first block at
+        the foot of this module) still fights with it, and judging the bag on
+        the rotation alone would run away from a fight it could win.
+        """
+        return tuple(self.track_order)
+
     def _empty_bag_run(self, state) -> CombatAction | None:
         """RUN once the attack tracks have read genuinely empty often enough."""
-        if attack_stock(state, tuple(self.track_order)) != EMPTY:
+        if attack_stock(state, self._attack_tracks()) != EMPTY:
             self._empty_streak = 0
             return None
         self._empty_streak += 1
@@ -470,12 +611,77 @@ class ThrowSquirtPolicy(CombatPolicy):
         desired = max(0, min(6, level + self.level_slot_offset))
         return min(slots, key=lambda k: (abs(k - desired), -k))
 
-    def choose(self, state: BattleState) -> CombatAction:
+    def _best_gag(self, state: BattleState, ordered: list[int],
+                  level: int) -> tuple[int, int] | None:
+        """``(track, slot)`` for this round, or None if nothing is clickable.
+
+        **THE LEVEL MATCH OUTRANKS THE TRACK PREFERENCE.**  This used to take
+        the first track of ``ordered`` with anything in it and then find that
+        track's nearest slot, so a THROW round against a level-2 cog with no
+        level-2 throw threw a level-3 one even when a level-2 SQUIRT was
+        sitting right there.  A gag of the wrong level is the wrong amount of
+        damage on every round it is used; taking the other track is a deviation
+        from an alternation whose only job is to spend the two tracks evenly.
+        So the candidates are every clickable slot of every track in
+        ``ordered``, ranked by
+
+            (distance from the level-matched column, track preference, -slot)
+
+        rather than by the first two the other way round.  With both tracks
+        stocked at the right level the head of ``ordered`` still wins on the
+        second key, so the alternation is untouched -- this only ever fires
+        when the desired track cannot match the cog and something else can.
+        """
+        desired_slot = max(0, min(6, level + self.level_slot_offset))
+        best: tuple[tuple[int, int, int], tuple[int, int]] | None = None
+        for rank, track in enumerate(ordered):
+            for slot in self._clickable_slots(state, track):
+                key = (abs(slot - desired_slot), rank, -slot)
+                if best is None or key < best[0]:
+                    best = (key, (track, slot))
+        return None if best is None else best[1]
+
+    # -- the roster questions, so a subclass can answer them differently ----
+    #
+    # Split out of ``choose`` for battle UI v2: everything else in this policy
+    # (alternation, level matching, the two exits, retry-not-PASS) is worth
+    # keeping for a multi-cog fight, and only these two answers change.  The
+    # bodies here are the pre-v2 behaviour verbatim.
+
+    def _refuse_roster(self, state: BattleState) -> CombatAction | None:
+        """RUN from a roster this policy will not fight (2+ cogs, here)."""
         if len(state.cogs) > 1:
             return CombatAction(
                 kind="run",
                 fallback_reason=(f"{len(state.cogs)} cogs -- this policy only "
                                  "fights one at a time"))
+        return None
+
+    def _pick_target(self, state: BattleState):
+        """``(cog, target_index)`` to aim at; the index is None for no choice step.
+
+        A single cog raises no target-selection panel, so the index is None and
+        the controller clicks nothing after the gag.
+        """
+        return state.cogs[0], None
+
+    def _round_order(self) -> list[int]:
+        """This round's track preference, best first.
+
+        ``track_order`` rotated by the confirmed-round parity, which is what
+        makes the alternation an alternation.  The parity is NOT advanced here
+        -- the controller commits it only once the gag is confirmed (see the
+        class docstring / :meth:`commit`).  A hook so a subclass can PREFER a
+        track without joining it to the rotation, which would only buy it every
+        n-th round; see the sound-first block at the foot of this module.
+        """
+        n = len(self.track_order)
+        return [self.track_order[(self._round + i) % n] for i in range(n)]
+
+    def choose(self, state: BattleState) -> CombatAction:
+        refusal = self._refuse_roster(state)
+        if refusal is not None:
+            return refusal
         if not state.cogs:
             # A panel-up frame with no readable cog plate is a read failure,
             # not an empty battle -- ask the controller to retry, never pass.
@@ -484,7 +690,11 @@ class ThrowSquirtPolicy(CombatPolicy):
             self._low_laff_streak = 0
             self._empty_streak = 0
             return CombatAction(kind="retry")
-        cog = state.cogs[0]
+        cog, target = self._pick_target(state)
+        if cog is None:
+            self._low_laff_streak = 0
+            self._empty_streak = 0
+            return CombatAction(kind="retry")
         level = cog.level if cog.level is not None else 1
         # Am I about to be knocked out?  Checked before the gag pick, because
         # having a gag to throw is not a reason to stay in a fight that is
@@ -492,28 +702,42 @@ class ThrowSquirtPolicy(CombatPolicy):
         bail = self._low_laff_run(state, cog.level)
         if bail is not None:
             return bail
-        # This round's track preference, alternating by confirmed parity; the
-        # remaining track(s) are the in-round fallback when the desired one is
-        # depleted.  The parity is NOT advanced here -- the controller commits
-        # it only once the gag is confirmed (see class docstring / commit()).
-        n = len(self.track_order)
-        ordered = [self.track_order[(self._round + i) % n] for i in range(n)]
+        # This round's track preference, best first; everything after the head
+        # is the in-round fallback for when the desired track is depleted.
+        ordered = self._round_order()
         desired = ordered[0]
-        for index, track in enumerate(ordered):
-            slots = self._clickable_slots(state, track)
-            if slots:
-                slot = self._match_slot(slots, level)
-                reason = None
-                if index != 0:
-                    # Deviated from the alternation's desired track this round
-                    # (it was depleted/unreadable) -- record WHY loudly so the
-                    # dashboard/log explains a non-alternating sequence (FM-13).
+        picked = self._best_gag(state, ordered, level)
+        if picked is not None:
+            track, slot = picked
+            reason = None
+            if track != desired:
+                # Deviated from the alternation's desired track this round --
+                # record WHY loudly, so the dashboard/log explains a
+                # non-alternating sequence (FM-13). The two causes read very
+                # differently to anyone watching a run: an EMPTY desired track
+                # is the old fallback, while a stocked one passed over for a
+                # better level match is the deliberate choice `_best_gag`
+                # documents, and calling that "unavailable" would be a lie.
+                if self._clickable_slots(state, desired):
+                    reason = (
+                        f"{TRACKS[desired]} has no level-{level} gag; "
+                        f"{TRACKS[track]}[{slot}] matches the cog, so took it "
+                        "rather than a mismatched "
+                        f"{TRACKS[desired]}")
+                else:
                     reason = (f"{TRACKS[desired]} unavailable this round; "
                               f"fell back to {TRACKS[track]}")
-                self._empty_streak = 0
-                # single cog -> no target-selection step
-                return CombatAction(kind="gag", track=track, slot=slot,
-                                    target=None, fallback_reason=reason)
+            self._empty_streak = 0
+            # ``target`` is None for a single cog (no target-selection step)
+            # and the roster index otherwise -- see _pick_target.  A GROUP
+            # gag also takes none however big the roster is: it hits the
+            # whole roster, so TTR has nothing to ask and draws no "WHICH
+            # COG?" panel, and naming a cog for one would leave
+            # BattleMachine._target_step waiting on a panel that will never
+            # come.  Asked per GAG, not per track -- see needs_cog_target.
+            return CombatAction(
+                kind="gag", track=track, slot=slot, fallback_reason=reason,
+                target=target if needs_cog_target(track, slot) else None)
         # Panel up but no attack gag clickable.  That is TWO different things
         # and the old policy called both of them "retry": a grid that did not
         # parse, and a bag that is genuinely empty.  Clicking an empty cell can
@@ -523,3 +747,223 @@ class ThrowSquirtPolicy(CombatPolicy):
         if bail is not None:
             return bail
         return CombatAction(kind="retry")
+
+
+# ---------------------------------------------------------------------------
+# Battle UI v2: fighting more than one cog
+# ---------------------------------------------------------------------------
+
+# Where in the roster the default v2 policy aims.  "Left" and not "weakest"
+# because it is the one choice that is stable ACROSS ROUNDS with nothing else
+# read: the roster is ordered left to right, a defeated cog is removed, and the
+# survivors keep their order -- so "the leftmost living cog" names the same cog
+# every round until it dies, and then names the next one.  Aiming at, say, the
+# lowest health instead makes the target flip between two cogs as their bars
+# cross, which spreads damage across the roster and finishes nothing; killing
+# cogs one at a time is what removes attackers from the fight fastest.
+LEFT = "left"
+RIGHT = "right"
+WEAKEST = "weakest"           # fewest hit points remaining, then lowest level
+STRONGEST = "strongest"       # highest level, then most hit points
+
+
+class MultiCogPolicy(ThrowSquirtPolicy):
+    """:class:`ThrowSquirtPolicy` that fights a 2+ cog battle instead of fleeing.
+
+    The default strategy for ``--battle-ui v2``.  Everything that made the
+    single-cog policy trustworthy is inherited unchanged -- throw/squirt
+    alternation with commit-on-confirm parity (FM-13), level-matched gag
+    columns, the low-laff and empty-bag exits, retry-never-a-silent-PASS -- and
+    exactly two things differ:
+
+    * a roster with more than one cog is FOUGHT rather than run from, which the
+      target-selection panel (``combat_vision.detect_target_selection``) is what
+      makes possible at all; and
+    * ``choose`` names a target, so ``CombatAction.target`` carries the roster
+      index the controller clicks on that panel.
+
+    **The target is LOCKED until that cog falls**, and ``focus`` chooses only
+    which cog to lock onto FIRST.  This is the part that makes "kill them one
+    at a time" true rather than merely intended, and it needs saying because
+    ``focus=LEFT`` looks like it should already do it: "the leftmost living cog"
+    names the same cog every round only while the sole way a roster changes is a
+    death -- and **a cog joining a battle always arrives on the LEFT** (user,
+    2026-08-07).  Without a lock, every arriving reinforcement steals the aim
+    from the cog already half-killed, and the fight spreads its damage across a
+    roster that keeps growing.  Measured on a bloodsucker taken to 70% before a
+    cold caller joined: every subsequent round retargeted the fresh cog.
+
+    The lock is a ``cog_roster`` KEY (``CogState.roster_key``), not a roster
+    index, because the index is exactly what a joiner shifts.  Where no key is
+    available -- v1, or any frame the roster did not annotate -- the lock cannot
+    engage and the policy falls back to plain ``focus``, which is what it did
+    before.  ``lock_target=False`` restores that unconditionally, for an
+    experiment that wants the target re-chosen every round.
+
+    ``focus`` picks which cog to lock onto: :data:`LEFT` (the default),
+    :data:`RIGHT`, :data:`WEAKEST` or :data:`STRONGEST`.  With the lock in place
+    this decides the opening target and each re-target after a kill, rather than
+    every round -- so what it needs to be is sensible, not stable, and the two
+    hit-point modes are now worth trying.  Anything reading hit points degrades
+    gracefully, since ``hp`` is None until a level is read: an unread cog sorts
+    last for WEAKEST and first for STRONGEST, so the policy still aims at a cog
+    it knows something about.
+
+    The gag is still matched to the TARGET's level, not to the roster's -- a
+    level-1 cog beside a level-3 one should be answered with a level-1 gag.
+
+    ``max_cogs`` is the roster size above which this policy still runs (default
+    4, i.e. never: four is a full battle).  It exists so an experiment can say
+    "fight two, flee from three" without writing a policy.
+    """
+
+    def __init__(self, *args, focus: str = LEFT, max_cogs: int = 4,
+                 lock_target: bool = True, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.focus = focus
+        self.max_cogs = max(1, int(max_cogs))
+        self.lock_target = bool(lock_target)
+        # The cog this fight is committed to, as a cog_roster key.  Per battle,
+        # so reset() clears it exactly like the alternation parity.
+        self._locked_key: int | None = None
+
+    def reset(self) -> None:
+        super().reset()
+        self._locked_key = None
+
+    def _refuse_roster(self, state: BattleState) -> CombatAction | None:
+        count = len(state.cogs)
+        if count > self.max_cogs:
+            return CombatAction(
+                kind="run",
+                fallback_reason=(f"{count} cogs, more than the {self.max_cogs} "
+                                 "this policy will take on"))
+        return None
+
+    @staticmethod
+    def _hp_of(cog):
+        """Remaining hit points, or None when the level never read.
+
+        Falls back to the bar fraction times the level's maximum only through
+        ``CogState.hp``, which is where that arithmetic already lives -- this is
+        deliberately not a second implementation of it.
+        """
+        hp = getattr(cog, "hp", None)
+        return None if hp is None else int(hp)
+
+    def _focus_pick(self, cogs):
+        """Which cog ``focus`` would start on, ignoring any lock."""
+        if self.focus == RIGHT:
+            return cogs[-1]
+        if self.focus == WEAKEST:
+            return min(cogs, key=lambda c: (
+                self._hp_of(c) if self._hp_of(c) is not None else 10 ** 6,
+                c.level if c.level is not None else 10 ** 6, c.index))
+        if self.focus == STRONGEST:
+            return max(cogs, key=lambda c: (
+                c.level if c.level is not None else -1,
+                self._hp_of(c) if self._hp_of(c) is not None else -1, -c.index))
+        return cogs[0]
+
+    def _locked(self, cogs):
+        """The cog this fight is committed to, if it is still on screen.
+
+        None means "re-choose": either nothing is locked yet, or the locked cog
+        is gone from the roster -- which is the only way a lock is released, and
+        is what "until it falls" means.  A cog missing from ONE frame's read
+        releases it too, and that is deliberate: the target is a roster INDEX
+        the controller has to click on the target panel, so a cog this frame
+        cannot see is a cog this round cannot aim at either way.
+        """
+        if not self.lock_target or self._locked_key is None:
+            return None
+        for cog in cogs:
+            if getattr(cog, "roster_key", None) == self._locked_key:
+                return cog
+        return None
+
+    def _pick_target(self, state: BattleState):
+        cogs = list(state.cogs)
+        if not cogs:
+            return None, None
+        cog = self._locked(cogs)
+        if cog is None:
+            cog = self._focus_pick(cogs)
+            key = getattr(cog, "roster_key", None)
+            if self.lock_target and key is not None:
+                # No key means no stable identity to hold on to (v1, or a frame
+                # the roster did not annotate), so the lock simply does not
+                # engage and the round falls back to plain focus -- which is
+                # what this policy did before the lock existed.
+                self._locked_key = key
+        if len(cogs) == 1:
+            # One cog raises no target panel, so asking for one would leave the
+            # controller waiting for a click it can never make.  The lock is
+            # still taken above, so a cog joining next round cannot steal the
+            # aim from this one.
+            return cog, None
+        return cog, int(cog.index)
+
+
+# ---------------------------------------------------------------------------
+# TEMPORARY (2026-08-07, asked for by the user): PREFER SOUND.
+#
+# DELETE THIS BLOCK AND THE MATCHING ONE IN navigate_mission.main() (search
+# "TEMPORARY: sound-first") TO GO BACK TO PLAIN THROW/SQUIRT.  It is wired in
+# behind ``--gag-policy sound-first``, which defaults off, so a run that does
+# not ask for it is byte-for-byte the shipped behaviour.
+#
+# SOUND FIRST, NOT SOUND ONLY.  ``track_order`` is an ALTERNATION cycle -- the
+# base rotates it by the confirmed-round parity -- so putting SOUND *in* it
+# would buy a sound round every third round, which is not what "prioritise"
+# means.  Instead the round's preference list is built as SOUND followed by the
+# ordinary throw/squirt rotation, and the base's existing in-round fallback
+# does the rest: it walks the list and takes the first track with a clickable
+# slot.  So a stocked SOUND is thrown every round; the moment it is not, the
+# fight carries on exactly as it does today, alternating throw and squirt from
+# whatever parity it had reached -- and says so, because falling past position 0
+# is what sets ``fallback_reason`` ("SOUND unavailable this round; fell back to
+# THROW").
+#
+# Two things the fallback makes cheap that a sound-ONLY policy would not:
+# a toon WITHOUT the sound track just fights the way it always has (the track
+# reads ABSENT, no slot is clickable, the loop moves on), and an emptied sound
+# track is not an empty bag -- which is why ``_attack_tracks`` widens the
+# empty-bag exit to all three rather than leaving it on ``track_order``, or a
+# toon with a full throw bag and no horns would RUN from a winnable fight.
+#
+# One interaction to know about while this is in force: the START gate and the
+# mid-run restock measure THROW and SQUIRT only (``gag_stock.ATTACK_TRACKS`` is
+# not parameterised), so they can neither see SOUND running down nor restock it
+# -- the gag shop trip buys throw and squirt, which is now the fallback rather
+# than the plan.  ``--no-gag-check`` is the switch if that detour gets in the
+# way of a hunt.
+# ---------------------------------------------------------------------------
+
+
+class _SoundFirstMixin:
+    """Prefer SOUND every round; fall back to the shipped throw/squirt rotation."""
+
+    def _round_order(self) -> list[int]:
+        rest = [t for t in super()._round_order() if t != SOUND]
+        return [SOUND] + rest
+
+    def _attack_tracks(self) -> tuple[int, ...]:
+        # What "the bag is empty" is judged over: SOUND counts, so a toon out of
+        # throw and squirt but holding horns keeps fighting.
+        return (SOUND,) + tuple(t for t in self.track_order if t != SOUND)
+
+
+class SoundFirstPolicy(_SoundFirstMixin, ThrowSquirtPolicy):
+    """TEMPORARY sound-first single-cog policy (runs from a 2+ roster, as v1 does)."""
+
+
+class SoundFirstMultiCogPolicy(_SoundFirstMixin, MultiCogPolicy):
+    """TEMPORARY sound-first policy for ``--battle-ui v2``.
+
+    ``focus`` still names the cog whose LEVEL the gag column is matched to, and
+    still names the target for a throw/squirt fallback round.  On a SOUND round
+    it decides nothing about who is hit -- sound hits the whole roster, so the
+    base nulls the target for it, since every SOUND gag is a GROUP gag and the
+    game raises no "WHICH COG?" panel for one (see :func:`needs_cog_target`).
+    """

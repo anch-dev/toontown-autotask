@@ -965,7 +965,7 @@ class TaskExecutor:
         except Exception:
             return None
 
-    def _defeat_counts(self) -> tuple[bool, str]:
+    def _defeat_counts(self) -> tuple[int, str]:
         """Does the fight that just ended count toward this hunt? (FM-20)
 
         The tally used to increment on the BATTLE -> ACQUIRING edge alone, so a
@@ -979,17 +979,25 @@ class TaskExecutor:
         (FM-18).  With no report, no spec, or an unread plate the defeat counts
         exactly as it always did -- and VERIFY is still there to catch a
         systematic overcount by trusting the book's N/M over this tally.
+
+        Returns HOW MANY defeats to bank, not whether to bank one.  Battle UI
+        v2 fights multi-cog battles instead of running from them, so a single
+        won fight can legitimately finish two, three or four cogs, and it is the
+        only thing that can say which; a v1 report has no defeat list and
+        ``hunt_verdict`` answers 1 for it exactly as before.
         """
         report = self._battle_report()
         if report is None:
-            return True, ""
+            return 1, ""
         home = getattr(self.plan, "home_target", None)
         verdict = battle_report.hunt_verdict(
             report,
             min_level=getattr(home, "min_level", None),
             allowed_names=getattr(home, "names", ()) or (),
         )
-        return bool(verdict.counts), verdict.reason
+        if not verdict.counts:
+            return 0, verdict.reason
+        return max(1, int(getattr(verdict, "count", 1) or 1)), verdict.reason
 
     def _step_run(
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any
@@ -1061,9 +1069,12 @@ class TaskExecutor:
                 self.log(f"executor: battle done but it does not count -- {reason}")
                 self.phase_text = self._run_phase_text()
                 return ExecutorTick(handled=False)
-            self.defeats += 1
+            self.defeats += counts
+            banked = f" (+{counts})" if counts != 1 else ""
+            note = f" -- {reason}" if reason else ""
             self.log(
                 f"executor: battle done, defeats {self.defeats}/{self.required}"
+                f"{banked}{note}"
             )
             self.phase_text = self._run_phase_text()
             if self.defeats >= (self.required or 1):

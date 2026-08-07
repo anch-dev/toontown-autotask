@@ -348,13 +348,36 @@ class BattleReport:
     outcome: str = "unknown"        # "exited" | "escape" | "stalled" | ...
     ran_away: bool = False
     rounds: int = 0
-    # The last roster the plates actually parsed.  ``cog_names`` is always empty
-    # today: naming a cog needs the info-panel click that does not exist yet.
+    # The last roster the plates actually parsed.  ``cog_names`` is filled in by
+    # battle UI v2's info-panel reads and is a tuple of Nones under v1.
     cog_levels: tuple[Optional[int], ...] = ()
     cog_names: tuple[Optional[str], ...] = ()
     gags: Optional[GagStock] = None
     gag_confidence: float = 0.0
     gag_note: str = ""
+    # Battle UI v2: which cogs DIED in this fight, as ``cog_roster.DefeatedCog``
+    # records.  Empty under v1, which is what keeps the tally there at exactly
+    # the one-defeat-per-won-battle it has always been -- see hunt_verdict.
+    # A fight can now legitimately defeat more than one cog, and there is no
+    # other way for the caller to learn that.
+    cogs_defeated: tuple[Any, ...] = ()
+    # Did this fight TRACK its roster (battle UI v2)?  Distinct from
+    # ``cogs_defeated`` being non-empty, and the difference is the whole point:
+    # a tracked fight that killed nothing means ZERO, while an untracked one
+    # means "nobody counted" and falls back to the old one-per-won-battle.
+    # Without it the FM-81 echo -- a re-entered finished fight, won, no cog
+    # defeated -- would land in the legacy branch and bank 1 after all.
+    roster_tracked: bool = False
+
+    @property
+    def defeated_levels(self) -> tuple[int, ...]:
+        return tuple(int(c.level) for c in self.cogs_defeated
+                     if getattr(c, "level", None) is not None)
+
+    @property
+    def defeated_names(self) -> tuple[str, ...]:
+        return tuple(str(c.name) for c in self.cogs_defeated
+                     if getattr(c, "name", None))
 
     @property
     def won(self) -> bool:
@@ -380,6 +403,9 @@ class BattleReport:
         named = [n for n in self.cog_names if n]
         if named:
             bits.append("cogs=" + ",".join(named))
+        if self.cogs_defeated:
+            bits.append("defeated " + ", ".join(
+                c.describe() for c in self.cogs_defeated))
         if self.gag_note:
             bits.append(f"gags {self.gag_note}")
         return " | ".join(bits)
@@ -420,9 +446,30 @@ def report_from_summary(
     roster = _roster(summary)
     cogs = list(getattr(roster, "cogs", None) or ())
     levels = tuple(getattr(c, "level", None) for c in cogs)
-    # Placeholder until the info-panel click lands; keeps the tuples parallel so
-    # hunt_verdict's name branch needs no shape change later.
-    names: tuple[Optional[str], ...] = tuple(None for _ in cogs)
+    # Named only under battle UI v2, where the machine clicks each plate open
+    # and reads the top-right info panel; a v1 summary yields all-None, which is
+    # what it always did.  The tuples stay parallel either way.
+    names: tuple[Optional[str], ...] = tuple(
+        getattr(c, "name", None) for c in cogs)
+    # The fight's OWN roster tracker (cog_roster.CogRoster), when it had one.
+    #
+    # CLOSED HERE, and only here, because this is the one place that knows both
+    # halves of the question: the machine knows the outcome and this knows
+    # ``ran_away``, and a successful RUN reports ``exited`` exactly like a win
+    # does.  Closing it in the machine would therefore bank every cog of a fight
+    # the toon fled -- so the machine only logs, and the roster is finished
+    # against the real verdict.
+    tracker = getattr(summary, "roster", None)
+    defeated: tuple[Any, ...] = ()
+    tracked = False
+    if tracker is not None:
+        try:
+            won = str(getattr(summary, "outcome", "")) == "exited" and not ran_away
+            tracker.finish(won=won)
+            defeated = tuple(getattr(tracker, "defeated", None) or ())
+            tracked = True
+        except Exception:       # a duck-typed fake without the shape: no claim
+            defeated, tracked = (), False
 
     kwargs: dict[str, Any] = {}
     if track_names is not None:
@@ -444,6 +491,8 @@ def report_from_summary(
         gags=stock,
         gag_confidence=confidence,
         gag_note=note,
+        cogs_defeated=defeated,
+        roster_tracked=tracked,
     )
 
 
@@ -453,10 +502,17 @@ def report_from_summary(
 
 @dataclass(frozen=True)
 class HuntVerdict:
-    """Does this fight count toward the running cog task?"""
+    """Does this fight count toward the running cog task, and for how many?
+
+    ``count`` is how many defeats to bank.  It is 1 for every fight a v1 battle
+    could report -- one fight, one cog, one defeat -- and only battle UI v2,
+    which can both FIGHT a multi-cog battle and tell which of them died, ever
+    returns more.  ``counts`` stays the bool the old call site read.
+    """
 
     counts: bool = True
     reason: str = ""
+    count: int = 1
 
     def __bool__(self) -> bool:
         return self.counts
@@ -487,9 +543,27 @@ def hunt_verdict(
         there to catch a real systematic overcount.
 
     A multi-cog roster counts if ANY of its cogs satisfies the spec.
+
+    Battle UI v2 answers a sharper question and so is checked FIRST: when the
+    fight TRACKED its roster, each cog it defeated is judged on its own and
+    ``count`` is how many passed.  Under v1 nothing tracked, and the old
+    whole-roster test below runs unchanged, banking exactly one defeat -- which
+    is all a fight that could only ever kill one cog should bank.
+
+    The branch is taken on ``roster_tracked``, NOT on the defeat list being
+    non-empty, and that distinction is FM-81: a tracked fight that killed
+    nothing means ZERO, and falling through to the legacy branch there would
+    bank a phantom re-entry's defeat after all.
     """
     if not getattr(report, "won", False):
-        return HuntVerdict(False, "the battle was not won in place")
+        return HuntVerdict(False, "the battle was not won in place", 0)
+
+    defeated = tuple(getattr(report, "cogs_defeated", None) or ())
+    if getattr(report, "roster_tracked", False) or defeated:
+        if not defeated:
+            return HuntVerdict(
+                False, "the fight ended with no cog defeated in it", 0)
+        return _verdict_over_defeats(defeated, min_level, allowed_names)
 
     levels = [v for v in (getattr(report, "cog_levels", None) or ()) if v is not None]
     if min_level is not None and levels:
@@ -509,4 +583,39 @@ def hunt_verdict(
                 f"{'/'.join(names)} is not one of the cogs this task wants",
             )
 
-    return HuntVerdict(True, "")
+    return HuntVerdict(True, "", 1)
+
+
+def _verdict_over_defeats(
+    defeated: Sequence[Any],
+    min_level: Optional[int],
+    allowed_names: Sequence[str],
+) -> HuntVerdict:
+    """Judge each defeated cog on its own; ``count`` is how many passed.
+
+    The same leniency as the whole-roster test, applied per cog: only evidence
+    actually READ may reject one.  A cog whose plate never parsed counts, for
+    the reason FM-18 gives -- an unread level is not evidence of the wrong cog,
+    and a hunt stalled on an OCR hiccup is the worse failure, with VERIFY there
+    to catch a systematic overcount.
+    """
+    allowed = tuple(n for n in (allowed_names or ()) if n)
+    kept, rejected = 0, []
+    for cog in defeated:
+        level = getattr(cog, "level", None)
+        name = getattr(cog, "name", None)
+        if min_level is not None and level is not None and int(level) < int(min_level):
+            rejected.append(f"{name or 'a cog'} (L{level} < {min_level})")
+            continue
+        if allowed and name and name not in allowed:
+            rejected.append(f"{name} is not wanted")
+            continue
+        kept += 1
+    if kept:
+        reason = ""
+        if rejected:
+            reason = f"{kept} of {len(defeated)} count ({'; '.join(rejected)})"
+        return HuntVerdict(True, reason, kept)
+    return HuntVerdict(
+        False, "no cog this fight defeated is one the task wants: "
+               + "; ".join(rejected), 0)

@@ -35,16 +35,27 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from ttbot.combat.combat_vision import (
-    BattleState, CombatVision, CHOOSING, IN_BATTLE_WAITING, NOT_IN_BATTLE,
-    toon_panels_present,
+    BattleState, CombatVision, CHOOSING, CHOOSING_TARGET, DECIDING_PHASES,
+    IN_BATTLE_WAITING, NOT_IN_BATTLE, toon_panels_present,
 )
 from ttbot.combat.combat_actions import CombatActions
 from ttbot.combat.combat_policy import CombatAction, CombatPolicy, SimpleTTCPolicy, THROW
 from ttbot.combat import battle_report
+from ttbot.combat.cog_roster import CogRoster, annotate as annotate_roster
 def _default_escape_pressed() -> bool:
     from ttbot.mission.street_runtime import escape_pressed      # lazy: pulls in win32
     return escape_pressed()
 
+
+# Which battle-UI stack a fight runs by default.  **v2 since 2026-08-07**, on
+# the user's live runs: it reads the "WHICH COG?" target panel, so it fights a
+# multi-cog battle instead of running from one, names each cog off the info
+# panel, tracks hit points, holds its target until that cog falls, and reports
+# every cog it defeated instead of assuming one per fight.  ``v1`` is the
+# single-cog stack that shipped 2026-07-26 and is still selectable per run with
+# ``--battle-ui v1``; it is what every recording on disk was made with.
+BATTLE_UI_PROFILES = ("v1", "v2")
+DEFAULT_BATTLE_UI = "v2"
 
 # How many of the coordinate panel's four numeric rows must PARSE for the
 # panel to count as on screen.  See :func:`coordinate_panel_readable`.
@@ -168,6 +179,9 @@ def battle_ui_evidence(state: BattleState) -> bool:
         return True
     if getattr(state, "cogs", None):
         return True
+    targets = getattr(state, "target_selection", None)
+    if targets is not None and getattr(targets, "present", False):
+        return True
     if getattr(state, "tracks", None):
         return True
     if getattr(state, "timer_seconds", None) is not None:
@@ -267,6 +281,15 @@ class BattleDebugState:
     click_retries: int = 0
     outcome: str = "unknown"
     last_state: BattleState | None = None
+    # --- battle UI v2 (additive; all None/0 on a v1 machine).
+    # ``roster`` is the live CogRoster, so the dashboard can name and health-bar
+    # every cog including the ones already dead; ``chosen_target`` is the roster
+    # index this round aimed at, and ``target_buttons`` how many the "WHICH
+    # COG?" panel offered when it was last up (0 = not up).
+    roster: Optional[CogRoster] = None
+    chosen_target: int | None = None
+    target_buttons: int = 0
+    identifying: str | None = None        # cog whose info panel is being read
     # Sticky last-known roster: the most recent BattleState that actually
     # parsed a cog roster (non-empty ``cogs``), so the dashboard can keep the
     # detected cog(s) on screen through an attack movie when the current tick's
@@ -304,6 +327,10 @@ class BattleSummary:
     # battle that was never a battle (FM-68), and the caller is not allowed to
     # call that a win.
     saw_battle_ui: bool = False
+    # Battle UI v2 only: who was in this fight and which of them died.  None on
+    # a v1 machine, and every consumer reads it defensively -- a report built
+    # from a v1 summary must come out exactly as it always did.
+    roster: Optional[CogRoster] = None
 
 
 class BattleMachine:
@@ -363,10 +390,23 @@ class BattleMachine:
         time_fn: Optional[Callable[[], float]] = None,
         click_confirm_s: float = 3.0,
         max_click_retries: int = 2,
+        battle_ui: str = DEFAULT_BATTLE_UI,
+        identify_cogs: bool = True,
+        identity_attempts: int = 2,
+        identity_timeout_s: float = 1.5,
+        identity_min_timer: int = 14,
+        identity_budget_s: float = 8.0,
     ) -> None:
         self._capture = capture
         self._policy = policy or SimpleTTCPolicy()
-        self._vision = vision or CombatVision()
+        # v2 reads the target-selection panel on every frame; v1 must not, so
+        # that a v1 run is bit-identical to what it always was.  A vision object
+        # handed in keeps its own setting -- the caller who built it decided.
+        self._battle_ui = str(battle_ui or "v1")
+        self._v2 = self._battle_ui == "v2"
+        if vision is None:
+            vision = CombatVision(detect_targets=self._v2)
+        self._vision = vision
         if actions is None:
             frame = capture.get_screenshot()
             fh, fw = frame.shape[:2]
@@ -410,6 +450,44 @@ class BattleMachine:
         # Time-based cadence gate + terminal latch.
         self._next_cycle_due: float | None = None
         self._finished = False
+        # --- battle UI v2 state.
+        self._identify_cogs = bool(identify_cogs) and self._v2
+        self._identity_attempts = max(1, int(identity_attempts))
+        self._identity_timeout_s = float(identity_timeout_s)
+        # Naming cogs is a BONUS and must never cost the round.  Worst case is
+        # a plate click that raises nothing: each attempt then costs the
+        # timeout, and four cogs x identity_attempts tries would spend most of a
+        # ~28 s round doing it.  So once the turn clock is confidently down to
+        # identity_min_timer the pass is abandoned for this round and the gag
+        # goes out; the cogs are still there next round, and the FIGHT is the
+        # thing with a deadline.
+        self._identity_min_timer = int(identity_min_timer)
+        # A hard wall-clock ceiling on naming cogs, for the WHOLE fight.
+        #
+        # ``identity_min_timer`` above is the good guard and covers the case
+        # that matters, but it can only fire while the round timer is READABLE.
+        # With an unreadable clock and an info panel that never opens -- the
+        # plate click is the one part of v2 no capture confirms -- each attempt
+        # costs ``identity_timeout_s`` and four cogs at two attempts is 12 s of
+        # a ~28 s round, unbounded by anything. This bounds it by the only
+        # quantity always available.  Live the whole pass costs ~1.6 s for two
+        # cogs, so this never fires on a working panel.
+        self._identity_budget_s = float(identity_budget_s)
+        self._identity_spent_until: float | None = None
+        # The cog whose info panel was clicked open on the PREVIOUS cycle; the
+        # read happens on the next one, so the game has a tick to draw it and
+        # the mission loop is never blocked waiting (the whole reason the fight
+        # is a tick machine at all).
+        self._identity_pending = None
+        self._identity_deadline: float | None = None
+        # The roster index the pending gag is aimed at, held from the gag click
+        # until the "WHICH COG?" panel comes up on a later tick.  Not clicked
+        # inside _execute: the panel does not exist yet when the gag is clicked.
+        self._pending_target: int | None = None
+        self._target_clicked = False
+        self._target_buttons = 0
+        if self._v2:
+            self.summary.roster = CogRoster()
 
     @property
     def outcome(self) -> str:
@@ -444,6 +522,11 @@ class BattleMachine:
             last_state=self.summary.last_state,
             last_parsed=self._last_parsed_state,
             last_parsed_ts=self._last_parsed_ts,
+            roster=self.summary.roster,
+            chosen_target=last.target if last else None,
+            target_buttons=self._target_buttons,
+            identifying=(self._identity_pending.describe()
+                         if self._identity_pending is not None else None),
         )
 
     def _maybe_commit(self) -> None:
@@ -483,10 +566,50 @@ class BattleMachine:
             self._log("combat: escape pressed, stopping")
             self.summary.outcome = "escape"
             self._publish(self._debug(NOT_IN_BATTLE))
+            self._close_roster("escape")
             return "escape"
 
         frame = self._capture.get_screenshot()
         state = self._vision.analyze(frame)
+        # v2: follow the cogs across the rounds, and hand the POLICY the names
+        # the roster remembers rather than only the ones this frame re-read.
+        #
+        # Not while an info panel is open, though: it is drawn over the top
+        # right, which is where a fourth cog's plate sits, so a roster read
+        # underneath it can lose a cog that is perfectly alive -- and two of
+        # those in a row is a defeat this would bank for nothing.
+        roster = self.summary.roster
+        if roster is not None:
+            # A cog plate is NOT on its own evidence of a battle: read_cogs
+            # false-positives a roster on ~8% of ordinary street frames (the
+            # measurement in FM-68's fix), and a roster fed those would tally
+            # defeats for scenery.  So the frame has to carry battle UI the
+            # plates are not part of -- the gag panel, the "waiting for other
+            # Toons" box that replaces it, or the target panel.  Nothing real is
+            # lost: those cover every frame on which the plates are legible,
+            # since an attack movie takes them off screen anyway.
+            # A GAG GRID, not merely a red rectangle.  FM-68's orange facade
+            # matched find_panel, and read_grid returns its seven TrackStates
+            # for any bbox you hand it, so "the panel bbox is set" is geometry
+            # rather than evidence -- but a track only reads UNLOCKED off real
+            # occupancy plus a real XP bar, which a wall does not have.  Sticky
+            # across the whole fight, so one good frame out of the many a fight
+            # gives is enough, and a fight whose grid never parses at all is
+            # exactly the one that must not bank a roster.
+            tracks = getattr(state, "tracks", None) or ()
+            turn = (getattr(state, "waiting_for_toons", False)
+                    or (state.panel_bbox is not None
+                        and any(getattr(t, "unlocked", False) for t in tracks)))
+            targets = getattr(state, "target_selection", None)
+            in_battle = (turn or state.panel_bbox is not None
+                         or (targets is not None and targets.present))
+            if turn:
+                # Our toon was offered a turn, which is what tells a real fight
+                # from the runner re-entering a finished one.  See CogRoster.
+                roster.fought = True
+            if in_battle and self._identity_pending is None and state.cogs:
+                roster.observe(state.cogs, frame_width=frame.shape[1])
+                state.cogs = annotate_roster(state.cogs, roster)
         self.summary.last_state = state
         # Latched, never per-frame: an attack movie parses nothing, and the
         # question this answers is "was there ever a battle here at all"
@@ -518,10 +641,19 @@ class BattleMachine:
         # would publish a bag one gag fuller than the toon is carrying.  Billing
         # is still "the phase left CHOOSING and nowhere else" -- this only moves
         # the question above a branch that can skip it.
-        if state.phase != CHOOSING and self._pending_commit:
+        # ``DECIDING_PHASES``, not CHOOSING alone: in v2 a single-target gag is
+        # followed by the "WHICH COG?" panel, and BACK on that panel puts the
+        # gag back in the bag -- so a commit on the CHOOSING -> CHOOSING_TARGET
+        # edge would bill a gag that may never be spent, and would advance the
+        # throw/squirt parity for a round that never happened (FM-13's shape,
+        # one step later).  v1 never sees CHOOSING_TARGET, so nothing changes
+        # for it.
+        if state.phase not in DECIDING_PHASES and self._pending_commit:
             self._maybe_commit()
             self._pending_commit = False
             self._pending_action = None
+            self._pending_target = None
+            self._target_clicked = False
 
         # --- battle exit: F1 coordinate panel readable again (authoritative).
         coords_ok = bool(self._coords_probe(frame))
@@ -537,7 +669,20 @@ class BattleMachine:
             self._log(f"combat: battle over after {self.summary.rounds} "
                       f"round(s) (coordinates readable x{self._coords_reads})")
             dbg.outcome = "exited"
+            self._close_roster("exited")
             return "exited"
+
+        # --- v2: the "WHICH COG?" panel.  The gag is chosen but not yet spent;
+        # the round is finished by naming a cog on this panel.
+        if state.phase == CHOOSING_TARGET:
+            self._target_step(state, dbg)
+            self._idle_ticks += 1
+            if self._idle_ticks > self._max_wait_ticks:
+                self._log("combat: no phase progress, giving up")
+                self.summary.outcome = "stalled"
+                self._close_roster("stalled")
+                return "stalled"
+            return self.BUSY
 
         # --- act?
         timer_urgent = (
@@ -547,6 +692,14 @@ class BattleMachine:
             and state.timer_seconds <= self._act_below_timer)
         if state.phase == CHOOSING and (stable == CHOOSING or timer_urgent):
             if not self._waiting_for_phase_change:
+                # v2: name the cogs BEFORE spending a gag on them.  A round the
+                # identity pass consumes is not a round lost -- the panel stays
+                # up and the timer is ~28 s, where two ticks per cog is under
+                # four seconds for a full battle -- and it is the only moment
+                # the fight can still be abandoned over WHO is in it.
+                if self._identity_step(frame, state, dbg):
+                    self._idle_ticks += 1
+                    return self.BUSY
                 terminal = self._choose_and_act(state, stable, timer_urgent, dbg)
                 if terminal is not None:
                     return terminal
@@ -556,7 +709,7 @@ class BattleMachine:
                 # the SAME track -- the parity has NOT advanced, so this cannot
                 # skip to the other track (FM-13).
                 self._maybe_retry_click(dbg)
-        elif state.phase != CHOOSING:
+        elif state.phase not in DECIDING_PHASES:
             # The gag movie played (phase left CHOOSING) -> the click DID
             # register.  The commit itself happened above, before the exit
             # branch could return past it; what is left is the round bookkeeping.
@@ -567,8 +720,161 @@ class BattleMachine:
         if self._idle_ticks > self._max_wait_ticks:
             self._log("combat: no phase progress, giving up")
             self.summary.outcome = "stalled"
+            self._close_roster("stalled")
             return "stalled"
         return self.BUSY
+
+    # -- battle UI v2 ------------------------------------------------------
+
+    def _close_roster(self, outcome: str) -> None:
+        """Log what the v2 roster saw die.  It does NOT finish the roster.
+
+        Finishing is ``battle_report.report_from_summary``'s job and deliberately
+        not this one: closing a fight as WON means banking its survivors as
+        defeats (the killing blow's movie hides the plates, so the last cog is
+        never observed to vanish), and a successful RUN reports ``exited``
+        exactly like a win.  Only the caller knows ``ran_away``.  What is logged
+        here is therefore just the cogs that were SEEN to disappear.
+        """
+        roster = self.summary.roster
+        if roster is not None and roster.defeated:
+            self._log("combat: cogs down this fight -- " + ", ".join(
+                c.describe() for c in roster.defeated))
+
+    def _identity_step(self, frame, state, dbg) -> bool:
+        """Name one cog off the top-right info panel.  True = tick consumed.
+
+        Two ticks per cog and never a blocking wait: click the plate on one
+        cycle, read (and dismiss) the panel on the next, so the mission loop
+        keeps running at 30 fps through it.  The panel reader itself
+        (``read_cog_info_panel``) is TTR-verified and has been since 2026-07-24;
+        what never existed was anything to open it with, and what opens it is
+        the plate click that ``click_cog_face`` has always guessed at.  So the
+        FIRST failure this expects is the click not raising a panel at all --
+        hence ``identity_attempts``, after which the cog is left unnamed and the
+        fight proceeds.  A name is a bonus (it is what lets a cog hunt reject
+        the wrong cog, FM-20); nothing here may cost the fight.
+        """
+        if not self._identify_cogs:
+            return False
+        roster = self.summary.roster
+        if roster is None:
+            return False
+        from ttbot.combat.combat_vision import read_cog_info_panel
+
+        pending = self._identity_pending
+        # The fight-long ceiling, armed on the first identity tick.  Unlike the
+        # round-timer guard below it needs nothing read off the screen, so it is
+        # what bounds a fight whose clock will not parse.
+        now = self._time_fn()
+        if self._identity_spent_until is None:
+            self._identity_spent_until = now + self._identity_budget_s
+        out_of_budget = now >= self._identity_spent_until
+        # Out of time: drop whatever is in flight and throw the gag.  Checked
+        # with a pending read too, since that is the expensive branch -- it is
+        # the one that waits out identity_timeout_s per attempt.
+        timer = getattr(state, "timer_seconds", None)
+        if out_of_budget or (
+                timer is not None
+                and float(getattr(state, "timer_confidence", 0.0) or 0.0) >= 0.6
+                and int(timer) <= self._identity_min_timer):
+            if pending is not None:
+                roster.note_identity(pending, name=None)
+                self._identity_pending = None
+                self._identity_deadline = None
+                why = ("the identity budget is spent" if out_of_budget
+                       else f"{timer}s left on the round")
+                self._log(f"combat: {why} -- dropping the identity read and "
+                          "throwing the gag")
+            return False
+        if pending is not None:
+            panel = read_cog_info_panel(frame, self._vision)
+            if getattr(panel, "present", False):
+                roster.note_identity(
+                    pending, name=panel.name, department=panel.department,
+                    confidence=getattr(panel, "name_confidence", 0.0))
+                self._log(f"combat: cog {pending.key} is "
+                          f"{panel.name or 'unnamed'}"
+                          + (f" ({panel.department})" if panel.department else ""))
+                self._actions.click_info_close(
+                    getattr(panel, "close_button", None))
+                self._identity_pending = None
+                self._identity_deadline = None
+                return True
+            if (self._identity_deadline is not None
+                    and self._time_fn() < self._identity_deadline):
+                return True                     # give the panel another tick
+            # No panel.  Count the attempt so an unclickable plate is tried a
+            # bounded number of times and then let alone, and close nothing --
+            # there is nothing open to close.
+            roster.note_identity(pending, name=None)
+            self._log(f"combat: no info panel for cog {pending.key} "
+                      f"(attempt {pending.identity_attempts})")
+            self._identity_pending = None
+            self._identity_deadline = None
+            return True
+
+        for cog in roster.alive:
+            if cog.identified or cog.identity_attempts >= self._identity_attempts:
+                continue
+            plate = None
+            if cog.index is not None and 0 <= cog.index < len(state.cogs):
+                plate = state.cogs[cog.index].plate_bbox
+            if plate is None:
+                roster.note_identity(cog, name=None)
+                continue
+            self._actions.click_cog_face(plate)
+            self._identity_pending = cog
+            self._identity_deadline = self._time_fn() + self._identity_timeout_s
+            dbg.identifying = cog.describe()
+            return True
+        return False
+
+    def _target_step(self, state, dbg) -> None:
+        """Answer the "WHICH COG?" panel for the gag already picked."""
+        selection = getattr(state, "target_selection", None)
+        self._target_buttons = getattr(selection, "count", 0)
+        dbg.target_buttons = self._target_buttons
+        if self._target_clicked:
+            return                              # clicked; waiting for the movie
+        pending = self._pending_commit and self._pending_action is not None
+        if not pending:
+            # The panel is up and no gag of ours is waiting on it -- a stray
+            # click, or a fight resumed mid-round after an unconfirmed exit.
+            # BACK returns to the grid; waiting would spend the round.
+            if self._actions.click_target_back(selection):
+                self._log("combat: target panel up with no pending gag -- BACK")
+            return
+        target = self._pending_target
+        if target is None:
+            # A gag IS waiting, but the policy asked for no target -- either one
+            # cog (nothing to choose between) or a GROUP gag, which hits the
+            # whole roster so the game should not have asked at all.
+            #
+            # Picking a cog, NOT clicking BACK.  BACK puts the gag back in the
+            # bag and loses the round, and the gag is already committed by the
+            # time this panel exists; any live cog spends it usefully.  Reaching
+            # here at all means combat_policy.needs_cog_target disagreed with the
+            # game about this gag, so it is logged as the finding it is.
+            action = self._pending_action
+            self._log(
+                "combat: the target panel came up for "
+                f"{getattr(action, 'describe', lambda: 'a gag')()}, which was "
+                "chosen as needing no target -- aiming at cog 0 rather than "
+                "cancelling the round (combat_policy.needs_cog_target is wrong "
+                "about this gag)")
+            target = 0
+        count = self._target_buttons
+        if count and target >= count:
+            # The cog this round aimed at died before the panel came up (another
+            # toon's gag, or a trap), so its button is gone.  Any live cog is a
+            # better answer than losing the round to the timer.
+            self._log(f"combat: cog {target} is gone from the target panel "
+                      f"({count} left) -- aiming at cog {count - 1}")
+            target = count - 1
+        if self._actions.click_target_button(selection, target):
+            self._target_clicked = True
+            dbg.chosen_target = target
 
     def _choose_and_act(self, state, stable, timer_urgent, dbg) -> Optional[str]:
         """Choose + click one action; return a terminal outcome or None."""
@@ -604,7 +910,8 @@ class BattleMachine:
             self._log(f"combat: {self._fallback_reason}")
         self._log(f"combat: round {self.summary.rounds + 1}: "
                   f"{action.describe()}")
-        _execute(action, state, self._actions, self._capture, self._vision)
+        _execute(action, state, self._actions, self._capture, self._vision,
+                 defer_target=self._v2)
         if getattr(action, "kind", None) == "gag":
             self._last_gag_action = action
             # Defer the parity advance until the phase actually leaves CHOOSING;
@@ -613,6 +920,13 @@ class BattleMachine:
             self._pending_action = action
             self._click_retries = 0
             self._click_deadline = self._time_fn() + self._click_confirm_s
+            # v2: the target panel does not exist yet -- it comes up a tick or
+            # two after the gag click -- so the cog is named there (_target_step)
+            # rather than here.  v1 keeps clicking its unverified plate guess
+            # inside _execute, so nothing about it changes.
+            if self._v2:
+                self._pending_target = action.target
+                self._target_clicked = False
         self.summary.rounds += 1
         self.summary.actions.append(action.describe())
         dbg.chosen_track = action.track
@@ -624,6 +938,7 @@ class BattleMachine:
         self._idle_ticks = 0
         if self.summary.rounds >= self._max_rounds:
             self.summary.outcome = "max-rounds"
+            self._close_roster("max-rounds")
             return "max-rounds"
         return None
 
@@ -693,6 +1008,8 @@ def run_battle(
     time_fn=None,
     click_confirm_s: float = 3.0,
     max_click_retries: int = 2,
+    battle_ui: str = DEFAULT_BATTLE_UI,
+    identify_cogs: bool = True,
 ) -> BattleSummary:
     """Drive a :class:`BattleMachine` to completion (compatibility wrapper).
 
@@ -711,7 +1028,8 @@ def run_battle(
         max_wait_ticks=max_wait_ticks, coords_probe=coords_probe,
         exit_coords_reads=exit_coords_reads, grid_retry_ticks=grid_retry_ticks,
         debug_sink=debug_sink, escape_fn=escape_fn, log=log, time_fn=time_fn,
-        click_confirm_s=click_confirm_s, max_click_retries=max_click_retries)
+        click_confirm_s=click_confirm_s, max_click_retries=max_click_retries,
+        battle_ui=battle_ui, identify_cogs=identify_cogs)
     while True:
         outcome = machine.advance()
         if outcome != BattleMachine.BUSY:
@@ -734,10 +1052,19 @@ def _best_guess(last_gag_action: CombatAction | None, state: BattleState,
 
 
 def _execute(action: CombatAction, state: BattleState,
-             actions: CombatActions, capture=None, vision=None) -> None:
+             actions: CombatActions, capture=None, vision=None,
+             *, defer_target: bool = False) -> None:
+    """Perform one decided action.
+
+    ``defer_target`` is battle UI v2: the "WHICH COG?" panel does not exist at
+    the moment the gag is clicked -- it is the game's RESPONSE to that click --
+    so the target is answered by ``BattleMachine._target_step`` a tick or two
+    later, off a panel that was actually detected.  v1 keeps the old immediate,
+    unverified plate click.
+    """
     if action.kind == "gag":
         actions.click_gag(action.track, action.slot)
-        if action.target is not None:
+        if action.target is not None and not defer_target:
             # UNVERIFIED target-selection UI -- see combat_actions
             plate = None
             if 0 <= action.target < len(state.cogs):
