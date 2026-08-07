@@ -558,8 +558,27 @@ on it either way: a cog that will not name is fought unnamed.
   run, and without this its per-battle state — the throw/squirt parity, the
   low-laff and empty-bag streaks — accumulates, so two unreadable-bag frames in
   one fight plus one in the next would add up to a RUN.
-* The dashboard's battle panel shows hit points, the name, a `>` on the aimed-at
-  cog, a `down:` line of this fight's kills and any identity read in flight.
+* **The dashboard's battle panel is the whole of what v2 knows**, because the
+  alternative is reading it off the console. Per cog: level, **name and
+  department** off the info panel, a **health bar in the game's own colour**
+  with `hp/max_hp` beside it, a `>` on the cog the round is aimed at (held until
+  it falls) and a `+` on one that **walked in** rather than starting the fight.
+  Below them, a `DOWN:` line naming every cog this fight has killed and *why*
+  (`plate gone` = seen to vanish, `battle ended` = survivor of a win), plus an
+  amber note while an identity read is in flight or the "WHICH COG?" panel is
+  up with its button count. The title reads `BATTLE v2` whenever a roster is
+  being tracked, so which stack is driving is visible rather than inferred.
+  Every field is read with `getattr` and absent under v1, where the panel
+  degrades to exactly the level + health-colour rows it always showed.
+* **Telemetry: one `cog_seen` row per cog the fight meets**, drained into the
+  flight recording as they turn up rather than at the end —
+  `{"event": "present"|"joined", key, level, name, index, hp, max_hp, at}`. A
+  mid-fight join is only reconstructible from here: the roster the report
+  carries is the END state, where a cog that walked in and a cog that was always
+  there look identical. The console says the same thing live
+  (`combat: a cog JOINED the fight at roster slot 0 -- ...`, with the roster
+  after it), because a join is what renumbers every slot and so is the first
+  thing to check when a tally looks wrong.
 
 ### Tests
 

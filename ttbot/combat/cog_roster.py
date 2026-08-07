@@ -112,6 +112,11 @@ class TrackedCog:
     # the fact that it already tried and got nothing, which is what stops it
     # clicking the same unreadable plate every round.
     identity_attempts: int = 0
+    # Did this cog WALK INTO the fight, or was it here when it started?  Set by
+    # CogRoster._adopt.  A joiner always arrives on the LEFT, which is what
+    # shifts every roster index below it -- so it is the event most likely to be
+    # behind a downstream oddity, and worth naming in the log for that alone.
+    joined: bool = False
 
     @property
     def identified(self) -> bool:
@@ -241,6 +246,8 @@ class CogRoster:
     # screen.  It is what :meth:`finish` requires before banking survivors --
     # see the live evidence in its docstring.
     fought: bool = False
+    # Cogs adopted but not yet handed to the caller (see drain_new).
+    _unreported: list[TrackedCog] = field(default_factory=list)
     _next_key: int = 0
 
     # -- reading -----------------------------------------------------------
@@ -403,8 +410,26 @@ class CogRoster:
     def _adopt(self, observed: Any) -> TrackedCog:
         cog = TrackedCog(key=self._next_key)
         self._next_key += 1
+        # A cog adopted on the FIRST observation was already in the fight; one
+        # adopted later WALKED IN.  The distinction is worth keeping because the
+        # two mean different things to a watcher -- "who am I fighting" against
+        # "the fight just got harder" -- and because a join is the event that
+        # shifts every roster index, which is the thing most likely to be
+        # blamed when something downstream looks wrong.
+        cog.joined = self.observations > 1
         self.cogs.append(cog)
+        self._unreported.append(cog)
         return cog
+
+    def drain_new(self) -> list[TrackedCog]:
+        """Cogs first seen since the last call, for the log and telemetry.
+
+        Drained rather than pushed at a callback, so this module keeps having
+        no opinion about logging and stays testable as a pure function of the
+        rosters it was shown.
+        """
+        out, self._unreported = self._unreported, []
+        return out
 
     def _update(self, tracked: TrackedCog, observed: Any, position: int) -> None:
         tracked.missing_streak = 0

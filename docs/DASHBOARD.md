@@ -567,18 +567,35 @@ snapshot never crashes the redraw. What it renders each round:
   empty slot, near-black = locked track, **magenta** = *unparsed* (a slot or a
   whole track the reader could not read — a failed grid read shows up
   instantly as magenta). A bright-blue border marks an `active` cell.
-- **Cogs** — `COGS: N`, then per cog `#index  Llevel  colour  health%`. When
-  the current tick parsed no plates (an attack movie blanks them), the panel
+- **Cogs** — `COGS: N`, then two lines per cog: `>+L2 Cold Caller (Sellbot)`
+  over a **health bar in the game's own colour** with `7/12 hp` beside it. The
+  markers are `>` for the cog this round is aimed at — which under v2 is held
+  until that cog falls, not re-chosen each round — and `+` for a cog that
+  **walked into** the fight rather than starting it, which matters because a
+  joiner always arrives on the LEFT and renumbers every slot below it. A legend
+  line says so. The name and department come from the top-right info panel and
+  are *remembered*, so they show on every round after the identity click rather
+  than only on the frame the panel was up; the bar falls back to a percentage
+  when the level never read (no hit-point total), and to `health unread` when
+  even the fraction did not. **All of it is battle UI v2** — under v1 the row
+  degrades to the `Llevel  colour  health%` it always showed, because every one
+  of those fields is read with `getattr` and absent there.
+  When the current tick parsed no plates (an attack movie blanks them), the panel
   falls back to the **sticky last-known roster** (`BattleDebugState.last_parsed`)
   and renders it *dimmed* with a `(last seen 3.2s ago)` cue — so the detected
   cog(s) stay on screen through the movie, and you can always tell memory from a
   live parse. A live parse always wins and shows in full colour. The amber
   `none parsed` is reserved for **never parsed anything this battle** (no live
-  cogs *and* no sticky roster). Cog *names* are not shown — battle hides the
-  overworld nametags and the click-the-cog info panel (`read_cog_info_panel`) is
-  not wired into the fight loop, so the roster is level + health + count only.
+  cogs *and* no sticky roster).
   (The pure decision is `navigation_visualizer._sticky_cog_roster(debug,
   state) -> (cogs, sticky, age_s)`, unit-tested directly.)
+- **What the fight has already done** (v2 only) — a green `DOWN:` line naming
+  every cog killed so far and *why*: `plate gone` (seen to vanish mid-fight) or
+  `battle ended` (a survivor of a won fight, since the killing blow's movie
+  hides the plates). Below it, amber notes while the bot is reading a cog's info
+  panel or while the "WHICH COG?" target panel is up, with its button count.
+  The header itself reads **`BATTLE v2`** whenever a roster is being tracked, so
+  which stack is driving is visible rather than inferred from the launch banner.
 - **Laff / timer / total gags** — the bottom readings, `-` when unread.
 
 ### Reading the panel to debug perception

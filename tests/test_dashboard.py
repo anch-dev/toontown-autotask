@@ -401,6 +401,52 @@ class BattlePerceptionPanelTests(unittest.TestCase):
         image = self._draw(debug=_full_debug_state(), dry_run=True)
         self.assertGreater(int(image[:, self.LEFT:].max()), 0)
 
+    def test_a_v2_snapshot_renders_everything_the_fight_knows(self) -> None:
+        # The v2 half of the panel is the only place a watched run can see the
+        # names, hit points, the held target, who walked in and who is down
+        # without reading the console.  A smoke test: it must not raise on a
+        # fully populated snapshot, and it must paint.
+        from ttbot.combat.combat_controller import BattleDebugState
+        from ttbot.combat.combat_vision import (
+            BattleState, CogState, cog_hit_points)
+        from ttbot.combat.cog_roster import CogRoster
+
+        def cog(level, frac, x, **kw):
+            mx = cog_hit_points(level)
+            return CogState(level=level, max_hp=mx, hp=max(1, round(mx * frac)),
+                            health_fraction=frac, bar_bbox=(x - 21, 102, 43, 11),
+                            **kw)
+
+        roster = CogRoster()
+        roster.fought = True
+        roster.observe([cog(6, 1.0, 470)])
+        for _ in range(3):                       # a joiner, then a death
+            roster.observe([cog(2, 1.0, 320), cog(6, 0.3, 470)])
+        for _ in range(3):
+            roster.observe([cog(2, 1.0, 320)])
+        live = [cog(2, 0.55, 320, name="Cold Caller", department="Sellbot",
+                    health_color="yellow", roster_key=roster.alive[0].key)]
+        live[0].index = 0
+        debug = BattleDebugState(
+            phase="CHOOSING", round=3, chosen_target=0, target_buttons=2,
+            roster=roster, identifying="Bloodsucker L6",
+            last_state=BattleState(phase="CHOOSING", cogs=live,
+                                   own_laff=(46, 56), timer_seconds=19),
+        )
+        image = self._draw(debug=debug, dry_run=False)
+        self.assertGreater(int(image[:, self.LEFT:].max()), 0)
+        self.assertTrue(roster.dead, "the fixture should have a defeated cog")
+        self.assertTrue(any(c.joined for c in roster.cogs),
+                        "the fixture should have a joiner")
+
+    def test_a_v1_snapshot_still_renders_without_a_roster(self) -> None:
+        # Everything v2 adds is read with getattr and absent under v1; the panel
+        # must not depend on any of it.
+        debug = _full_debug_state()
+        self.assertIsNone(getattr(debug, "roster", None))
+        image = self._draw(debug=debug, dry_run=False)
+        self.assertGreater(int(image[:, self.LEFT:].max()), 0)
+
     def test_partial_no_cogs_grid_unreadable(self) -> None:
         # A snapshot mid-glitch: no cogs parsed and every track slot-less
         # (unreadable grid). Must render without error and still paint pixels.

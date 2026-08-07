@@ -287,6 +287,10 @@ class BattleDebugState:
     # index this round aimed at, and ``target_buttons`` how many the "WHICH
     # COG?" panel offered when it was last up (0 = not up).
     roster: Optional[CogRoster] = None
+    # The SAME list object as ``BattleSummary.roster_events`` -- append-only and
+    # published every tick, so the live loop can drain it into the flight
+    # recording as cogs turn up rather than waiting for the fight to resolve.
+    roster_events: list = field(default_factory=list)
     chosen_target: int | None = None
     target_buttons: int = 0
     identifying: str | None = None        # cog whose info panel is being read
@@ -331,6 +335,13 @@ class BattleSummary:
     # a v1 machine, and every consumer reads it defensively -- a report built
     # from a v1 summary must come out exactly as it always did.
     roster: Optional[CogRoster] = None
+    # One record per cog the fight ever saw, in the order they turned up:
+    # ``{"event": "present"|"joined", key, level, name, index, hp, max_hp, at}``.
+    # The live loop drains these into the flight recording, which is the only
+    # place a mid-fight join stays reconstructible after the run -- the roster
+    # itself carries the END state, where a joiner and an opener look the same.
+    # Additive and read with ``getattr``, like everything else here.
+    roster_events: list = field(default_factory=list)
 
 
 class BattleMachine:
@@ -523,6 +534,7 @@ class BattleMachine:
             last_parsed=self._last_parsed_state,
             last_parsed_ts=self._last_parsed_ts,
             roster=self.summary.roster,
+            roster_events=self.summary.roster_events,
             chosen_target=last.target if last else None,
             target_buttons=self._target_buttons,
             identifying=(self._identity_pending.describe()
@@ -609,6 +621,7 @@ class BattleMachine:
                 roster.fought = True
             if in_battle and self._identity_pending is None and state.cogs:
                 roster.observe(state.cogs, frame_width=frame.shape[1])
+                self._note_new_cogs(roster)
                 state.cogs = annotate_roster(state.cogs, roster)
         self.summary.last_state = state
         # Latched, never per-frame: an attack movie parses nothing, and the
@@ -725,6 +738,35 @@ class BattleMachine:
         return self.BUSY
 
     # -- battle UI v2 ------------------------------------------------------
+
+    def _note_new_cogs(self, roster) -> None:
+        """Say out loud which cogs turned up, and record them for telemetry.
+
+        A JOIN is the interesting one: it is the only thing besides a death that
+        renumbers the roster, so when something downstream looks wrong it is the
+        first thing to check -- and the aim held onto its cog through it (or did
+        not), which is a claim worth being able to read back off a log.  The
+        opening roster is logged too, because "who am I fighting" is the other
+        question a watched run wants answered without a screenshot.
+        """
+        for cog in roster.drain_new():
+            self.summary.roster_events.append({
+                "event": "joined" if cog.joined else "present",
+                "key": cog.key,
+                "level": cog.level,
+                "name": cog.name,
+                "index": cog.index,
+                "hp": cog.hp,
+                "max_hp": cog.max_hp,
+                "at": time.time(),
+            })
+            if cog.joined:
+                where = "" if cog.index is None else f" at roster slot {cog.index}"
+                self._log(f"combat: a cog JOINED the fight{where} -- "
+                          f"{cog.describe()} (roster is now "
+                          f"{', '.join(c.describe() for c in roster.alive)})")
+            else:
+                self._log(f"combat: fighting {cog.describe()}")
 
     def _close_roster(self, outcome: str) -> None:
         """Log what the v2 roster saw die.  It does NOT finish the roster.

@@ -630,6 +630,69 @@ def _sticky_cog_roster(debug, state):
     return remembered, True, age
 
 
+# The health bar's own colours, so the panel's bar reads the same way the
+# game's does rather than inventing a scale.  Keyed on ``CogState.health_color``
+# (combat_vision.HEALTH_HUE_BANDS), BGR.
+_HEALTH_BGR = {
+    "green": (90, 210, 90),
+    "yellow": (60, 220, 235),
+    "orange": (50, 170, 245),
+    "red": (70, 70, 235),
+}
+
+
+def _draw_cog_row(image, cog, x: int, y: int, width: int, *, colour,
+                  aimed: bool, joined: bool) -> int:
+    """One cog's line: who it is, what it has left, and whether we are on it.
+
+    Returns the new ``y``.  Everything battle UI v2 knows about a cog is here
+    because the alternative is reading it out of the console -- the level and
+    health colour v1 already had, plus the NAME and department off the info
+    panel, remaining HIT POINTS as both a bar and a number, a ``>`` on the cog
+    the round is aimed at, and a ``+`` on one that walked into the fight rather
+    than starting it.  A v1 snapshot carries none of the extras and the row
+    degrades to what it always showed.
+    """
+    level = getattr(cog, "level", None)
+    name = getattr(cog, "name", None)
+    dept = getattr(cog, "department", None)
+    hp, max_hp = getattr(cog, "hp", None), getattr(cog, "max_hp", None)
+    frac = getattr(cog, "health_fraction", None)
+    health_col = _HEALTH_BGR.get(getattr(cog, "health_color", None), _MUTED)
+
+    marks = (">" if aimed else " ") + ("+" if joined else " ")
+    who = name or f"cog {getattr(cog, 'index', '?')}"
+    if dept:
+        who += f" ({dept})"
+    cv.putText(
+        image, f"{marks}L{level if level is not None else '?'} {who}"[:44],
+        (x, y), cv.FONT_HERSHEY_SIMPLEX, 0.4, colour, 1, cv.LINE_AA,
+    )
+    y += 16
+    # The bar. Drawn even when the level never read (so there is no hit-point
+    # total) because the FRACTION is what the health bar itself gave us, and
+    # that is the number the reader is actually confident about.
+    bar_x, bar_w, bar_h = x + 18, min(120, max(40, width - 150)), 7
+    cv.rectangle(image, (bar_x, y - 6), (bar_x + bar_w, y + bar_h - 6),
+                 (70, 74, 84), -1)
+    if frac is not None:
+        filled = int(round(bar_w * max(0.0, min(1.0, float(frac)))))
+        if filled > 0:
+            cv.rectangle(image, (bar_x, y - 6),
+                         (bar_x + filled, y + bar_h - 6), health_col, -1)
+    if hp is not None and max_hp:
+        label = f"{hp}/{max_hp} hp"
+    elif frac is not None:
+        label = f"{frac:.0%}"
+    else:
+        label = "health unread"
+    cv.putText(
+        image, label, (bar_x + bar_w + 8, y + 1),
+        cv.FONT_HERSHEY_SIMPLEX, 0.36, colour, 1, cv.LINE_AA,
+    )
+    return y + 17
+
+
 def draw_battle_panel(
     image: np.ndarray,
     *,
@@ -667,7 +730,11 @@ def draw_battle_panel(
     outcome = getattr(debug, "outcome", None) if debug is not None else None
     historical = outcome in _BATTLE_FINISHED
     body_col = _MUTED if historical else _TEXT
-    title = "BATTLE (last)" if historical else "BATTLE"
+    # A v2 fight tracks a roster; a v1 one has none.  Worth saying on the panel
+    # rather than in the launch banner, because which stack is driving decides
+    # what half of this view can even be populated.
+    stack = " v2" if getattr(debug, "roster", None) is not None else ""
+    title = f"BATTLE{stack} (last)" if historical else f"BATTLE{stack}"
     cv.putText(
         image, title, (panel_x, header_y), cv.FONT_HERSHEY_SIMPLEX, 0.55,
         (60, 120, 240), 1, cv.LINE_AA,
@@ -771,48 +838,58 @@ def draw_battle_panel(
         )
         text_y += 20
     target = getattr(debug, "chosen_target", None)
+    roster = getattr(debug, "roster", None)
+    joined_keys = {
+        c.key for c in (getattr(roster, "cogs", None) or ())
+        if getattr(c, "joined", False)
+    }
     for cog in cogs:
-        level = getattr(cog, "level", None)
-        colour_name = getattr(cog, "health_color", None)
-        frac = getattr(cog, "health_fraction", None)
-        frac_text = "-" if frac is None else f"{frac:.0%}"
         index = getattr(cog, "index", "?")
-        # Battle UI v2 fills these in; under v1 they are None and the row reads
-        # exactly as it always did.
-        name = getattr(cog, "name", None)
-        hp, max_hp = getattr(cog, "hp", None), getattr(cog, "max_hp", None)
-        health = f"{hp}/{max_hp}hp" if hp is not None and max_hp else frac_text
-        aim = ">" if target is not None and target == index else " "
+        aimed = target is not None and target == index
+        # Battle UI v2 fills name/department/hp in; under v1 they are all None
+        # and the row degrades to the level + health-colour it always showed.
+        key = getattr(cog, "roster_key", None)
+        text_y = _draw_cog_row(
+            image, cog, panel_x, text_y, width - 28,
+            colour=(_TEXT if aimed and not historical else cog_col),
+            aimed=aimed, joined=key is not None and key in joined_keys,
+        )
+    if cogs and roster is not None:
+        # The two markers are one character each, so they need saying once.
         cv.putText(
-            image,
-            f" {aim}#{index}  L{level if level is not None else '?'}  "
-            f"{colour_name or '?'}  {health}"
-            + (f"  {name}" if name else ""),
-            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, cog_col, 1,
+            image, "> aimed at (held until it falls)   + joined mid-fight",
+            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.34, _MUTED, 1,
             cv.LINE_AA,
         )
-        text_y += 20
+        text_y += 18
 
-    # --- v2: what this fight has already killed, and any identity read in
-    # flight.  Both are the only visible sign that v2 is doing its extra work,
-    # which is the whole point of watching the first live run.
-    roster = getattr(debug, "roster", None)
+    # --- v2: the fight's own memory.  None of this exists under v1, and all of
+    # it is the answer to a question a watched fight actually raises -- who
+    # walked in, who is already down, and whether the bot is mid-identity.
     down = tuple(getattr(roster, "defeated", None) or ()) if roster else ()
     if down:
-        cv.putText(
-            image, "  down: " + ", ".join(
-                (c.name or f"L{c.level}") for c in down)[:34],
-            (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1,
-            cv.LINE_AA,
-        )
-        text_y += 20
+        for line in _wrap("DOWN: " + ", ".join(
+                f"{(c.name or 'a cog')} L{c.level if c.level is not None else '?'}"
+                f" ({c.reason})" for c in down), 50):
+            cv.putText(
+                image, line, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4,
+                (110, 220, 140), 1, cv.LINE_AA,
+            )
+            text_y += 19
     identifying = getattr(debug, "identifying", None)
+    buttons = getattr(debug, "target_buttons", 0) or 0
+    notes = []
     if identifying:
-        cv.putText(
-            image, f"  naming {identifying}"[:40], (panel_x, text_y),
-            cv.FONT_HERSHEY_SIMPLEX, 0.4, _AMBER, 1, cv.LINE_AA,
-        )
-        text_y += 20
+        notes.append(f"reading the info panel for {identifying}")
+    if buttons:
+        notes.append(f"WHICH COG? panel up ({buttons} buttons)")
+    for note in notes:
+        for line in _wrap(note, 50):
+            cv.putText(
+                image, line, (panel_x, text_y), cv.FONT_HERSHEY_SIMPLEX, 0.4,
+                _AMBER, 1, cv.LINE_AA,
+            )
+            text_y += 19
 
     # --- laff / timer / total gags ---------------------------------------
     text_y += 4

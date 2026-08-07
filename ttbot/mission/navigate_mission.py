@@ -4568,6 +4568,21 @@ def main() -> None:
     # own ``battles_resolved`` once per resolved fight; comparing against it is
     # the edge that says "a battle just ended", without a second detector.
     battles_seen = 0
+    # How many of the current fight's roster events have reached telemetry.
+    # A counter rather than a set of keys because the machine builds a fresh
+    # list per fight and its keys restart at 0 -- so the reset is "the list got
+    # shorter", which needs no knowledge of when a battle began.
+    roster_events_sent = 0
+
+    def _drain_roster_events(debug: Any) -> None:
+        """Emit a ``cog_seen`` row for each cog this fight has newly turned up."""
+        nonlocal roster_events_sent
+        events = list(getattr(debug, "roster_events", None) or ())
+        if len(events) < roster_events_sent:        # a new fight, new list
+            roster_events_sent = 0
+        for event in events[roster_events_sent:]:
+            emit_event("cog_seen", dict(event))
+        roster_events_sent = len(events)
     # --auto: the thing that presses INIT / select / START when nobody is
     # there to. None when the run was asked for something else (see
     # auto_requested). It owns no game state -- every action it decides is
@@ -6342,6 +6357,13 @@ def main() -> None:
             # shop -- and that parks the bot waiting for a user who may not be
             # watching. Stale-but-true beats fresh-but-wrong here.
             battle_obj = runner.handlers.get(MissionRunner.BATTLE)
+            # Battle UI v2: one telemetry row per cog the fight sees, drained as
+            # they turn up rather than at the end.  A mid-fight JOIN is only
+            # reconstructible from here -- the roster the report carries is the
+            # END state, where a cog that walked in and a cog that was always
+            # there look identical -- and a join is what renumbers every roster
+            # slot, so it is the first thing to check when a tally looks wrong.
+            _drain_roster_events(getattr(battle_obj, "debug_state", None))
             resolved = getattr(battle_obj, "battles_resolved", 0)
             if resolved != battles_seen:
                 battles_seen = resolved

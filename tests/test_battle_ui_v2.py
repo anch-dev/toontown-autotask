@@ -309,6 +309,28 @@ class RosterAlignmentTests(unittest.TestCase):
                     ["battle ended", "plate gone"],
                     "one seen to vanish, one banked as the survivor")
 
+    def test_a_joiner_is_marked_as_one_and_the_opening_roster_is_not(self):
+        roster = CogRoster()
+        roster.observe([_obs(6, x=470)])
+        first = roster.drain_new()
+        self.assertEqual(len(first), 1)
+        self.assertFalse(first[0].joined, "it was here when the fight started")
+        roster.observe([_obs(2, x=320), _obs(6, x=470)])
+        arrived = roster.drain_new()
+        self.assertEqual(len(arrived), 1)
+        self.assertTrue(arrived[0].joined)
+        self.assertEqual(arrived[0].level, 2)
+
+    def test_drain_new_hands_each_cog_over_exactly_once(self):
+        # It is a DRAIN so the roster keeps no opinion about logging; a cog
+        # reported twice would be a duplicate console line and a duplicate
+        # telemetry row per frame.
+        roster = CogRoster()
+        for _ in range(5):
+            roster.observe([_obs(2, x=320), _obs(6, x=470)])
+        self.assertEqual(len(roster.drain_new()), 2)
+        self.assertEqual(roster.drain_new(), [])
+
     def test_alive_is_in_screen_order_not_insertion_order(self):
         roster = CogRoster()
         roster.observe([_obs(6, x=470)])
@@ -1109,6 +1131,25 @@ class InjectedPolicyLifecycleTests(unittest.TestCase):
 
 
 class RosterThroughTheMachineTests(unittest.TestCase):
+    def test_the_machine_logs_and_records_every_cog_it_meets(self):
+        # A JOIN is the only thing besides a death that renumbers the roster, so
+        # it has to be readable off the console and reconstructible from the
+        # flight recording -- the roster the report carries is the END state,
+        # where a joiner and an opener look identical.
+        lines: list = []
+        vision = _TargetVision(
+            [CHOOSING] * 3 + [IN_BATTLE_WAITING] * 3 + [NOT_IN_BATTLE] * 8,
+            cogs=2)
+        summary = run_battle(
+            _FakeCapture(), MultiCogPolicy(), _CountingActions(), vision=vision,
+            tick=0, coords_probe=lambda _f: vision.last_phase == NOT_IN_BATTLE,
+            exit_coords_reads=3, escape_fn=lambda: False, identify_cogs=False,
+            log=lines.append, battle_ui="v2")
+        events = summary.roster_events
+        self.assertEqual([e["event"] for e in events], ["present", "present"])
+        self.assertEqual([e["level"] for e in events], [1, 2])
+        self.assertTrue(any("fighting" in l for l in lines))
+
     def test_a_v2_fight_publishes_a_roster_and_its_defeats(self):
         vision = _TargetVision(
             [CHOOSING] * 3 + [IN_BATTLE_WAITING] * 3 + [NOT_IN_BATTLE] * 8,
