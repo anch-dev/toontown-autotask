@@ -250,12 +250,25 @@ def plan_gag_shop(
                 "graph it in Graph Studio to enable restock trips"
             ),
         )
+    # The extracted world's spawn where there is one, exactly as a task VISIT
+    # gets it (``task_missions.world_interior_spawns``).  The gag shop is the
+    # case that needs it most: its graph never recorded an ``expected-spawn``,
+    # so the fallback is the ``exit`` doormat 2.4 units away -- and that spawn
+    # is what bounds FM-80's reverse (``doormat_keepout``), i.e. how far the
+    # toon may back out of a silent shopkeeper before it would reverse through
+    # the door and ack a trip it never made.
+    interiors = interior_candidates(Path(graph_path), playground_graph, node)
+    try:
+        from ttbot.mission.task_missions import world_interior_spawns
+        interiors = world_interior_spawns(interiors)
+    except ImportError:
+        pass
     return GagShopPlan(
         True,
         graph_key=playground_graph,
         door_node=node,
         building=building,
-        interiors=interior_candidates(Path(graph_path), playground_graph, node),
+        interiors=interiors,
     )
 
 
@@ -318,9 +331,14 @@ class RestockTrip:
     """
 
     def __init__(self, option: Any, plan: Any, *, confirm_s: float = 1.5,
-                 max_rounds: int = 2, resume_task: bool = False) -> None:
+                 max_rounds: int = 2, resume_task: bool = False,
+                 camera: bool = True) -> None:
         self.option = option
         self.plan = plan
+        # Does the shop visit touch the indoor camera (``--no-tab`` turns it
+        # off)?  Handed straight to the machine that owns both ends of the
+        # cycle; see :class:`indoor_visit.IndoorVisit`.
+        self.camera = camera
         # A MID-RUN trip: the task is already active on the executor (which is
         # suspended via hold() for the detour), so a stocked exit resumes it
         # through TaskExecutor.resume_from_detour instead of re-loading the
@@ -449,6 +467,7 @@ class RestockTrip:
             # it. Still only a detector-ordering hint -- `indoor_ui.identify`
             # never lets an expectation decide.
             expect_ui=npc_interaction.UI_GAG_SHOP,
+            camera=self.camera,
         )
 
     @property

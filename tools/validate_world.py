@@ -122,11 +122,74 @@ def region_of(world):
     return make_valid(unary_union(polys))
 
 
+# How far outside the room a recorded pose has to be before it stops being a
+# claim ABOUT that room.  A street has SIBLING regions to explain a transition
+# frame away with (``_sibling_keys``); an interior has none, because every
+# interior is drawn around the origin and they overlap almost exactly, so the
+# test has to be distance -- and distance from the REGION, not from its
+# bounding box, because these rooms are 20-90 units across and a box slack big
+# enough to be safe on Toon HQ is most of Silly Street on ``indoor1``.
+#
+# 8 units: the walls are already inset by the toon radius, the deepest real
+# miss in any shell is 2.1, and everything past it on disk is the graph key
+# outliving the zone -- the toon has crossed the door into a completely
+# different coordinate frame and the telemetry says ``indoor1`` for a few more
+# ticks, so a street pose 40 or 400 units away arrives wearing this label.
+INTERIOR_POSE_SLACK = 8.0
+
+
+def interior_report(key, world, region, positions):
+    """The interior-specific half of :func:`report`.
+
+    An interior has no doors, no tunnels and no names to check.  What it has
+    instead is three labelled points that the whole indoor pipeline steers at,
+    and the question worth asking of each is the same one ``evaluate_field_nav``
+    asks of a door approach: **is it somewhere the toon can be**, and did the
+    toon ever actually go there.
+    """
+    labels = world.get("labels") or {}
+    if not labels:
+        print("  labels: NONE -- nothing indoors can be steered at")
+        return
+    inside = [p for p in positions
+              if region.distance(Point(p)) <= INTERIOR_POSE_SLACK]
+    if positions:
+        held = len(positions) - len(inside)
+        got = sum(1 for p in inside if region.contains(Point(p)))
+        print(f"  recall inside the building: {got}/{len(inside)} "
+              f"({100.0 * got / max(1, len(inside)):.1f}%); "
+              f"{held} of {len(positions)} recorded pose(s) sit further than "
+              f"{INTERIOR_POSE_SLACK:.0f} units from the room and are the "
+              f"graph key outliving the zone")
+    for name in sorted(labels):
+        point = labels[name]
+        walkable = region.contains(Point(point))
+        line = (f"  label {name:16s} {point}  walkable={walkable}")
+        if inside:
+            nearest = min(math.hypot(p[0] - point[0], p[1] - point[1])
+                          for p in inside)
+            line += f"  closest recorded pose {nearest:.2f} units"
+        print(line + ("" if walkable else "   <-- the field cannot be seeded here"))
+    # Everywhere the toon demonstrably stood that the region calls solid, with
+    # the deep ones named: a hole in the room is a leg that cannot be driven,
+    # and a hole AT THE NPC is the visit not working at all.
+    missed = sorted(((region.distance(Point(p)), p) for p in inside
+                     if not region.contains(Point(p))), reverse=True)
+    deep = [(round(d, 1), p) for d, p in missed if d > 1.5]
+    if deep:
+        print(f"    {len(deep)} recorded pose(s) more than 1.5 units inside "
+              f"what the region calls solid: {deep[:6]}")
+
+
 def report(key, world_dir=None):
     world = load(key, world_dir)
     region = region_of(world)
     print(f"=== {key} (zone {world['zone']}, {world['kind']}) ===")
     print(f"  walkable area {world['area']:,.0f}  bounds {world['bounds']}")
+
+    if world.get("kind") == "interior":
+        interior_report(key, world, region, recorded_positions(key))
+        return world, region
 
     positions = recorded_positions(key)
     if positions:

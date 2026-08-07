@@ -88,11 +88,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from math import dist as _point_distance
+from typing import Any, Sequence
 
 from ttbot.navigation.graph_io import (
     INTERIOR_EXIT_LABEL,
     INTERIOR_NPC_LABEL,
+    INTERIOR_SPAWN_LABEL,
     interior_candidates,
     interior_problems,
 )
@@ -184,6 +186,109 @@ def supported_streets(graphs_path: Path | str = GRAPHS_JSON) -> frozenset[str]:
     return frozenset(street_playgrounds(graphs_path))
 
 
+# How much CLOSER a neighbouring door must be than the one the mission aimed
+# at before the toon is judged to have walked into the wrong building.
+#
+# Measured over the EXTRACTED doors of every extracted zone (2026-08-07), which
+# is the table this is asked against: the tightest nearest-neighbour pair is
+# **18.3 units** (Donald's Dock) and **26.0** on every Toontown Central street.
+# So on the worst pair a 6-unit margin needs the toon 3 units PAST the midpoint
+# -- about 6.1 units from the neighbour's approach, i.e. standing on its
+# doormat. The legitimate case cannot reach that: a street leg arrives within
+# 7.0 units of its target, and a toon 7 units off TOWARD the neighbour on that
+# same tightest pair still has the target 7.0 away against the neighbour's
+# 11.3 -- a difference of 4.3, under the margin.
+#
+# (The hand graph's doors are tighter still, 15.1 at worst, but they are not
+# what this reads: see task_resolver.world_door_points for why.)
+#
+# The margin is what makes this safe to act on. A bare "which door is nearest"
+# would flip on a toon standing between two of them, and refusing a REAL visit
+# costs the task, where missing a wrong one costs a walk in and out.
+WRONG_DOOR_MARGIN = 6.0
+
+
+def wrong_door_reason(
+    position: tuple[float, float] | None,
+    target_point: tuple[float, float] | None,
+    doors: Sequence[tuple[float, float]] | None,
+    *,
+    margin: float = WRONG_DOOR_MARGIN,
+) -> str | None:
+    """Did the toon walk into a door that is not ``target_id``?  Why, or None.
+
+    THE ONLY PLACE A WRONG BUILDING IS DETECTABLE IS OUTSIDE IT. A street's
+    buildings share a handful of interior layouts, so two different doors drop
+    the toon on the same spawn in the same graph -- ``indoor_visit`` is asking
+    "which LAYOUT is this", and no answer it can give names a building. What
+    does distinguish them is where the toon was standing when it crossed the
+    threshold, which is ordinary street geometry the graph already holds.
+
+    Everything is a POINT, never a graph node id: the table comes from the
+    extracted world (``task_resolver.world_door_points``) and so does the
+    target (``ResolvedDestination.door_point``), so the two are the same
+    convention by construction and "is the nearest door the one the task
+    named" is decided by which table entry each is closest to. Where a door
+    exists in both sources they disagree by up to 7.1 units, which is why the
+    hand graph may not contribute a single point here.
+
+    None means "no", and it is the answer for every kind of not-knowing too:
+    no position, no target, no door table, a target that is nowhere near any
+    door in it, or a margin that is not cleared. Silence has to be the
+    default, because a false positive refuses a visit the toon really made.
+    """
+    if position is None or target_point is None or not doors:
+        return None
+    nearest_gap, nearest = min(
+        (_point_distance(position, point), i)
+        for i, point in enumerate(doors)
+    )
+    # Which table entry IS the target? It came from this same table, so the
+    # match is exact; anything else means the target is not a door here and
+    # there is nothing to compare against.
+    target_gap_to_door, target_index = min(
+        (_point_distance(target_point, point), i)
+        for i, point in enumerate(doors)
+    )
+    if target_gap_to_door > margin:
+        return None
+    if nearest == target_index:
+        return None
+    target_gap = _point_distance(position, doors[target_index])
+    if target_gap - nearest_gap < margin:
+        return None
+    return (
+        f"the toon crossed at the door at {doors[nearest]} "
+        f"({nearest_gap:.1f} units away), not the one the task named at "
+        f"{doors[target_index]} ({target_gap:.1f})"
+    )
+
+
+def area_is_workable(
+    graph_key: str | None, graphs_path: Path | str = GRAPHS_JSON
+) -> bool:
+    """Can the bot plan, route and drive from this graph key?
+
+    The single answer to "is the toon somewhere the run can continue from",
+    asked wherever a NEW area is established by observation -- the INIT survey,
+    a reset landing, an unplanned zone arrival.  Being GRAPHED is not enough on
+    its own: a street with no tunnel back to a graphed playground is a place a
+    mission can reach the middle of and never route out of, which is why this
+    is ``supported_streets`` (graphed AND attached) rather than a graphs.json
+    key test.
+
+    False is not a failure, it is the honest end of a leg: the caller answers
+    it by teleporting somewhere workable, and by standing the run down when
+    that does not work.  None (area unknown) is False -- an unknown area is
+    precisely one nothing may be planned in.
+    """
+    if not graph_key:
+        return False
+    if graph_key in PLAYGROUND_GRAPHS:
+        return True
+    return graph_key in supported_streets(graphs_path)
+
+
 def shuttle_labels(
     street: str, graphs_path: Path | str = GRAPHS_JSON
 ) -> tuple[str, ...]:
@@ -254,19 +359,63 @@ def _return_leg(street: str, playground: str) -> Leg:
 # Indoors
 # ---------------------------------------------------------------------------
 
+def world_interior_spawns(
+    candidates: dict[str, tuple[float, float]]
+) -> dict[str, tuple[float, float]]:
+    """Replace each candidate's spawn with the extracted world's, where there is one.
+
+    WHICH interiors a door could lead to is still the hand graph's answer --
+    extraction cannot say what is behind a door, only what a layout looks like
+    inside -- but WHERE the toon lands in each is the game's own geometry, a
+    fixed offset from the shipped ``door_origin``
+    (``extract_world.SPAWN_INWARD``).
+
+    That matters most where the graph has no answer at all.  ``toonhq`` and
+    ``gagshop`` never recorded an ``expected-spawn``, so
+    :func:`graph_io.interior_spawn` hands back the ``exit`` doormat instead --
+    2.4 units out for the gag shop and **8.5** for Toon HQ, which is the number
+    ``NAMED_DOOR_MAX_SPAWN_DISTANCE`` is loose enough to absorb and
+    ``doormat_keepout`` (6.0, the bound on FM-80's reverse) is not.  Measured
+    against every recording on disk, the extracted spawn is where the toon
+    lands to **0.01 units** in all five graphed interiors.
+
+    A key with no extracted world keeps the graph's spawn, so this can only add
+    precision and never remove a candidate.  Import is local and failure is
+    silent for the same reason ``region_for_leg`` is lazy: this module is on the
+    task-planning path, ``world_region`` pulls in cv2/numpy, and an interior
+    nobody has extracted must plan exactly as it did before.
+    """
+    if not candidates:
+        return candidates
+    try:
+        from ttbot.navigation.world_region import load_region
+    except ImportError:
+        return candidates
+    out = dict(candidates)
+    for key in list(out):
+        region = load_region(key)
+        spawn = region.point_by_label(INTERIOR_SPAWN_LABEL) if region else None
+        if spawn is not None:
+            out[key] = spawn
+    return out
+
+
 def interior_candidates_for_door(
     street: str, door_node: Any, graphs_path: Path | str = GRAPHS_JSON
 ) -> dict[str, tuple[float, float]]:
     """Which interiors this door could lead to: ``{graph key: spawn point}``.
 
     A thin wrapper over :func:`graph_io.interior_candidates` so the mission
-    layer names the question it is asking.  Empty means "no indoor navigation
-    for this door" and the visit parks for the user, exactly as it did before
-    interiors were graphed.
+    layer names the question it is asking, plus the extracted world's better
+    answer for the spawn itself (:func:`world_interior_spawns`).  Empty means
+    "no indoor navigation for this door" and the visit parks for the user,
+    exactly as it did before interiors were graphed.
     """
     if door_node is None:
         return {}
-    return interior_candidates(Path(graphs_path), street, door_node)
+    return world_interior_spawns(
+        interior_candidates(Path(graphs_path), street, door_node)
+    )
 
 
 def interior_problems_for(entry: dict[str, Any]) -> list[str]:
@@ -446,6 +595,13 @@ class TaskMissionPlan:
     describe: str = ""              # ResolvedDestination.describe() for status
     # DOOR / VISIT
     door_node: Any = None
+    # The EXTRACTED approach point of the same door, when data/world/ knows it.
+    # Carried beside the node because the two are different tables: the node is
+    # what the mission drives to, and this is what "did the toon cross at the
+    # door the task named" is asked with -- a question the hand graph may not
+    # answer, since it is missing seven of the TTC playground's nine doors and
+    # disagrees with the extracted ones by up to 7.1 units where it has them.
+    door_point: tuple[float, float] | None = None
     building: str | None = None
     # DOCK / FISH. The graph everything in a fishing trip happens in, plus the
     # two nodes the loop shuttles between: the executor loads
@@ -604,6 +760,8 @@ def build_task_mission(
             mission=mission,
             describe=dest.describe(),
             door_node=dest.door_node,
+            door_point=(tuple(dest.door_point)
+                        if dest.door_point else None),
             building=dest.building,
             interiors=interior_candidates_for_door(
                 street, dest.door_node, graphs_path
@@ -667,6 +825,8 @@ def build_task_mission(
             mission=mission,
             describe=dest.describe(),
             door_node=dest.door_node,
+            door_point=(tuple(dest.door_point)
+                        if dest.door_point else None),
             building=dest.building,
             interiors=interior_candidates_for_door(
                 street, dest.door_node, graphs_path

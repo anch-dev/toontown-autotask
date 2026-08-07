@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ttbot.navigation.door_avoidance import DoorGuard, apply_door_guard
+from ttbot.navigation import graph_io
 from ttbot.navigation.graph_io import load_graph
 from ttbot.mission.navigate_mission import (
     AdjacentTarget,
@@ -26,6 +27,7 @@ from ttbot.navigation.navigation import (  # noqa: F401  (game_heading_to_math e
     game_heading_to_math,
 )
 from ttbot.mission import task_missions as tm
+from ttbot.tasks import task_resolver as tr
 from ttbot.mission.task_missions import (
     UnsupportedTaskError,
     _return_leg,
@@ -828,6 +830,53 @@ class InteriorCandidateTests(unittest.TestCase):
         self.assertLess(leg.arrival_radius, 5.0)
 
 
+class WorldInteriorSpawnTests(unittest.TestCase):
+    """``match_interior``'s evidence, taken from the model where there is one.
+
+    WHICH interiors a door could lead to stays the hand graph's answer --
+    extraction cannot say what is behind a door.  WHERE the toon lands in each
+    is the game's own geometry, a fixed offset from the shipped ``door_origin``,
+    and over every recording on disk it is the landing point to 0.01 units.
+    """
+
+    def test_an_unextracted_key_keeps_the_graphs_spawn(self) -> None:
+        """The whole safety of the overlay: it can only add precision."""
+        graph_spawn = {"layout": (4.0, 4.0), "shop": (0.5, 0.5)}
+        self.assertEqual(tm.world_interior_spawns(graph_spawn), graph_spawn)
+
+    def test_nothing_at_all_stays_nothing(self) -> None:
+        self.assertEqual(tm.world_interior_spawns({}), {})
+
+    def test_an_extracted_key_takes_the_models_spawn(self) -> None:
+        from ttbot.navigation.world_region import available_zones, load_region
+
+        if "indoor1" not in available_zones():
+            self.skipTest("no data/world interiors (run tools.extract_world)")
+        out = tm.world_interior_spawns({"indoor1": (999.0, 999.0)})
+        self.assertEqual(out["indoor1"],
+                         load_region("indoor1").point_by_label("expected-spawn"))
+
+    def test_the_gag_shop_gains_a_spawn_the_graph_never_recorded(self) -> None:
+        """``gagshop`` has no ``expected-spawn`` node at all.
+
+        :func:`graph_io.interior_spawn` falls back to the ``exit`` doormat,
+        which is 2.4 units from where the toon really lands -- and that spawn
+        is what bounds FM-80's reverse out of a silent shopkeeper
+        (``doormat_keepout``), so the error is spent on the one clock that
+        stops the toon reversing back through the door.
+        """
+        from ttbot.navigation.world_region import available_zones, load_region
+
+        if "gagshop" not in available_zones():
+            self.skipTest("no data/world interiors (run tools.extract_world)")
+        graphed = graph_io.interior_spawn(
+            json.loads(GRAPHS_JSON.read_text())["gagshop"])
+        extracted = tm.world_interior_spawns({"gagshop": graphed})["gagshop"]
+        self.assertNotEqual(extracted, graphed)
+        self.assertGreater(math.dist(extracted, graphed), 2.0)
+        self.assertLess(math.dist(extracted, graphed), 3.0)
+
+
 class ShippedInteriorDriveTests(unittest.TestCase):
     """Every graphed interior is walkable, end to end, for real.
 
@@ -870,6 +919,151 @@ class ShippedInteriorDriveTests(unittest.TestCase):
                                     heading, radius=None)
                     self.assertTrue(result.arrived)
                     self.assertEqual(result.keyless, 0)
+
+
+class WrongDoorReasonTests(unittest.TestCase):
+    """The only place a wrong BUILDING is detectable is outside it.
+
+    A street's buildings share a handful of interior layouts, so a neighbouring
+    door drops the toon on the same spawn in the same graph and
+    `indoor_visit.match_interior` names it happily -- it is answering "which
+    LAYOUT", and no answer to that names a building.
+    """
+
+    # The tightest nearest-neighbour pair in the extracted world (Donald's
+    # Dock; every Toontown Central street is 26.0 apart).
+    TARGET = (0.0, 0.0)
+    TIGHT = [TARGET, (18.3, 0.0)]
+
+    def reason(self, position, doors=None, target=None, **kwargs):
+        return tm.wrong_door_reason(
+            position,
+            self.TARGET if target is None else target,
+            self.TIGHT if doors is None else doors,
+            **kwargs)
+
+    def test_standing_at_the_target_is_silence(self):
+        self.assertIsNone(self.reason((0.0, 0.0)))
+
+    def test_standing_at_the_neighbour_is_named(self):
+        why = self.reason((18.3, 0.0))
+        self.assertIsNotNone(why)
+        self.assertIn("18.3", why)
+
+    def test_a_full_arrival_radius_off_target_is_still_silence(self):
+        # A street leg arrives within 7.0 units of its target. Seven units
+        # TOWARD the neighbour on the tightest pair in the extracted world
+        # leaves the target 7.0 away against the neighbour's 11.3 -- a
+        # difference of 4.3, under the margin. Refusing a REAL visit costs
+        # the task.
+        self.assertIsNone(self.reason((7.0, 0.0)))
+
+    def test_the_midpoint_is_silence(self):
+        # Genuinely ambiguous, so it must not decide.
+        self.assertIsNone(self.reason((9.15, 0.0)))
+
+    def test_three_units_past_the_midpoint_decides(self):
+        self.assertIsNotNone(self.reason((12.15, 0.0)))
+
+    def test_every_kind_of_not_knowing_is_silence(self):
+        for label, kwargs in (
+            ("no position", {}),
+            ("no doors", {"doors": []}),
+            ("doors is None", {"doors": None}),
+        ):
+            with self.subTest(label):
+                pos = None if label == "no position" else (0.0, 0.0)
+                self.assertIsNone(self.reason(pos, **kwargs))
+        self.assertIsNone(self.reason((0.0, 0.0), target=None))
+        # A target that is nowhere near any door in the table: nothing to
+        # compare against, so no opinion.
+        self.assertIsNone(self.reason((0.0, 0.0), target=(9000.0, 9000.0)))
+
+    def test_the_table_is_the_EXTRACTED_world_not_the_hand_graph(self):
+        """The TTC playground is where the two sources differ, and it matters.
+
+        The hand graph records **2** of the playground's doors; the extracted
+        world has all **9**, and the seven it never recorded (Library, School
+        House, Bank, Clothing Shop, Pet Shop, Toon Hall...) are exactly the
+        ones a playground VISIT now routes to. A check reading the hand graph
+        cannot see a toon standing at any of them.
+        """
+        doors = tr.world_door_points("ttc")
+        self.assertEqual(len(doors), 9)
+        graphed = sum(1 for n in json.loads(Path(GRAPHS_JSON).read_text())
+                      ["ttc"]["nodes"] if n.get("type") == "door")
+        self.assertEqual(graphed, 2, "the premise of this test moved")
+        # Standing at the School House while the task named the Library is a
+        # mistake the hand graph could not have caught.
+        library, school = doors[0], doors[2]
+        self.assertIsNotNone(tm.wrong_door_reason(school, library, doors))
+        self.assertIsNone(tm.wrong_door_reason(library, library, doors))
+
+    def test_unnamed_doors_are_in_the_table(self):
+        # 5 doors on every TTC street carry no building name (cog buildings,
+        # untitled landmarks). A nameless door is still a door the toon can
+        # walk into, so leaving them out would make a neighbour invisible.
+        for zone, expected in (("loopylane", 30), ("punchlineplace", 23),
+                               ("sillystreet", 43)):
+            with self.subTest(zone=zone):
+                self.assertEqual(len(tr.world_door_points(zone)), expected)
+
+    def test_no_extracted_door_can_accuse_itself(self):
+        # The guard must not be able to fire on a toon standing AT its target,
+        # in any extracted zone, however tightly its doors are packed.
+        checked = 0
+        for path in sorted(Path(tr.WORLD_DIR).glob("*.json")):
+            doors = tr.world_door_points(path.stem)
+            for point in doors:
+                self.assertIsNone(
+                    tm.wrong_door_reason(point, point, doors),
+                    f"{path.stem} door at {point} accused itself")
+                checked += 1
+        self.assertGreater(checked, 100, "the door corpus went missing")
+
+    def test_an_unextracted_zone_has_no_opinion(self):
+        self.assertEqual(tr.world_door_points("no-such-zone"), [])
+
+
+class AreaIsWorkableTests(unittest.TestCase):
+    """"Is the toon somewhere the run can continue from" -- one answer, one place.
+
+    Asked wherever a NEW area is established by observation: the INIT survey, a
+    reset landing, an unplanned zone arrival.  Being GRAPHED is deliberately
+    not enough: a street with no tunnel back to a graphed playground is one a
+    mission can reach the middle of and never route out of.
+    """
+
+    def test_a_graphed_playground_is_workable(self) -> None:
+        self.assertTrue(tm.area_is_workable("ttc"))
+
+    def test_a_supported_street_is_workable(self) -> None:
+        for street in sorted(tm.supported_streets()):
+            self.assertTrue(tm.area_is_workable(street), street)
+
+    def test_an_unknown_area_is_not(self) -> None:
+        # None is the shape an ungraphed landing arrives in, and it is exactly
+        # the area nothing may be planned in.
+        self.assertFalse(tm.area_is_workable(None))
+        self.assertFalse(tm.area_is_workable(""))
+
+    def test_a_zone_with_no_graph_is_not(self) -> None:
+        self.assertFalse(tm.area_is_workable("goofyspeedway"))
+
+    def test_a_graphed_street_with_no_playground_tunnel_is_not(self) -> None:
+        # Graphed is not the same question. Built on a temp graphs.json so it
+        # states the rule rather than whatever today's data happens to contain.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graphs.json"
+            path.write_text(json.dumps({
+                "ttc": {"nodes": [
+                    {"id": "t1", "type": "tunnel", "label": "loopylane"},
+                ], "edges": []},
+                "loopylane": {"nodes": [], "edges": []},
+                "orphanstreet": {"nodes": [], "edges": []},
+            }))
+            self.assertTrue(tm.area_is_workable("loopylane", path))
+            self.assertFalse(tm.area_is_workable("orphanstreet", path))
 
 
 if __name__ == "__main__":

@@ -38,6 +38,17 @@ pond paragraph).  The polygons are measured and kept for whoever retries it.
 z is only ever read that
 way: it says nothing about hazard PROPS (the fishing dock is raised, the
 party gate sits at 2.6), which are named by the DNA instead.
+
+**INTERIORS come from a MODEL, not from a DNA scene** (``INTERIORS`` and
+``extract_interior`` below).  A building's inside is one shipped ``.bam`` in
+its own local frame -- which is the frame the F1 panel reads indoors, with no
+placement and no rotation -- carrying the same ``CollisionPolygon`` floors and
+walls the streets do, plus the three things the indoor pipeline needs as NAMED
+nodes: ``door_origin`` (the way out), ``npc_origin_*`` (where the NPC stands)
+and, by a measured offset from the door, where the toon lands coming in.  So
+the five hand-drawn interior graphs stop being the only source for any of it.
+Read ``extract_interior`` before touching this: two of its rules are the
+opposite of the street pipeline's.
 """
 
 from __future__ import annotations
@@ -63,6 +74,11 @@ from shapely.ops import unary_union  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools import building_names, ttr_dna  # noqa: E402
+from ttbot.navigation.graph_io import (  # noqa: E402
+    INTERIOR_EXIT_LABEL,
+    INTERIOR_NPC_LABEL,
+    INTERIOR_SPAWN_LABEL,
+)
 from ttbot.paths import DATA, REPO_ROOT  # noqa: E402
 
 WORLD_DIR = DATA / "world"
@@ -102,6 +118,108 @@ ZONES = [
 # extraction time, because it is what turns a tunnel's ``dest_zone`` into a
 # destination the router can name (see ``label_tunnels``).
 ZONE_KEYS = {spec["zone"]: spec["key"] for spec in ZONES}
+
+# --------------------------------------------------------------------------
+# Interiors
+# --------------------------------------------------------------------------
+#
+# A building's inside is a whole shipped model rather than a DNA scene, so
+# there is no ``place()``, no heading, no barriers-from-flats and no tunnels --
+# just one ``.bam`` read in its own local frame.  ``key`` is the graphs.json
+# key the bot already drives that layout under, because ``region_for_leg``
+# keys the extracted world on ``leg.graph_name`` and nothing else has to change
+# for the file to start being used.
+#
+# ``also`` names shells the game may serve in place of this one that NOTHING
+# CAN TELL APART.  ``toon_interior`` and ``toon_interior_2`` are different
+# rooms -- the wall loops differ and the walkable areas are 230.9 and 184.9
+# square units -- but their ``door_origin`` and ``npc_origin_0`` are identical
+# to the last decimal, so the toon lands on the same spawn in both and
+# ``indoor_visit.match_interior`` (whose only evidence IS the spawn) can never
+# separate them.  The region written for such a key is therefore the
+# INTERSECTION of the shells, which is the only mask that is true whichever
+# room the toon is really standing in: a union would let the field route
+# through a wall of the other one.  Here it costs 46.3 square units at the
+# edges (184.6 kept of 230.9) and nothing on the walk, which runs up the middle.
+INTERIORS = [
+    {"key": "indoor0", "model": "phase_3.5/models/modules/toon_interior",
+     "also": ["phase_3.5/models/modules/toon_interior_2"]},
+    {"key": "indoor1", "model": "phase_3.5/models/modules/toon_interior_L"},
+    {"key": "indoor2", "model": "phase_3.5/models/modules/toon_interior_T"},
+    # Toon HQ, and its desk is worth knowing about (FM-84).  ``HQ_interior``
+    # models the officers' counter as a 19x19 hole in the floor ringed by
+    # ``counter_collisions``, so this region says the desk is SOLID -- and the
+    # recordings agree, once you look at how the toon gets in there.  The
+    # walking poses stop dead at y ~ 19.1, which is the counter plane less the
+    # toon radius; the 51,036 ticks INSIDE the ring arrive by a single-tick jump
+    # of 5.6 to 11.1 units (7 such steps on disk, every one starting on the
+    # counter face), i.e. the game PLACES the toon beside the officer when the
+    # conversation starts.  So the region is right and the hand ``npc`` node at
+    # (-11.17, 22.67) is a spot the toon only ever reaches by being put there.
+    #
+    # What that leaves is an ARRIVAL question, not a region one: the leg's
+    # 2.5-unit radius against a goal on the counter face can complete the walk
+    # about a unit before the toon presses into the desk, where today's goal
+    # (the hand node, unreachable by walking) completes only once the placement
+    # has happened.  Live-tested by the user, 2026-08-07.
+    {"key": "toonhq", "model": "phase_3.5/models/modules/HQ_interior"},
+    {"key": "gagshop", "model": "phase_4/models/modules/gagShop_interior"},
+    # Extracted for coverage, routable by nothing yet: no graphs.json entry, so
+    # no mission can name it and ``interior_candidates`` never offers it.  See
+    # docs/NAVIGATION.md "Interiors".
+    {"key": "petshop", "model": "phase_4/models/modules/PetShopInterior"},
+]
+
+# Where the toon LANDS coming through a street door, in the DOOR's own frame:
+# ``inward`` units along the way the door faces reversed, ``right`` units
+# across it.  MEASURED, not chosen -- fitted against the three
+# ``expected-spawn`` nodes somebody recorded live off the F1 panel, one per
+# layout:
+#
+#     indoor0   inward 4.8371   right 1.1849
+#     indoor1   inward 4.7975   right 1.2170
+#     indoor2   inward 4.8186   right 1.1727
+#
+# Three independent live reads in three different rooms agreeing to a worst
+# residual of 0.033 units against the mean, which is the OCR noise on one
+# frame and not a spread.  The lateral 1.19 is as real as the 4.82: the toon
+# does not land on the door's centre line.
+#
+# Corroborated where it was NOT fitted: Toon HQ has no ``expected-spawn`` node,
+# so ``graph_io.interior_spawn`` falls back to its ``exit`` doormat, and
+# FM-67 records that a good HQ visit reads **8.5 units** from that fallback.
+# The offset applied to ``door_origin_0`` predicts (-3.81, -8.18), which is
+# 8.52 units from the same doormat.  So the number the hand graph is wrong by
+# is the number this reproduces.
+SPAWN_INWARD = 4.8177
+SPAWN_RIGHT = 1.1915
+
+# Wall-masked collision nodes that do NOT stop a walking toon.  Named, exactly
+# as ``*trigger*`` is in ``collision_solids`` and for the same reason: the file
+# says one thing and the running game does another, and only the recordings can
+# settle it.
+#
+# ``counter_collisions`` is Toon HQ's sunken middle -- four polygons closing a
+# 19x19 box around the four ``npc_origin`` nodes, floor to z=15, so the
+# extraction walls the HQ officers off behind an unbroken ring.  The toon
+# demonstrably walks in: **51,036 recorded ticks** sit inside that box, 73
+# distinct positions clustered at x -12.7..-10.0, y 21.1..25.1, and the ones
+# carrying a height read it as **z = -5.0**, which is the pit floor to the
+# decimal.  That is also where somebody stood to place ``toonhq``'s hand ``npc``
+# node, at (-11.17, 22.67).  Keeping the ring would leave the one place the
+# whole building exists for outside the walkable region.
+#
+# This is the ONLY such node in the seven shipped shells: measured over every
+# recorded indoor pose, every other wall-masked node holds (worst is 1.9% of
+# poses within a buffer's width of one, which is the buffer's own edge).  A new
+# one shows up as a recall hole in ``tools/validate_world``, which is why that
+# is the check to run after adding a shell rather than a formality.
+INTERIOR_OPEN_COLLISIONS = ("counter_collisions",)
+# How far apart the closest two shipped spawns are, and therefore what
+# ``indoor_visit.DEFAULT_SPAWN_MARGIN`` has to fit inside.  Reported by
+# ``main`` so a new shell that lands on top of an old one is loud rather than a
+# silent mis-identification.  Not a knob: it is a property of the game's doors.
+SPAWN_REPORT_PAIRS = 3
 
 
 # --------------------------------------------------------------------------
@@ -167,7 +285,7 @@ FLOOR_MASK = 0x02
 CAMERA_MASK = 0x04
 
 
-def collision_solids(root: NodePath):
+def collision_solids(root: NodePath, ignore=()):
     """[(kind, payload)] for every collision solid under ``root``, in its frame.
 
     ``kind`` is 'floor' | 'wall' for polygons, 'capsule' | 'sphere' for the
@@ -180,11 +298,13 @@ def collision_solids(root: NodePath):
     ``*trigger*`` nodes are skipped by NAME, not by mask: the tunnel entry
     trigger ships with the wall bitmask set and the game re-masks it at
     runtime, so trusting the file makes a 15-unit sphere of solid rock out of
-    the doorway the toon is supposed to walk through.
+    the doorway the toon is supposed to walk through.  ``ignore`` is the same
+    escape hatch for a caller that has MEASURED another one --
+    ``INTERIOR_OPEN_COLLISIONS``.
     """
     out = []
     for cnp in root.find_all_matches("**/+CollisionNode"):
-        if "trigger" in cnp.get_name().lower():
+        if "trigger" in cnp.get_name().lower() or cnp.get_name() in ignore:
             continue
         node = cnp.node()
         mask = node.get_into_collide_mask().get_word()
@@ -805,6 +925,315 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
     return payload
 
 
+# --------------------------------------------------------------------------
+# Interiors
+# --------------------------------------------------------------------------
+
+# Step sizes tried when walking a named origin onto walkable ground, nearest
+# first.  Half a unit, because the answers are small: a door origin sits ON the
+# wall plane, so the toon radius alone puts the nearest standable point ~1.2
+# units inside, and every shipped one lands at 1.5.
+_INTERIOR_STEPS = tuple(x / 2.0 for x in range(1, 41))
+
+
+def model_origins(node) -> dict:
+    """``{name: ((x, y, z), heading)}`` for every ``*origin*`` node.
+
+    ``find_all_matches`` returns the same node under more than one path, so the
+    first hit for a name wins -- they are the same transform, and letting the
+    duplicate through would make ``npc_origin_0`` look like two NPCs.
+    """
+    out: dict[str, tuple] = {}
+    for match in node.find_all_matches("**/*origin*"):
+        pos, hpr = match.get_pos(node), match.get_hpr(node)
+        out.setdefault(match.get_name(),
+                       ((pos[0], pos[1], pos[2]), float(hpr[0])))
+    return out
+
+
+def facing(heading: float) -> tuple[float, float]:
+    """The direction a node with this heading points, as a unit vector.
+
+    ``ttr_dna.rotate`` is the module's one rotation, and a Panda node's own
+    forward is local +Y -- which is why ``door_origins`` above asks it for
+    ``(0, -1)``: a landmark's FRONT is local -Y, the opposite end of the same
+    axis.  An interior's ``door_origin`` faces the street the same way, so its
+    facing is OUTWARD and the room is behind it.
+    """
+    return ttr_dna.rotate(0.0, 1.0, heading)
+
+
+def interior_solids(node, toon_radius=TOON_RADIUS):
+    """``(ground, blockers)`` for one interior model, in its own frame.
+
+    No ``place()`` anywhere: the model's local frame IS the frame the F1 panel
+    reads inside a building, so a placement would be inventing one.
+    """
+    floors, blockers = [], []
+    for kind, payload in collision_solids(node, ignore=INTERIOR_OPEN_COLLISIONS):
+        if kind == "floor":
+            poly = _poly([(p[0], p[1]) for p in payload])
+            if poly is not None:
+                floors.append(poly)
+        elif kind == "wall":
+            distinct = sorted(set(payload))
+            if len(distinct) >= 2:
+                a, b = distinct[0], distinct[-1]
+                blockers.append(LineString([(a[0], a[1]), (b[0], b[1])])
+                                .buffer(toon_radius))
+        elif kind == "sphere":
+            centre, radius = payload
+            blockers.append(Point(centre).buffer(radius + toon_radius))
+        elif kind == "capsule":
+            a, b, radius = payload
+            blockers.append(LineString([a, b]).buffer(radius + toon_radius))
+    if not floors:
+        return None, None
+    return unary_union(floors), (unary_union(blockers) if blockers else None)
+
+
+def derived_spawn(door_pos, door_heading):
+    """Where the toon lands coming through this door.  See ``SPAWN_INWARD``."""
+    out = facing(door_heading)
+    inward = (-out[0], -out[1])
+    right = (inward[1], -inward[0])
+    return (door_pos[0] + inward[0] * SPAWN_INWARD + right[0] * SPAWN_RIGHT,
+            door_pos[1] + inward[1] * SPAWN_INWARD + right[1] * SPAWN_RIGHT)
+
+
+def room_of(region, spawn):
+    """The component the toon is standing in, seeded by its own spawn point.
+
+    **NOT the largest component**, which is the street pipeline's rule
+    (``main_body``) and is wrong here for five of the seven shipped shells.  An
+    interior's walls trace the room's PERIMETER while its floor polygon runs on
+    underneath and past them, so subtracting the walls leaves the room beside
+    one or more slabs of floor from outside it -- and outside is bigger.
+    ``toon_interior`` is 230.9 square units of room against a 268.1 offcut;
+    Toon HQ is the only one where largest happens to be right.
+
+    The spawn is the one point in an interior that is known to be standable
+    without asking the geometry, because the game puts the toon there.
+    """
+    parts = list(getattr(region, "geoms", [region]))
+    for part in parts:
+        if part.contains(Point(spawn)):
+            return part
+    # Nothing contains it: fall back to the nearest component and let the
+    # caller's own walkability report say so, rather than writing no region.
+    return min(parts, key=lambda g: g.distance(Point(spawn))) if parts else region
+
+
+def step_onto(room, start, direction):
+    """``(point, distance)``: ``start``, or the first standable point along it.
+
+    A named origin in an interior is where the ART is, which need not be
+    somewhere the toon can be: a ``door_origin`` sits in the wall plane, and an
+    ``npc_origin`` sits behind whatever the NPC serves from.  Walking forward
+    along the node's own facing until the region accepts the point answers both
+    with one rule, and its answers land within 1.2 units of the nodes somebody
+    hand-placed by walking the toon there (0.47 / 1.02 / 0.42 / 1.23 for
+    indoor0 / indoor1 / indoor2 / gagshop).
+
+    **The NPC stand point is deliberately NOT offset from the NPC**, which was
+    a decision and not an oversight -- ``distance`` comes out 0.0 whenever the
+    toon can reach the origin itself, i.e. the target is the NPC.  That is how
+    a toon talks to one, by walking into them, and the standoff that keeps it
+    from trying to occupy the same square is the LEG's:
+    ``INTERIOR_ARRIVAL_RADIUS`` is 2.5, which is where the hand-placed nodes
+    sit anyway (Toon HQ's is 2.17 units off its officer).  So
+    ``npc_interaction``'s timing sees the geometry it has always seen.
+    """
+    if room.contains(Point(start)):
+        return (start[0], start[1]), 0.0
+    for step in _INTERIOR_STEPS:
+        cand = (start[0] + direction[0] * step, start[1] + direction[1] * step)
+        if room.contains(Point(cand)):
+            return cand, step
+    return None, None
+
+
+def extract_interior(spec, verbose=True):
+    """One interior model -> the same payload shape a street writes.
+
+    Same schema, so ``WalkableRegion.from_dict`` loads it with no special case
+    and ``NavigationResources.region_for_leg`` starts using it the moment the
+    file exists.  What is interior-specific rides in ``labels``.
+
+    Two of the street pipeline's rules are deliberately NOT applied:
+
+    * ``low_ground`` is not computed.  Toon HQ's floors run down to z = -5 in
+      the sunken middle the officers stand in, and the waterline that separates
+      a TTC pond from the road at -0.5 would call that whole room a lake.  The
+      concept does not exist indoors: there is no water in any shipped shell.
+    * ``main_body`` is not used -- see :func:`room_of`.
+    """
+    paths = [spec["model"]] + list(spec.get("also", ()))
+    node = load_model(spec["model"])
+    if node is None:
+        raise ValueError(f"{spec['key']}: cannot load {spec['model']}")
+    origins = model_origins(node)
+    doors = sorted(n for n in origins if n.startswith("door_origin"))
+    npcs = sorted(n for n in origins if n.startswith("npc_origin"))
+    if not doors:
+        raise ValueError(f"{spec['key']}: {spec['model']} has no door_origin")
+    # A building with two doors (Toon HQ) is entered through the one the street
+    # side of the visit walked into, which nothing offline knows -- but the
+    # spawn is derived from a door, so the FIRST is used and the second is
+    # recorded beside it.  Toon HQ's are 86 units apart inside; the hand graph's
+    # exit doormat is 3.7 units from door_origin_0, which settles which.
+    door_pos, door_heading = origins[doors[0]]
+    spawn = derived_spawn(door_pos, door_heading)
+
+    rooms, areas = [], []
+    for path in paths:
+        shell = load_model(path)
+        if shell is None:
+            raise ValueError(f"{spec['key']}: cannot load {path}")
+        ground, blockers = interior_solids(shell)
+        if ground is None:
+            raise ValueError(f"{spec['key']}: {path} has no floor polygons")
+        region = ground.difference(blockers) if blockers is not None else ground
+        room = room_of(region, spawn)
+        rooms.append(room)
+        areas.append(room.area)
+    room = rooms[0]
+    for other in rooms[1:]:
+        room = room.intersection(other)
+    room = make_valid(room)
+    # An intersection can leave slivers where two wall lines nearly coincide.
+    parts = [p for p in getattr(room, "geoms", [room])
+             if p.geom_type == "Polygon" and p.area >= MIN_FRAGMENT_AREA]
+    if parts:
+        room = max(parts, key=lambda g: g.area)
+    room = room.simplify(0.01, preserve_topology=True)
+
+    outward = facing(door_heading)
+    inward = (-outward[0], -outward[1])
+    exit_point, exit_step = step_onto(room, (door_pos[0], door_pos[1]), inward)
+    stands = []
+    for name in npcs:
+        pos, heading = origins[name]
+        stand, step = step_onto(room, (pos[0], pos[1]), facing(heading))
+        stands.append({"node": name,
+                       "origin": [round(pos[0], 2), round(pos[1], 2),
+                                  round(pos[2], 2)],
+                       "heading": round(heading, 2),
+                       "stand": ([round(stand[0], 2), round(stand[1], 2)]
+                                 if stand else None),
+                       "standoff": step})
+
+    labels = {}
+    if exit_point is not None:
+        labels[INTERIOR_EXIT_LABEL] = [round(exit_point[0], 2),
+                                       round(exit_point[1], 2)]
+    walkable_stands = [s for s in stands if s["stand"]]
+    if walkable_stands:
+        labels[INTERIOR_NPC_LABEL] = list(walkable_stands[0]["stand"])
+    labels[INTERIOR_SPAWN_LABEL] = [round(spawn[0], 2), round(spawn[1], 2)]
+
+    payload = {
+        "key": spec["key"],
+        "zone": 0,          # an interior zone is per BUILDING, not per layout
+        "kind": "interior",
+        # Its own hood, so ``validate_world`` never forgives a pose for landing
+        # in a sibling: every interior is drawn around the origin, so indoor0
+        # and indoor1 overlap almost entirely and would explain each other's
+        # every outlier.
+        "hood": "interior:" + spec["key"],
+        "source": {"model": spec["model"],
+                   "shells": paths,
+                   "tool": "tools/extract_world.py",
+                   "toon_radius": TOON_RADIUS,
+                   "spawn_inward": SPAWN_INWARD, "spawn_right": SPAWN_RIGHT},
+        "bounds": [round(v, 2) for v in room.bounds],
+        "area": round(room.area, 1),
+        "walkable": region_to_json(room),
+        "low_ground": [],
+        "doors": [],
+        "tunnels": [],
+        "hazards": [],
+        "obstacles": [],
+        "battle_cells": [],
+        # What makes this an interior rather than an unusually small street.
+        "labels": labels,
+        "npcs": stands,
+        "door_origins": [{"node": name,
+                          "x": round(origins[name][0][0], 2),
+                          "y": round(origins[name][0][1], 2),
+                          "heading": round(origins[name][1], 2)}
+                         for name in doors],
+    }
+    if verbose:
+        shells = f" (intersected with {len(paths) - 1} sibling shell(s))" if len(paths) > 1 else ""
+        print(f"  {spec['key']}: {os.path.basename(spec['model'])}{shells}")
+        print(f"    room area {room.area:,.1f}"
+              + (f" of {areas[0]:,.1f}" if len(paths) > 1 else "")
+              + f"  bounds {payload['bounds']}")
+        print(f"    exit  {labels.get(INTERIOR_EXIT_LABEL)} "
+              f"({exit_step} units in from {doors[0]})")
+        print(f"    npc   {labels.get(INTERIOR_NPC_LABEL)} "
+              f"({len(walkable_stands)}/{len(stands)} NPC origin(s) reachable)")
+        print(f"    spawn {labels[INTERIOR_SPAWN_LABEL]}")
+        for missing in [s for s in stands if not s["stand"]]:
+            print(f"    NOTE {missing['node']} has no standable point in front "
+                  f"of it -- nothing can walk up to that NPC")
+        if labels.get(INTERIOR_EXIT_LABEL) is None:
+            print("    NOTE no standable point inside the door: the exit leg "
+                  "cannot be driven on the field and will fall back")
+    return payload
+
+
+def claimed_interiors():
+    """Interior keys some door NAMES, straight out of graphs.json.
+
+    The same question ``graph_io.named_interiors`` answers for the bot, asked
+    here so the spawn report can separate the pairs that MATTER from the pairs
+    that cannot arise.  A named interior is never offered to the spawn matcher
+    -- the door has already said which room it is -- so two named rooms sharing
+    a spawn is a curiosity, while two UNNAMED ones sharing one is a layout the
+    bot can never identify.
+    """
+    try:
+        graphs = json.loads((DATA / "graphs.json").read_text())
+    except (OSError, ValueError):
+        return set()
+    return {node["interior"]
+            for entry in graphs.values() if isinstance(entry, dict)
+            for node in entry.get("nodes", ()) if node.get("interior")}
+
+
+def interior_spawn_report(payloads):
+    """Print how far apart the derived spawns are -- the match_interior budget.
+
+    ``indoor_visit.match_interior`` refuses a read whose runner-up is within
+    ``DEFAULT_SPAWN_MARGIN`` (2.0), so the closest pair of spawns in the
+    UNNAMED pool is what the whole identification has to fit inside.  It is a
+    property of the game's doors rather than of this extractor, which is
+    exactly why it is worth printing every run: a new shell that lands on top
+    of an old one is a layout the bot can never identify, and that has to be
+    loud rather than a silent mis-identification live.
+    """
+    spawns = {p["key"]: p["labels"][INTERIOR_SPAWN_LABEL] for p in payloads
+              if p.get("labels", {}).get(INTERIOR_SPAWN_LABEL)}
+    if len(spawns) < 2:
+        return
+    named = claimed_interiors()
+    pairs = sorted(
+        (math.dist(a, b), ka, kb)
+        for ka, a in spawns.items() for kb, b in spawns.items() if ka < kb
+    )
+    unnamed = [row for row in pairs if row[1] not in named and row[2] not in named]
+    print("  spawn separation (match_interior's margin has to fit inside this):")
+    for gap, ka, kb in pairs[:SPAWN_REPORT_PAIRS]:
+        tags = "".join(" (named)" if k in named else "" for k in (ka, kb))
+        print(f"    {gap:6.2f} units  {ka} <-> {kb}{tags}")
+    if unnamed:
+        gap, ka, kb = unnamed[0]
+        print(f"    closest UNNAMED pair -- the one that decides an NPC "
+              f"building: {gap:.2f} units, {ka} <-> {kb}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -839,9 +1268,48 @@ def main(argv=None):
         print(f"    -> {path} ({size:,.0f} KB)")
         written.append(path)
 
+    # Interiors.  No DNA, no storage resolver and no names table -- a building's
+    # inside is one model read in its own frame.
+    interiors = []
+    for spec in INTERIORS:
+        if args.zone and spec["key"] not in args.zone:
+            continue
+        payload = extract_interior(spec)
+        interiors.append(payload)
+        if spec.get("hold"):
+            # Extracted, reported, NOT written: the region disagrees with the
+            # recordings, and a missing file is what keeps the leg on the hand
+            # graph.  Removing any stale one matters as much as not writing --
+            # a file left behind from before the hold would still be loaded.
+            path = os.path.join(args.out, spec["key"] + ".json")
+            if os.path.exists(path):
+                os.remove(path)
+                print(f"    removed stale {path}")
+            print(f"    NOT WRITTEN -- {spec['hold']}")
+            continue
+        path = os.path.join(args.out, spec["key"] + ".json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        print(f"    -> {path} ({os.path.getsize(path) / 1024.0:,.1f} KB)")
+        written.append(path)
+    # Always over EVERY interior, not just the ones re-extracted this run: the
+    # separation is a property of the set, and reporting it for a subset would
+    # quietly stop covering the pair that matters.
+    if interiors:
+        for spec in INTERIORS:
+            if any(p["key"] == spec["key"] for p in interiors):
+                continue
+            try:
+                with open(os.path.join(args.out, spec["key"] + ".json"),
+                          encoding="utf-8") as fh:
+                    interiors.append(json.load(fh))
+            except (OSError, ValueError):
+                pass
+        interior_spawn_report(interiors)
+
     if args.plot:
         from tools.plot_world import plot_all
-        plot_all([spec["key"] for spec in ZONES
+        plot_all([spec["key"] for spec in ZONES + INTERIORS
                   if not args.zone or spec["key"] in args.zone], args.out)
     return written
 

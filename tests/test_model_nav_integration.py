@@ -94,6 +94,81 @@ class PlanLegModeTests(unittest.TestCase):
         self.assertIsNotNone(drive.route)
 
 
+class InteriorLegTests(unittest.TestCase):
+    """A building's inside is a zone like any other, once it is extracted.
+
+    ``region_for_leg`` keys on ``leg.graph_name`` and an interior's key IS its
+    graphs.json key, so writing ``data/world/indoor1.json`` is the whole of
+    turning that room's legs onto the field.  What is NOT automatic is the goal
+    POINT: the leg still resolves its target through the hand graph, so without
+    the label lookup the field would be seeded at a node somebody placed by
+    standing there -- which for ``indoor1``'s ``exit`` is 0.69 units outside
+    the walkable mask.
+    """
+
+    KEY = "indoor1"
+
+    def setUp(self):
+        if self.KEY not in available_zones():
+            self.skipTest("no data/world interiors (run tools.extract_world)")
+        self.graph = load_graph(GRAPHS_JSON, self.KEY)
+        self.region = load_region(self.KEY)
+
+    def _nav(self, label):
+        target = nav_mission.LabelTarget(label).resolve(self.graph)
+        return nav_mission.NavigationResources(
+            graphs={self.KEY: self.graph},
+            planners={self.KEY: GraphPlanner(self.graph)},
+            targets=[target], mode="model")
+
+    def _leg(self):
+        return SimpleNamespace(graph_name=self.KEY, arrival_radius=2.5)
+
+    def test_the_region_is_offered_to_an_interior_leg(self):
+        nav = self._nav("npc")
+        self.assertIsNotNone(nav.region_for_leg(self._leg()))
+
+    def test_the_goal_comes_from_the_model_not_the_hand_node(self):
+        for label in ("npc", "exit"):
+            nav = self._nav(label)
+            point = nav_mission._target_point(nav, self._leg(), 0, self.region)
+            self.assertEqual(point, self.region.point_by_label(label))
+
+    def test_the_exit_goal_the_graph_gives_is_off_the_mask(self):
+        """Why the label lookup is not cosmetic, asserted rather than asserted at.
+
+        Left to the hand node, ``FlowField`` would snap the seed to a cell up
+        to 8 units away while ``FieldFollower`` kept measuring arrival against
+        the unsnapped point.
+        """
+        node = self.graph.nodes[nav_mission.LabelTarget("exit").resolve(self.graph)]
+        self.assertFalse(self.region.contains(tuple(node["pos"])))
+        self.assertTrue(self.region.contains(self.region.point_by_label("exit")))
+
+    def test_both_indoor_legs_plan_on_the_field(self):
+        for label in ("npc", "exit"):
+            nav = self._nav(label)
+            drive = nav_mission.DrivingState()
+            drive.position = self.region.point_by_label("expected-spawn")
+            drive.heading = 270.0
+            nav_mission.plan_leg(nav, self._leg(), 0, drive, _controller(),
+                                 log=lambda m: None)
+            self.assertIsInstance(drive.follower, FieldFollower, label)
+            self.assertIsNone(drive.plan_failure, label)
+
+    def test_graph_mode_still_drives_the_hand_graph(self):
+        """The per-leg fallback is what makes this safe to land."""
+        nav = self._nav("npc")
+        nav.mode = "graph"
+        self.assertIsNone(nav.region_for_leg(self._leg()))
+        drive = nav_mission.DrivingState()
+        drive.position = self.region.point_by_label("expected-spawn")
+        drive.heading = 270.0
+        nav_mission.plan_leg(nav, self._leg(), 0, drive, _controller(),
+                             log=lambda m: None)
+        self.assertIsInstance(drive.follower, PathFollower)
+
+
 class DoorTargetTests(unittest.TestCase):
     """A door the hand graph never recorded, driven off the extracted point.
 

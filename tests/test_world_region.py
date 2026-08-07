@@ -1,4 +1,4 @@
-"""WalkableRegion: the raster stand-in for a CorridorArea."""
+﻿"""WalkableRegion: the raster stand-in for a CorridorArea."""
 
 import unittest
 
@@ -9,6 +9,24 @@ def square_region(key="test", size=100.0, hole=None, cell=1.0):
     poly = {"exterior": [[0, 0], [size, 0], [size, size], [0, size]],
             "holes": [hole] if hole else []}
     return WalkableRegion(key=key, polygons=[poly], bounds=[0, 0, size, size], cell=cell)
+
+
+def outdoor_zones():
+    """Extracted STREETS and playgrounds -- everything but the interiors.
+
+    ``data/world`` holds both since 2026-08-07 and their invariants are not
+    the same thing: a street is thousands of cells with doors, tunnels and a
+    fishing dock, while an interior is a 200-cell room with three labelled
+    points and no way out but the one door.  Asking a room for its hazards is
+    asking the wrong question, not finding a bug.
+    """
+    return [k for k in available_zones()
+            if (load_region(k) or square_region()).kind != "interior"]
+
+
+def interior_zones():
+    return [k for k in available_zones()
+            if (load_region(k) or square_region()).kind == "interior"]
 
 
 class ContainsTests(unittest.TestCase):
@@ -79,7 +97,7 @@ class ShippedZoneTests(unittest.TestCase):
             self.skipTest("no data/world/*.json (run tools.extract_world)")
 
     def test_every_zone_loads(self):
-        for key in available_zones():
+        for key in outdoor_zones():
             region = load_region(key)
             self.assertIsNotNone(region, key)
             self.assertGreater(region.mask.sum(), 1000, key)
@@ -207,7 +225,7 @@ class HazardPropTests(unittest.TestCase):
             self.skipTest("no data/world (run tools.extract_world)")
 
     def test_every_zone_carries_its_hazards(self):
-        for key in available_zones():
+        for key in outdoor_zones():
             region = load_region(key)
             self.assertTrue(region.hazards, f"{key} extracted no hazards")
 
@@ -253,7 +271,7 @@ class HazardPropTests(unittest.TestCase):
 
     def test_cutting_every_hazard_severs_nothing(self):
         from ttbot.navigation.field_planner import FlowField
-        for key in available_zones():
+        for key in outdoor_zones():
             region = load_region(key)
             masked = region.with_keepout(
                 [(h.x, h.y, h.r) for h in region.hazards])
@@ -261,6 +279,142 @@ class HazardPropTests(unittest.TestCase):
             for tunnel in region.tunnels:
                 self.assertTrue(field.reachable(tunnel.approach),
                                 f"{key}: hazard cut severed tunnel {tunnel.label!r}")
+
+
+class ShippedInteriorTests(unittest.TestCase):
+    """A building's inside, extracted from its own model.
+
+    An interior is not a small street: it has no doors, no tunnels and no
+    hazards, and the three things it does have are the labelled points the
+    indoor pipeline steers at.  Each assertion here is a way the migration
+    could be silently useless -- a label the field cannot be seeded at, a room
+    the walk cannot cross, or two rooms whose spawns ``match_interior`` can
+    never separate.
+    """
+
+    LABELS = ("exit", "npc", "expected-spawn")
+    # ``indoor_visit.INTERIOR_ARRIVAL_RADIUS`` -- what the leg calls arrived.
+    ARRIVAL = 2.5
+
+    def setUp(self):
+        if not interior_zones():
+            self.skipTest("no interiors extracted (run tools.extract_world)")
+
+    def test_every_interior_carries_all_three_labels(self):
+        for key in interior_zones():
+            region = load_region(key)
+            for label in self.LABELS:
+                self.assertIsNotNone(region.point_by_label(label),
+                                     f"{key} has no {label!r}")
+
+    def test_every_label_is_somewhere_the_toon_can_stand(self):
+        """A goal off the mask is a field seeded on a blocked cell.
+
+        ``FlowField`` will snap one up to 8 units, which is the point: it
+        would drive the toon to a place 8 units from where the leg meant, and
+        ``FieldFollower`` measures ARRIVAL against the unsnapped goal, so the
+        leg can end somewhere else or never end at all.
+        """
+        for key in interior_zones():
+            region = load_region(key)
+            for label in self.LABELS:
+                point = region.point_by_label(label)
+                self.assertTrue(region.contains(point),
+                                f"{key}: {label} {point} is not walkable")
+
+    def test_the_walk_in_and_the_walk_out_both_arrive(self):
+        from ttbot.navigation.field_follower import (
+            FieldFollower, FieldFollowerConfig)
+        from ttbot.navigation.navigation import advance_simulation
+
+        for key in interior_zones():
+            region = load_region(key)
+            spawn = region.point_by_label("expected-spawn")
+            for label in ("npc", "exit"):
+                goal = region.point_by_label(label)
+                follower = FieldFollower(
+                    region, goal,
+                    config=FieldFollowerConfig(arrival_radius=self.ARRIVAL))
+                position, heading = spawn, 0.0
+                for _step in range(600):
+                    command = follower.update(position, heading)
+                    if command.arrived:
+                        break
+                    position, heading = advance_simulation(
+                        position, heading, command)
+                else:
+                    self.fail(f"{key}: never arrived at {label} from the spawn")
+
+    def test_the_unnamed_spawns_stay_apart_by_more_than_the_margin(self):
+        """What ``match_interior`` has to fit inside, asserted on the data.
+
+        Only the UNNAMED pool: a door that names its interior has already
+        answered, which is what keeps ``gagshop`` -- whose derived spawn is the
+        SAME POINT as ``indoor0``'s, to the decimal, because the two shells
+        share a ``door_origin`` -- from making every NPC building unidentifiable.
+        That exclusion is ``graph_io.named_interiors`` and this is the test that
+        says why it is load-bearing.
+        """
+        from pathlib import Path
+
+        from ttbot.navigation.graph_io import named_interiors
+        from ttbot.paths import GRAPHS_JSON
+        from ttbot.indoor.indoor_visit import DEFAULT_SPAWN_MARGIN
+
+        claimed = named_interiors(Path(GRAPHS_JSON))
+        pool = {k: load_region(k).point_by_label("expected-spawn")
+                for k in interior_zones() if k not in claimed}
+        pool = {k: v for k, v in pool.items() if v}
+        for left in pool:
+            for right in pool:
+                if left >= right:
+                    continue
+                gap = ((pool[left][0] - pool[right][0]) ** 2
+                       + (pool[left][1] - pool[right][1]) ** 2) ** 0.5
+                self.assertGreater(gap, DEFAULT_SPAWN_MARGIN,
+                                   f"{left} and {right} spawn {gap:.2f} units "
+                                   f"apart -- match_interior can never call it")
+
+    def test_an_interior_carries_no_street_furniture(self):
+        for key in interior_zones():
+            region = load_region(key)
+            self.assertEqual(region.doors, ())
+            self.assertEqual(region.tunnels, ())
+            self.assertEqual(region.hazards, ())
+
+    def test_toon_hqs_npc_stands_at_the_counter_not_in_it(self):
+        """FM-84, pinned: the officers' desk is SOLID and the walk stops at it.
+
+        ``HQ_interior`` models the counter as a hole in the floor ringed by
+        ``counter_collisions``, and the recordings agree -- the walking poses
+        stop at y ~ 19.1 (the counter plane less the toon radius) and the ticks
+        inside the ring arrive by a single-tick jump, i.e. the game places the
+        toon beside the officer when the conversation starts.  So the derived
+        ``npc`` belongs in FRONT of the desk, and the hand graph's node at
+        (-11.17, 22.67) -- inside it -- is a spot no walk can reach.
+        """
+        region = load_region("toonhq")
+        if region is None:
+            self.skipTest("toonhq not extracted")
+        npc = region.point_by_label("npc")
+        self.assertLess(npc[1], 21.0, "the npc stand is inside the desk")
+        self.assertFalse(region.contains((-11.17, 22.67)),
+                         "the hand npc node should not be walkable")
+
+
+class RegionLabelTests(unittest.TestCase):
+    def test_a_street_has_no_labels_and_says_so(self):
+        self.assertEqual(square_region().labels, {})
+        self.assertIsNone(square_region().point_by_label("npc"))
+
+    def test_labels_survive_a_round_trip_through_from_dict(self):
+        region = WalkableRegion.from_dict({
+            "key": "room", "walkable": [], "bounds": [0, 0, 10, 10],
+            "labels": {"npc": [3.5, 4.5], "exit": [1.0, 0.0]},
+        })
+        self.assertEqual(region.point_by_label("npc"), (3.5, 4.5))
+        self.assertEqual(region.point_by_label("exit"), (1.0, 0.0))
+        self.assertIsNone(region.point_by_label("expected-spawn"))
 
 
 if __name__ == "__main__":

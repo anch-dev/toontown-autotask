@@ -71,6 +71,7 @@ from ttbot.mission.mission_contracts import (
 )
 from ttbot.mission import auto_pilot
 from ttbot.combat import battle_report
+from ttbot.tasks import bot_init
 from ttbot.tasks.bot_init import SOURCE_JSON, InitRunner as BotInitRunner
 from ttbot.recovery import laff_recovery
 from ttbot.dashboard import dashboard_ui
@@ -224,6 +225,12 @@ DEFER_RETRY_S = 1.0
 # zone with no graphed playground. A bound, not a budget: one works, and a
 # second that does not means something a restart or a human has to look at.
 MAX_LOST_SURVEY_RESETS = 2
+# How long before the workable-area gate re-asks for an escape teleport that
+# never started. A requested reset can DEFER (the book icon is not in its
+# corner -- and it will not be, 31 ms after the identify read shut the book),
+# and unlike a detector's anomaly there is nothing to re-arm it. Short,
+# because the alternative is DRIVING against a graph the toon has left.
+AREA_ESCAPE_RETRY_S = 1.5
 
 
 # Every Nth row and column is sampled instead of the whole frame. This runs on
@@ -781,6 +788,18 @@ def _target_point(nav, leg, leg_index, region=None):
             tunnel = region.tunnel_by_label(label)
             if tunnel is not None:
                 return tunnel.approach
+            # An INTERIOR's own ``exit`` / ``npc``, derived from the shipped
+            # model rather than hand-placed.  Same rule as the door approach
+            # above and for the same reason: the extracted point is chosen
+            # against the walkable mask, so the field can always be seeded at
+            # it, where a node somebody placed by standing there may sit in a
+            # wall.  Toon HQ is both -- its graphed ``npc`` is inside the
+            # counter and its ``exit`` is 4.9 units outside the room, so the
+            # field could not be built for either leg and both silently fell
+            # back to the graph planner.
+            point = region.point_by_label(label)
+            if point is not None:
+                return point
     # graph_io stores coordinates as a ``pos`` tuple, not x/y attributes.
     pos = node.get("pos")
     if pos is None:
@@ -1087,6 +1106,39 @@ DOOR_PIVOT_DEGREES = 55.0
 PLAYGROUND_GRAPH_KEYS: frozenset[str] = frozenset({"ttc"})
 
 
+def area_contradicts_graph(current_area, graph_name: str | None) -> str | None:
+    """Does an OBSERVED area say the toon is not on ``graph_name``?
+
+    The sentence explaining it, or None for "nothing known".  Pure so the
+    reasoning is testable without a runner: the runner-facing wrapper in
+    ``main`` just supplies the two arguments.
+
+    Only OBSERVATIONS count -- a book reading, from INIT or from a reset's own
+    landing/identify read. ``SOURCE_TRANSITION`` is the leg's own expectation
+    written back, so it can never contradict the leg; ``SOURCE_START`` is a
+    guess seeded from mission structure. Contradicting the graph on either
+    would be the mission arguing with itself.
+
+    An area that is graphed and DIFFERENT is the plain case. An area with no
+    graph key at all counts too, and it is the live one (FM-83): the toon
+    tunnelled to Barnacle Boulevard, the door recovery read the book and set
+    the area to an ungraphed ``Donald's Dock / Barnacle Boulevard`` -- so
+    "which graph is it" is unanswerable while "it is certainly not this one"
+    is not in doubt.
+    """
+    if current_area is None or not graph_name:
+        return None
+    if getattr(current_area, "source", None) not in (
+        CurrentArea.SOURCE_RESET, "init",
+    ):
+        return None
+    key = getattr(current_area, "graph_key", None)
+    if key == graph_name:
+        return None
+    where = getattr(current_area, "name", None) or key or "somewhere unnamed"
+    return f"the book put the toon in {where}, not {graph_name}"
+
+
 def _playground_of_graph(graph_key: str | None, graphs_path) -> str | None:
     """graph key -> the playground graph it hangs off (import-light wrapper).
 
@@ -1383,9 +1435,15 @@ class NavigationResources:
     def region_for_leg(self, leg: Leg):
         """The extracted walkable region for this leg's zone, or None.
 
-        None is the ordinary answer for interiors and for any zone
-        ``tools.extract_world`` has not covered -- the caller falls back to
-        the graph planner rather than failing the leg.
+        None is the ordinary answer for any zone ``tools.extract_world`` has
+        not covered -- the caller falls back to the graph planner rather than
+        failing the leg.
+
+        INTERIORS answer this too, as of 2026-08-07: an interior's key IS its
+        graphs.json key, so writing ``data/world/indoor1.json`` is the whole of
+        turning that room's legs onto the field.  The hand graphs are still
+        loaded and still resolve the leg TARGETS -- only the goal point and the
+        steering come from the model.
         """
         if self.mode != "model":
             return None
@@ -3833,6 +3891,20 @@ def build_parser() -> argparse.ArgumentParser:
         "existed. The global --dry-run overrides this to no-clicks",
     )
     parser.add_argument(
+        "--tab",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="press Tab to change the camera on the way into a building and "
+        "back on the way out -- 5 in, 3 out, completing the client's 8-cycle "
+        "(default: on). `--no-tab` presses neither, for the whole visit and "
+        "for the reset teardown that would otherwise owe the 3 back. The "
+        "presses exist because the default indoor angle reads the F1 "
+        "coordinate panel badly, and that pose is what identifies which "
+        "building the toon walked into, so turning them off makes the LOCATING "
+        "step's evidence worse -- which is exactly what a run with --no-tab is "
+        "measuring, tabbing being on the way out",
+    )
+    parser.add_argument(
         "--fishing-drag-gain",
         type=float,
         default=None,
@@ -3945,7 +4017,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="detour to the gag shop on the FIRST start of this run whatever "
         "the stock says, then carry on normally -- the sufficiency rule only "
         "fires when both attack tracks are down to their last gag, and this is "
-        "how to top up before that. Beats --no-gag-check",
+        "how to top up before that. Beats --no-gag-check. Applied by the START "
+        "gate, so a run that never presses START (--task-mission, "
+        "--no-visualization) cannot honour it and says so at startup",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -3962,8 +4036,10 @@ def build_parser() -> argparse.ArgumentParser:
         "FIRST runnable task on its list, and when that finishes re-read the "
         "list and run the next one, forever (auto_pilot.py). ON BY DEFAULT "
         "unless you asked for something else -- --idle (you want the buttons), "
-        "--inject-task (you brought your own task) or --mission (you want that "
-        "street loop) each turn it off, and --no-auto turns it off outright. "
+        "--mission (you want that street loop) or --task-mission (the executor "
+        "starts the injected task itself) each turn it off, and --no-auto "
+        "turns it off outright. An injected task is RUN by auto, not an opt-out "
+        "from it: auto picks an injected card ahead of the book's. "
         "An empty task list is not a stopping point: the survey offers Toon HQ "
         "and the bot goes and picks one up",
     )
@@ -3980,7 +4056,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="watch a JSON file for injected tasks "
         "(scripted_tasks.ScriptedTaskProvider); tasks dropped or updated at "
-        "this path are delivered to the IDLE runner. See "
+        "this path are delivered to the IDLE runner and join the picker as "
+        "'json' options. The run parks in IDLE rather than driving the "
+        "placeholder mission, and drives the injected card by itself (auto "
+        "prefers it over the book's); add --idle or --no-auto for the "
+        "INIT/select/START confirm workflow instead. See "
         "scenarios/example_injected_task.json for the schema.",
     )
     parser.add_argument(
@@ -4108,11 +4188,26 @@ def _card_refusal(what: str, why: str, offer: object = None) -> None:
 def auto_requested(args) -> bool:
     """Should this run drive the task list by itself?
 
-    Yes unless the user asked for something else.  The three opt-outs are the
-    three ways of saying "I have other plans for this run": ``--idle`` wants the
-    dashboard's buttons, ``--inject-task`` brought its own task, and naming a
-    ``--mission`` wants that street loop driven.  ``--auto`` / ``--no-auto``
-    override all of it.
+    Yes unless the user asked for something else.  The opt-outs are the ways of
+    saying "I have other plans for this run": ``--idle`` wants the dashboard's
+    buttons, naming a ``--mission`` wants that street loop driven, and
+    ``--task-mission`` runs the injected task off its own bat with no hand-off
+    to hand back to.  ``--auto`` / ``--no-auto`` override all of it.
+
+    **``--inject-task`` is NOT one of them, and used to be.**  The pairing was
+    incoherent rather than merely strict: turning auto off does not turn the
+    PLACEHOLDER MISSION off, and the provider is polled in IDLE only
+    (``MissionRunner._idle_tick``), so a bare ``--inject-task`` run drove
+    ``loopylane-danger-loop`` from tick zero while the injected card sat in a
+    provider nothing ever asked -- i.e. the flag did nothing at all unless
+    ``--auto`` was spelled out beside it, which is what
+    ``scenarios/inject_10_cogs_punchline.json``'s own ``_run`` line (and the
+    user, 2026-08-07) forgot to do.  Everything downstream was already built
+    for the two together: ``auto_pilot.is_injected`` prefers an injected card
+    over the book's, machinery that could only ever run when both flags were
+    given.  The two-stage confirm workflow is still exactly one word away and
+    is what DASHBOARD.md documents -- ``--idle --inject-task`` (or
+    ``--no-auto``) parks in IDLE and waits for INIT / select / START.
 
     The old default -- no flags at all -> drive ``loopylane-danger-loop`` --
     was a stress-test leftover from before there was a task pipeline to run,
@@ -4120,7 +4215,8 @@ def auto_requested(args) -> bool:
     """
     if args.auto is not None:
         return bool(args.auto)
-    return not (args.idle or args.inject_task is not None or args.mission)
+    return not (args.idle or args.mission
+                or getattr(args, "task_mission", False))
 
 
 def main() -> None:
@@ -4130,6 +4226,18 @@ def main() -> None:
         parser.error("--cog-every must be at least 1")
 
     auto_enabled = auto_requested(args)
+    if (args.inject_task is not None and args.no_visualization
+            and not args.task_mission):
+        # The hand-off is the dashboard's, whoever makes it: auto presses the
+        # buttons and a human presses the buttons, and there are no buttons
+        # here. The run would otherwise park in IDLE for ever holding a task
+        # nothing can start -- which is what the old "auto needs the dashboard"
+        # error says, unhelpfully, to somebody who never typed --auto.
+        parser.error(
+            "--inject-task needs the dashboard to hand the task over; "
+            "add --task-mission to run the injected task headless, or drop "
+            "--no-visualization"
+        )
     if auto_enabled and args.no_visualization:
         # The whole task pipeline -- INIT survey, the picker, START -- is built
         # out of dashboard callbacks and has always been dashboard-only
@@ -4137,6 +4245,69 @@ def main() -> None:
         # those buttons, so it inherits that; refusing here beats a run that
         # silently never surveys.
         parser.error("--auto needs the dashboard (drop --no-visualization)")
+    if args.restock_gags and (args.task_mission or args.no_visualization):
+        # The gag detour is decided by the START gate (preflight.evaluate ->
+        # request_start), and that gate is the dashboard's. --task-mission
+        # activates the executor directly and --no-visualization has no START
+        # button at all, so on either path the flag is read by nobody. Say so
+        # rather than let a run that was asked to shop drive straight past the
+        # shop: a silently ignored flag looks exactly like a broken detour.
+        print("WARNING: --restock-gags is applied by the START gate, which "
+              f"{'--task-mission skips' if args.task_mission else 'needs the dashboard'}"
+              " -- no gag-shop detour will be planned for this run")
+    if not args.tab:
+        # Say it once, loudly. The camera cycle is invisible in the logs -- the
+        # taps are the only trace it ever leaves -- so a run whose indoor visits
+        # read poses off the default angle should announce that it chose to,
+        # or an interior it then fails to identify reads as a broken spawn
+        # table.
+        print("--no-tab: the indoor camera is left alone at both ends of every "
+              "building visit; LOCATING identifies the interior off the "
+              "default angle, which reads the F1 panel less well")
+    if args.inject_task is not None:
+        # READ THE FILE BEFORE ANYTHING IS BUILT, for the same reason every leg
+        # target is resolved before a key is pressed: a bad path is otherwise
+        # INVISIBLE. ScriptedTaskProvider watches a path -- a path that is not
+        # there loads nothing, the picker offers the book's tasks instead, and
+        # the run is indistinguishable from one that ignored the flag. Live
+        # 2026-08-07: `--inject-task inject_10_cogs_punchline.json` run from
+        # the repo root, for a file that lives in `scenarios/`, printed not one
+        # word about it.
+        #
+        # Parsed HERE rather than through the provider on purpose: the
+        # provider's own reload QUARANTINES a file it cannot read (renames it
+        # `.invalid`), which is right for a drop watched mid-run and wrong for
+        # a startup check that should leave the user's file exactly where it
+        # is while it tells them what is wrong with it.
+        import json as _json
+
+        from ttbot.tasks.scripted_tasks import tasks_from_document
+        try:
+            _injected = tasks_from_document(
+                _json.loads(Path(args.inject_task).read_text(encoding="utf-8")),
+                warn=lambda msg: print(f"inject: {msg}"),
+            )
+        except FileNotFoundError:
+            parser.error(
+                f"--inject-task: no file at {Path(args.inject_task).resolve()} "
+                "(the shipped scenarios live in scenarios/, and the path is "
+                "relative to where you are running from)"
+            )
+        except OSError as exc:
+            parser.error(f"--inject-task: cannot read {args.inject_task} - {exc}")
+        except ValueError as exc:
+            parser.error(f"--inject-task: {args.inject_task} is not a valid "
+                         f"injection document - {exc}")
+        if not _injected:
+            # An EMPTY document is a choice, not a typo -- it is how a run is
+            # armed for a task dropped at that path later -- so it warns where
+            # a missing file errors.
+            print(f"WARNING: --inject-task: {args.inject_task} holds no tasks; "
+                  "nothing will be injected until the file is rewritten")
+        else:
+            print(f"inject: {len(_injected)} task(s) from {args.inject_task}: "
+                  + "; ".join(summarize_task(task) or str(task.kind)
+                              for task in _injected))
     mission_name = args.mission or DEFAULT_MISSION
     if args.street_graph is not None:
         if mission_name not in STREET_GRAPH_MISSIONS:
@@ -4224,10 +4395,26 @@ def main() -> None:
     if args.inject_task is not None:
         from ttbot.tasks.scripted_tasks import ScriptedTaskProvider
         task_provider = ScriptedTaskProvider(args.inject_task)
+    # The Shticker book's click/capture primitives, built ONCE for the two
+    # features that need them: the RESET handler, which teleports with them,
+    # and door recovery, which only reads the map page. They hold no per-reset
+    # state (callables, geometry and timeouts), so sharing is correct, and the
+    # alternative is two copies of the frame geometry to keep in step. Clicks
+    # are suppressed under --dry-run inside the actions themselves.
+    reset_actions = None
+    if args.door_recovery or args.watchdogs:
+        from ttbot.recovery.book_reset import BookResetActions
+        reset_actions = BookResetActions(
+            capture_fn=capture.get_screenshot,
+            frame_size=(capture.w, capture.h),
+            offset=(capture.offset_x, capture.offset_y),
+            dry_run=args.dry_run,
+        )
     if args.door_recovery:
         # door-recovery: a black screen while DRIVING a non-tunnel leg is a
         # wrong-door teleport (drive-through legs' black screens are expected
         # tunnels and stay with the FSM). Turn 180, walk back out, reacquire.
+        from ttbot.recovery.book_reset import BookResetMachine
         from ttbot.recovery.door_recovery import DoorRecoveryHandler, WrongInteriorDetector
         # Exempt drive-through legs by DESCRIPTION (the "(drive through)" suffix)
         # rather than a fixed leg-index set: the task executor swaps missions at
@@ -4235,7 +4422,26 @@ def main() -> None:
         # sniffing is equivalent for the static missions (their tunnel/door legs
         # all carry the suffix) and stays correct across every swapped mission.
         detectors.append(WrongInteriorDetector())
-        handlers[MissionRunner.RECOVER_DOOR] = DoorRecoveryHandler()
+        door_handler = DoorRecoveryHandler(
+            # A black screen is a door AND a tunnel, so before turning round
+            # and walking back out, ask the book which zone this actually is.
+            # read_only: the reader must not teleport -- the whole point is to
+            # find out where the toon is without giving up where it is.
+            identify_fn=lambda: BookResetMachine(reset_actions, read_only=True),
+            area_key_fn=lambda loc: bot_init.location_graph_key(
+                loc, args.graph, strict=True
+            ),
+            # The executor does a confirmed wrong DOOR as a visit nobody asked
+            # for, on graphed routes both ways, and it claims the tick while it
+            # does -- so this handler must stand down rather than run its own
+            # 180 underneath a recovery it cannot see. `executor` is bound
+            # below; the closure only runs from a RECOVER_DOOR tick.
+            hand_over_fn=lambda: (
+                executor is not None
+                and getattr(executor, "wrong_door_dwell_s", None) is not None
+            ),
+        )
+        handlers[MissionRunner.RECOVER_DOOR] = door_handler
     if args.watchdogs:
         # watchdogs: stall / lost-coordinates / low-laff detectors, plus the
         # universal return-to-playground RESET handler they escalate into.
@@ -4255,13 +4461,7 @@ def main() -> None:
             CoordsLostDetector(),
             LowLaffDetector(laff_floor=args.laff_floor),
         ]
-        from ttbot.recovery.book_reset import BookResetActions, BookResetHandler
-        reset_actions = BookResetActions(
-            capture_fn=capture.get_screenshot,
-            frame_size=(capture.w, capture.h),
-            offset=(capture.offset_x, capture.offset_y),
-            dry_run=args.dry_run,
-        )
+        from ttbot.recovery.book_reset import BookResetHandler
         handlers[MissionRunner.RESET] = BookResetHandler(
             reset_actions, graph_path=args.graph,
             # Why the reset is running (stamped at every RESET/RETURNING
@@ -4272,6 +4472,14 @@ def main() -> None:
             # closure only runs from its own tick (same late-binding pattern
             # as the laff recovery's heals_here).
             reset_context_fn=lambda: getattr(runner, "reset_context", ""),
+            # The reset now READS the map page on the far side of the teleport
+            # and reports that as the landing, so it needs the same
+            # reading -> graph-key rule INIT uses. Strict: this key is what the
+            # runner will PLAN in, and a reading that named an ungraphed street
+            # must not be rounded up to "somewhere in Toontown Central".
+            graph_key_fn=lambda loc: bot_init.location_graph_key(
+                loc, args.graph, strict=True
+            ),
         )
         # ...and the low-laff answer that is NOT a reset. A book teleport does
         # not heal a toon -- standing in a playground does -- so LOW_LAFF lands
@@ -4312,7 +4520,12 @@ def main() -> None:
             PlanFailedDetector,
         )
         detectors.append(PlanFailedDetector())
-        handlers[MissionRunner.RECOVER_LOCALIZATION] = LocalizationRecovery()
+        handlers[MissionRunner.RECOVER_LOCALIZATION] = LocalizationRecovery(
+            # The wiggle tests "is this a misread?", and a positive relocation
+            # reading has already answered no. `runner` is bound below; this
+            # closure only runs from its own tick.
+            relocated_fn=lambda: _area_contradicts_the_graph(),
+        )
     if args.battle:
         # battle-recovery: bumping a cog starts a battle (camera swings, gag
         # panel + cog plates appear -- NOT a black screen). Detect the battle
@@ -4371,7 +4584,19 @@ def main() -> None:
         # Auto mode starts parked for the same reason --idle does: the first
         # thing it must do is READ THE BOOK, and the placeholder mission would
         # otherwise have the toon walking a Loopy Lane loop while it does.
-        start_idle=args.idle or auto_enabled,
+        #
+        # --inject-task parks for a stronger reason: the injected task is
+        # DELIVERED by a provider that is only polled in IDLE, so a run that
+        # starts driving never even asks for it. Not driving the placeholder is
+        # the same statement twice -- nothing about "I brought my own task"
+        # means "drive the Loopy Lane stress loop meanwhile". --task-mission is
+        # exempt because its whole job is to skip the hand-off: the executor
+        # activates itself and load_mission leaves IDLE on the first tick.
+        start_idle=(
+            args.idle
+            or auto_enabled
+            or (args.inject_task is not None and not args.task_mission)
+        ),
         task_provider=task_provider,
         detectors=detectors,
         handlers=handlers,
@@ -4530,8 +4755,18 @@ def main() -> None:
     gag_reread = BotInitRunner()
     init_report = None
     # How many times this process has book-teleported out of a zone whose
-    # playground is not graphed (see _ask_the_book_for_a_way_home).
+    # playground is not graphed (see _leave_this_zone). One budget for both
+    # ways of noticing -- the INIT survey and a reset's own landing read.
     lost_survey_resets = 0
+    # The last OBSERVED area already put through the workable gate, as
+    # (graph, name, since): the stamp, not the key, because a reset that lands
+    # in the same unworkable place twice is two incidents.
+    last_area_stamp = None
+    # The unworkable area an escape has been ASKED for, and when. A requested
+    # reset that DEFERS has nobody to re-arm it, so the gate retries its own
+    # ask -- see _check_area_is_workable.
+    area_escape_stamp = None
+    area_escape_asked_at = 0.0
     # Which survey ``init_runner`` is running, so the one landing function can
     # tell a full INIT from the cheap tasks-only refresh a finished task asks
     # for. They share the worker (and therefore the "book already open" guard);
@@ -4849,9 +5084,17 @@ def main() -> None:
         try:
             from ttbot.tasks.scripted_tasks import ScriptedTaskProvider
 
+            # A SECOND provider, deliberately: this one only lists the file for
+            # the picker and must not consume anything the driving provider
+            # still owes the runner. Its _reload logs what it found (or why it
+            # found nothing), which is the survey's only account of the flag.
             provider = ScriptedTaskProvider(args.inject_task)
             provider._reload()
-            return provider.pending()
+            tasks = provider.pending()
+            if not tasks:
+                print(f"init: no injected tasks to offer from "
+                      f"{args.inject_task}")
+            return tasks
         except Exception as exc:
             print(f"init: could not load injected tasks: {exc!r}")
             return []
@@ -4964,7 +5207,98 @@ def main() -> None:
             )
 
     def _ask_the_book_for_a_way_home(report) -> bool:
-        """The survey named nowhere the bot can work from: teleport and retry.
+        """The INIT survey named nowhere the bot can work from."""
+        return _leave_this_zone(
+            report.area_name or "nowhere it recognises",
+            "init",
+            "survey named no graphed playground",
+        )
+
+    def _area_contradicts_the_graph() -> str | None:
+        """The runner-bound form of :func:`area_contradicts_graph`."""
+        try:
+            return area_contradicts_graph(
+                runner.current_area, runner.leg.graph_name
+            )
+        except Exception:                     # pragma: no cover - defensive
+            return None
+
+    def _check_area_is_workable() -> None:
+        """A newly OBSERVED area the run cannot continue from ends the leg.
+
+        The gate for the one thing a completed reset can now say that it could
+        not before: WHERE IT LANDED, read off the destination's own map page
+        (``BookResetResult.landing``).  Until that read existed, the landing was
+        inferred from the pre-teleport reading on the rule "Back to Playground
+        goes to the playground of the zone you are in" -- which is exactly the
+        rule that fails for a toon that got somewhere unplanned, and a wrong
+        belief here is silent: the planner refuses every route, PLAN_FAILED
+        fires on every tick, and the recovery chain resets into the same place
+        forever.
+
+        Edge-triggered on the area's ``since`` stamp, so an area that stays
+        unworkable is one incident and not one per tick.  Only ``SOURCE_RESET``
+        is checked: the INIT survey has its own gate on the same budget, and a
+        tunnel TRANSITION writes the leg's expectation rather than an
+        observation -- there is nothing there to believe.
+
+        **The ASK is retried and only the first one costs budget** (FM-83's
+        second half, live 2026-08-07). ``request_reset`` has nobody to re-arm
+        it the way a detector's anomaly has ``_defer_retry_at``, so a RESET
+        that DEFERS -- and one will, because the identify read has just this
+        moment shut the book and the corner icon is mid-animation, 31 ms
+        earlier in the recording -- simply vanished, and the run fell back to
+        DRIVING against a graph the toon had left. Retrying is not a second
+        teleport, so it must not spend a second budget unit; the budget counts
+        journeys attempted, and a deferred reset attempted none.
+        """
+        nonlocal last_area_stamp, area_escape_stamp, area_escape_asked_at
+        area = runner.current_area
+        if area.source != CurrentArea.SOURCE_RESET:
+            return
+        stamp = (area.graph_key, area.name, area.since)
+        fresh = stamp != last_area_stamp
+        last_area_stamp = stamp
+        if fresh:
+            reset_handler = runner.handlers.get(MissionRunner.RESET)
+            result = getattr(reset_handler, "last_result", None)
+            if getattr(result, "landing", None) is None and auto is not None:
+                # The teleport went through but its landing did not read, so
+                # the area above is the old inference and nothing has confirmed
+                # it. The survey is the same read one lap later, and it is the
+                # only other thing in the run that opens the map page.
+                auto.require_full_survey(
+                    "the reset could not read where it landed")
+        from ttbot.mission import task_missions
+
+        if task_missions.area_is_workable(area.graph_key, args.graph):
+            area_escape_stamp = None
+            return
+        if not fresh:
+            # Already asked for this area. Ask again only if the escape never
+            # started -- a reset that is running, or any other handler that has
+            # the toon, is not something to interrupt.
+            if (area_escape_stamp != stamp
+                    or runner.state in MissionRunner.HANDLER_STATES
+                    or now - area_escape_asked_at < AREA_ESCAPE_RETRY_S):
+                return
+            print("area: the escape teleport was deferred and never ran - "
+                  "asking again")
+        area_escape_stamp = stamp
+        area_escape_asked_at = now
+        _leave_this_zone(
+            area.name or "an area it cannot name",
+            "area",
+            # MUST carry the FM-66 marker: Back to Playground from a zone whose
+            # own playground is unusable lands the toon exactly where it
+            # already is, so this reset has to take the estate route.
+            "the reset landed where there is no graphed playground",
+            spend=fresh,
+        )
+
+    def _leave_this_zone(where: str, who: str, context: str,
+                         *, spend: bool = True) -> bool:
+        """The toon is somewhere the run cannot continue from: teleport out.
 
         A toon in an UNGRAPHED zone is a dead end that no watchdog escapes.
         Every option is unavailable ("current playground is unknown or
@@ -4983,29 +5317,47 @@ def main() -> None:
         not become the loop -- and the supervisor's restart is what gives the
         next process a fresh attempt.
 
+        **Two callers, one budget.** The survey is where this was first found;
+        the other is a completed RESET whose own landing read named somewhere
+        unworkable, which is the same dead end arrived at from the other
+        direction -- and it is the one that matters unattended, because a reset
+        is what every watchdog escalates into. Sharing ``lost_survey_resets``
+        is deliberate: the question ("can this toon still work?") is one
+        question however it was asked, and two budgets would let a run
+        alternate between them forever.
+
         Returns True when a reset was asked for (the caller stops there: the
         options it was about to publish are the ones from the wrong zone).
+        THE RUN IS NOT ENDED when it returns False -- it stands down loudly,
+        because a human or the supervisor's restart is the next honest step.
         """
         nonlocal lost_survey_resets
-        where = report.area_name or "nowhere it recognises"
         if lost_survey_resets >= MAX_LOST_SURVEY_RESETS:
-            print(f"init: the book still says {where} after "
+            print(f"{who}: the book still says {where} after "
                   f"{lost_survey_resets} teleports home - a human is needed")
             window.set_message(f"stuck in {where} - no graphed playground",
                                DASH_DANGER)
+            if auto is not None:
+                # The supervisor's stand-down watchdog matches on `auto:
+                # standing down`, and this is exactly the condition it exists
+                # for: nothing in the process can drive a toon out of here.
+                auto.stand_down(
+                    f"{where} is not a place the bot can work from, and "
+                    f"{lost_survey_resets} teleports home did not move it")
             return False
         request = getattr(runner, "request_reset", None)
         if not callable(request):
             return False
-        lost_survey_resets += 1
-        print(f"init: the book says {where}, which has no graphed playground "
+        if spend:
+            lost_survey_resets += 1
+        print(f"{who}: the book says {where}, which has no graphed playground "
               f"- teleporting back to a playground "
               f"({lost_survey_resets}/{MAX_LOST_SURVEY_RESETS})")
         window.set_message(f"{where} is not graphed - going home", DASH_WARN)
         try:
-            request("survey named no graphed playground", None)
+            request(context, None)
         except Exception as exc:              # pragma: no cover - defensive
-            print(f"init: could not ask for the teleport ({exc!r})")
+            print(f"{who}: could not ask for the teleport ({exc!r})")
             return False
         if auto is not None:
             # A FULL survey, not a refresh: the question is where the toon now
@@ -5213,7 +5565,7 @@ def main() -> None:
                 )
                 print(f"preflight: gag shop unavailable - {plan.reason}")
                 return False
-            restock_trip = preflight.RestockTrip(option, plan)
+            restock_trip = preflight.RestockTrip(option, plan, camera=args.tab)
             window.set_message(f"restocking first: {result.reason}", DASH_WARN)
             print(f"preflight: gag shop detour - {result.reason}")
             _focus_game()
@@ -5434,7 +5786,9 @@ def main() -> None:
             executor.release()
             midrun_restock_denied = True
             return False
-        restock_trip = preflight_mod.RestockTrip(None, plan, resume_task=True)
+        restock_trip = preflight_mod.RestockTrip(
+            None, plan, resume_task=True, camera=args.tab
+        )
         print(f"gag shop: attack gags spent mid-run ({summary}) - "
               "restocking before the next fight")
         if window is not None:
@@ -5965,6 +6319,24 @@ def main() -> None:
             print(f"wrong door: cannot list interiors ({exc!r})")
             return {}
 
+    def _door_check(position, target_point):
+        """Did the toon cross at a door the task did not name?
+
+        THE TABLE IS THE EXTRACTED WORLD, never the hand graph. The zone is
+        the one the runner is standing in -- the question is only ever asked
+        one tick after a door leg finished, so that is the street the door is
+        on -- and an unextracted zone yields an empty table, i.e. no opinion.
+        """
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
+
+        zone = runner.current_area.graph_key or runner.leg.graph_name
+        if not zone:
+            return None
+        return task_missions.wrong_door_reason(
+            position, target_point, task_resolver.world_door_points(zone)
+        )
+
     from ttbot.tasks.task_executor import TaskExecutor
     executor = TaskExecutor(
         runner,
@@ -6008,10 +6380,31 @@ def main() -> None:
         # this door was an accident, so the pool is every unnamed drivable
         # interior and `indoor_visit.match_interior` picks from the spawn.
         wrong_door_interiors=_wrong_door_interiors,
+        # A VISIT's door leg is drive-through, so its black screen is exempt
+        # from WrongInteriorDetector by construction -- the intended entry and
+        # a neighbour's door look identical to it, and identical again indoors,
+        # where the shared layout puts the toon on the same spawn. This is the
+        # one place the two differ: which door the toon was standing at when it
+        # crossed. Margin-guarded (task_missions.WRONG_DOOR_MARGIN, measured
+        # against the 15.1-unit tightest door pair in the game), because
+        # refusing a REAL visit costs the task.
+        door_check=_door_check,
+        # ...but ONLY once the book has confirmed this is a building at all.
+        # A tunnel is the same black screen and leads to another zone, where
+        # there is no interior to match a spawn against and no doormat to walk
+        # back out of; the door handler resolves that case itself by telling
+        # the runner where the toon really is. Unwired (no --door-recovery),
+        # this stays None and the takeover is unconditional as before.
+        wrong_door_ready=(
+            (lambda: door_handler.zone_verdict == door_handler.DOOR)
+            if args.door_recovery else None
+        ),
         # The pond and the fisherman's counter. Same contract as read_ui: only
         # ever called while parked, rate limited inside the session, and None
         # means "I did not look" rather than "nothing there".
         read_fishing=read_fishing,
+        # --no-tab: do not touch the indoor camera at either end of a visit.
+        indoor_camera=args.tab,
     )
 
     # ---- event-stream observation state (see RECORDING.md "Emit sites") ----
@@ -6265,6 +6658,7 @@ def main() -> None:
                 battle=battle,
                 plan_failure=drive.plan_failure,
                 dead_reckoned=perceived.fix.dead_reckoned,
+                area_graph=runner.current_area.graph_key,
             )
             directive = runner.update(
                 Observation(
@@ -6317,6 +6711,7 @@ def main() -> None:
             # runner failed the mission on it. Leaving it set would re-report a
             # stale refusal on every later tick.
             drive.plan_failure = None
+            _check_area_is_workable()
             if directive.state in (
                 MissionRunner.ACQUIRING,
                 MissionRunner.TRANSITION,

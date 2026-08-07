@@ -146,6 +146,134 @@ hole, though — a keep-out big enough to cover the boards can also **sever a
 zone**, and a severed zone is an unroutable leg. And when the leg's business
 IS the hazard (a fishing trip), that hazard is skipped.
 
+### Interiors — the same pipeline, from a model instead of a scene
+
+**2026-08-07.** A building's inside is one shipped `.bam` read in its own local
+frame, and that frame **is** the frame the F1 panel reads indoors — no
+placement, no rotation, no registration, exactly as for a street.
+`extract_world.INTERIORS` names seven shells; `extract_interior` reads them.
+
+| key | model | room area |
+|---|---|---|
+| `indoor0` | `toon_interior` ∩ `toon_interior_2` | 184.6 |
+| `indoor1` | `toon_interior_L` | 159.5 |
+| `indoor2` | `toon_interior_T` | 232.1 |
+| `gagshop` | `gagShop_interior` | 292.0 |
+| `petshop` | `PetShopInterior` | 598.9 |
+| `toonhq` | `HQ_interior` | 3135.6 |
+
+The key is the graphs.json key, which is the whole of the integration:
+`region_for_leg` keys the extracted world on `leg.graph_name`, so writing
+`data/world/indoor1.json` is what turns that room's legs onto the field.
+
+Three of the street pipeline's rules change, and each was measured into place:
+
+* **The room is the component the SPAWN is in, not the largest one**
+  (`room_of`). An interior's walls trace the room's perimeter while its floor
+  polygon runs on underneath and past them, so subtracting the walls leaves the
+  room beside slabs of floor from outside it — and outside is bigger. `main_body`
+  picks the wrong side of the wall for **five of the seven** shells
+  (`toon_interior` is 230.9 of room against a 268.1 offcut). The spawn is the
+  one point in an interior known to be standable without asking the geometry,
+  because the game puts the toon there.
+* **`low_ground` is not computed.** Toon HQ's floors run to z = -5 in the sunken
+  middle, and the waterline that separates a TTC pond from the road at -0.5
+  would call that whole room a lake. There is no water in any shipped shell.
+* **Two shells can be the same navigation problem, and then the region is their
+  INTERSECTION.** `toon_interior` and `toon_interior_2` are different rooms with
+  *identical* `door_origin` and `npc_origin_0`, so the toon lands on the same
+  spawn in both and `match_interior` — whose only evidence is the spawn — can
+  never separate them. The intersection is the only mask true whichever room the
+  toon is really in; a union would let the field route through a wall of the
+  other. It costs 46.3 square units at the edges and nothing on the walk.
+
+#### The three labelled points
+
+`data/world/<interior>.json` carries a `labels` map keyed on `graph_io`'s own
+interior vocabulary, so a `LabelTarget` resolves against either source with the
+same string. `WalkableRegion.point_by_label` reads it and `_target_point`
+prefers it, the same way it already prefers an extracted door approach.
+
+* **`exit`** — `door_origin`, stepped inward until the region accepts it. 1.5
+  units on every shell.
+* **`npc`** — `npc_origin_0`, stepped along its own facing until the region
+  accepts it, which is 0.0 when the toon can reach the NPC itself. That was a
+  **decision**: walking into an NPC is how you talk to one, and the standoff
+  that keeps the toon from trying to occupy the same square is the leg's
+  `INTERIOR_ARRIVAL_RADIUS` (2.5), not the extractor's. The points land 0.42 to
+  1.23 units from the nodes somebody hand-placed by standing there, so
+  `npc_interaction`'s timing sees the geometry it has always seen.
+* **`expected-spawn`** — `door_origin` plus a fixed offset in the door's own
+  frame, `SPAWN_INWARD` 4.8177 and `SPAWN_RIGHT` 1.1915. **Fitted, then
+  confirmed where it was not fitted.** The fit is the three hand-recorded
+  `expected-spawn` nodes (4.8371/1.1849, 4.7975/1.2170, 4.8186/1.1727 — worst
+  residual 0.033 units, which is one frame's OCR noise). The confirmation is
+  every recording on disk: the first indoor pose of a visit is the derived
+  spawn to **0.01 units**, in all five graphed interiors including `toonhq` and
+  `gagshop`, *which never recorded a spawn node at all*. Those two fall back to
+  their `exit` doormat today — 2.4 units out for the gag shop and **8.5** for
+  Toon HQ.
+
+#### What it does NOT do
+
+**It does not replace `match_interior`.** Extraction says what a layout looks
+like inside; it cannot say what is behind a door. Which interiors a door could
+lead to is still `graph_io.interior_candidates`, and
+`task_missions.world_interior_spawns` only swaps in a better spawn for each
+candidate — so it can add precision and never remove a candidate.
+
+**And it does not tighten the match, because the separation was never the
+extractor's to set.** The spawn is a fixed offset from a door origin, so the
+distance between two spawns is the distance between two door origins, which is
+the game's. The closest UNNAMED pair goes 4.194 → **4.14 units** against
+`DEFAULT_SPAWN_MARGIN` 2.0 — 1.10 → **1.07** units of read-error budget, i.e.
+unchanged. What changes is *accuracy*: the recorded spawns carried one frame's
+OCR error each, and `toonhq`/`gagshop` had no spawn at all.
+
+`extract_world` prints the separation every run, because a new shell landing on
+top of an old one is a layout the bot can never identify and that has to be
+loud. It is already loud: `gagshop` and `indoor0` share a `door_origin` and
+therefore a spawn to **0.00 units**. Nothing breaks, because a door that NAMES
+its interior is never offered to the matcher (`graph_io.named_interiors`) —
+which turns that exclusion from a nicety into the thing holding NPC-building
+identification up.
+
+#### Measured
+
+`python -m tools.validate_world --zone indoor1` and `-m tools.evaluate_field_nav`
+both understand interiors now. Recall is against every recorded indoor pose,
+counting a pose as a claim about the room only if it is within 8 units of it —
+a street has sibling regions to explain a transition frame away with and an
+interior has none, because every interior is drawn around the origin.
+
+| | recall | closest recorded pose to `npc` | drives arrived |
+|---|---|---|---|
+| indoor0 | 126/127 (99.2%) | 0.95 | 4/4 |
+| indoor1 | 648/702 (92.3%) | 0.10 | 4/4 |
+| indoor2 | 554/561 (98.8%) | 0.10 | 4/4 |
+| gagshop | 1239/1243 (99.7%) | 0.00 | 4/4 |
+| toonhq | see FM-84 | 1.42 | 4/4 |
+| petshop | — (never visited) | — | 4/4 |
+
+**Toon HQ is the one that needed arguing** and its write-up is FM-84. Short
+version: `HQ_interior` models the officers' counter as a hole in the floor
+ringed by `counter_collisions`, the recorded walking poses stop dead at the
+counter face exactly where the region says they should, and the 51,036 ticks
+*inside* the ring arrive by a single-tick jump of 5.6-11.1 units — the game
+places the toon beside the officer when the conversation starts. So the region
+is right and the hand `npc` node, which sits inside the desk, is a spot no walk
+can reach. What that leaves is an arrival question: the old goal was
+unreachable and therefore completed only on the placement, and the derived one
+is reachable and completes about a unit earlier.
+
+20/20 simulated drives arrive, both directions, from the spawn at the leg's own
+2.5-unit radius. `indoor1`'s 54 misses are scattered on all sides of the room
+at up to 8 units, which is the shape of a door-crossing frame rather than a
+hole — no cluster, and the labels are reached to a tenth of a unit.
+
+**Nothing here has been driven live.** The graph fallback is per leg, the hand
+interior graphs are untouched, and `--nav graph` restores the old path whole.
+
 ### The names come from the game's own table
 
 Not from the sign. `tools/building_names.py` pulls `TTLocalizer.zone2TitleDict`
@@ -167,6 +295,11 @@ inconsistent `label`, so a zone with **no graph at all** is routable.
 Extracted today: `ttc`, `sillystreet`, `loopylane`, `punchlineplace`,
 `donaldsdock`. A new zone is a `ZONES` entry and a re-run — see
 docs/CROSS_TOONTOWN.md §5, and do not treat it as free.
+
+An INTERIOR writes the same keys, with `doors`/`tunnels`/`hazards`/`low_ground`
+empty and three more: `labels` (the `exit` / `npc` / `expected-spawn` points),
+`npcs` (every `npc_origin` with its stand point, so a two-counter shop is
+visible in the data) and `door_origins`. See "Interiors" below.
 
 ---
 
@@ -305,8 +438,15 @@ undrivable.** Nothing routes there anyway — `street_playgrounds` still reads
 
 `graphs.json` is not deprecated and Graph Studio is not retired:
 
-* **Interiors.** `indoor0/1/2` are hand graphs with an `expected-spawn`, matched
-  by the toon's first indoor pose. No data source gives that.
+* **Interiors — for the TARGETS and for Toon HQ, no longer for the region.**
+  Since 2026-08-07 `indoor0/1/2` and `gagshop` drive on an extracted room
+  ("Interiors" above) and their `expected-spawn` comes from the shipped model.
+  What the graph still supplies is the leg TARGET — `LabelTarget("npc")` is
+  resolved against the graph and only its POINT comes from the model — plus
+  `toonhq`, which is held back (FM-84), and every interior nobody has extracted.
+  Removing a hand interior graph is not yet safe: a leg with no graph entry
+  cannot be built at all, because `apply_mission`, the door guard in
+  `steer_leg` and the visualizer all reach for `nav.graphs[leg.graph_name]`.
 * **Tunnel mouths and any unextracted zone** — the per-leg fallback above.
 * **Door nodes**, wherever both sources know a door: the leg target resolves to
   the graph NODE, so those legs are driven byte-for-byte as they were.

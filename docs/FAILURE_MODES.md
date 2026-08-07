@@ -28,6 +28,385 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
+
+**Found offline**, migrating the interiors to model-based navigation
+(docs/NAVIGATION.md "Interiors"), and it looked at first like the extraction
+disagreeing with 37 recordings about where the toon can stand. It is not: the
+region is correct, and the thing it exposes is that today's Toon HQ approach
+leg completes on a coincidence. Written up in full because the first reading
+was wrong and the evidence that overturned it is the interesting part.
+
+**Shipped on the user's call, 2026-08-07**, with the live test outstanding —
+`data/world/toonhq.json` is written and Toon HQ drives on the field like every
+other interior. What to watch is at the bottom.
+
+`phase_3.5/models/modules/HQ_interior.bam` models the officers' desk as a
+**19x19 hole in the floor** — the `floor collisions` polygons at z = -5 cover
+x -30..20 / y -2.9..21 and x -30..20 / y 39..63.1 and the two side strips, and
+nothing at all covers x -15..4 / y 21..39 — ringed by four
+`counter_collisions` polygons running z -5.62..15. So the extraction, reading
+the game's own data exactly as it reads a street, puts the nearest standable
+point at the desk's **south face, (-10, 20.5)**, with the four `npc_origin`
+nodes 4 to 15 units inside a solid.
+
+The recordings say otherwise, and they are not ambiguous:
+
+| | |
+|---|---|
+| recordings whose first indoor pose is this door's derived spawn, to 0.01 units | **33 of 37** |
+| distinct positions inside the counter ring | 73 |
+| ticks spent there | **51,036** |
+| where they sit | x -12.7..-10.0, y 21.1..25.1 |
+| what the ones carrying a height read | **z = -5.0**, the pit floor exactly |
+| the hand `npc` node somebody placed by standing there | (-11.17, 22.67), reached to **0.13 units** |
+
+Not FM-67 contamination: a mislabelled zone does not spawn on this door's own
+derived point in 33 separate sessions and then park in the same 3x4-unit
+patch.
+
+**The toon does not WALK in there, it is PLACED — and that reverses what the
+finding means.** Plotting the poses tick-weighted
+(`world_plots/hq_counter_zoom.png`) shows a hard stop at **y ~ 19.1**, which is
+the counter plane minus the toon radius, i.e. exactly where the extraction says
+walking ends — and then a *separate* cluster beside the officers with **no
+trail between the two**. Checked directly: over every recording, only **7**
+consecutive-tick steps ever land deep inside the desk from outside it, and each
+is a single-tick jump of **5.6 to 11.1 units** starting from a pose on the
+counter face:
+
+    (-12.45, 19.10) -> (-10.59, 25.12)   6.29 units in one tick
+    (-10.52, 18.88) -> (-11.75, 24.74)   5.99
+    (-12.17, 19.10) -> (-10.78, 24.54)   5.61
+
+35,463 of the deep ticks have a step size of 0 — the toon standing still once
+it is there. So **the extracted walking region is RIGHT**: the desk is solid,
+the toon presses into it at the counter face, and the GAME moves the toon
+beside the officer when the conversation starts. The hand `npc` node at
+(-11.17, 22.67) is a place somebody was only ever standing *because the game
+had put them there*.
+
+**What the risk is, now that it is shipped.**
+`FieldFollower` measures arrival as plain Euclidean distance to the goal. Today
+the goal is the hand node inside the desk, so the leg *cannot* report arrival by
+walking (the toon can get no closer than ~3.4 units against a 2.5 radius) — it
+reports arrival only after the game's placement lands the toon on the node.
+That accident is load-bearing: it means the leg completes exactly when the
+conversation has started.
+
+The derived goal (-10, 20.5) is reachable, so the 2.5-unit radius can complete
+the leg at **y ~ 18.0**, about a unit *before* the toon presses into the
+counter. If the trigger needs that press, APPROACHING hands to AT_NPC with no
+conversation started. What makes this cheap to TEST rather than dangerous is
+that the machinery pointed at exactly that symptom already exists:
+`_npc_is_silent` holds, the visit spends `max_npc_retries` (3) bumps — and a
+bump reverses and walks the toon straight back INTO the counter, so a retry may
+itself be what fires the trigger — and only then does the give-up clock
+escalate.
+
+**What is NOT the answer.** Dropping `counter_collisions` from the barriers was
+tried — it is why `INTERIOR_OPEN_COLLISIONS` exists, and it is right for the
+walls — and it does not help, because the floor hole is the real exclusion:
+with the ring gone the nearest standable point moves only from (-10, 19) to
+(-10, 20.5). Filling the hole from the recordings would be fitting geometry to
+telemetry, which is the one thing the extractor must not do. And the region
+itself needs no fixing at all — the jump evidence says it is correct.
+
+**What to watch on the live test**, and what to change if it fails: a Toon HQ
+visit that reaches `AT_NPC` and gets no task panel, with the console showing
+the bumps (`walking into the NPC again (1/3)`). That is this and nothing else —
+the drive itself is 4/4 in simulation and the spawn read is exact. The fix if
+it happens is an ARRIVAL change, not a region one: an interior leg whose
+business is a counter wants to complete when the toon is *pressed against it*,
+not when it is within 2.5 units of a point in front of it. A smaller
+`INTERIOR_ARRIVAL_RADIUS` for this leg, a drive-through-style hold into the
+goal, or an arrival test that watches for the game's own placement — any of
+them also removes the current dependence on a coincidence. If the visit works,
+the coincidence is simply gone and the counter trigger fires where the walk
+ends.
+
+## FM-83: FM-82's first live run — the book was asked, could not read, and the answer was escalated out from under — FIXED 2026-08-07
+
+**Seen:** two watched runs, `recordings/20260807-161643-flight` and
+`-162210-flight`. Both end identically: the toon walks into a **tunnel** on
+Punchline Place, arrives on **Barnacle Boulevard in Donald's Dock**, and the
+run escalates into a book reset with `current_area` still reading
+`punchlineplace / source=init` for all 369 RECOVER_DOOR ticks.
+
+FM-82's `IDENTIFY` phase *did* run — the book opens at `rec_258018093` and
+reaches the map page at `rec_258018625`, inside the recovery window. Two
+separate defects then threw the answer away.
+
+**(a) The template reader lost a confidently-read playground over its street.**
+`read_location_by_template` matched line 2 against all **twenty** streets at
+once, and at HUD size several are near-anagrams. On the pinned frame
+(`reference_ui/return_to_pg/fm83_donalds_dock_barnacle_boulevard.png`, plainly
+reading *Donald's Dock / Barnacle Boulevard*):
+
+| line | candidate | score |
+|---|---|---|
+| 1 | **Donald's Dock** | **0.7623** (runner-up 0.4531) |
+| 2, all 20 streets | Baritone Boulevard | 0.7110 (runner-up 0.6099) |
+| 2, Donald's Dock's 3 streets | **Barnacle Boulevard** | **0.6099** (runner-up 0.4133) |
+
+Baritone Boulevard belongs to Minnie's Melodyland, so the two lines
+"disagreed" and the reader returned **None** — the console's `location:
+templates could not read the map page (the reset path never runs OCR)`. A
+confident answer discarded for want of a second one.
+
+The fix is the rule the OCR path (`_snap_location`) has always had and this one
+never did: **read line 1 first and let the playground arbitrate the street**,
+restricting line 2 to that playground's own streets. The unrestricted pass
+stays as the fallback for a line 1 that does not resolve, where a street naming
+its playground is the only signal there is. And when only the playground
+resolves, a **playground-only** reading is returned rather than None —
+`bot_init.location_graph_key(strict=True)` refuses to turn that into a
+coordinate frame (hub or street is precisely what is unknown), but "which hood
+is this, and can the bot work here" is the question a lost toon most needs
+answered. Measured over every map page on disk: the Donald's Dock frame now
+reads correctly, the estate still refuses (it is in no vocabulary and must),
+and TTC playground / Silly Street / Punchline Place are unchanged.
+
+**(b) The door handler and the executor's wrong-door takeover raced, and the
+handler won by escalating.** `task_executor` takes a wrong door over and drives
+it as a visit nobody asked for (walk in, dwell, walk out — graphed routes both
+ways, which is why it is the reliable one), and it claims the tick while it
+does. The loop's `executor_handled` branch then skips the driving path
+entirely, so `DoorRecoveryHandler`'s turn command is never applied — the
+telemetry shows **`keys={'up': False, 'left': False, 'right': False}` on all
+369 ticks and the heading frozen at exactly 180.000** — while the handler's own
+8 s turn timeout ran anyway and fired `door recovery: 180 turn timed out`,
+escalating a working recovery into the ~40 s book reset. That is the user's
+"a wrong-door recovery went straight to back-to-pg", and it is why (a) mattered
+at all: the fall-through on a failed read went straight into the losing race.
+
+Fixed by making the two agree instead of race, in the order the evidence
+demands — **identify first, then choose the recovery**:
+
+* `DoorRecoveryHandler.zone_verdict` is published (`None` while asking, then
+  `DOOR` or `TUNNEL`), and `DOOR` is the default on every failure to find out,
+  which is what this handler always assumed.
+* The executor's takeover no longer fires on the RECOVER_DOOR entry edge. It
+  waits for `wrong_door_ready` (the verdict), so a tunnel — where there is no
+  building to visit and no doormat to walk back out of — is never taken over,
+  and the handler resolves that episode itself with `done(reset_graph=...)`.
+  The edge became a per-episode latch cleared where `_prev_state` is, since
+  once the takeover fires the executor is in INSIDE and `_step_run` is never
+  reached again.
+* On a `DOOR` verdict with a takeover configured, the handler enters
+  `HANDED_OVER`: BUSY for ever, **deliberately with no timeout of its own**.
+  The bound is the executor's — `indoor_visit`'s give-up clock escalates into
+  the same book reset — and a second clock racing it is the entire defect.
+
+**(c) The escape teleport was DEFERRED and never asked for again.** Found by
+the next watched run, `recordings/20260807-183913-flight`, where (a) and (b)
+both worked — `door recovery: the book says Donald's Dock / Barnacle Boulevard,
+not punchlineplace - a tunnel, not a door`, then `ACQUIRING -> RESET:
+requested: the reset landed where there is no graphed playground`. **31 ms
+later** the reset returned `handler_defer: the book icon is not in its corner`
+and the runner fell back to DRIVING — the identify read had just that moment
+shut the book and the corner icon was mid-animation.
+
+`request_reset` has nobody to re-arm it the way a detector's anomaly has
+`_defer_retry_at`, and the workable-area gate is edge-triggered on the area
+stamp, which had not changed. So the escape simply vanished. The run then drove
+against `punchlineplace` with `current_area` correctly reading
+`Donald's Dock / Barnacle Boulevard`, and **RECOVER_LOCALIZATION wiggled it
+from 56.6 to 77.8 to 100.8 units off the graph** — 47 units further away —
+before escalating into the reset it should have taken at once.
+
+Two fixes, the second more general:
+
+* The gate **retries its own ask** (`AREA_ESCAPE_RETRY_S`, 1.5 s) while the
+  area is still unworkable and no handler has the toon. Only the first ask
+  spends a `lost_survey_resets` unit: that budget counts journeys attempted,
+  and a deferred reset attempted none.
+* `LocalizationRecovery` takes a `relocated_fn` and **escalates on its first
+  tick** when the runner already knows the toon is not on this graph
+  (`navigate_mission.area_contradicts_graph`: an area from an OBSERVATION —
+  a book reading at INIT or from a reset's landing/identify — whose key is not
+  the leg's). The module rests on "the cheap explanation is an OCR misread, so
+  test it before the expensive one", and a positive relocation reading refutes
+  that premise; wiggling on top of it only moves the toon further from wherever
+  it will have to be replanned from. A `SOURCE_TRANSITION` area never
+  contradicts — that is the leg's own expectation written back, so it would be
+  the mission arguing with itself.
+
+**(d) A VISIT that entered a NEIGHBOURING door was driven as the real one.**
+Reported live, same day. A visit's door leg is **drive-through**, so
+`WrongInteriorDetector` exempts its black screen by construction — the intended
+entry and a neighbour's door are the same signal to it. And they stay the same
+signal *indoors*: a street's buildings share a handful of interior layouts, so
+a neighbouring door drops the toon on the same spawn in the same graph, and
+`indoor_visit.match_interior` names it happily. It is answering *which layout*,
+and no answer to that names a building. The visit then walked to an NPC that is
+not the one the card asked for and acked.
+
+**Position inside cannot answer this — the layouts are identical by design.**
+The only place the two differ is which door the toon was standing at when it
+crossed, which is ordinary street geometry the graph already holds. So
+`task_missions.wrong_door_reason` compares the last pose read *before* the
+blackout (the entry loses the coordinates) against every door on the street,
+and `task_executor` turns a mismatch into the existing `wrong_door=True` visit
+— walk in, dwell, walk out, **do not ack**.
+
+**The table is the EXTRACTED world, and the first two attempts at it were both
+wrong.** First it read the hand graph through the wrong keys — graphs.json
+stores a node's position as `x`/`y` while the loaded networkx graph stores a
+single `pos` tuple, so `data["x"]` was None on every node, the filter dropped
+all of them, and the table came back **empty**. Not a crash: a silent no-op
+that answered "no mistake" for every door in the game, and every unit test
+still passed because they all used a hand-made table and none touched a loaded
+graph.
+
+Then the hand graph turned out to be the wrong source outright
+(`task_resolver.world_door_points`):
+
+* **Completeness.** On the streets the two agree exactly (30/23/43), but the
+  TTC playground has **9** extracted doors against the hand graph's **2** — and
+  the seven the graph never recorded (Library, School House, Bank, Clothing
+  Shop, Pet Shop, Toon Hall) are precisely the ones a playground VISIT now
+  routes to. A check reading the graph cannot see a toon standing at any of
+  them.
+* **Agreement.** Where both know a door they disagree by up to **7.1 units**
+  (loopylane), a large fraction of the margin the question turns on.
+* **Named doors are not all the doors.** Five per TTC street carry no building
+  name; `_world_doors` filters those out, so the check reads its own accessor.
+  A nameless door is still a door the toon can walk into.
+
+So the target is the `door_point` (the extracted approach) rather than the
+graph node, `TaskMissionPlan` carries it, and everything compares points from
+one table. Confirmed against real resolves: *Bottled Cans* on Loopy Lane comes
+back `node=32, point=(-380.0, 37.0)`, and the *Toontown Library* comes back
+`node=None, point=(60.69, -29.18)` — a door the check now covers and the graph
+never knew. Regression tests assert the table has 9 doors on TTC and 30/23/43
+on the streets, that no extracted door can accuse itself anywhere, and that a
+toon at the School House while the task named the Library is caught.
+
+`WRONG_DOOR_MARGIN` (6.0) is measured, not chosen. Over all 160 graphed door
+nodes the tightest nearest-neighbour pair anywhere is **15.1 units** (Loopy
+Lane; p05 22.4, median 41.8), so on the worst pair in the game the margin needs
+the toon 3 units past the midpoint — about 4.5 units from the neighbour's door,
+i.e. standing at it. The legitimate case cannot reach that: a street leg
+arrives within 7.0 units of its node, and a toon 7 units off *toward* the
+neighbour on that same tightest pair still has the target 7.0 away against the
+neighbour's 8.1, a difference of 1.1. A regression test asserts that no door in
+`graphs.json` can accuse itself. Silence is the default for every kind of
+not-knowing — no checker, no pre-blackout pose, no door node, a raise — because
+a false positive turns a real visit into a walk in and straight back out, which
+costs the task, while a false negative costs one round trip and the book still
+refuses to tick the card.
+
+**Verified:** 125 new unit tests, including one that drives the real pinned
+frame through reader → graph key → verdict with no stubs between and asserts
+`TUNNEL`. **Still not live** — the next watched run is the same deliberate walk
+into a tunnel; look for `the book says Donald's Dock / Barnacle Boulevard, not
+punchlineplace - a tunnel, not a door`, then the escape surviving the defer and
+taking the FM-66 estate route, since Back to Playground from Barnacle Boulevard
+lands in Donald's Dock, which is ungraphed.
+
+## FM-82: the reset never looked where it landed, so a tunnel could make the run believe a zone it was not in — FIXED 2026-08-07
+
+**Seen:** reported by the user, 2026-08-07. A toon walks into a **tunnel**
+while driving a leg that is not a drive-through one; the tunnel's black screen
+is indistinguishable from a shop door's, so `WrongInteriorDetector` fires
+`WRONG_INTERIOR`, `DoorRecoveryHandler` turns 180 and walks forward expecting a
+doormat, and when that does not bring the toon back it escalates into a book
+reset. The reset then teleports the toon "back to the playground" — and nobody
+in the process ever finds out which playground that was.
+
+**The bot has exactly one sensor for "which zone is this": the Shticker book's
+map page.** It was consulted in two places — the INIT survey, and the start of
+a reset — and in neither of them after the toon had been moved by something the
+plan did not choose. Everything else that wrote `CurrentArea` wrote an
+*expectation*: `_advance(via_transition=True)` adopts the graph of the leg the
+mission was routing to, which is the zone on the far side of the tunnel the
+plan picked, not the one the toon walked into.
+
+The reset's own belief was an inference too, and this is the sharp half.
+`BookResetMachine` read the location at its READ stage, *before* clicking Back
+to Playground, and `_finish_back` ended the machine at the instant the teleport
+blackout began (docs/BOOK_RESET.md's own known-gaps list said so: "we confirm
+the teleport *starts*"). `BookResetHandler._resolve_playground_graph` then
+mapped that pre-teleport reading's PLAYGROUND to a graph key, on the rule
+*"Back to Playground goes to the playground of the zone you are in"*.
+
+That rule holds for an ordinary graphed street and fails in the two cases a
+reset is usually escaping:
+
+* **The Go Home detour** (FM-66) is taken *precisely because* the rule does not
+  hold — Back to Playground in an unusable zone lands the toon where it already
+  stands, so the machine goes to the estate and resets from there, deliberately
+  ending somewhere the pre-teleport reading does not name. The READ stage keeps
+  the pre-detour reading whenever it resolved, so the reported landing was the
+  zone that was **fled**.
+* **A zone nobody planned.** With the belief already wrong, the pre-teleport
+  reading is a surprise, and inferring a destination from a surprise compounds
+  it. Worse, when the location did not read at all, `_reset_landing_fallback`
+  answered with `playground_of(current_area.graph_key)` — i.e. it re-derived
+  the landing from the very belief that was wrong.
+
+A wrong area here is silent and terminal: the planner reads the position as far
+off-graph, `PLAN_FAILED` fires every tick, `RECOVER_LOCALIZATION` spends its two
+attempts and escalates into another reset, which lands in the same place and
+believes the same thing. Nothing in the process re-opened the map page —
+`auto_pilot` does a full SURVEY once and every later lap is a tasks-only
+REFRESH — so the belief stood for the rest of the run.
+
+**Fixed, in four parts.**
+
+1. **The reset reads the map page on the far side.** `BookResetMachine` gained
+   a landing pass (LAND_LOAD → OPEN → MAP_TAB → READ → LAND_CLOSE) that waits
+   out the teleport, re-opens the book over the DESTINATION, reads "You are
+   in:" and shuts the book again; the reading is reported as
+   `BookResetResult.landing` and the handler prefers it over the prediction.
+   The user confirmed the precondition live: after a Back to Playground the
+   book behaves normally and the map page works exactly as it always does.
+   Bounded (`LANDING_BUDGET_S` 30 s) and **never fatal** — the teleport has
+   already succeeded by then, so every failure inside the pass finishes
+   successfully with `landing=None` and the caller falls back to the old
+   prediction. No fixed settle after the blackout: the OPEN stage's FM-43
+   corner guard is a better one, because it waits for positive evidence that
+   the game will serve the book rather than for a duration somebody guessed.
+2. **The two readings are resolved by different rules**, and getting this
+   backwards would be worse than having no landing read at all. An OBSERVED
+   landing says where the toon IS, so it resolves street-first
+   (`bot_init.location_graph_key`, shared with INIT so a map page means the
+   same thing whoever took it). A PREDICTED one names where the toon WAS, and
+   what happened next was a teleport to that zone's playground — so its street
+   half is discarded, or the runner would be handed `punchlineplace` for a toon
+   standing in the playground, which is FM-10 all over again.
+3. **A workable-area gate, with a loud end.** `task_missions.area_is_workable`
+   is the one answer to "can the run continue from here" (a graphed playground,
+   or a street with a tunnel back to one — graphed alone is not enough, since a
+   street with no way home is one a mission can reach the middle of and never
+   route out of). The live loop checks it on every newly OBSERVED area, and
+   answers a refusal with the FM-66 escape — Go Home, then reset from the
+   estate — on the same bounded budget the INIT survey path already used.
+   When that budget is spent, `auto_pilot.stand_down` parks the run with a
+   reason, which is the string the supervisor's stand-down watchdog matches.
+4. **Door recovery asks the book before it assumes a door.** A tunnel cannot be
+   read from *inside* — it is an animation, not a place — but it can be read
+   from either side, and inside a building the map page names the STREET the
+   building is on. So the reading discriminates: the same zone the runner
+   already believes means a door (turn 180 and walk out, unchanged), a
+   different one means a tunnel and reports `done(reset_graph=...)` — the
+   "recovered, but somewhere else" outcome the runner already knows how to act
+   on, so the toon replans from where it actually stands instead of being
+   teleported home to find out. Every way of NOT getting an answer falls
+   through to the old walk-out: walking back out of a door the toon really did
+   come through costs three seconds, and abandoning a real door recovery on a
+   failed read costs the leg.
+
+**Verified:** 32 new unit tests (`test_book_reset.TestLandingRead`,
+`TestHandlerPrefersTheLanding`, `test_door_recovery.IdentifyTheZoneTests`,
+`test_bot_init.LocationGraphKeyTests`, `test_task_missions.AreaIsWorkableTests`,
+`test_auto_pilot.StandDownTests`); the `FakeGame` double now models the
+destination the teleport arrives in rather than ending on a terminal black
+frame, so every existing machine test drives the landing pass too. **Not yet
+live** — the sequence is one book open on the far side of a teleport, and the
+first watched run should be a deliberate walk into a tunnel on a non-tunnel leg.
+
 ## FM-81: a won fight is RE-ENTERED two or three times, and every echo banks another defeat — OPEN 2026-08-06
 
 **Seen:** 2026-08-06, the first `--battle-ui v2` live run

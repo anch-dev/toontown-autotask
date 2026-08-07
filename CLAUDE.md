@@ -578,6 +578,62 @@ Perception → planning → keys, one tick at a time:
   pockets ARE connected at raster resolution, which is what the follower uses,
   and TTC's is the live-tested detour). `evaluate_field_nav` over TTC: 41/44
   simulated drives arrived before, 45/48 after.
+  **INTERIORS ARE EXTRACTED TOO** (2026-08-07, docs/NAVIGATION.md "Interiors").
+  A building's inside is one shipped `.bam` in its own local frame, which IS
+  the frame the F1 panel reads indoors, carrying the same floors and walls a
+  street does plus `door_origin` and `npc_origin_*` as named nodes — so the
+  hand interior graphs stop being the only source for any of it.
+  `extract_world.INTERIORS` writes `indoor0` / `indoor1` / `indoor2` /
+  `gagshop` / `petshop`, keyed on the graphs.json key, which is the whole
+  integration: `region_for_leg` keys on `leg.graph_name`, so the file existing
+  is what turns the room's legs onto the field. Three rules differ from a
+  street and each was measured: **the room is the component the SPAWN is in,
+  not the largest** — an interior's walls trace its perimeter while the floor
+  runs on past them, so `main_body` picks the wrong side of the wall for five
+  of seven shells; **`low_ground` is not computed**, since Toon HQ's sunken
+  middle is at z −5 and the pond waterline would call that room a lake; and
+  **two shells with the same door are one region, INTERSECTED** —
+  `toon_interior` and `toon_interior_2` are different rooms with identical
+  `door_origin`/`npc_origin_0`, so `match_interior` can never separate them and
+  only the intersection is true whichever one the toon is in (a union would
+  route through the other's wall; it costs 46.3 sq units at the edges and
+  nothing on the walk). The three labels ride in a `labels` map keyed on
+  `graph_io`'s own vocabulary, and `_target_point` prefers them exactly as it
+  prefers an extracted door approach. **`expected-spawn` is a FIXED OFFSET from
+  the door and it is the strongest number here**: fitted on the three recorded
+  spawn nodes (worst residual 0.033 units) and then confirmed where it was not
+  fitted — the first indoor pose of a visit is the derived spawn to **0.01
+  units** over every recording on disk, including `toonhq` and `gagshop`, which
+  never recorded a spawn node at all and fall back to their doormat 8.5 and 2.4
+  units away. **It does NOT tighten `match_interior` and cannot**: a spawn is a
+  fixed offset from a door origin, so the gap between two spawns is the gap
+  between two doors, which is the game's — the closest unnamed pair goes 4.194
+  → 4.14, i.e. the read-error budget is 1.07 units where it was 1.10. What it
+  buys is accuracy and coverage, not separation. It also made
+  `graph_io.named_interiors` load-bearing to the decimal: the gag shop and
+  `toon_interior` share a `door_origin`, so their spawns are the SAME POINT and
+  only the named-door exclusion keeps NPC buildings identifiable — which is why
+  `extract_world` prints the separation table every run. Recall against every
+  recorded indoor pose is 99.2 / 92.3 / 98.8 / 99.7% and `evaluate_field_nav`
+  drives 20/20, both directions, at the leg's own 2.5-unit radius. **Toon HQ's
+  desk is FM-84 and the region turned out to be RIGHT**: `HQ_interior` models
+  the officers' counter as a 19x19 hole in the floor ringed by
+  `counter_collisions`, and the recorded walking poses stop dead at y ≈ 19.1,
+  which is that plane less the toon radius — while the 51 036 ticks INSIDE the
+  ring arrive by a **single-tick jump of 5.6-11.1 units** (7 such steps on
+  disk, every one starting on the counter face), i.e. the game PLACES the toon
+  beside the officer when the conversation starts, and the hand `npc` node at
+  (−11.17, 22.67) is a spot no walk can reach. What is left is an ARRIVAL
+  question and it is the one thing to watch live: the old goal was unreachable,
+  so the leg completed only on the placement — which meant it finished exactly
+  when the conversation had started — while the derived goal is reachable and
+  the 2.5-unit radius can complete the walk about a unit before the toon
+  presses into the counter. Shipped on the user's call 2026-08-07. **None of
+  this has been driven live**, the hand graphs
+  are untouched, and a leg still needs its graph entry — `apply_mission`, the
+  door guard in `steer_leg` and the visualizer all reach for
+  `nav.graphs[leg.graph_name]`, so an interior with a region and no graph
+  cannot be routed yet.
   **A second playground is a `ZONES` entry and a re-run** — `donaldsdock` is
   extracted and passes every zone-generic test, all 5 doors named. Nothing
   routes there: `street_playgrounds`/`supported_streets` still read
@@ -670,7 +726,73 @@ Perception → planning → keys, one tick at a time:
   guarantees an exit; the separate exit-unconfirmed retry keeps its own
   deliberate "once", since that path says the fight reported a win the screen
   has not caught up with, which one fresh look settles); `ttbot/recovery/door_recovery.py`
-  (wrong shop door → 180° turn → walk out → reacquire); `ttbot/recovery/watchdogs.py`
+  (wrong shop door → 180° turn → walk out → reacquire.
+  **A DOOR AND A TUNNEL ARE THE SAME BLACK SCREEN**, and this module used to
+  assume every one of them was a door — so a tunnel walked into by accident got
+  "turn round and walk out" asked to undo a JOURNEY rather than a doorway, and
+  when it could not, the escalation spent a whole book reset on a toon whose
+  only real problem was that nobody knew where it was. The discriminator is the
+  BOOK, the one thing in the bot that observes which zone this is: it cannot be
+  opened mid-tunnel (a tunnel is an animation, not a place) but it opens fine on
+  either side, and inside a building it names the STREET the building is on. So
+  the new `IDENTIFY` phase — `BookResetMachine(read_only=True)`, injected, so
+  this module keeps its light imports and with nothing wired behaves exactly as
+  before — reads the map page and compares: the zone the runner already believes
+  means a DOOR and the walk-out proceeds unchanged; a different one means a
+  TUNNEL and reports `done(reset_graph=...)`, the "recovered, but somewhere
+  else" outcome the runner already acts on, so the toon replans from where it
+  actually stands rather than being teleported home to find out. **Every way of
+  NOT getting an answer falls through to the walk-out** — a book that will not
+  open, a page that will not read, a reader that raises — because walking back
+  out of a door the toon really did come through costs three seconds and
+  abandoning a real door recovery costs the leg. The entry heading is captured
+  BEFORE the book goes up and IDENTIFY holds the toon still, or the 180 would be
+  measured from a pose the toon has left. A `DEFER` from the machine is turned
+  into BUSY here and never propagated: the runner would hand the tick back to
+  DRIVING, which would drive the toon further into wherever it is.
+  **IDENTIFY RUNS BEFORE ANYBODY COMMITS, and that ordering is the fix**
+  (FM-83, live 2026-08-07): `task_executor` also answers a wrong door — as a
+  visit nobody asked for, walk in / dwell / walk out on graphed routes — and it
+  CLAIMS THE TICK while it does, so the loop's `executor_handled` branch skips
+  the driving path and this handler's turn command is never applied. Measured:
+  `keys={'up': False, 'left': False, 'right': False}` on all **369**
+  RECOVER_DOOR ticks with the heading frozen at exactly 180.000, while the 8 s
+  turn timeout ran anyway and escalated a working recovery into the ~40 s book
+  reset. So the verdict is PUBLISHED (`zone_verdict`), the executor's takeover
+  waits for it (`wrong_door_ready` — a tunnel is never taken over, since there
+  is no building to visit and no doormat to walk out of), and on a DOOR verdict
+  this handler enters `HANDED_OVER`: BUSY for ever with **no timeout of its
+  own**, because the bound is the executor's give-up clock and a second clock
+  racing it is the whole defect. The takeover's entry edge became a per-episode
+  latch cleared where `_prev_state` is — once it fires the executor is in
+  INSIDE and `_step_run` is never reached again.
+  **AND A VISIT'S OWN DOOR IS EXEMPT FROM ALL OF IT** — its door leg is
+  drive-through, so `WrongInteriorDetector` never sees the entry, and the
+  intended door and a NEIGHBOUR'S are the same signal indoors too: the street's
+  buildings share a handful of layouts, so both drop the toon on the same spawn
+  in the same graph and `match_interior` names it happily. It is answering
+  *which layout*, and no answer to that names a building — so the visit walked
+  to the wrong NPC and acked. Position inside cannot fix this; the only place
+  the two differ is WHICH DOOR the toon stood at when it crossed.
+  `task_missions.wrong_door_reason` compares the last pose read BEFORE the
+  blackout (the entry loses the coordinates) against every door in the zone,
+  and a mismatch becomes the existing `wrong_door=True` visit — walk in, dwell,
+  walk out, do not ack. **The table is the EXTRACTED world and the hand graph
+  may not contribute a point to it** (`task_resolver.world_door_points`): the
+  streets agree 30/23/43, but the TTC playground has **9** extracted doors
+  against the graph's **2**, and the seven it never recorded are exactly the
+  ones a playground VISIT now routes to; where both know a door they disagree
+  by up to **7.1 units**; and `_world_doors`' named-only filter drops the 5
+  nameless doors per street, which a toon can walk into just the same. So the
+  target is the `door_point` (the extracted approach), `TaskMissionPlan`
+  carries it, and one table answers everything. `WRONG_DOOR_MARGIN` 6.0 is
+  MEASURED against that table: the tightest pair anywhere is **18.3 units**
+  (Donald's Dock) and **26.0** on every TTC street, so the margin needs the
+  toon 3 units past the midpoint — standing on the neighbour's doormat —
+  while a leg arriving 7.0 units off toward it differs by only 4.3. Silence is the default for every kind of
+  not-knowing, because a false positive costs the task and a false negative
+  costs one round trip the book will not tick);
+  `ttbot/recovery/watchdogs.py`
   (coords-lost → RESET, laff-floor-10 → RECOVER_LAFF, stall → RECOVER_STUCK.
   `StallDetector` may
   only count evidence the toon really is or is not getting anywhere, and net
@@ -732,6 +854,48 @@ Perception → planning → keys, one tick at a time:
   stand the whole run down for a condition that was always going to clear. Its
   `heal_budget_s` is the honest end for the case nothing here fixes: a toon
   parked on a STREET between tasks, where nothing drives it home);
+  **A COMPLETED RESET NOW READS WHERE IT LANDED** (FM-82, 2026-08-07): the
+  blackout proves a teleport STARTED and nothing else, and the destination used
+  to be inferred from the map page read BEFORE the button was clicked, on the
+  rule "Back to Playground goes to the playground of the zone you are in".
+  That rule holds for a graphed street and fails in the two cases a reset is
+  usually escaping — the **Go Home detour** is taken PRECISELY because it does
+  not hold (FM-66), so the reported landing was the zone that was FLED; and a
+  toon that arrived somewhere nobody planned was never where the runner thought
+  it was, so the reading is a surprise and inferring from a surprise compounds
+  it. `BookResetMachine` continues past the blackout into a **landing pass**
+  (`LAND_LOAD -> OPEN -> MAP_TAB -> READ -> LAND_CLOSE`): wait for the
+  destination to draw, re-open the book over it, read "You are in:" again, shut
+  the book. The user confirmed the precondition live — after a Back to
+  Playground the book behaves normally and the map page works as it always
+  does. Reported as `BookResetResult.landing` beside the pre-teleport
+  `location`, and the handler prefers it. **The two are resolved by different
+  rules and getting that backwards is worse than not reading at all**: an
+  OBSERVED landing says where the toon IS, so it resolves STREET-first
+  (`bot_init.location_graph_key`, shared with INIT so a map page means the same
+  thing whoever took it), while a PREDICTED one names where the toon WAS and
+  what happened next was a teleport off it — resolving
+  `Toontown Central / Punchline Place` street-first there hands the runner the
+  street graph for a toon standing in the playground, which is FM-10 again.
+  **The pass is bounded (30 s) and NEVER fatal**: the teleport has already
+  succeeded, so every failure inside it finishes successfully with
+  `landing=None` and the caller falls back to the old prediction — reporting
+  failure would send the runner into `_fail("reset failed")` over an optional
+  extra. No fixed settle after the blackout either: OPEN's FM-43 corner guard
+  is a better one, because it waits for POSITIVE evidence the game will serve
+  the book instead of for a duration somebody guessed. `read_only=True` is the
+  same machine with the button left unclicked, for a caller that needs to know
+  where it is without being teleported to find out.
+  **`task_missions.area_is_workable` is the one answer to "can the run continue
+  from here"** — a graphed playground, or a street with a tunnel back to one;
+  graphed alone is not enough, since a street with no way home is one a mission
+  can reach the middle of and never route out of. The loop checks it on every
+  newly OBSERVED area (`_check_area_is_workable`, edge-triggered on the area's
+  `since` stamp) and answers a refusal with the FM-66 escape on the SAME
+  bounded budget the INIT survey path uses — one question however it was asked,
+  and two budgets would let a run alternate between them for ever. When that is
+  spent, `auto_pilot.stand_down` parks with a reason, which is the string the
+  supervisor's stand-down watchdog matches;
   `ttbot/recovery/book_reset.py`
   (Shticker book: open → map page → read "You are in:" location → Back to
   Playground; the universal reset AND a ground-truth location sensor;
@@ -755,10 +919,27 @@ Perception → planning → keys, one tick at a time:
   `recordings/` (12) the truth now wins on all of them and the four estate boxes
   — which are in no vocabulary and MUST refuse — top out at 0.453 against a 0.60
   accept; the "You are in:" line is weaker —
-  every candidate shares the prefix — so it is prefix-cropped and only
-  decisive when line 2 reads "Playground"; any miss or disagreement REFUSES
-  rather than guessing, because a wrong playground teleports the reset the
-  wrong way. **Where the refusal lands differs by caller**: the location-first
+  every candidate shares the prefix — so it is prefix-cropped.
+  **THE PLAYGROUND LINE ARBITRATES THE STREET LINE, and reading it second cost
+  whole zones** (FM-83, live 2026-08-07): line 2 was matched against all twenty
+  streets at once, and at HUD size several are near-anagrams, so a map page
+  plainly reading *Donald's Dock / Barnacle Boulevard* scored **"Baritone
+  Boulevard" 0.7110** over the truth's 0.6099 — a Minnie's Melodyland street,
+  so the two lines "disagreed" and the whole reading was refused, with line 1
+  having read `Donald's Dock` at **0.7623** against a 0.4531 runner-up. A
+  confident answer discarded for want of a second one, and the console said
+  only `templates could not read the map page`. Line 1 is now read FIRST and
+  restricts line 2 to that playground's own three streets, where the truth
+  wins at 0.6099 with a 0.197 margin — the rule `_snap_location` (the OCR path)
+  always had and this one never did; the unrestricted pass survives as the
+  fallback for a line 1 that does not resolve, where a street naming its
+  playground is the only signal there is. A line 2 that still refuses now
+  yields a **playground-only** reading rather than None, and
+  `bot_init.location_graph_key(strict=True)` refuses to turn that into a
+  coordinate frame — hub or street is exactly what is unknown — while the
+  workable-area gate can still act on it. Any genuine disagreement still
+  REFUSES rather than guessing, because a wrong playground teleports the reset
+  the wrong way. **Where the refusal lands differs by caller**: the location-first
   readers (`survey_book`/INIT, the CLI) fall back to PaddleOCR, but the
   RESET flow itself (`_read_location`: the machine's READ stage, the blocking
   reset, `read_location_via_book`) passes `use_default_ocr=False` and never
@@ -1336,6 +1517,23 @@ Perception → planning → keys, one tick at a time:
   → LEAVING → EXITED (tab ×3, completing the 8-cycle). The camera keys go
   through `street_runtime.tap_key`, NOT the `KeyController`: that gates on "may
   the bot drive", which is deliberately OFF on exactly the ticks this fires.
+  **`--no-tab` turns the whole cycle off, at BOTH ends together** (2026-08-07;
+  tabbing is on its way out and this is the flag that measures what it costs).
+  The failure mode of a camera cycle is a HALF-WALKED one — a run that sends
+  five and dies owes three, a press dropped into a load screen leaves the angle
+  one step out, and the exit's restore then lands somewhere else again — so the
+  flag is read ONCE, in `IndoorVisit.__init__` (`camera=False`), which suppresses
+  `CAMERA_IN`, suppresses `CAMERA_OUT` and, the half that is easy to miss, makes
+  `camera_owed` False for the whole visit, so the reset teardown
+  (`task_executor._camera_owed` → `_camera_restore_tap`) has no debt to pay
+  back either. `RestockTrip(camera=...)` and `TaskExecutor(indoor_camera=...)`
+  thread it from `args.tab`; there is no other Tab press in the bot. What it
+  COSTS is exactly what the presses buy: LOCATING identifies the interior off
+  the default angle, which reads the F1 panel less well, and the two closest
+  layouts are 4.2 units apart (`spawn_margin` leaves 1.1 units of read error) —
+  so a `--no-tab` run that starts refusing spawns is telling you the number,
+  not failing at something else. The ENTERING settle is KEPT: it waits out the
+  loading screen, which LOCATING needs whether or not a key follows it.
   **Which building this is comes from the toon's spawn point.** A playground
   door names its interior outright (`interior:` on the door node); an NPC
   building cannot, because a street's buildings share a handful of layouts
@@ -1355,11 +1553,19 @@ Perception → planning → keys, one tick at a time:
   Every give-up route says so on the CONSOLE — `phase_changed` + the read pose
   in the reason + the candidate table logged on the way in — because they raise
   no action, and a bot that stops driving without a reason reads as a hang.
-  Interiors a door NAMES are kept out of the unnamed pool:
-  the gag shop's doormat is 2.6 units from indoor0's spawn. It is all graph data
+  Interiors a door NAMES are kept out of the unnamed pool: the gag shop's
+  doormat is 2.6 units from indoor0's spawn — and on the EXTRACTED spawns it is
+  **0.00**, the two shells sharing a `door_origin`, so that exclusion is now the
+  only thing holding NPC-building identification up rather than a nicety. Which
+  interiors a door could lead to is graph data
   (`graph_io.interior_candidates` / `interior_problems`, docs/GRAPH_SCHEMA.md
   "Interior graphs"), so graphing a building's inside enables it with no code
-  change, and a half-graphed one is refused with a reason rather than driven.
+  change, and a half-graphed one is refused with a reason rather than driven;
+  the SPAWN each candidate is matched against comes from the extracted model
+  (`task_missions.world_interior_spawns`, 2026-08-07), which is the landing
+  point to 0.01 units and exists for the two interiors the graph never gave one.
+  A key with no extracted world keeps the graph's, so the overlay can only add
+  precision and never removes a candidate.
   **How "the conversation is over" is known: the UI is READ** (2026-07-29,
   `ttbot/indoor/npc_interaction.py`). It used to be the F1 coordinate panel — every NPC UI
   covers the readout, so the readout returning IS the close — and that claim was
@@ -2014,8 +2220,37 @@ Perception → planning → keys, one tick at a time:
   `window.select_option` + `request_start`). No new FSM state, nothing new that
   touches the game: a lap is INIT → pick → START, and a finished task re-reads
   the ToonTasks page and starts the next one. It is **the default** unless the
-  run asked for something else — `--idle`, `--inject-task` or a named
-  `--mission` each opt out, `--no-auto` forces it off (`auto_requested`);
+  run asked for something else — `--idle`, a named `--mission` or
+  `--task-mission` each opt out, `--no-auto` forces it off (`auto_requested`);
+  **`--inject-task` does NOT opt out, and its doing so was the whole of
+  "injection does not work"** (2026-08-07): auto off never turned the
+  PLACEHOLDER MISSION off, and the injected provider is polled in IDLE only
+  (`_idle_tick`), so a bare `--inject-task` run drove `loopylane-danger-loop`
+  from tick zero and never asked for the card — including the `_run` line
+  inside `scenarios/inject_10_cogs_punchline.json`. Everything downstream was
+  already built for the pair (`auto_pilot.is_injected` prefers an injected card
+  over the book's, which could only ever fire with both flags given). An
+  injected run now parks in IDLE — `start_idle` takes it too, so `--no-auto`
+  waits for the buttons instead of driving the loop — and `--idle
+  --inject-task` is still the two-stage confirm. `--restock-gags` is read by
+  the START gate ALONE, so `--task-mission` and `--no-visualization` cannot
+  honour it and now say so at startup rather than driving past the shop.
+  **And the other half of "injection does nothing" was that a bad path is
+  INVISIBLE**: `ScriptedTaskProvider` watches a path, so a file that is not
+  there loads nothing, the picker offers the book's tasks instead, and the run
+  looks like one that ignored the flag — `--inject-task
+  inject_10_cogs_punchline.json` from the repo root, for a file in
+  `scenarios/`, printed not one word. The path is now READ AT STARTUP (by
+  `tasks_from_document` directly, never through the provider, whose reload
+  RENAMES a file it cannot parse) and a missing or unparseable one is a
+  `parser.error`; an empty document only warns, being how a run is armed for a
+  drop later. Every reload logs its count, its failure, or the `.consumed`
+  rename — which renames the user's own file, a checked-in scenario included,
+  so the same command a second time finds nothing there. And an **unknown key
+  is named** (`scripted_tasks.unknown_keys`): the schema is closed and drops
+  them, so `"level": 3` beside a `count` looks exactly like the `min_level`
+  that was meant and the hunt carries no floor at all; `_about` / `_run` are
+  the comment convention and are exempt;
   it needs the dashboard, since the task pipeline has always been built out of
   dashboard callbacks. It acts only when the bot is idle AND quiet, which is
   what makes a decision taken on last tick's state safe.

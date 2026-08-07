@@ -135,6 +135,35 @@ def plot(key, world_dir=None, with_graph=True, with_poses=True, out_dir=None):
                     (t["x"], t["y"]), fontsize=9, color="#007070", weight="bold",
                     xytext=(6, 6), textcoords="offset points", zorder=10)
 
+    # An INTERIOR has no doors and no tunnels; what it has is the three
+    # labelled points every indoor leg steers at, plus the NPC origins they are
+    # derived from.  Drawing the origin AND its stand point with the step
+    # between them is the whole picture: the origin is where the art is and the
+    # stand point is where the toon can be, and the gap is the counter.
+    labels = world.get("labels") or {}
+    for name, point in sorted(labels.items()):
+        colour = {"npc": "#b000b0", "exit": "#e07000"}.get(name, "#0070d0")
+        ax.plot(point[0], point[1], "o", color=colour, ms=10,
+                markeredgecolor="k", markeredgewidth=0.5, zorder=9)
+        ax.annotate(name, (point[0], point[1]), fontsize=10, color=colour,
+                    weight="bold", xytext=(7, 5), textcoords="offset points",
+                    zorder=10)
+    for npc in world.get("npcs") or ():
+        ox, oy = npc["origin"][0], npc["origin"][1]
+        ax.plot(ox, oy, "x", color="#b000b0", ms=9, markeredgewidth=1.6, zorder=9)
+        if npc.get("stand"):
+            ax.plot([ox, npc["stand"][0]], [oy, npc["stand"][1]], ":",
+                    color="#b000b0", lw=1.2, zorder=8)
+    for door in world.get("door_origins") or ():
+        ax.plot(door["x"], door["y"], "x", color="#e07000", ms=9,
+                markeredgewidth=1.6, zorder=9)
+    if labels:
+        ax.plot([], [], "o", color="#b000b0", ms=9,
+                label=f"derived label ({len(labels)})")
+        ax.plot([], [], "x", color="#b000b0", ms=9, markeredgewidth=1.6,
+                label=f"model origin ({len(world.get('npcs') or ())} npc, "
+                      f"{len(world.get('door_origins') or ())} door)")
+
     ax.plot([], [], "*", color="#e07000", ms=11, label=f"door ({len(world['doors'])})")
     ax.plot([], [], "s", color="#00a0a0", ms=9, label=f"tunnel ({len(world['tunnels'])})")
     if world["obstacles"]:

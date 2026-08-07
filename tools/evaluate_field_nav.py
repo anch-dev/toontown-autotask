@@ -84,6 +84,19 @@ def evaluate(key, limit_pairs=None, verbose=True):
     region = load_region(key)
     if region is None:
         return None
+    if region.labels:
+        # An INTERIOR: no doors and no tunnels, three labelled points, and the
+        # only drives that exist are the two the visit actually makes -- the
+        # doormat to the NPC and back.  Both directions, because the exit leg
+        # is not the approach reversed: it is seeded at a point 1.5 units
+        # inside a doorway, which is the tightest goal in the building.
+        # ARRIVAL here is the simulator's own 8 units, deliberately looser than
+        # the leg's ``INTERIOR_ARRIVAL_RADIUS``; what this answers is whether
+        # the field REACHES, and the leg's radius is checked by the tests.
+        goals = [(name, name, point) for name, point in sorted(region.labels.items())
+                 if name != "expected-spawn"]
+        starts = [(name, name, point) for name, point in sorted(region.labels.items())]
+        return _evaluate_pairs(key, region, goals, starts, None, limit_pairs, verbose)
     goals = [("tunnel", t.label or f"{t.dest_hood}/{t.dest_zone}", t.approach)
              for t in region.tunnels]
     # ``building`` is None for a building the game gives no name -- not every
@@ -92,7 +105,11 @@ def evaluate(key, limit_pairs=None, verbose=True):
               for d in region.doors]
     starts += [("tunnel", t.label or "?", t.approach) for t in region.tunnels]
 
-    planner = graph_planner_for(key)
+    return _evaluate_pairs(key, region, goals, starts, graph_planner_for(key),
+                           limit_pairs, verbose)
+
+
+def _evaluate_pairs(key, region, goals, starts, planner, limit_pairs, verbose):
     results, failures = [], []
     off_graph = 0
     pairs = 0

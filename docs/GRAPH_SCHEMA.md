@@ -3,12 +3,21 @@
 > **Scope since 2026-08-06.** `graphs.json` is no longer where an outdoor route
 > comes from — model-based navigation plans over the game's own collision
 > geometry (docs/NAVIGATION.md). Everything in this file is still live and still
-> maintained, for the four jobs the extracted world cannot do: **interiors**
-> (`expected-spawn` and NPC nodes, which no data source gives), **ponds**
+> maintained, for the jobs the extracted world cannot do: **ponds**
 > (`fishing*` + `fisherman`), the **playground/street topology**
 > `street_playgrounds` and `_return_leg` read, and the **per-leg fallback** for
 > any zone with no extracted world. Door nodes still matter too: where both
 > sources know a door, the leg target resolves to the graph NODE.
+>
+> **Interiors moved on 2026-08-07 and this file has not caught up in one
+> place**: `expected-spawn` and the NPC stand point ARE derivable after all —
+> from the shipped interior model's own `door_origin` and `npc_origin_*` nodes,
+> in the frame the F1 panel reads (docs/NAVIGATION.md "Interiors"). The
+> extracted room is what `indoor0/1/2` and `gagshop` now steer over, and the
+> extracted spawn is what `match_interior` matches against. An interior graph is
+> still REQUIRED — it is what a leg target resolves against, and nothing can
+> build a leg for a zone with no graph entry — so everything below still holds;
+> what has changed is that its coordinates are no longer the authority.
 >
 > What this changes in practice: corridor `width` and node `area_size` no longer
 > shape an outdoor route (the field's clearance cost does), and hand-graphing a
@@ -93,6 +102,20 @@ Two shapes, and `graph_io.interior_candidates` returns both as
   door names and that recorded a real `expected-spawn`, and
   `indoor_visit.match_interior` picks the nearest to the toon's first indoor
   pose.
+
+**The spawn POINT now comes from the model** (2026-08-07,
+`task_missions.world_interior_spawns`): the candidate LIST is still this
+graph's answer, but each spawn is replaced by the extracted world's where one
+exists — `door_origin` plus a fixed offset, which is where the toon lands to
+0.01 units over every recording on disk. A key with no extracted world keeps
+the graph's, so the overlay can only add precision.
+
+**And the named/unnamed split above became load-bearing to the decimal.** The
+gag shop and `toon_interior` share a `door_origin`, so their derived spawns are
+the SAME POINT — `graph_io.named_interiors` keeping a named interior out of the
+matcher's pool is the only reason that is harmless. The closest UNNAMED pair is
+4.14 units against `DEFAULT_SPAWN_MARGIN` 2.0; `tools/extract_world` prints
+both numbers on every run.
 
 Interiors a door names are deliberately kept OUT of the unnamed pool: the gag
 shop's doormat is 2.6 units from `indoor0`'s spawn, which no matcher could

@@ -144,7 +144,7 @@ class WalkableRegion:
 
     def __init__(self, key, polygons, bounds, cell=DEFAULT_CELL,
                  doors=(), tunnels=(), obstacles=(), battle_cells=(), zone=0, kind="",
-                 hazards=()):
+                 hazards=(), labels=None):
         self.key = key
         self.zone = zone
         self.kind = kind
@@ -155,6 +155,13 @@ class WalkableRegion:
         self.obstacles = tuple(obstacles)
         self.hazards = tuple(hazards)
         self.battle_cells = tuple(battle_cells)
+        # Named points inside the zone: an INTERIOR's ``exit`` / ``npc`` /
+        # ``expected-spawn``, derived from the shipped model's own origin nodes
+        # (``tools/extract_world.extract_interior``).  Empty for a street,
+        # which names its destinations with doors and tunnels instead.  The
+        # keys are ``graph_io``'s interior label vocabulary verbatim, so a
+        # ``LabelTarget`` resolves against either source with the same string.
+        self.labels = dict(labels or {})
 
         x0, y0, x1, y1 = bounds
         self.origin = (x0 - PAD_CELLS * self.cell, y0 - PAD_CELLS * self.cell)
@@ -218,7 +225,10 @@ class WalkableRegion:
                             for h in data.get("hazards", ())],
                    obstacles=data.get("obstacles", ()),
                    battle_cells=data.get("battle_cells", ()),
-                   zone=data.get("zone", 0), kind=data.get("kind", ""))
+                   zone=data.get("zone", 0), kind=data.get("kind", ""),
+                   labels={name: (float(p[0]), float(p[1]))
+                           for name, p in (data.get("labels") or {}).items()
+                           if p is not None})
 
     # -- grid <-> world ----------------------------------------------------
 
@@ -354,6 +364,21 @@ class WalkableRegion:
         if near is None or len(exact) == 1:
             return exact[0]
         return min(exact, key=lambda d: (d.x - near[0]) ** 2 + (d.y - near[1]) ** 2)
+
+    def point_by_label(self, label: str) -> Point | None:
+        """A named point in this zone, or None.
+
+        Today this is an interior's ``exit`` / ``npc`` / ``expected-spawn``.
+        It answers the same question a hand graph's labelled node does, and it
+        answers it BETTER for exactly the reason the region exists: the
+        extracted point is chosen against the walkable mask, so it can be
+        seeded as a flow-field goal, where a node hand-placed by standing
+        somewhere may not be -- Toon HQ's graphed ``npc`` sits inside the
+        counter and its ``exit`` 4.9 units outside the room, and a field seeded
+        at either is unreachable from everywhere.
+        """
+        point = self.labels.get(label)
+        return tuple(point) if point else None
 
     def tunnel_by_label(self, label: str) -> Tunnel | None:
         """A tunnel by the hand graph's label OR by its derived destination.
