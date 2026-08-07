@@ -47,8 +47,19 @@ from typing import Dict, Optional
 THROW = "THROW"
 SQUIRT = "SQUIRT"
 
-# The tracks the current combat policy actually attacks with.
+# The tracks the current combat policy actually attacks with.  The sufficiency
+# rule consults ONLY these -- it is a question about whether a fight can be
+# finished, and `ThrowSquirtPolicy` throws nothing else.
 ATTACK_TRACKS = (THROW, SQUIRT)
+
+# Every track, in the order a restock should prefer them: the two the policy
+# attacks with, then SOUND (group damage, and the third track a TTC toon
+# usually has), then the four it cannot currently use at all.  Same names as
+# `gag_reader.TRACK_ROWS` / `combat_vision.TRACKS` / `battle_report.TRACK_NAMES`
+# so a stock read anywhere compares against a stock read anywhere else; the
+# ORDER differs from those deliberately, because those are screen rows and this
+# is a preference.
+ALL_TRACKS = (THROW, SQUIRT, "SOUND", "TOON-UP", "TRAP", "LURE", "DROP")
 
 # The gag level the bot fights TTC cogs with, and the count at or below which
 # that level counts as spent.
@@ -190,12 +201,18 @@ class GagStock:
         """
         if self.pouch is None:
             self.pouch = getattr(other, "pouch", None)
+        # Every track, not only the attack pair: the restock policy fills the
+        # pouch from ALL of them, so dropping SOUND's occupancy here would make
+        # a fight silently narrow the next shop order.
+        seen = set(self.unlocked) | set(self.counts) \
+            | set(getattr(other, "unlocked", {}) or ())
+        tracks = tuple(t for t in ALL_TRACKS if t in seen) or ATTACK_TRACKS
         levels: Dict[str, set] = {
             track: set(self.unlocked.get(track) or ())
             | set(self.counts.get(track) or {})
-            for track in ATTACK_TRACKS
+            for track in tracks
         }
-        for track in ATTACK_TRACKS:
+        for track in tracks:
             levels[track] |= set(getattr(other, "unlocked", {}).get(track) or ())
         self.unlocked = {
             track: tuple(sorted(found))
@@ -245,12 +262,42 @@ class GagStock:
         return self.count(track, level) <= self.low_threshold
 
     @property
+    def pouch_full(self) -> bool:
+        """Is the pouch full of attack gags, on the evidence actually read?
+
+        ``total`` counts only the levels whose badge parsed, in the two attack
+        tracks -- a LOWER bound on what the toon is carrying -- so this fires
+        only when those alone already fill the pouch.  It cannot be a false
+        positive; it can easily be a false negative, which is the safe way
+        round for something that suppresses a shop trip.
+
+        False whenever the pouch did not read, exactly as everything else here
+        treats an abstention.
+        """
+        return self.pouch is not None and self.total >= self.pouch
+
+    @property
     def sufficient(self) -> bool:
         """False when BOTH attack tracks are out at the fight level.
 
         One low track is fine -- the policy falls back to the other for that
         round.  Both low means a fight it enters cannot be finished.
+
+        **A FULL POUCH IS ALWAYS SUFFICIENT**, whatever the deciding cell says,
+        because a shop trip cannot change it: every cell greys out and the bot
+        walks home with what it left with.  That loop is old and was documented
+        long before it could be detected -- "a toon carrying 20 level-1 gags
+        cannot buy the level-3s the sufficiency rule wants, and no number of
+        trips will change that" (`preflight.RestockTrip.restocked`, whose
+        ``max_rounds`` cap is the band-aid this replaces).  Reading the pouch
+        (`gag_reader.read_pouch_capacity`) is what finally made the question
+        answerable, and it matters more under the top-down restock policy: that
+        policy deliberately fills the pouch with the toon's BEST gags, which for
+        a developed toon can leave the fight level -- capped at
+        :data:`FIGHT_LEVEL` -- holding nothing at all.
         """
+        if self.pouch_full:
+            return True
         return not all(self.is_track_low(track) for track in ATTACK_TRACKS)
 
     @property

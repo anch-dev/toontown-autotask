@@ -224,6 +224,51 @@ POUCHES = {
 
 
 @unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
+class LockedSoundTests(unittest.TestCase):
+    """A LOCKED cell is not "not blue" -- and SOUND's bar IS blue.
+
+    Latent for as long as only THROW and SQUIRT were read; reading every track
+    for the restock policy tripped it at once, and every gag page on disk came
+    back claiming SOUND 1-7 were unlocked. `indoor_ui` had already learned this
+    (its own docstring says so); this is the same fix on the book page.
+    """
+
+    def test_no_page_claims_a_locked_sound_track(self):
+        for path in GOLDENS:
+            if not path.exists():
+                continue
+            stock = gag_reader.read_gag_stock_from_frame(_load(path))
+            with self.subTest(path.name):
+                self.assertEqual(stock.unlocked_levels("SOUND"), ())
+
+    def test_the_tile_and_the_bar_are_far_apart_when_a_cell_is_real(self):
+        """The measurement: an open tile reads hue 102 on every track.
+
+        A locked SOUND cell reads 117, which is its bar's own hue exactly -- so
+        the gap is 0.0 where an open cell's would be 15, against a tolerance of
+        8. Two-to-one either way; it is not a knife edge.
+        """
+        frame = _load(REFERENCE)
+        sound = gag_reader.TRACK_ROWS.index("SOUND")
+        throw = gag_reader.TRACK_ROWS.index(THROW)
+        self.assertAlmostEqual(gag_reader._bar_hue(frame, sound), 117.0, delta=2)
+        self.assertFalse(gag_reader.is_cell_unlocked(frame, sound, 1))
+        self.assertTrue(gag_reader.is_cell_unlocked(frame, throw, 1))
+
+    def test_the_attack_tracks_are_unchanged_by_the_fix(self):
+        """The whole point: the goldens must not move."""
+        for path, (throw, squirt, _total) in GOLDENS.items():
+            if not path.exists():
+                continue
+            stock = gag_reader.read_gag_stock_from_frame(_load(path))
+            with self.subTest(path.name):
+                self.assertEqual(stock.unlocked_levels(THROW),
+                                 tuple(sorted(throw)))
+                self.assertEqual(stock.unlocked_levels(SQUIRT),
+                                 tuple(sorted(squirt)))
+
+
+@unittest.skipUnless(REFERENCE.exists(), "gag page reference capture missing")
 class PouchCapacityTests(unittest.TestCase):
     """The pouch size, off the note that prints "Total gags N / M".
 

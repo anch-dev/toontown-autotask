@@ -1592,37 +1592,89 @@ Perception → planning → keys, one tick at a time:
   the floor: uncapped, a developed toon would be judged on level 6-7 gags that
   cost thousands of jellybeans and that `ThrowSquirtPolicy` would never reach
   for, since it matches the gag to the COG's level and TTC cogs are 1-3.
-  **The ORDER is no longer that one cell, though — it FILLS THE POUCH, best
-  gags first** (2026-08-06). `indoor_ui_actions.restock_order` builds two
-  parts. The **reserve** is the old order whole — `target` (5) of the cell
-  `stock_level_for` names — and it is emitted FIRST, because `buy` clicks the
-  cells in insertion order and this is the part that must survive running out
-  of pouch or out of jellybeans: the rule decides the toon is short at a level
-  and the order goes and fixes it, so the two naming different levels is
-  precisely how a trip comes back still short. Then the **fill**, every
-  unlocked level from the TOP down, asked up to `FILL_TARGET` (10), with the
-  two tracks **interleaved per level** — not cosmetic, since `sufficient`
-  needs BOTH tracks and a THROW-then-SQUIRT order that runs out of pouch
-  halfway leaves a toon that cannot fight. For a toon whose tracks stop at or
-  below the fight level the reserve IS the top level and costs nothing; only a
-  developed toon front-loads five level-3 gags ahead of its level-6 ones.
+  **The ORDER is TOP-DOWN and the SCREEN is what stops it** (2026-08-07, the
+  user's policy: *collect the highest level of each track, then distribute the
+  remaining pouch among the second highest level, then the third, and so on*).
+  `indoor_ui_actions.restock_order` names one cell per track per RANK, walked
+  downwards, and asks at each for **more than could possibly fit**; `buy`
+  finishes a rank before starting the next. **Rank, not absolute level** — the
+  tracks need not be unlocked equally, and THROW's best, SQUIRT's best and
+  SOUND's best belong in one group even at levels 4, 4 and 1. The order's
+  **SEQUENCE is the contract**, not its numbers: `buy._rank_groups` reads the
+  boundaries back off it by the rule *a group ends where a track repeats*,
+  which is exactly how it was written and needs no second channel.
+  **EVERY track, not the attack pair** (`gag_stock.ALL_TRACKS`, ordered THROW,
+  SQUIRT, SOUND, then the four `ThrowSquirtPolicy` cannot use) — live
+  2026-08-07 a toon whose best SOUND was level 1 bought THROW 4, SQUIRT 4,
+  THROW 3, SQUIRT 3 and never touched SOUND, because SOUND was in no track
+  list. The two FALLBACK paths (`fill=False`, and a stock with no unlock map)
+  stay on the attack pair: they answer the sufficiency rule, and with no grid
+  to rank against, naming a level for DROP would be inventing one.
+  **A RANK IS LEVELLED BEFORE IT IS RAISED**, which is the other half of the
+  same report: a rank holding 5 and 1 clicked evenly ends at 10 and 6 where
+  the toon wanted 6 and 5. `_pass_sizes` needs no reading to see it — every
+  cell of a rank was asked up to the SAME total, so what is LEFT of a cell's
+  ask is exactly how far below that total it sits, and a pass handing each
+  cell its excess over the smallest remainder levels the rank in one go.
+  After that everybody gets one a pass, THROW first. The catch-up pass is the
+  only place `buy` clicks a cell more than once without looking, so a cell
+  that greys mid-burst wastes the rest of it — no jellybeans, and bounded by
+  the spread the rank walked in with.
   **THE GREY-OUT IS HOW MANY FIT, and it is the only answer that exists**
-  (2026-08-06): the carry limits are printed nowhere, the shop's grid shows
-  the CART rather than what the toon owns, and the game greys a cell the toon
-  may not add another of — at its carry cap, with a full pouch or with an empty
-  purse. So the ask is deliberately generous and `buy` lets the screen stop it:
-  **one click per cell per PASS**, re-read between passes, a greyed cell is
-  finished (`BuyResult.full`, `describe()` says `maxed: T6`). One-per-pass is
-  also what turns `restock_order`'s interleaving into *alternating clicks*
-  rather than one track's whole column before the other's, so the two tracks
-  come out level however far down the order the pouch runs dry — THROW takes
-  the first click and every odd one. The cart badge is still read and still
-  under the old rule: it says how many clicks LANDED, so a dropped one is
-  clicked again, while an unread badge is credited with the clicks issued and
-  never earns extra ones. A badge motionless for TWO passes ends that cell too
-  (one motionless pass is what a dropped click looks like). `click_delay` is
-  **0.09**, halved with the fill, because tens of clicks make the dwell real
-  time.
+  (2026-08-06; captured 2026-08-07). The carry limits are printed nowhere and
+  the pouch's free room is printed nowhere, but the game greys a cell the toon
+  may not add another of — its carry cap, a full pouch, an empty purse — and a
+  full pouch greys them ALL, which is what ends a fill with no arithmetic
+  anywhere. `reference_ui/gag_shop_filled_example*.png` are the captures (the
+  user's, and the thing the previous note said it was missing): a MAXED cell is
+  the same tile and icon rendered dark, and `indoor_ui._cell_unlocked` already
+  reads it at tile-fraction **0.000** against **0.645** for the available cell
+  beside it, floor 0.30 — every cell of both captures agrees with the picture.
+  **`gag_reader` had the same test WRONG and reading every track is what found
+  it**: a locked cell is not "not blue", it is painted in its own bar's colour,
+  and SOUND's bar IS blue — so the fixed blue band called all seven locked
+  SOUND cells stocked on every gag page on disk. The module's own docstring had
+  recorded the trap and nothing tripped it while only THROW and SQUIRT were
+  read. `is_cell_unlocked` now compares the tile against its OWN ROW's bar hue,
+  as `indoor_ui` always did: an open tile is hue **102** on every track, a
+  locked SOUND cell is **117**, which is its bar exactly — gap 0.0 against a
+  tolerance of 8, where an open one would be 15. The attack tracks' goldens are
+  unchanged, which is the point. The page read is **all seven rows** now (8.8 ->
+  9.7 ms, once per book trip), which also makes `GagStock.total` the real
+  carried total rather than a lower bound — so `pouch_full` is exact.
+  So `buy` clicks **one per cell per pass**, re-reads, and a greyed cell is
+  finished (`BuyResult.full`; `describe()` says `maxed: T4`). One list, one
+  question: a cell greyed before the trip and one greyed during it come through
+  `_still_open` the same way. The badge is still read under the old rule — it
+  says how many clicks LANDED, so a dropped one is clicked again, while an
+  unread badge is credited with the clicks issued and never earns extras — and
+  a badge motionless for TWO passes ends a cell too (one motionless pass is
+  what a dropped click looks like). `click_delay` is **0.09**, halved with the
+  fill, because tens of clicks make the dwell real time.
+  **And the badge is what the toon CARRIES, not the cart** — measured on those
+  same captures: THROW 0/0/5/5 and SQUIRT 0/0/5/5 against that screen's own
+  note reading `Total gags 20 / 25`, cart untouched; the second sums to 24
+  against a note of 24. `read_cart_badge` keeps its name because every caller
+  uses only the DIFFERENCE across a click, but it means the counter itself
+  knows the toon's stock and the book survey is not the only source.
+  **There is no reserve and no pouch arithmetic in the order any more**, and
+  the thing that replaced them is `GagStock.pouch_full`. Both existed to
+  protect the level `stock_level_for` names from a fill that might never reach
+  it, and the real carry limits make that fear backwards: the high levels cap
+  at a handful each (5 on both captures), so a pouch of any size is still
+  filling the lower levels long after the top ones are done. What a top-heavy
+  bag CAN do is strand the START gate — a developed toon's fight level (capped
+  at `FIGHT_LEVEL` 3) can legitimately hold nothing — so `sufficient` now
+  answers TRUE whenever the pouch is full, because a shop trip cannot change
+  it. That loop is old and was documented long before it could be detected
+  ("a toon carrying 20 level-1 gags cannot buy the level-3s the rule wants, and
+  no number of trips will change that"); reading the pouch is what finally made
+  the question answerable, and `RestockTrip.restocked`'s `max_rounds` cap is
+  the band-aid it replaces. `pouch_full` compares the pouch against `total`,
+  which counts only the levels that PARSED in the two attack tracks — a lower
+  bound on what the toon carries — so it cannot be a false positive and can
+  easily be a false negative, the safe way round for something that suppresses
+  a trip.
   **The POUCH itself is read, and only its right-hand number** —
   `gag_reader.read_pouch_capacity`, off the gag page's "Total gags N / M"
   sticky note, which the module docstring used to write off entirely. What
@@ -1643,17 +1695,16 @@ Perception → planning → keys, one tick at a time:
   0.35 s cold, 7 ms warm; `GagStock.pouch`, printed on the INIT line, and it
   crosses `inherit_unlocked` with the occupancy map because only the book
   prints it and a fight would otherwise throw it away.
-  What it buys is a **CEILING**, never a budget: real free room needs the
-  total carried across all seven tracks, which nothing reads, but
-  `pouch - stock.total` is an upper bound on it (the counted total is a lower
-  bound on what the toon carries), and spending the room level by level —
-  alternating tracks inside a level — trims the order's tail. Live effect on
-  the captures: the two FULL pouches on disk now order **0 clicks** where the
-  untrimmed fill asked for a hundred into cells that are all greyed, and a
-  toon with 4 gags of room orders 2 THROW and 2 SQUIRT rather than 4 and 0.
-  An unread pouch simply leaves the order unbounded, which is what it always
-  was. `fill=False` restores the single-cell order exactly. Still ad hoc,
-  knowingly so; the real version knows what it is about to fight.
+  What it is FOR is `pouch_full` above — a toon that cannot restock is not
+  sent shopping — plus the per-cell ask, since no one cell can hold more than
+  the pouch does; with no pouch read that ask falls back to `MAX_PER_CELL`
+  (30), a bound against a cell that never greys and **not** a carry limit.
+  Deriving free ROOM from it and trimming the order was tried and removed the
+  same day: `pouch - total` is a sound upper bound, but spending it down the
+  order hands the whole budget to the top rank, which then greys out at five
+  and leaves the rest unbought — the screen has to allocate, because only the
+  screen knows the caps. `fill=False` restores the single-cell order exactly.
+  Still ad hoc, knowingly so; the real version knows what it is about to fight.
   **Which levels the toon HAS is `GagStock.unlocked`, never the keys of
   `counts`** (FM-35, second half). `counts` holds the levels whose badge DIGIT
   parsed, so deriving occupancy from it means an unlocked level with an

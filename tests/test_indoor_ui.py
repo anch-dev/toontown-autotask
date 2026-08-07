@@ -599,6 +599,69 @@ class BadInputTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Golden: the grey-out
+# ---------------------------------------------------------------------------
+
+# Read off the two captures by eye. A MAXED cell is the same tile and icon
+# rendered dark; a LOCKED one has no tile at all; an open one is bright blue.
+# The whole restock policy rests on `read_gag_shop` telling maxed from open,
+# because that is the only answer anywhere to "how many more of these fit".
+GREY_OUT_GOLDENS = {
+    "gag_shop_filled_example.png": {
+        ("THROW", 3): True, ("THROW", 4): False,     # 5 carried; 5 and MAXED
+        ("SQUIRT", 3): True, ("SQUIRT", 4): False,
+        ("THROW", 5): False,                          # never unlocked
+    },
+    "gag_shop_filled_example2.png": {
+        ("THROW", 3): True, ("THROW", 4): False,      # level 4 MAXED at 5
+        ("SQUIRT", 2): True, ("SQUIRT", 4): True,     # 12 carried, and 2 of 5
+        ("SOUND", 1): False,                          # MAXED at 5
+    },
+}
+
+
+@needs_refs
+class GreyOutTests(unittest.TestCase):
+    """A maxed cell must read as unavailable, or the fill never stops.
+
+    The user reported the behaviour ("the level 4 gags cannot be picked up any
+    further ... when the gag pouch as a whole is full, all gags become greyed
+    out like that") and supplied these two captures for it.
+    """
+
+    def test_maxed_cells_read_as_unavailable(self) -> None:
+        for name, cells in GREY_OUT_GOLDENS.items():
+            state = ui.read_gag_shop(_load(REF / name))
+            self.assertTrue(state.present, name)
+            for key, open_ in cells.items():
+                with self.subTest(f"{name} {key}"):
+                    self.assertEqual(state.cell(*key).unlocked, open_)
+
+    def test_the_signal_is_nowhere_near_the_threshold(self) -> None:
+        """0.000 against 0.645, with the floor at 0.30.
+
+        Worth pinning: the maxed tile is a DARKENED version of the same blue
+        tile, so "it happens to fail the hue test" would be a fragile thing to
+        build a policy on if the margin were thin. It is not thin.
+        """
+        import numpy as np
+
+        frame = _load(REF / "gag_shop_filled_example.png")
+        hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+        state = ui.read_gag_shop(frame)
+
+        def tile_fraction(key):
+            x0, y0, x1, y1 = state.cell(*key).box
+            sub = hsv[y0:y1, x0:x1]
+            return float((((sub[:, :, 0] >= ui.TILE_HUE[0])
+                           & (sub[:, :, 0] <= ui.TILE_HUE[1])
+                           & (sub[:, :, 1] > ui.TILE_MIN_SAT))).mean())
+
+        self.assertGreater(tile_fraction(("THROW", 3)), 0.60)
+        self.assertLess(tile_fraction(("THROW", 4)), 0.01)
+
+
+# ---------------------------------------------------------------------------
 # The click layer, against a scripted fake screen
 # ---------------------------------------------------------------------------
 
@@ -612,9 +675,13 @@ class FakeShop:
     """
 
     def __init__(self, *, unlocked=(("THROW", 3), ("SQUIRT", 3)),
-                 caps=None, illegible=(), jellybeans=40) -> None:
+                 caps=None, illegible=(), jellybeans=40, pouch=None) -> None:
         self.unlocked = set(unlocked)
         self.caps = dict(caps or {})
+        # A full POUCH greys every cell at once, where a carry cap greys only
+        # its own; the user reported both, and `buy` must not need to tell them
+        # apart -- either way the answer is "no more of these fit".
+        self.pouch = pouch
         self.illegible = set(illegible)
         self.jellybeans = jellybeans
         self.cart = {key: 0 for key in self.unlocked}
@@ -622,6 +689,12 @@ class FakeShop:
         self.confirmed = 0
         self.discarded = 0
         self.present = True
+
+    @property
+    def full(self) -> bool:
+        """Is the pouch full?  Then every cell is greyed, not just one."""
+        return (self.pouch is not None
+                and sum(self.cart.values()) >= self.pouch)
 
     # -- the geometry the actions layer asks for ---------------------------
 
@@ -631,7 +704,7 @@ class FakeShop:
         # has not unlocked is, because both mean "you may not add one of these".
         cap = self.caps.get(key)
         unlocked = key in self.unlocked and not (
-            cap is not None and self.cart.get(key, 0) >= cap)
+            cap is not None and self.cart.get(key, 0) >= cap) and not self.full
         cart = self.cart.get(key)
         if key in self.illegible:
             cart = None
@@ -715,10 +788,16 @@ class BuyTests(unittest.TestCase):
         self.assertEqual(shop.cart[("SQUIRT", 3)], 4)
 
     def test_a_locked_cell_is_reported_not_clicked(self) -> None:
+        """A cell greyed before the trip and one greyed during it are one list.
+
+        The game draws "you may not add another of these" the same way whether
+        the toon never unlocked the gag, is at its carry cap, or has a full
+        pouch -- so `buy` answers it in one place, ``full``.
+        """
         shop = FakeShop(unlocked=(("THROW", 3),))
         self.act = _wire(shop)
         result = self.act.buy({("THROW", 3): 2, ("SQUIRT", 3): 2})
-        self.assertIn(("SQUIRT", 3), result.unavailable)
+        self.assertIn(("SQUIRT", 3), result.full)
         self.assertNotIn(("SQUIRT", 3), result.clicked)
         self.assertEqual(shop.cart[("THROW", 3)], 2)
 
@@ -802,6 +881,82 @@ class BuyTests(unittest.TestCase):
         self.assertEqual(shop.cart[("THROW", 3)], 3)
         self.assertEqual(shop.cart[("SQUIRT", 3)], 2)
 
+    def test_a_rank_is_finished_before_the_next_one_starts(self) -> None:
+        """The policy: max out the best gag of each track, THEN the next.
+
+        Both level-4 cells cap at 2, so the order's remaining ask has to roll
+        down to level 3 rather than being lost -- and not one level-3 click may
+        go out before level 4 has greyed.
+        """
+        shop = FakeShop(
+            unlocked=(("THROW", 4), ("SQUIRT", 4), ("THROW", 3), ("SQUIRT", 3)),
+            caps={("THROW", 4): 2, ("SQUIRT", 4): 2})
+        self.act = _wire(shop)
+        order = {("THROW", 4): 8, ("SQUIRT", 4): 8,
+                 ("THROW", 3): 8, ("SQUIRT", 3): 8}
+        result = self.act.buy(order)
+        self.assertEqual(shop.cart[("THROW", 4)], 2)
+        self.assertEqual(shop.cart[("SQUIRT", 4)], 2)
+        self.assertEqual(shop.cart[("THROW", 3)], 8)
+        self.assertEqual(shop.cart[("SQUIRT", 3)], 8)
+        centres = {shop._cell(*k).centre: k for k in order}
+        clicked = [centres[c] for c in shop.clicks if c in centres]
+        top = [i for i, k in enumerate(clicked) if k[1] == 4]
+        rest = [i for i, k in enumerate(clicked) if k[1] == 3]
+        self.assertLess(max(top), min(rest))
+        # Level 4 is where the alternation shows: T, S, T, S.
+        self.assertEqual([k[0] for k in clicked[:4]],
+                         ["THROW", "SQUIRT", "THROW", "SQUIRT"])
+        self.assertEqual(sorted(result.full),
+                         [("SQUIRT", 4), ("THROW", 4)])
+
+    def test_a_rank_is_LEVELLED_before_it_is_raised(self) -> None:
+        """5 and 1 must become 6 and 5, never 10 and 6.
+
+        The user's own numbers (2026-08-07). Clicking every cell of a rank the
+        same number of times preserves whatever gap the toon walked in with,
+        which is the opposite of "distribute the remaining pouch".
+        """
+        shop = FakeShop()
+        shop.cart[("THROW", 3)] = 5          # the badge is what the toon HAS
+        shop.cart[("SQUIRT", 3)] = 1
+        self.act = _wire(shop)
+        # What `restock_order` would build: both cells asked up to 11.
+        self.act.buy({("THROW", 3): 6, ("SQUIRT", 3): 10}, max_rounds=4)
+        # The first pass is pure catch-up -- four clicks into SQUIRT, none into
+        # THROW -- so after it the rank is level and rises together.
+        throw = shop._cell("THROW", 3).centre
+        squirt = shop._cell("SQUIRT", 3).centre
+        self.assertEqual([c for c in shop.clicks if c in (throw, squirt)][:4],
+                         [squirt] * 4)
+        self.assertEqual(shop.cart[("THROW", 3)] - shop.cart[("SQUIRT", 3)], 0)
+
+    def test_a_levelled_rank_still_alternates_throw_first(self) -> None:
+        shop = FakeShop()
+        self.act = _wire(shop)
+        self.act.buy({("THROW", 3): 3, ("SQUIRT", 3): 3})
+        throw = shop._cell("THROW", 3).centre
+        squirt = shop._cell("SQUIRT", 3).centre
+        self.assertEqual([c for c in shop.clicks if c in (throw, squirt)],
+                         [throw, squirt] * 3)
+
+    def test_a_pouch_that_fills_greys_the_ranks_below_it(self) -> None:
+        """When the pouch fills, everything greys -- the run ends itself.
+
+        No arithmetic anywhere: the lower ranks are simply never clicked,
+        because the screen says they cannot be.
+        """
+        shop = FakeShop(
+            unlocked=(("THROW", 4), ("SQUIRT", 4), ("THROW", 3), ("SQUIRT", 3)),
+            caps={("THROW", 4): 2, ("SQUIRT", 4): 2}, pouch=4)
+        self.act = _wire(shop)
+        self.act.buy({("THROW", 4): 8, ("SQUIRT", 4): 8,
+                      ("THROW", 3): 8, ("SQUIRT", 3): 8})
+        self.assertEqual(shop.cart[("THROW", 4)], 2)
+        self.assertEqual(shop.cart[("SQUIRT", 4)], 2)
+        self.assertEqual(shop.cart[("THROW", 3)], 0)
+        self.assertEqual(shop.cart[("SQUIRT", 3)], 0)
+
     def test_buy_refuses_when_the_shop_is_not_up(self) -> None:
         shop = FakeShop()
         shop.present = False
@@ -834,21 +989,22 @@ class RestockOrderTests(unittest.TestCase):
         self.assertEqual(sum(restock.values()), 10)
 
     def test_a_stock_is_topped_up_not_refilled(self) -> None:
+        """What the toon already carries is subtracted from the ask."""
         from ttbot.tasks.gag_stock import stock_from_pairs
-        stock = stock_from_pairs(throw={3: 4}, squirt={3: 0})
-        self.assertEqual(actions.restock_order(stock, target=5),
-                         {("THROW", 3): 6, ("SQUIRT", 3): 10})
+        stock = stock_from_pairs(throw={3: 4}, squirt={3: 0}, pouch=20)
+        self.assertEqual(actions.restock_order(stock),
+                         {("THROW", 3): 16, ("SQUIRT", 3): 20})
 
-    def test_a_full_track_is_left_out_entirely(self) -> None:
-        """Full against the ASK, which is what "fill the pouch" means here.
+    def test_the_ask_is_generous_because_the_screen_refuses(self) -> None:
+        """Nothing here knows the carry limits, so it asks for too many.
 
-        Nothing on this screen says how many of a gag the toon may carry or how
-        much room the pouch has, so the order asks up to ``fill_target`` and
-        lets the shop refuse the rest (`restock_order`).
+        The order is not a prediction of what will fit -- it is a sequence, and
+        `buy` stops each cell on the game's own grey-out.
         """
         from ttbot.tasks.gag_stock import stock_from_pairs
-        stock = stock_from_pairs(throw={3: 10}, squirt={3: 10})
-        self.assertEqual(actions.restock_order(stock, target=5), {})
+        stock = stock_from_pairs(throw={3: 10}, squirt={3: 10}, pouch=40)
+        self.assertEqual(actions.restock_order(stock),
+                         {("THROW", 3): 30, ("SQUIRT", 3): 30})
 
 
 # ---------------------------------------------------------------------------

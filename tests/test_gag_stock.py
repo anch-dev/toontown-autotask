@@ -246,136 +246,121 @@ class SufficiencyTests(unittest.TestCase):
 
 
 class OrderTests(unittest.TestCase):
-    """The order has to name a level the toon can actually buy."""
+    """The restock policy: the best gags first, and let the shop say when.
 
-    def test_a_new_toon_is_topped_up_at_level_one(self) -> None:
-        """Level 1 is all this toon has, so the whole order is level 1.
+    *Collect the highest level of each track, then distribute the remaining
+    pouch among the second highest level, then the third, and so on.*  The
+    order carries the SEQUENCE; how many actually fit is the grey-out's answer
+    at the counter (`indoor_ui_actions.buy`), so these tests are about which
+    cells are named and in what order far more than about the quantities.
+    """
 
-        The reserve wants 5 and the fill wants the cell taken up to
-        ``fill_target``; the shop is what decides how many of those clicks land.
-        """
-        stock = stock_from_pairs(throw={1: 1}, squirt={1: 0})
-        self.assertEqual(actions.restock_order(stock, target=5),
-                         {(THROW, 1): 9, (SQUIRT, 1): 10})
-
-    def test_a_stocked_new_toon_orders_nothing(self) -> None:
-        stock = stock_from_pairs(throw={1: 10}, squirt={1: 10})
-        self.assertEqual(actions.restock_order(stock, target=5), {})
-
-    def test_the_order_matches_the_level_the_rule_complained_about(self) -> None:
-        """The two disagreeing is how a trip comes back still short.
-
-        `gag_stock` decides the toon is short at a level; this goes and fixes
-        it.  If they name different levels the bot buys gags that do not answer
-        the complaint and walks straight back to the shop.
-        """
-        for throw, squirt in (({1: 0}, {1: 0}),
-                              ({1: 9, 2: 0}, {1: 9, 2: 0}),
-                              ({1: 5, 2: 5, 3: 0}, {1: 5, 2: 5, 3: 0}),
-                              ({}, {})):
-            stock = stock_from_pairs(throw=throw, squirt=squirt)
-            with self.subTest(stock.describe()):
-                order = actions.restock_order(stock, target=5)
-                for track in (THROW, SQUIRT):
-                    if track in stock.low_tracks:
-                        self.assertIn((track, stock.stock_level_for(track)),
-                                      order)
-
-    def test_the_fill_runs_from_the_top_level_down(self) -> None:
-        """Max out the best gag the toon owns, then work downwards.
-
-        The order is what `IndoorUiActions.buy` clicks, in insertion order, so
-        this test is about the SEQUENCE as much as the quantities.
-        """
+    def test_the_order_runs_top_down_one_rank_at_a_time(self) -> None:
         stock = GagStock(counts={THROW: {}, SQUIRT: {}},
-                         unlocked={THROW: (1, 2, 3, 4), SQUIRT: (1, 2, 3, 4)})
-        order = actions.restock_order(stock, target=5)
-        # The reserve -- the cell the sufficiency rule turns on -- is clicked
-        # before anything else, so running out of pouch or beans mid-order
-        # cannot leave the toon short of the level it fights with.
-        self.assertEqual(list(order)[:2], [(THROW, 3), (SQUIRT, 3)])
-        # Then top down, with the tracks interleaved.
-        self.assertEqual(list(order)[2:],
+                         unlocked={THROW: (1, 2, 3, 4), SQUIRT: (1, 2, 3, 4)},
+                         pouch=25)
+        self.assertEqual(list(actions.restock_order(stock)),
                          [(THROW, 4), (SQUIRT, 4),
+                          (THROW, 3), (SQUIRT, 3),
                           (THROW, 2), (SQUIRT, 2),
                           (THROW, 1), (SQUIRT, 1)])
-        # The reserve does not shrink the fill: the cell is still asked up to
-        # ``fill_target``, five of them just happen to be ordered first.
-        self.assertEqual(order[(THROW, 3)], 10)
 
-    def test_the_fill_never_names_a_level_the_toon_has_not_unlocked(self) -> None:
-        """A greyed-out cell is clicks the shop throws away."""
+    def test_sound_is_a_track_and_its_best_is_a_rank_0_gag(self) -> None:
+        """Live 2026-08-07: a toon whose best SOUND was level 1 never got any.
+
+        It bought THROW 4, SQUIRT 4, then THROW 3, SQUIRT 3 -- because SOUND
+        was not in ``tracks`` at all, so "the highest level of each track" only
+        ever meant two of them.
+        """
+        stock = GagStock(
+            counts={THROW: {}, SQUIRT: {}, "SOUND": {}},
+            unlocked={THROW: (1, 2, 3, 4), SQUIRT: (1, 2, 3, 4), "SOUND": (1,)},
+            pouch=25)
+        order = list(actions.restock_order(stock))
+        self.assertEqual(order[:3],
+                         [(THROW, 4), (SQUIRT, 4), ("SOUND", 1)])
+        # ...and SOUND's only gag is bought BEFORE the level-3 throws, because
+        # rank 0 of every track outranks rank 1 of any of them.
+        self.assertLess(order.index(("SOUND", 1)), order.index((THROW, 3)))
+        groups = actions.IndoorUiActions._rank_groups(order)
+        self.assertEqual(groups[0], [(THROW, 4), (SQUIRT, 4), ("SOUND", 1)])
+
+    def test_a_track_the_toon_has_not_unlocked_is_absent(self) -> None:
+        """All seven tracks are offered; only the unlocked ones are ordered."""
         stock = GagStock(counts={THROW: {}, SQUIRT: {}},
-                         unlocked={THROW: (1, 2), SQUIRT: (1,)})
-        order = actions.restock_order(stock, target=5)
-        self.assertEqual(sorted(order), [(SQUIRT, 1), (THROW, 1), (THROW, 2)])
+                         unlocked={THROW: (1,), SQUIRT: (1,)}, pouch=20)
+        self.assertEqual(sorted(actions.restock_order(stock)),
+                         [(SQUIRT, 1), (THROW, 1)])
 
-    def test_the_fill_tops_up_what_the_toon_already_carries(self) -> None:
-        stock = GagStock(counts={THROW: {1: 8, 2: 10}, SQUIRT: {1: 0, 2: 3}},
-                         unlocked={THROW: (1, 2), SQUIRT: (1, 2)})
-        order = actions.restock_order(stock, target=5, fill_target=10)
-        self.assertEqual(order, {(THROW, 1): 2,          # 8 -> 10, no reserve
-                                 (SQUIRT, 2): 7,         # 3 -> 10
-                                 (SQUIRT, 1): 10})       # 0 -> 10
-        # THROW level 2 is already at the ask and drops out entirely.
-        self.assertNotIn((THROW, 2), order)
+    def test_rank_is_per_track_not_absolute_level(self) -> None:
+        """THROW's best and SQUIRT's best belong together at 4 and 3.
 
-    def test_the_pouch_is_a_CEILING_on_the_order(self) -> None:
-        """Clicks past the pouch's whole capacity are certain to be refused.
-
-        It is not a budget -- how much room is LEFT needs the total carried,
-        which no screen prints (`gag_reader`) -- so the trim is only the part
-        that could not fit an EMPTY pouch, and the shop's grey-out is still
-        what stops each cell.
+        Grouping by absolute level would put SQUIRT's top gag in the second
+        group, behind a THROW level the toon may not even be able to afford.
         """
         stock = GagStock(counts={THROW: {}, SQUIRT: {}},
-                         unlocked={THROW: (1, 2, 3), SQUIRT: (1, 2, 3)},
-                         pouch=20)
-        order = actions.restock_order(stock, target=5)
-        self.assertEqual(sum(order.values()), 20)
-        # Trimmed from the TAIL, so the best gags keep their full ask and the
-        # level-1s are what fall off.
-        self.assertEqual(order[(THROW, 3)], 10)
-        self.assertEqual(order[(SQUIRT, 3)], 10)
-        self.assertNotIn((THROW, 1), order)
+                         unlocked={THROW: (1, 2, 3, 4), SQUIRT: (1, 2, 3)},
+                         pouch=25)
+        self.assertEqual(list(actions.restock_order(stock))[:2],
+                         [(THROW, 4), (SQUIRT, 3)])
+        # ...and `buy` reads that pair back as ONE rank group.
+        groups = actions.IndoorUiActions._rank_groups(
+            list(actions.restock_order(stock)))
+        self.assertEqual(groups[0], [(THROW, 4), (SQUIRT, 3)])
+        self.assertEqual(groups[1], [(THROW, 3), (SQUIRT, 2)])
 
-    def test_a_pouch_the_counts_already_fill_orders_nothing(self) -> None:
+    def test_the_ask_is_more_than_can_fit_so_the_screen_decides(self) -> None:
+        """The pouch bounds one cell; nothing here knows the carry limits."""
+        stock = GagStock(counts={THROW: {}, SQUIRT: {}},
+                         unlocked={THROW: (3,), SQUIRT: (3,)}, pouch=25)
+        self.assertEqual(actions.restock_order(stock),
+                         {(THROW, 3): 25, (SQUIRT, 3): 25})
+
+    def test_an_unread_pouch_falls_back_to_a_bound(self) -> None:
+        stock = GagStock(counts={THROW: {}, SQUIRT: {}},
+                         unlocked={THROW: (3,), SQUIRT: (3,)})
+        self.assertIsNone(stock.pouch)
+        self.assertEqual(actions.restock_order(stock),
+                         {(THROW, 3): actions.MAX_PER_CELL,
+                          (SQUIRT, 3): actions.MAX_PER_CELL})
+
+    def test_what_the_toon_already_carries_is_subtracted(self) -> None:
+        """A click ADDS one, and the shop badge is what the toon HAS."""
+        stock = GagStock(counts={THROW: {3: 5}, SQUIRT: {3: 0}},
+                         unlocked={THROW: (3,), SQUIRT: (3,)}, pouch=20)
+        self.assertEqual(actions.restock_order(stock),
+                         {(THROW, 3): 15, (SQUIRT, 3): 20})
+
+    def test_throw_takes_the_first_click_of_every_rank(self) -> None:
+        stock = GagStock(counts={THROW: {}, SQUIRT: {}},
+                         unlocked={THROW: (1, 2), SQUIRT: (1, 2)}, pouch=20)
+        self.assertEqual([t for t, _ in actions.restock_order(stock)],
+                         [THROW, SQUIRT, THROW, SQUIRT])
+
+    def test_a_level_the_toon_has_not_unlocked_is_never_named(self) -> None:
+        stock = GagStock(counts={THROW: {}, SQUIRT: {}},
+                         unlocked={THROW: (1, 2), SQUIRT: (1,)}, pouch=20)
+        self.assertEqual(sorted(actions.restock_order(stock)),
+                         [(SQUIRT, 1), (THROW, 1), (THROW, 2)])
+
+    def test_a_full_pouch_is_never_sent_shopping_at_all(self) -> None:
         """The real gag page of ``gag_page_schticker_book``: 25 gags, pouch 25.
 
-        Every cell is greyed out on that screen, so the old order was a hundred
-        clicks into a shop that would refuse all of them.  The counted total is
-        a LOWER bound on what the toon carries, so the room it implies is an
-        UPPER bound on the real room -- the safe direction for a ceiling.
+        The order would be generous and every cell would be greyed, so the trip
+        would buy nothing and come home -- for ever, since nothing about it
+        changes. The gate is what stops it (`GagStock.sufficient`), which is
+        why the order itself no longer does pouch arithmetic.
         """
         stock = GagStock(counts={THROW: {1: 0, 2: 8, 3: 5},
                                  SQUIRT: {1: 0, 2: 7, 3: 5}},
                          unlocked={THROW: (1, 2, 3), SQUIRT: (1, 2, 3)},
                          pouch=25)
         self.assertEqual(stock.total, 25)
-        self.assertEqual(actions.restock_order(stock), {})
-
-    def test_a_trimmed_order_still_comes_out_level(self) -> None:
-        """Four gags of room is 2 and 2, not 4 and 0.
-
-        Spending the room strictly key by key is the bug the interleaving
-        exists to prevent, one layer up: ``sufficient`` needs BOTH tracks, so
-        an order that gives one of them everything is a trip made for nothing.
-        Odd room goes to THROW, which gets the first click everywhere else too.
-        """
-        stock = GagStock(counts={THROW: {2: 1}, SQUIRT: {2: 1}},
-                         unlocked={THROW: (1, 2), SQUIRT: (1, 2)},
-                         pouch=7)
-        order = actions.restock_order(stock)
-        self.assertEqual(order, {(THROW, 2): 3, (SQUIRT, 2): 2})
-
-    def test_an_unread_pouch_leaves_the_order_alone(self) -> None:
-        stock = GagStock(counts={THROW: {}, SQUIRT: {}},
-                         unlocked={THROW: (1, 2), SQUIRT: (1, 2)})
-        self.assertIsNone(stock.pouch)
-        self.assertEqual(sum(actions.restock_order(stock).values()), 40)
+        self.assertTrue(stock.pouch_full)
+        self.assertTrue(stock.sufficient)
 
     def test_the_fill_can_be_turned_off(self) -> None:
-        """``fill=False`` is the pre-2026-08-06 order, exactly."""
+        """``fill=False`` is the single-cell order the old policy built."""
         stock = GagStock(counts={THROW: {3: 4}, SQUIRT: {3: 0}},
                          unlocked={THROW: (1, 2, 3), SQUIRT: (1, 2, 3)})
         self.assertEqual(actions.restock_order(stock, target=5, fill=False),

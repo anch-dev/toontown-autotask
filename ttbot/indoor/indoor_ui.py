@@ -898,7 +898,17 @@ def _cell_unlocked(hsv: np.ndarray, box: Tuple[int, int, int, int],
 
 def read_cart_badge(frame: np.ndarray, row: int,
                     level: int) -> Tuple[Optional[int], float]:
-    """(count in cart, confidence) for one cell; (None, score) when unsure.
+    """(count for one cell, confidence); (None, score) when unsure.
+
+    **It is what the toon CARRIES, not what is in the cart** -- measured
+    2026-08-07 on ``reference_ui/gag_shop_filled_example*.png``, where the
+    badges read THROW 0/0/5/5 and SQUIRT 0/0/5/5 against that screen's own
+    sticky note reading "Total gags **20** / 25", with a cart nobody had
+    touched; the second capture sums to 24 against a note of 24.  The name is
+    kept because every caller only ever uses the DIFFERENCE across a click,
+    which is the same number either way -- but the distinction matters to
+    anyone reaching for this to learn the toon's stock, because it means the
+    counter itself knows it and the book survey is not the only source.
 
     Abstains rather than guessing, for the same reason `gag_reader` does: the
     glyph is about six pixels at 800x600, which is the recognition noise

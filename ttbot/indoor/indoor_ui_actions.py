@@ -158,71 +158,96 @@ class ChooseResult:
 
 DEFAULT_STOCK_LEVEL = 3            # only used when the stock says nothing
 
-# What "max out this level" ASKS for.  It is not a claim about the game's carry
-# limits -- see :func:`restock_order` on why nothing here may be one.
-FILL_TARGET = 10
+# A bound on clicks into ONE cell, used only when the pouch did not read.  It is
+# NOT a carry limit and must not be read as one -- the grey-out is what stops a
+# cell (see :func:`restock_order`), and this exists so that a cell which never
+# greys cannot click for ever.
+MAX_PER_CELL = 30
 
 
 def restock_order(stock: Any = None, *,
-                  tracks: Sequence[str] = ("THROW", "SQUIRT"),
+                  tracks: Optional[Sequence[str]] = None,
                   level: Optional[int] = None, target: int = 5,
                   fill: bool = True,
-                  fill_target: int = FILL_TARGET) -> GagOrder:
-    """Build the order that fills the pouch, best gags first.
+                  per_cell: Optional[int] = None) -> GagOrder:
+    """Fill the pouch with the best gags the toon owns, highest level first.
+
+    The policy, in the user's words: *collect the highest level of each track,
+    then distribute the remaining pouch among the second highest level, then the
+    third, and so on.*  So the order is one cell per track per RANK, walked
+    downwards -- THROW's best and SQUIRT's best, then THROW's second-best and
+    SQUIRT's second-best -- and the amount asked for at each is simply "more
+    than could possibly fit".
+
+    **Rank, not absolute level.**  The tracks need not be unlocked to the same
+    depth -- THROW to 4 and SQUIRT to 3 is an ordinary toon, and a TTC toon's
+    SOUND commonly stops at 1 -- and "the highest level of each track" is then
+    several different levels.  Ranking each track against ITSELF is what makes
+    those one group.  Live 2026-08-07, before this: a toon whose best SOUND was
+    level 1 bought THROW 4, SQUIRT 4, then THROW 3, SQUIRT 3, and never touched
+    SOUND, because SOUND was not in ``tracks`` at all.
+
+    **Every track, not only the two the policy attacks with**
+    (``gag_stock.ALL_TRACKS``, ordered THROW, SQUIRT, SOUND, then the four
+    `ThrowSquirtPolicy` cannot use).  Within a rank the order only breaks ties,
+    since :meth:`IndoorUiActions._fill_group` levels the cells by what the toon
+    already carries -- but it decides who gets the last click when the pouch
+    fills mid-rank, so the attack tracks come first.
+
+    **The SEQUENCE is the contract**, not the quantities.  `IndoorUiActions.buy`
+    walks this dict in insertion order and reads the rank boundaries off it --
+    a group ends where a track repeats -- so it can finish one rank before
+    starting the next, which is the whole policy.  Within a group the tracks
+    alternate a click at a time with THROW first, so a pouch that fills mid-rank
+    leaves the two tracks level rather than leaving SQUIRT empty.
+
+    **Nothing here knows the game's carry limits, and it must not pretend to.**
+    They are printed on no screen the bot reads.  What IS on the screen is the
+    answer itself: the game greys out a cell the toon may not add another of --
+    at its carry cap, with a full pouch, or with an empty purse -- so the ask is
+    deliberately more than can fit and `buy` stops each cell on the grey.
+    Measured on ``reference_ui/gag_shop_filled_example*.png``, where a maxed
+    level-4 cell sits at tile-fraction **0.000** against 0.645 for its available
+    level-3 neighbour and a floor of 0.30: the signal is not marginal.
+    ``per_cell`` therefore defaults to the whole POUCH when the sticky note read
+    it (no single cell can hold more than the pouch does) and to
+    :data:`MAX_PER_CELL` when it did not -- a bound against a cell that never
+    greys, not a carry limit.
 
     ``stock`` is a `gag_stock.GagStock` (or anything with ``count(track,
-    level)``); without one every track is ordered at the full ``target``, at
-    :data:`DEFAULT_STOCK_LEVEL`, because a stock that cannot name a level
-    cannot name which other levels exist either.
+    level)``); without one every track is ordered at ``target``, at
+    :data:`DEFAULT_STOCK_LEVEL`, because a stock that cannot name a level cannot
+    name which other levels exist either.  Pass ``level`` to name one cell per
+    track and skip the fill, which is what a test wants and a caller normally
+    does not; ``fill=False`` is the same single-cell order at the level the
+    sufficiency rule turns on.
 
-    The order is built in two parts, and the parts answer different questions.
-
-    **The RESERVE comes first**, and it is the old behaviour whole: ``target``
-    of the one cell the sufficiency rule turns on (``stock.stock_level_for`` --
-    highest unlocked, capped at the fight level).  `gag_stock` decides the toon
-    is short at a level and this is what goes and fixes it, so the two naming
-    different levels is how a trip returns still short -- and it is first in the
-    order because it is the part that must survive running out of pouch or out
-    of jellybeans.  `IndoorUiActions.buy` clicks the cells in insertion order,
-    so "first" here is literally first at the counter.  For a toon whose tracks
-    stop at or below the fight level the reserve is the top level anyway and
-    this costs nothing; only a developed toon front-loads five level-3 gags
-    ahead of its level-6 ones, which is the price of the START gate not looping
-    the bot back to the shop it has just left.
-
-    **Then the FILL**, top down: every unlocked level of every track, highest
-    first, asked up to ``fill_target``, with the tracks INTERLEAVED per level.
-    Interleaving is not cosmetic -- ``sufficient`` needs both attack tracks
-    stocked, so a THROW-then-SQUIRT order that runs out of pouch halfway leaves
-    a toon that cannot fight and a trip that has to be made again.
-
-    **Nothing here knows the game's carry limits or the pouch's capacity, and
-    it must not pretend to.**  Neither is on any screen the bot reads: the shop
-    shows the CART, not what the toon owns, and the only "N / M" total the code
-    can read at all is the battle sticky note, which counts all seven tracks
-    and is not carried on a `GagStock`.  So the ask is deliberately generous and
-    **the shop is the authority**: a cell at its carry cap, a pouch with no room
-    and a purse with no beans all grey the cell out (which `buy` skips outright)
-    or swallow the click (which `_verify_cart` reads as "the shop is refusing
-    more" and stops on).  A refused click costs no jellybeans, so over-asking
-    costs time and under-asking costs a second trip -- the same way round as
-    every other decision in this module.  If the pouch total ever becomes
-    readable, a budget belongs here, not in `buy`.
-
-    Pass ``level`` to name one cell per track and skip the fill entirely, which
-    is what a test wants and a caller normally does not; ``fill=False`` keeps
-    the per-track reserve and nothing else.
+    There is deliberately **no reserve** and no pouch arithmetic.  Both existed
+    to protect a level the fill might never reach, and neither survives contact
+    with the real carry limits: the high levels cap at a handful of gags each
+    (5 on the reference captures), so a pouch of any size is still filling the
+    lower levels long before it runs out.  What guards the START gate from a
+    top-heavy bag is `gag_stock.GagStock.pouch_full` -- a toon that cannot
+    restock is not sent shopping.
     """
+    from ttbot.tasks.gag_stock import ALL_TRACKS, ATTACK_TRACKS
+
+    # The FILL walks every track; the two fallbacks below do not. They exist to
+    # answer the sufficiency rule, which is a question about THROW and SQUIRT
+    # only -- and with no unlock map to rank against, naming a level for DROP
+    # or LURE would be inventing a grid rather than reading one.
+    fill_tracks = ALL_TRACKS if tracks is None else tuple(tracks)
+    rule_tracks = ATTACK_TRACKS if tracks is None else tuple(tracks)
     order: GagOrder = {}
 
-    def want_up_to(track: str, want_level: int, total: int) -> None:
+    def ask(track: str, want_level: int, total: int) -> None:
         """Order enough of one cell to bring the toon up to ``total``.
 
         An unread cell counts as EMPTY here (``count`` returns 0), which is the
         opposite of what the sufficiency rule does with the same silence -- and
         deliberately so.  The rule is deciding whether to spend a trip, where a
         guess sends a stocked toon shopping; this is already at the counter,
-        where the same guess costs at most a handful of clicks the shop refuses.
+        where the same guess costs at most a few clicks the shop refuses.
         """
         key = (track, int(want_level))
         have = int(stock.count(track, want_level)) if stock is not None else 0
@@ -231,74 +256,33 @@ def restock_order(stock: Any = None, *,
             order[key] = order.get(key, 0) + want
 
     if level is not None:
-        for track in tracks:
-            want_up_to(track, int(level), target)
+        for track in rule_tracks:
+            ask(track, int(level), target)
         return order
 
     chooser = getattr(stock, "stock_level_for", None)
-    for track in tracks:
-        deciding = chooser(track) if callable(chooser) else DEFAULT_STOCK_LEVEL
-        want_up_to(track, int(deciding), target)
-
-    if not fill:
-        return order
-
     getter = getattr(stock, "unlocked_levels", None)
-    if not callable(getter):
+    if not fill or not callable(getter):
         # A stock that cannot say which levels the toon owns cannot be filled
-        # from -- and guessing the grid is how the reserve's own lesson started.
+        # from, so fall back to the one cell the sufficiency rule turns on.
+        for track in rule_tracks:
+            deciding = chooser(track) if callable(chooser) else DEFAULT_STOCK_LEVEL
+            ask(track, int(deciding), target)
         return order
-    owned = {track: tuple(getter(track)) for track in tracks}
-    for want_level in sorted({lvl for levels in owned.values() for lvl in levels},
-                             reverse=True):
-        for track in tracks:
-            if want_level in owned[track]:
-                want_up_to(track, want_level, fill_target)
-    return _trim_to_pouch(order, stock)
 
-
-def _trim_to_pouch(order: GagOrder, stock: Any) -> GagOrder:
-    """Drop the tail of ``order`` that provably could not fit in the pouch.
-
-    A CEILING, not a budget, and the difference matters.  How much room the
-    pouch really has needs the total the toon is carrying across all SEVEN
-    tracks, and that number is on no screen the bot can read -- only the pouch
-    itself comes off the sticky note (`gag_reader`'s module docstring).  What
-    IS provable is an upper bound: the pouch, less the gags this stock actually
-    counted.  Those counts are a LOWER bound on what the toon carries (the
-    other five tracks are never read, and an abstaining badge counts as
-    nothing), so the room they imply is an UPPER bound on the real room, which
-    is the safe direction for a ceiling.
-
-    The order is already built best-first, so the room is spent down it in
-    order -- but **level by level, and one gag at a time between the tracks
-    inside a level**.  Spending it strictly key by key is the same bug the
-    interleaving exists to prevent, one layer up: four gags of room would go
-    entirely to THROW and leave SQUIRT with nothing, and ``sufficient`` needs
-    both.
-
-    It cannot cause a lasting under-buy: the shop's grey-out still stops each
-    cell early, and a trip that comes home short is re-driven.  What it buys is
-    the case this reader can now see -- a FULL pouch, where the whole order
-    would otherwise be a hundred clicks into greyed-out cells.
-    """
-    pouch = getattr(stock, "pouch", None)
-    if pouch is None:
-        return order
-    room = max(0, int(pouch) - int(getattr(stock, "total", 0) or 0))
-    out: GagOrder = {}
-    for level in dict.fromkeys(lvl for _, lvl in order):
-        if room <= 0:
-            break
-        peers = [k for k in order if k[1] == level]
-        while room > 0 and any(out.get(k, 0) < order[k] for k in peers):
-            for key in peers:
-                if room <= 0:
-                    break
-                if out.get(key, 0) < order[key]:
-                    out[key] = out.get(key, 0) + 1
-                    room -= 1
-    return out
+    if per_cell is None:
+        pouch = getattr(stock, "pouch", None)
+        per_cell = int(pouch) if pouch else MAX_PER_CELL
+    # Each track ranked against ITSELF, best first, so rank 0 is "the highest
+    # level of each track" however deep each one happens to go.
+    ranked = {track: sorted(getter(track), reverse=True)
+              for track in fill_tracks}
+    for rank in range(max((len(v) for v in ranked.values()), default=0)):
+        for track in fill_tracks:
+            levels = ranked[track]
+            if rank < len(levels):
+                ask(track, levels[rank], per_cell)
+    return order
 
 
 # ---------------------------------------------------------------------------
@@ -539,7 +523,7 @@ class IndoorUiActions:
         return True
 
     def buy(self, order: GagOrder, *, confirm: bool = True,
-            verify: bool = True, max_rounds: int = 15) -> BuyResult:
+            verify: bool = True, max_rounds: int = 30) -> BuyResult:
         """Put ``order`` in the cart and (by default) confirm the purchase.
 
         ``order`` maps ``(track, level) -> how many to ADD``, e.g.
@@ -585,14 +569,13 @@ class IndoorUiActions:
                 result.unavailable.append(key)
                 self.log(f"buy: no such cell {track} L{level}")
                 continue
-            if not cell.unlocked:
-                # Greyed BEFORE a single click: locked, already at its cap, or
-                # a pouch with no room. All three mean the same thing here.
-                result.unavailable.append(key)
-                self.log(f"buy: {track} L{level} is greyed out -- skipping")
-                continue
             if int(qty) > 0:
                 wanted[key] = int(qty)
+                # None for a cell that is already grey: `read_gag_shop` reads a
+                # badge only on an available cell. Greyness itself is judged in
+                # `_still_open`, when its rank comes up, so that one place -- and
+                # one list, ``full`` -- answers "no more of these fit" whether
+                # the cell was maxed before the trip or during it.
                 baseline[key] = cell.cart
 
         if wanted and verify and not self.dry_run:
@@ -618,37 +601,74 @@ class IndoorUiActions:
             result.jellybeans_after = after.jellybeans
         return result
 
+    @staticmethod
+    def _rank_groups(order: Sequence[GagKey]) -> List[List[GagKey]]:
+        """Split an order into the rank groups `restock_order` built it from.
+
+        A group is one cell per track, and the order is written a rank at a time
+        -- so a group ends exactly where a TRACK REPEATS.  Reconstructing it
+        that way rather than by level is what handles the tracks being unlocked
+        to different depths: THROW's best and SQUIRT's best belong together even
+        when those are levels 4 and 3.
+        """
+        groups: List[List[GagKey]] = []
+        current: List[GagKey] = []
+        seen: set = set()
+        for key in order:
+            if key[0] in seen:
+                groups.append(current)
+                current, seen = [], set()
+            current.append(key)
+            seen.add(key[0])
+        if current:
+            groups.append(current)
+        return groups
+
     def _fill_cells(self, state: ui.GagShopState, wanted: GagOrder,
                     baseline: Dict[GagKey, Optional[int]],
                     result: BuyResult, max_rounds: int) -> None:
-        """Click one of each wanted cell per pass until the shop says stop."""
-        pending = list(wanted)
+        """Work the order a RANK AT A TIME, top rank first.
+
+        Each group is clicked one cell at a time in turn -- THROW, SQUIRT,
+        THROW, ... -- until every cell in it is finished, and only then does the
+        next group start.  That is the policy: max out the best gag of each
+        track, then spend what is left of the pouch on the next best, and so on.
+        A cell is finished when it GREYS OUT (the game's own "no more of these
+        fit"), when the order's quantity is met, or when its badge has not moved
+        for two passes.
+        """
+        for group in self._rank_groups(list(wanted)):
+            state = self._fill_group(state, group, wanted, baseline, result,
+                                     max_rounds)
+            if state is None:
+                return
+
+    def _fill_group(self, state: ui.GagShopState, group: Sequence[GagKey],
+                    wanted: GagOrder, baseline: Dict[GagKey, Optional[int]],
+                    result: BuyResult,
+                    max_rounds: int) -> Optional[ui.GagShopState]:
+        """One rank of the order.  Returns the last screen read, or None."""
+        pending = [key for key in group if self._still_open(state, key, result)]
         stuck: Dict[GagKey, int] = {}
         last_seen: Dict[GagKey, Optional[int]] = {}
         for _ in range(max(1, int(max_rounds))):
             if not pending:
-                return
+                return state
+            issued = self._pass_sizes(pending, wanted, result)
             for key in pending:
-                result.clicked[key] = result.clicked.get(key, 0) + \
-                    self.click_gag(state, key[0], key[1], 1)
+                if issued[key]:
+                    result.clicked[key] = result.clicked.get(key, 0) + \
+                        self.click_gag(state, key[0], key[1], issued[key])
             self._settle()
             state = self.vision.read_gag_shop(self.capture_fn())
             if not state.present:
                 self.log("buy: shop no longer on screen")
-                return
+                return None
             still: List[GagKey] = []
             for key in pending:
-                cell = state.cell(*key)
-                if cell is None or not cell.unlocked:
-                    # THE GREY-OUT. The game will not add another of this gag,
-                    # whether because the cell is at its carry limit, the pouch
-                    # is full or the beans ran out -- and it is the only one of
-                    # the three anything here can see.
-                    result.full.append(key)
-                    self.log(f"buy: {key[0]} L{key[1]} greyed out after "
-                             f"{result.clicked.get(key, 0)} click(s) -- full")
+                if not self._still_open(state, key, result):
                     continue
-                got = cell.cart
+                got = state.cell(*key).cart
                 result.verified[key] = got
                 if got is None:
                     # An abstention is not a shortfall (module docstring). With
@@ -658,7 +678,8 @@ class IndoorUiActions:
                 else:
                     base = baseline.get(key)
                     landed = got - base if base is not None else got
-                    if last_seen.get(key) is not None and got <= last_seen[key]:
+                    if (issued[key] and last_seen.get(key) is not None
+                            and got <= last_seen[key]):
                         stuck[key] = stuck.get(key, 0) + 1
                         if stuck[key] >= 2:
                             # Two passes, no movement, still not grey: the shop
@@ -674,6 +695,60 @@ class IndoorUiActions:
                 if landed < wanted[key]:
                     still.append(key)
             pending = still
+        return state
+
+    @staticmethod
+    def _pass_sizes(pending: Sequence[GagKey], wanted: GagOrder,
+                    result: BuyResult) -> Dict[GagKey, int]:
+        """How many clicks each cell of a rank gets on this pass.
+
+        **LEVEL THE CELLS FIRST, then raise them together.**  A rank whose cells
+        hold 5 and 1 wants the emptier one brought up to the fuller one before
+        either goes higher -- clicking both the same number of times keeps the
+        gap for ever and ends at 10 and 6 where the toon wanted 6 and 5 (the
+        user's own example, 2026-08-07).
+
+        The order already carries what is needed to see it, with no reading:
+        every cell of a rank was asked up to the SAME total, so what is left of
+        a cell's ask (``wanted - clicked``) *is* how far below that total the
+        toon is.  The cell furthest below therefore has the largest remainder,
+        and a pass that gives each cell its excess over the smallest remainder
+        levels the rank exactly.  Once level, everybody gets one.
+
+        The catch-up pass is the one place `buy` clicks a cell more than once
+        without looking, so a cell that greys out mid-catch-up wastes the rest
+        of its burst -- which costs no jellybeans, and is bounded by the spread
+        the rank started with.
+        """
+        left = {key: max(0, wanted[key] - result.clicked.get(key, 0))
+                for key in pending}
+        floor = min(left.values())
+        catch_up = {key: n - floor for key, n in left.items()}
+        if any(catch_up.values()):
+            return catch_up
+        return {key: 1 for key in pending}
+
+    def _still_open(self, state: ui.GagShopState, key: GagKey,
+                    result: BuyResult) -> bool:
+        """Can another of this gag be added?  Records the answer when it cannot.
+
+        **THE GREY-OUT.**  The game draws a cell the toon may not add another of
+        in a darkened form of the same tile -- at its carry cap, with a full
+        pouch, or with an empty purse -- and that is the only one of those three
+        anything here can see.  Measured over
+        ``reference_ui/gag_shop_filled_example*.png``: a maxed cell's
+        tile-coloured fraction is **0.000** against 0.645 for the available cell
+        beside it, so `indoor_ui` already reads it as ``unlocked=False`` with an
+        enormous margin and this needs no detector of its own.
+        """
+        cell = state.cell(*key)
+        if cell is not None and cell.unlocked:
+            return True
+        if key not in result.full:
+            result.full.append(key)
+            self.log(f"buy: {key[0]} L{key[1]} greyed out after "
+                     f"{result.clicked.get(key, 0)} click(s) -- full")
+        return False
 
     # -- task panel --------------------------------------------------------
 

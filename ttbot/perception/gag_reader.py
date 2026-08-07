@@ -167,6 +167,11 @@ BADGE_X0_FRAC, BADGE_X1_FRAC = 8.0 / REF_W, 20.0 / REF_W
 BADGE_Y0_FRAC, BADGE_Y1_FRAC = 2.0 / REF_H, 13.0 / REF_H
 
 # An unlocked cell is blue; hue band and the fraction that must match.
+# How far a cell's tile hue must sit from its OWN ROW's bar hue before it
+# counts as a tile rather than as painted-over bar. `indoor_ui.BAR_HUE_TOLERANCE`
+# is the same constant for the same reason; see :func:`is_cell_unlocked`.
+BAR_HUE_TOLERANCE = 8
+
 BLUE_HUE = (95, 125)
 BLUE_MIN_SAT = 90
 UNLOCKED_MIN_BLUE = 0.35
@@ -285,8 +290,43 @@ def _cell_centre(frame_w: int, frame_h: int, row: int, level: int) -> tuple[int,
     return int(round(cx)), int(round(cy))
 
 
+def _bar_hue(frame: np.ndarray, row: int) -> Optional[float]:
+    """The hue of one track's own bar, sampled left of the gag cells."""
+    import cv2 as cv
+
+    h, w = frame.shape[:2]
+    cy = int(round((ROW0_Y_FRAC + ROW_PITCH_FRAC * row) * h))
+    if not 0 <= cy < h:
+        return None
+    band = cv.cvtColor(frame[max(0, cy - 6):cy + 6,
+                             int(0.27 * w):int(0.33 * w)], cv.COLOR_BGR2HSV)
+    if band.size == 0 or np.median(band[:, :, 1]) <= 70:
+        return None
+    return float(np.median(band[:, :, 0]))
+
+
+def _hue_gap(a: float, b: float) -> float:
+    """Distance between two OpenCV hues (0..179), the short way round."""
+    gap = abs(a - b) % 180.0
+    return min(gap, 180.0 - gap)
+
+
 def is_cell_unlocked(frame: np.ndarray, row: int, level: int) -> bool:
-    """True when the cell holds a gag (blue tile) rather than being locked."""
+    """True when the cell holds a gag (blue tile) rather than being locked.
+
+    **A LOCKED CELL IS NOT "NOT BLUE".**  It is painted in its own track bar's
+    colour, and SOUND's bar IS blue -- so the fixed blue band this used to be
+    read all seven locked SOUND cells as stocked.  That was a latent bug for as
+    long as only THROW and SQUIRT were read (`indoor_ui` had already learned
+    the lesson and carried the fix; this module's docstring recorded it and
+    nothing tripped it).  Reading every track for the restock policy trips it
+    immediately: every gag page on disk came back with SOUND 1-7 "unlocked".
+
+    So the tile is compared against its OWN ROW's bar hue, exactly as
+    `indoor_ui._cell_unlocked` does it.  Both halves are needed: the blue test
+    alone passes a locked SOUND cell, and the hue-gap test alone passes any
+    row whose bar is not blue at all.
+    """
     import cv2 as cv
 
     h, w = frame.shape[:2]
@@ -303,7 +343,13 @@ def is_cell_unlocked(frame: np.ndarray, row: int, level: int) -> bool:
         & (hsv[:, :, 0] < BLUE_HUE[1])
         & (hsv[:, :, 1] > BLUE_MIN_SAT)
     )
-    return float(blue.mean()) >= UNLOCKED_MIN_BLUE
+    if float(blue.mean()) < UNLOCKED_MIN_BLUE:
+        return False
+    bar = _bar_hue(frame, row)
+    if bar is None:
+        return True
+    tile = float(np.median(hsv[:, :, 0][blue]))
+    return _hue_gap(tile, bar) > BAR_HUE_TOLERANCE
 
 
 def _glyph_columns(mask: np.ndarray) -> list[np.ndarray]:
@@ -490,17 +536,23 @@ def read_gag_stock_from_frame(frame: Any) -> Optional[GagStock]:
     """Parse a gag-page frame into a :class:`GagStock`.
 
     Split from the navigation half so it golden-tests against a still capture
-    with no game, exactly like `combat_vision.analyze`.  Only the attack tracks
-    are read -- they are all the sufficiency rule consults, and skipping the
-    other five rows keeps the read cheap.
+    with no game, exactly like `combat_vision.analyze`.
+
+    **All seven tracks are read** (2026-08-07).  Only the two attack tracks
+    used to be, on the grounds that they are all the sufficiency rule consults
+    -- true, and it stopped being the only consumer: the restock policy fills
+    the pouch from every track the toon has unlocked, so a SOUND row nobody
+    read is a SOUND row nobody buys.  It also makes ``GagStock.total`` the real
+    carried total rather than a lower bound, which is what ``pouch_full`` wants.
+    The extra five rows cost about 2 ms on a read that happens once per book
+    trip; ``scores`` still averages only what parsed.
     """
     if frame is None:
         return None
     counts: dict[str, dict[int, int]] = {}
     unlocked: dict[str, tuple] = {}
     scores: list[float] = []
-    for track in (THROW, SQUIRT):
-        row = TRACK_ROWS.index(track)
+    for row, track in enumerate(TRACK_ROWS):
         levels: dict[int, int] = {}
         open_levels: list[int] = []
         for level in range(1, GRID_LEVELS + 1):
