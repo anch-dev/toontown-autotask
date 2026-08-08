@@ -2830,10 +2830,23 @@ class MissionRunner:
         detail = result.detail or "no detail"
         if self._defer_origin is None:
             # Nowhere to hand it back to (RETURNING, or a handler entered by a
-            # direct caller). Hold, which is the pre-DEFER behaviour.
+            # direct caller such as request_reset). Hold, which is the pre-DEFER
+            # behaviour -- but COUNT it, because this branch is the WORSE of
+            # the two and used to be the unwatched one.
+            #
+            # Live 2026-08-08, and it is the reason to run these things: a
+            # REQUESTED reset ("survey named no graphed playground") met a
+            # corner that would not serve the book and held here for **256
+            # seconds** with `--lag-hold 1` armed, because the give-up was
+            # wired only to the bouncing branch. The argument for leaving this
+            # one out was that a hold "is a wait somebody is running, not a lap
+            # being spent" -- exactly backwards. A bounce at least hands the
+            # tick back and keeps driving; a hold with no origin stands still
+            # for ever, which IS the disease FM-87 is named after.
             if now - self._defer_logged_at >= 30.0:
                 self._defer_logged_at = now
                 print(f"{state}: {detail} (no deferral origin -- holding)")
+            self._note_defer(state, detail)
             return True
         origin, entered, progress, best = self._defer_origin
         self._exit_handler(state, snapshot)
@@ -2869,9 +2882,14 @@ class MissionRunner:
 
         LAST in ``_defer_handler``, because the callback may PARK the runner
         (FM-87's give-up) and the hand-back above must have finished writing
-        the state it is parking out of.  Deliberately not called from the
-        no-origin branch: that one holds in the handler rather than bouncing,
-        so it is a wait somebody is running, not a lap being spent.
+        the state it is parking out of.
+
+        Called from BOTH branches -- the bounce and the no-origin hold.  It
+        was the bounce only, on the reasoning that a hold "is a wait somebody
+        is running"; a live run held for 256 s in the hold branch with the
+        give-up armed and never fired it.  A hold is the worse of the two: the
+        bounce hands the tick back and the run keeps driving, while this one
+        stands still until a human arrives.
         """
         if self.on_defer is None:
             return
