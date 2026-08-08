@@ -239,6 +239,66 @@ class ReconcileTests(unittest.TestCase):
         self.assertIsNone(directive.failure)
         self.assertTrue(directive.release_keys)
 
+    def test_a_street_with_no_leg_returns_to_the_playground(self) -> None:
+        # A wrong TUNNEL is the case: the toon is on a real, drivable street
+        # that this mission simply never visits. Parking there is a silent
+        # stop in a perfectly recoverable position -- the book puts the toon
+        # somewhere every mission can be replanned from, and the executor's
+        # post-reset resume does the replanning.
+        handler = BaseStateHandler()
+        runner = MissionRunner(
+            street_mission(),                      # loopylane legs only
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: "ttc",       # ...so punchline is a STREET
+        )
+        runner._set_current_area(
+            "punchlineplace", source=CurrentArea.SOURCE_RESET, now=0.0
+        )
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        self.assertEqual(runner.reset_context,
+                         "requested:the mission has no leg on punchlineplace")
+
+    def test_it_asks_once_per_area_not_once_per_tick(self) -> None:
+        handler = BaseStateHandler()
+        runner = MissionRunner(
+            street_mission(),
+            handlers={MissionRunner.RESET: handler},
+            playground_of=lambda key: "ttc",
+        )
+        runner._set_current_area(
+            "punchlineplace", source=CurrentArea.SOURCE_RESET, now=0.0
+        )
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        runner.state = MissionRunner.ACQUIRING          # pretend it came back
+        runner.update(obs(2.0, ready=True), snap(2.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
+    def test_a_playground_with_no_leg_still_parks(self) -> None:
+        # Back to Playground is not drawn in a playground (FM-31), so asking
+        # for one there buys the Go Home detour to reach a place the toon is
+        # already standing in -- and a toon in a playground is by definition
+        # somewhere the next task can start.
+        runner = MissionRunner(
+            street_mission(),
+            handlers={MissionRunner.RESET: BaseStateHandler()},
+            playground_of=lambda key: key,
+        )
+        runner._set_current_area(
+            "ttc", source=CurrentArea.SOURCE_RESET, now=0.0
+        )
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
+    def test_without_a_reset_handler_it_parks_as_before(self) -> None:
+        runner = MissionRunner(street_mission(),
+                               playground_of=lambda key: "ttc")
+        runner._set_current_area(
+            "punchlineplace", source=CurrentArea.SOURCE_RESET, now=0.0
+        )
+        runner.update(obs(1.0, ready=True), snap(1.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
     def test_matching_area_drives_normally(self) -> None:
         runner = MissionRunner(street_mission())  # area seeded loopylane
         directive = runner.update(obs(1.0, ready=True), snap(1.0, ready=True))

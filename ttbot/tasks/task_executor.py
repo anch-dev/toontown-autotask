@@ -366,6 +366,7 @@ class TaskExecutor:
         wrong_door_dwell_s: Optional[float] = None,
         wrong_door_interiors: Optional[Callable[[str], Any]] = None,
         wrong_door_ready: Optional[Callable[[], bool]] = None,
+        max_wrong_door_visits: int = 3,
         door_check: Optional[Callable[[Any, Any], Optional[str]]] = None,
         read_fishing: Optional[Callable[[], Any]] = None,
         max_fishing_rounds: int = 12,
@@ -453,6 +454,7 @@ class TaskExecutor:
         # available = permissive, which is the behaviour before the book was
         # asked at all.
         self.wrong_door_ready = wrong_door_ready
+        self.max_wrong_door_visits = max_wrong_door_visits
         # ``(position, target_door_node) -> reason | None``: did the toon cross
         # at a DIFFERENT door?  (``task_missions.wrong_door_reason``, wired with
         # the current street's door table.)  Injected because this module is
@@ -463,6 +465,14 @@ class TaskExecutor:
         # old ``_prev_state`` entry edge: the takeover now waits for a verdict,
         # so it can no longer be tied to the tick the state changed on.
         self._wrong_door_taken = False
+        # How many times THIS task has walked into a building nobody chose.
+        # The walk-out is calm and cheap, and that is exactly what makes it
+        # dangerous: it replans the same leg from the same street and rebuilds
+        # the approach that went wrong, so without a bound the toon walks in
+        # and out of one shop for the rest of the night. Live 2026-08-08 the
+        # same nameless Loopy Lane door took it twice in ninety seconds at a
+        # pose identical to the decimal.
+        self._wrong_door_visits = 0
         # Is the running `_indoor` machine a wrong-door walk-out rather
         # than the task's own visit? Its DONE must RESUME the leg, never
         # ack the task: the toon has not been where the task wanted it.
@@ -748,6 +758,7 @@ class TaskExecutor:
         self._dock_arrival_pos = None
         self.resets = 0
         self._last_reset_at = None
+        self._wrong_door_visits = 0
         self.failure_reason = None
         self._prev_state = None
         self.runner.current_task = self.task
@@ -829,6 +840,10 @@ class TaskExecutor:
             # away and came back must not get its whole budget again, or the
             # bound the budget exists to be is not one.
             laps = self.fishing_rounds
+            # ...and so is a building walked into by mistake. The resume is
+            # literally what the wrong-door walk-out ends with, so a counter
+            # cleared here would be cleared by the very thing it counts.
+            blunders = self._wrong_door_visits
             verify_next = self._verify_after_reset
             self._start_plan(pending[1])
             self.defeats, self.resets = defeats, resets
@@ -836,6 +851,7 @@ class TaskExecutor:
             self.required, self.verify_rounds = required, rounds
             self._last_banked = last_banked
             self.fishing_rounds = laps
+            self._wrong_door_visits = blunders
             if verify_next:
                 # The reset was the way OUT of a battle that interrupted the
                 # book check, so the check is what still has to happen -- not
@@ -1093,6 +1109,8 @@ class TaskExecutor:
                 and self._indoor is None
                 and self._wrong_door_is_a_door()):
             self._wrong_door_taken = True
+            if not self._wrong_door_budget_left(snapshot):
+                return ExecutorTick(handled=True, release_keys=True)
             self.log("executor: wrong door -- taking the visit over from "
                      "the 180-and-walk recovery")
             return self._begin_inside(directive, snapshot, position,
@@ -1165,6 +1183,8 @@ class TaskExecutor:
                 if mistake is not None:
                     self.log(f"executor: this is not the building the task "
                              f"named -- {mistake}")
+                    if not self._wrong_door_budget_left(snapshot):
+                        return ExecutorTick(handled=True, release_keys=True)
                     return self._begin_inside(directive, snapshot, position,
                                               wrong_door=True)
                 return self._begin_inside(directive, snapshot, position)
@@ -1537,6 +1557,35 @@ class TaskExecutor:
             return self.door_check(self._last_outdoor_position, target) or None
         except Exception:                 # pragma: no cover - defensive
             return None
+
+    def _wrong_door_budget_left(self, snapshot: Any) -> bool:
+        """May this task walk out of one more building nobody chose?
+
+        The walk-in-and-out is a good recovery and a terrible loop.  It ends
+        by replanning the very leg that went wrong, from the very street it
+        went wrong on, so on a door the route genuinely brushes it reproduces
+        itself indefinitely -- and every lap looks healthy from the outside.
+
+        The run's own steering learns from each one
+        (``NavigationResources.avoid_entrance`` prices the door up in the
+        field), so this bound is the backstop for when that is not enough:
+        return to the playground, replan the whole task from there, and when
+        the reset budget is spent, fail loudly rather than pace the doorway.
+        """
+        self._wrong_door_visits += 1
+        if self._wrong_door_visits <= self.max_wrong_door_visits:
+            return True
+        reason = (
+            f"walked into the wrong building {self._wrong_door_visits} times"
+        )
+        self.log(f"executor: {reason} -- the route keeps brushing it")
+        if self._return_to_playground(reason, snapshot):
+            self.phase_text = "wrong building again - returning to the playground"
+            return False
+        self._park_failed(
+            f"{reason} and the return to the playground was refused"
+        )
+        return False
 
     def _wrong_door_is_a_door(self) -> bool:
         """May the wrong-door visit start -- is this a building at all?

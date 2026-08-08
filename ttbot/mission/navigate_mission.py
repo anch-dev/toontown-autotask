@@ -897,6 +897,45 @@ def _hazard_cost_for(points, region):
                        radius=max(r for (_x, _y, r) in points))
 
 
+#: How wide a berth to ask the field for around a door the toon has already
+#: been swallowed by.  The doormat trigger is ~5-8 units and the extracted
+#: approach stands 4 units off the wall, so this covers the mat and a little
+#: of the pavement in front of it without reaching across the road.
+BLUNDER_AVOID_RADIUS = 9.0
+
+
+def _blunder_cost_for(nav, leg, goal, region):
+    """Price up the entrances this run has already been swallowed by.
+
+    COST ONLY, never a mask cut: see ``NavigationResources.blundered``.  A leg
+    whose goal IS one of them keeps it, the same whitelist rule the hazard
+    layer and ``door_avoidance``'s ``target_door`` both use -- a wrong door on
+    one task can be the right door on the next.
+    """
+    if region is None:
+        return None
+    points = [
+        p for p in nav.blundered.get(leg.graph_name, ())
+        if goal is None or _point_dist(p, goal) > BLUNDER_AVOID_RADIUS
+    ]
+    if not points:
+        return None
+    return hazard_cost(region, points, radius=BLUNDER_AVOID_RADIUS)
+
+
+def _combine_costs(*layers):
+    """Sum the field cost layers that are present, or None if none is."""
+    present = [layer for layer in layers if layer is not None]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0]
+    total = present[0]
+    for layer in present[1:]:
+        total = total + layer
+    return total
+
+
 def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool:
     """Build a flow-field follower for this leg.  False = could not."""
     goal = _target_point(nav, leg, leg_index, region)
@@ -915,8 +954,13 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
         config = replace(config, arrival_radius=leg.arrival_radius)
     started = time.time()
     try:
-        follower = FieldFollower(region, goal, config=config,
-                                 extra_cost=_hazard_cost_for(hazards, region))
+        follower = FieldFollower(
+            region, goal, config=config,
+            extra_cost=_combine_costs(
+                _hazard_cost_for(hazards, region),
+                _blunder_cost_for(nav, leg, goal, region),
+            ),
+        )
     except (FieldUnreachable, ValueError) as error:
         log(f"model nav: {error}")
         return False
@@ -955,6 +999,11 @@ def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
     painting and the recording keeps a frame of the refusal.
     """
     region = nav.region_for_leg(leg)
+    # Recorded whichever planner ends up driving, and BEFORE either of them can
+    # refuse: "what was this leg aiming at" is the question the entry check
+    # asks after a blackout, and a leg that failed to plan is exactly the sort
+    # that ends up somewhere nobody chose.
+    drive.target_point = _target_point(nav, leg, leg_index, region)
     if region is not None:
         if _plan_leg_field(nav, leg, leg_index, drive, controller, region, log):
             return
@@ -1475,6 +1524,25 @@ class NavigationResources:
     mode: str = "model"
     regions: dict[str, object] = field(default_factory=dict)
     _keepout_cache: dict = field(default_factory=dict)
+    # Entrances this run has already been swallowed by, per zone.  A door that
+    # captured the toon once will capture it again from the same route -- live
+    # 2026-08-08 the same nameless Loopy Lane door took the toon twice in
+    # ninety seconds, at a pose identical to the decimal, because walking back
+    # out and replanning reproduces the approach that went wrong.  Priced up in
+    # the field (never CUT from the mask: a keep-out big enough to cover a
+    # doormat can pinch a street in two, and a severed zone is an unroutable
+    # leg), so the route prefers to go round and nothing becomes unreachable.
+    blundered: dict[str, list[Point]] = field(default_factory=dict)
+
+    def avoid_entrance(self, zone: str | None, point: Point | None) -> bool:
+        """Remember an entrance the toon walked into by mistake.  New = True."""
+        if not zone or point is None:
+            return False
+        known = self.blundered.setdefault(zone, [])
+        if any(_point_dist(p, point) < 1.0 for p in known):
+            return False
+        known.append((float(point[0]), float(point[1])))
+        return True
 
     def graph_for(self, leg: Leg) -> nx.Graph:
         return self.graphs[leg.graph_name]
@@ -1567,6 +1635,12 @@ class DrivingState:
     # invalidates the route has also invalidated where "in front of the
     # door" is.
     door_entry: "DoorEntry | None" = None
+    # WHERE THIS LEG IS DRIVING TO, in the leg's own frame, remembered from the
+    # plan. Route group, because it is the goal the route was built for. It is
+    # what ``entry_check`` compares a crossing against, and it is kept here
+    # rather than recomputed per tick because ``_target_point`` may consult the
+    # extracted region and the answer cannot change without a replan.
+    target_point: Point | None = None
 
     def invalidate_route(self) -> None:
         """Drop the route and the steering derived from it (replan pending)."""
@@ -1575,6 +1649,7 @@ class DrivingState:
         self.command = None
         self.unbiased_command = None
         self.door_entry = None
+        self.target_point = None
 
     def clear_perception(self) -> None:
         """Drop the pose and the vision state (a zone transition happened).
@@ -1751,6 +1826,11 @@ class MissionRunner:
             tentative=True,
         )
         self._last_anomaly: AnomalyEvent | None = None
+        # Which observed area has already been answered with a "the mission
+        # has no leg here, go home" reset (see _reconcile_leg_with_area).  One
+        # per area, so a mission that fits nowhere parks instead of teleporting
+        # round the neighbourhood.
+        self._reconcile_reset_stamp: tuple | None = None
         # Why the CURRENT (or most recent) RESET/RETURNING is running, stamped
         # at every entry into either state: "anomaly:<kind>",
         # "escalated:<state>", "requested:<reason>" or "returning". The
@@ -2061,7 +2141,8 @@ class MissionRunner:
                 # in IDLE if the mission has no such leg rather than plan in the
                 # wrong coordinate frame and fail off-graph. Gated on a snapshot
                 # so the pure state-machine tests keep their prior behavior.
-                if snapshot is not None and self._reconcile_leg_with_area(now):
+                if snapshot is not None and self._reconcile_leg_with_area(
+                        now, snapshot):
                     release_keys = True
                 else:
                     self._enter(self.DRIVING, now, reason="coordinate lock")
@@ -2139,7 +2220,23 @@ class MissionRunner:
                         now,
                     )
         elif self.state == self.ENTERING_TUNNEL:
-            if observation.black_screen:
+            event = self._poll_detectors(snapshot)
+            if event is not None:
+                # THIS STATE HOLDS FORWARD BLIND AT A DOORWAY, which is why it
+                # needs asking at all. It is entered by ARRIVING at the leg's
+                # target -- so the crossing is usually that target's, and the
+                # entry check answers EXPECTED and nothing happens -- but the
+                # arrival is a proximity event on a standoff several units out
+                # and the hold that follows is aimed at whatever heading the
+                # toon had. Live 2026-08-08, with the door-entry sequencer in
+                # the tree, EVERY door crossing of a whole run went DRIVING ->
+                # ENTERING TUNNEL -> DONE, so a check polled only in DRIVING ran
+                # exactly zero times on a run full of door entries. Only
+                # detectors that opt in (POLL_STATES) are asked here; the stall
+                # and coords-lost watchdogs are deliberately not among them.
+                release_keys = True
+                self._trigger_anomaly(event, now, snapshot)
+            elif observation.black_screen:
                 release_keys = True
                 self._advance(now, via_transition=True)
             elif (
@@ -2331,10 +2428,22 @@ class MissionRunner:
 
         Returns None without a snapshot (the pure state-machine tests) or when
         no detector is registered, so the default runner never diverts.
+
+        **A detector may ask to be polled in more than DRIVING**, by declaring
+        ``POLL_STATES``; everything without one keeps DRIVING and only DRIVING,
+        which is where every watchdog in the tree was calibrated. The opt-in
+        exists because ENTERING_TUNNEL is a state the runner DRIVES in -- it
+        holds forward blind at a doorway -- so "is this the entrance I meant"
+        is a live question there, while "have I stalled" and "are my
+        coordinates lost" are not: the first is answered by the arrival that
+        put the runner here and the second is what a doorway does on purpose.
         """
         if snapshot is None or not self.detectors:
             return None
         for detector in self.detectors:
+            wanted = getattr(detector, "POLL_STATES", None)
+            if wanted is not None and snapshot.state not in wanted:
+                continue
             event = detector.check(snapshot)
             if event is not None:
                 return event
@@ -2924,6 +3033,25 @@ class MissionRunner:
         except Exception:                     # pragma: no cover - defensive
             return False
 
+    def _current_area_is_street(self) -> bool:
+        """Is the toon POSITIVELY on a street the book can teleport it off?
+
+        The mirror of :meth:`_current_area_is_playground`, and deliberately
+        not its negation: both answer False when ``playground_of`` is unwired,
+        because "I cannot tell" must not license a teleport.  Back to
+        Playground is not drawn in a playground (FM-31), so a reset asked for
+        there buys the whole Go Home detour to reach a spot the toon is
+        already standing in.
+        """
+        key = self.current_area.graph_key
+        if not key or self.playground_of is None:
+            return False
+        try:
+            home = self.playground_of(key)
+        except Exception:                     # pragma: no cover - defensive
+            return False
+        return bool(home) and home != key
+
     def _localize_to_playground(self, graph_name: str | None, now: float) -> None:
         """Switch the active leg onto the playground graph after a reset.
 
@@ -3045,7 +3173,9 @@ class MissionRunner:
         self._coords_lost_since = None
         self._battle_ticks = 0
 
-    def _reconcile_leg_with_area(self, now: float) -> bool:
+    def _reconcile_leg_with_area(
+        self, now: float, snapshot: TickSnapshot | None = None
+    ) -> bool:
         """Reconcile the active leg with the ground-truth area before driving.
 
         Returns True when it parked the runner in IDLE (the caller must NOT
@@ -3055,9 +3185,21 @@ class MissionRunner:
         * mission has a leg on the toon's actual graph -> move the pointer there
           and drive that leg (the general mechanism that FM-10's playground
           leg-search became).
-        * mission has NO leg on the toon's actual graph -> park in IDLE with a
+        * mission has NO leg on the toon's actual graph, and that graph is a
+          STREET -> RETURN, if a reset handler is registered: the book's Back
+          to Playground puts the toon somewhere every mission can be replanned
+          from, and the executor's post-reset resume does exactly that.  This
+          is the answer to a wrong TUNNEL into a zone the run CAN work in but
+          this mission never visits -- Punchline Place while driving a Loopy
+          Lane task -- where parking is a silent stop in a perfectly
+          recoverable position.
+        * ...and in a PLAYGROUND, or with no reset handler (the pure
+          state-machine tests, a ``--no-watchdogs`` run), park in IDLE with a
           clear failure-free stop instead of planning in the wrong coordinate
-          frame and failing off-graph.
+          frame and failing off-graph.  Back to Playground is not drawn in a
+          playground (FM-31), so asking for one there buys the Go Home detour
+          to reach a place the toon is already standing in, and a toon in a
+          playground is by definition somewhere the next task can start.
         """
         area_key = self.current_area.graph_key
         if area_key is None or area_key == self.leg.graph_name:
@@ -3066,6 +3208,37 @@ class MissionRunner:
         if index is not None:
             self._switch_active_leg_to(index, now, reset_frame=False)
             return False
+        stamp = (area_key, self.current_area.since)
+        if (self.handlers.get(self.RESET) is not None
+                and self._current_area_is_street()
+                and stamp != self._reconcile_reset_stamp):
+            # Deliberately the REGISTERED handler, never `_active_handler`:
+            # the stub reports DONE without touching the book, which would
+            # park the toon here and call it a recovery.
+            #
+            # ONCE PER OBSERVED AREA. A reset that lands somewhere else this
+            # mission also has no leg for would otherwise ask again from the
+            # new area and again from the next, and a teleport loop is a worse
+            # answer than a park -- so the second visit to the same area falls
+            # through and parks, where the dashboard and the supervisor's
+            # stand-down watchdog can see it.
+            self._reconcile_reset_stamp = stamp
+            print(
+                f"Returning to the playground: toon is in "
+                f"{self.current_area.name or area_key} ({area_key}) but the "
+                f"mission has no leg on that graph."
+            )
+            # The snapshot is threaded here for one reason and it is not
+            # cosmetic: `request_reset` passes it to `_enter_handler`, which
+            # no-ops without one -- and `BookResetHandler.enter` is what clears
+            # `_done` and drops the finished machine. A reset asked for with no
+            # snapshot after an earlier one has completed answers
+            # "reset already completed" on its first step, so the runner parks
+            # in IDLE believing a teleport happened that never did.
+            self.request_reset(
+                f"the mission has no leg on {area_key}", snapshot=snapshot
+            )
+            return True
         # The toon is somewhere this mission never drives: don't plan there.
         # Deliberately NOT a failure (the toon is safe, just elsewhere) -- but
         # say so on the console, or a live run reads as a silent freeze.
@@ -4460,6 +4633,11 @@ def main() -> None:
     # between the marked lines below -- they must not edit MissionRunner,
     # its update loop, or anything else in this file. See INTEGRATION.md.
     task_provider: TaskProvider = NullTaskProvider()
+    # The entry check's detector, when --door-recovery registers one. Named out
+    # here because the LOOP publishes its verdicts (note_entry_crossing) and
+    # the detector is deliberately pure -- nothing in ttbot/recovery may reach
+    # for the recorder.
+    wrong_interior = None
     detectors: list[AnomalyDetector] = []
     handlers: dict[str, StateHandler] = {}
     # ----------------- wave-2 registrations: BEGIN ----------------------
@@ -4493,18 +4671,64 @@ def main() -> None:
             dry_run=args.dry_run,
         )
     if args.door_recovery:
-        # door-recovery: a black screen while DRIVING a non-tunnel leg is a
-        # wrong-door teleport (drive-through legs' black screens are expected
-        # tunnels and stay with the FSM). Turn 180, walk back out, reacquire.
+        # door-recovery: a black screen while DRIVING is only the transition
+        # the leg meant if the toon was standing at the leg's OWN entrance
+        # when it happened. Anything else -- a shop clipped on the way to a
+        # tunnel mouth, a neighbour's door on a visit, a tunnel walked into by
+        # accident -- is this state's business. See entry_check.
         from ttbot.recovery.book_reset import BookResetMachine
         from ttbot.recovery.door_recovery import DoorRecoveryHandler, WrongInteriorDetector
-        # Exempt drive-through legs by DESCRIPTION (the "(drive through)" suffix)
-        # rather than a fixed leg-index set: the task executor swaps missions at
-        # runtime, so an index set captured now would go stale. Description
-        # sniffing is equivalent for the static missions (their tunnel/door legs
-        # all carry the suffix) and stays correct across every swapped mission.
-        detectors.append(WrongInteriorDetector())
+
+        def _zone_entrances(area: str | None):
+            """Every door and tunnel of the zone the runner believes it is in.
+
+            The EXTRACTED world, never the hand graph, for
+            ``world_door_points``' reasons: the playground's nine doors
+            against the graph's two, and up to 7.1 units of disagreement
+            where both know one. Cached per zone inside the resolver.
+            """
+            if not area:
+                return None
+            from ttbot.tasks import task_resolver as _tr
+            return _tr.world_entrances(area)
+
+        def _workable_or_none(dest: str | None) -> str | None:
+            """A tunnel's destination, but only if the run can drive there."""
+            from ttbot.mission import task_missions as _tm
+            return dest if _tm.area_is_workable(dest, args.graph) else None
+
+        def _note_blunder(area, crossing) -> None:
+            """Stop walking into the same entrance twice.
+
+            A DOOR only: a tunnel is resolved by moving the toon's whole
+            coordinate frame, so there is no route left to re-shape, and
+            pricing a tunnel mouth up would fight the leg that legitimately
+            drives into one. `nav` is bound below; this only runs from a
+            DRIVING tick, long after.
+            """
+            entrance = crossing.entrance
+            if entrance is None or entrance.is_tunnel:
+                return
+            if nav.avoid_entrance(area, entrance.point):
+                print(f"door: routing around {entrance.describe()} at "
+                      f"{entrance.point} for the rest of this run")
+
+        wrong_interior = WrongInteriorDetector(
+            entrances_fn=_zone_entrances, on_wrong=_note_blunder
+        )
+        detectors.append(wrong_interior)
         door_handler = DoorRecoveryHandler(
+            # What the DETECTOR already worked out from the geometry of the
+            # crossing. It is the same episode -- the detector fired the
+            # anomaly this handler was entered for -- and it is the only
+            # channel that can say "the tunnel to Punchline Place" rather
+            # than "somewhere else".
+            crossing_fn=lambda: wrong_interior.last_crossing,
+            # Is the zone on the far side of that tunnel one the run can
+            # drive? `dest_key` is already a graphs.json key when the zone is
+            # graphed and something else (`gs_8000`, `mm_4100`) when it is
+            # not, so the workability question answers the mapping too.
+            dest_area_fn=lambda dest: _workable_or_none(dest),
             # A black screen is a door AND a tunnel, so before turning round
             # and walking back out, ask the book which zone this actually is.
             # read_only: the reader must not teleport -- the whole point is to
@@ -6508,6 +6732,43 @@ def main() -> None:
     executor_failure_seen: object = object()
     coord_refusal_seen: str | None = None
 
+    entry_crossing_seen: object = object()
+
+    def note_entry_crossing(crossing_leg: str, crossing_area: str | None) -> None:
+        """One ``entry_crossing`` event per black screen the check judged.
+
+        EXPECTED ones too, and that is the point: this is the only channel
+        that says the check RAN.  A run with none of these in it is a run
+        where nothing asked the question, which is exactly the state the two
+        live bugs were found in -- and a wrong-door line alone cannot tell
+        "it was right every time" from "it was never wired".  Edge-triggered
+        on the detector's own verdict object, so a whole blackout is one row.
+        """
+        nonlocal entry_crossing_seen
+        crossing = getattr(wrong_interior, "last_crossing", None)
+        if crossing is None or crossing is entry_crossing_seen:
+            return
+        entry_crossing_seen = crossing
+        entrance = crossing.entrance
+        emit_event(
+            "entry_crossing",
+            {
+                "verdict": crossing.verdict,
+                "detail": crossing.detail,
+                "entrance": None if entrance is None else entrance.describe(),
+                "kind": None if entrance is None else entrance.kind,
+                "dest_key": crossing.dest_key,
+                # The SNAPSHOT's leg and area, never the runner's: an EXPECTED
+                # tunnel crossing advances the leg inside the same
+                # ``runner.update`` this is published after, so reading them off
+                # the runner labels the row with where the toon is going rather
+                # than where it crossed -- live, "crossed at the tunnel to
+                # loopylane" filed under ``area: loopylane``.
+                "leg": crossing_leg,
+                "area": crossing_area,
+            },
+        )
+
     def note_executor_phase() -> None:
         """Publish the executor's phase / park edges."""
         nonlocal executor_phase_seen, executor_failure_seen
@@ -6750,6 +7011,12 @@ def main() -> None:
                 plan_failure=drive.plan_failure,
                 dead_reckoned=perceived.fix.dead_reckoned,
                 area_graph=runner.current_area.graph_key,
+                # The leg's goal and whether arriving at it means changing
+                # zone: together they are what turns a black screen from "a
+                # transition happened" into "the transition I was driving
+                # into happened" (entry_check).
+                target_point=drive.target_point,
+                drive_through=bool(runner.leg.drive_through),
             )
             directive = runner.update(
                 Observation(
@@ -6802,6 +7069,7 @@ def main() -> None:
             # runner failed the mission on it. Leaving it set would re-report a
             # stale refusal on every later tick.
             drive.plan_failure = None
+            note_entry_crossing(snapshot.leg_description, snapshot.area_graph)
             _check_area_is_workable()
             if directive.state in (
                 MissionRunner.ACQUIRING,

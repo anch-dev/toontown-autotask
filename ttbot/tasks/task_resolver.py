@@ -69,6 +69,8 @@ from pathlib import Path
 from ttbot.paths import DATA, GRAPHS_JSON, REPO_ROOT, SPAWNS_JSON
 from typing import TYPE_CHECKING, Any, Optional
 
+from ttbot.mission import entry_check
+
 from ttbot.tasks import task_vocab as vocab
 from ttbot.perception.generate_nametags import COGS
 
@@ -406,6 +408,34 @@ def world_door_points(
             elif door.get("x") is not None and door.get("y") is not None:
                 points.append((float(door["x"]), float(door["y"])))
         _WORLD_CACHE[ck] = points
+    return _WORLD_CACHE[ck]
+
+
+def world_entrances(
+    key: str, world_dir: Path | str = WORLD_DIR
+) -> list[entry_check.Entrance]:
+    """EVERY way out of ``data/world/<key>.json`` -- doors AND tunnels.
+
+    :func:`world_door_points`' richer sibling, for the one question that
+    cannot be answered with a bare list of points: *what did the toon just
+    walk into*.  A black screen is a door and a tunnel alike, so both belong
+    in one table, and the answer has to carry the entrance's IDENTITY (two
+    doors of Toon HQ are one building) and, for a tunnel, WHERE IT GOES --
+    ``dest_key`` is the difference between "you are on Punchline Place now"
+    and a book reset asked to find out.
+
+    Cached like the rest of this module: extraction is offline and the file
+    changes once per game patch, while this is asked on the tick a blackout
+    begins.
+    """
+    ck = f"{world_dir}|{key}|entrances"
+    if ck not in _WORLD_CACHE:
+        try:
+            data = json.loads(Path(world_dir, f"{key}.json").read_text(
+                encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        _WORLD_CACHE[ck] = entry_check.doors_and_tunnels(data)
     return _WORLD_CACHE[ck]
 
 

@@ -28,6 +28,152 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-86: a black screen was believed on the strength of the LEG, so any door on the way was "the tunnel" — FIXED offline 2026-08-08 (live run pending)
+
+**Reported by the user**, with two recordings, and they turned out to be one
+bug seen through two legs:
+
+* `recordings/20260808-014904-flight` — driving `ttc -> loopylane (drive
+  through)`, the toon walked into Toontown Central's **Pet Shop**. The leg
+  advanced, `CurrentArea` moved to `loopylane`, and everything after that was
+  planned in a coordinate frame the toon had never been in. *"Visiting anywhere
+  in the playground leads to the bot thinking a correct transition happened."*
+* `recordings/20260808-015130-flight` — driving `loopylane -> Seltzer Bottles
+  and Cans (drive through)`, the toon entered a **nameless door 25 units
+  short** of the one the card named. Twice, at a pose identical to the decimal,
+  because walking back out replans the same leg from the same street.
+
+**The mechanism is one line each way.** `MissionRunner.update`'s DRIVING branch
+reads
+
+    elif observation.black_screen:
+        if self.leg.drive_through:
+            self._advance(now, via_transition=True)
+
+and `WrongInteriorDetector` — which runs first and could have diverted it —
+exempted every drive-through leg by construction, on the reasoning that a
+tunnel leg's black screen *is* the transition it was driving into. It is not.
+It is **a** transition, and which one is a question about WHERE THE TOON WAS
+STANDING, which nothing asked.
+
+**The fix is to ask.** `ttbot/mission/entry_check.py` classifies the crossing
+from the last pose the F1 panel READ before the blackout against the zone's
+extracted door AND tunnel table (`task_resolver.world_entrances`, i.e. the
+same `data/world/<zone>.json` the doors already come from). Three rules, each
+measured rather than reasoned:
+
+* **the target is an IDENTITY, not a point** — Toon HQ has two door origins 26
+  units apart and both lead into Toon HQ, so a nearest-point comparison calls
+  14 of its own arrivals on disk a wrong door;
+* **nothing within `MAX_GAP` (20) is UNKNOWN, never wrong** — the pose can be
+  seconds and tens of units stale on a bad OCR patch;
+* **`MARGIN` (6.0)** is `WRONG_DOOR_MARGIN`'s measurement: the tightest
+  extracted door pair in the game is 18.3 units, so a wrong verdict needs the
+  toon standing on the neighbour's doormat.
+
+`python -m tools.eval_entry_check` scores it over every zone crossing in
+`recordings/` with an identifiable target — **354: 339 EXPECTED, 10 UNKNOWN, 5
+WRONG, and all five WRONG are real mistakes** (the two above, plus Toon HQ
+instead of Cast Iron Kites, the Gag Shop on the way to a tunnel, and the second
+Seltzer attempt). Zero legitimate arrivals refused. The ten abstentions are
+poses up to 20 s stale, where the check says nothing and the runner behaves
+exactly as it did before it existed.
+
+**What each verdict now does.** A wrong DOOR raises `WRONG_INTERIOR` as it
+always did, and the executor's walk-in/dwell/walk-out takes it over. A wrong
+TUNNEL is resolved by the handler itself, and the extracted table can say
+something the book never could — *which* tunnel, and therefore where the toon
+is: a workable destination is reported as `reset_graph` and the run replans
+from there, an unworkable one (Goofy Speedway) is reported by NAME with no
+key, which is what the loop's `area_is_workable` gate turns into the FM-66
+escape and then a loud stand-down. **The book is now the fallback rather than
+the discriminator** (FM-83's IDENTIFY phase still exists and still runs when
+the geometry names nothing) — it costs seconds and a page match for an answer
+that can only ever be "a different zone".
+
+**Two loops were closed with it**, because a calm exit that walks straight back
+in is not a recovery:
+
+* the confirmed entrance is priced up in the flow field for the rest of the run
+  (`NavigationResources.avoid_entrance`, cost only — a keep-out big enough to
+  cover a doormat can pinch a street in two);
+* and `TaskExecutor.max_wrong_door_visits` (3) bounds it anyway: past that the
+  task returns to the playground and replans, and a refused return fails the
+  task loudly instead of pacing the doorway.
+
+**Be honest about what the first of those buys**: simulated over the real Loopy
+Lane region, from the Toontown Central tunnel to Seltzer's approach, pricing the
+offending door up at `BLUNDER_AVOID_RADIUS` 9.0 moves the route's closest
+approach to it from **7.09 to 8.82 units** and still arrives. That is the right
+direction and it is not much, because the street is only so wide there — and
+the follower's own working envelope is ±15-20 units (FM-72), so the route is not
+what put the toon on that doormat. The bound is what guarantees termination;
+the cost only makes it less likely to be needed.
+
+**The next lever is the DOOR GUARD's table, and it is measurable today.**
+`DoorGuard.assess` takes the hand graph's door NODES, and on the door that
+swallowed the toon twice the graph node (`21 nameless0`, at (-164.15, 77.77))
+is **9.8 units** from the extracted approach (-163.0, 68.0) that the toon was
+actually standing 1.8 units from. The telemetry shows the consequence directly:
+in the last second before the blackout the guard reported that door at
+`distance 11.09` with `block_forward: False` — comfortably outside its 8.5-unit
+inner block — while the toon was on the mat. Re-pointing the guard at
+`task_resolver.world_entrances` would put the real doormat inside `block_radius`
+for the first time. It is a steering change on a load-bearing module, so it
+wants its own live run rather than a ride on this one.
+
+Finally, `_reconcile_leg_with_area` no longer parks silently when the toon is
+on a STREET the mission has no leg for — that is precisely a wrong tunnel into
+a zone the run CAN work in — it asks for the book reset, once per observed
+area. In a playground it still parks: Back to Playground is not drawn there
+(FM-31), and a toon in a playground is by definition somewhere the next task
+can start.
+
+Every judged crossing emits an `entry_crossing` event, EXPECTED ones included,
+because a wrong-door line alone cannot tell "it was right every time" from "it
+was never wired" — and never-wired is the state this bug lived in.
+
+**ENTERING_TUNNEL was left uncovered, and the first live run said no.** The
+argument was that detectors are polled in DRIVING only, that the state is
+entered solely by ARRIVING at the leg's own target, and that over all **132**
+such crossings on disk the entrance nearest the toon IS the target every time
+with 0.00 units of margin for anything else — so polling every detector there
+would move the stall / coords-lost / low-laff watchdogs to cover a case the
+geometry said could not happen.
+
+The measurement was right and stale. Those 132 crossings predate the
+door-entry sequencer, and **live 2026-08-08 a run that entered three doors
+emitted ZERO `entry_crossing` rows**: with the sequencer in the tree every
+crossing goes `DRIVING -> ENTERING TUNNEL -> DONE`, so the check ran exactly
+none of the times it mattered. That is the event doing its job — a wrong-door
+line alone would have shown the same silence as a clean run. And the state is
+not passive: it holds forward BLIND from a standoff several units out on
+whatever heading the toon had, which is precisely how a neighbour's mat gets
+crossed at.
+
+So detectors may now declare `POLL_STATES`, and this is the only one that
+does — the watchdogs are unmoved, because "have I stalled" and "are my
+coordinates lost" are questions a doorway answers wrongly on purpose. In
+ENTERING_TUNNEL a crossing is EXPECTED by construction and the leg flag is not
+consulted: "a waypoint leg's black screen is always wrong" is the one branch
+that fires without the geometry having to agree, and a mislabelled snapshot
+reaching it there would turn every legitimate tunnel entry into an anomaly.
+
+**Live, 2026-08-08** (`entry-check` worktree, four runs). Every crossing is now
+judged and every verdict matched the screen: `crossed at the door to Seltzer
+Bottles and Cans, as planned` with the toon inside talking to **Sid Seltzer**;
+the same for Cast Iron Kites; `crossed at the tunnel to punchlineplace, as
+planned` on a playground tunnel leg; and `this zone has no extracted entrances`
+on every interior exit, which is the abstention working. **Zero false
+positives** across every door and tunnel crossing of those runs.
+
+**Still to check live**: a WRONG verdict. The bot entered the right door on
+every attempt, which is the happy problem — the two reproductions on disk were
+chance events and neither recurred. The wrong paths are covered offline against
+the real recorded poses (`tests/test_wrong_entry_integration.py`), including
+the ENTERING_TUNNEL route. Also unseen live: an actual wrong tunnel (no
+recording on disk has one) and the blunder-avoidance re-shaping a route.
+
 ## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
 
 **Found offline**, migrating the interiors to model-based navigation
