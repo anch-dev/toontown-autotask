@@ -910,7 +910,7 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
         # would be the worse trade.
         masked = region
     region = masked
-    config = FieldFollowerConfig()
+    config = getattr(nav, "follower_config", None) or FieldFollowerConfig()
     if leg.arrival_radius is not None:
         config = replace(config, arrival_radius=leg.arrival_radius)
     started = time.time()
@@ -1608,6 +1608,13 @@ class NavigationResources:
     # restores the old behaviour whole.
     mode: str = "model"
     regions: dict[str, object] = field(default_factory=dict)
+    # The follower settings this RUN drives with, so an A/B of a steering
+    # constant is a command-line argument rather than an edit to a module
+    # between two runs. A live run tests whatever is on disk at launch, so the
+    # edit-a-constant form cannot be told apart afterwards from a run where
+    # somebody forgot -- and the recording carries no config.
+    follower_config: FieldFollowerConfig = field(
+        default_factory=FieldFollowerConfig)
     _keepout_cache: dict = field(default_factory=dict)
 
     def graph_for(self, leg: Leg) -> nx.Graph:
@@ -3972,6 +3979,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--stop-to-turn-angle",
+        type=float,
+        default=None,
+        help=(
+            "|heading error| above which the field follower vetoes forward and "
+            "rotates in place, in degrees (default: field_follower's own 50). "
+            "This exists so an A/B is a FLAG and not an edit to a constant "
+            "between two runs -- a live run tests whatever is on disk at "
+            "launch, and a mis-set constant ruins the measurement silently. "
+            "Wide means arcing round to the bearing instead of turning onto "
+            "it; 60 was the value before 2026-08-08. No effect under "
+            "--nav graph, which has its own follower."
+        ),
+    )
+    parser.add_argument(
         "--ghost-danger",
         action="store_true",
         help="keep a decaying memory of vanished cog detections (including "
@@ -4577,8 +4599,18 @@ def main() -> None:
             target=_warm_ocr, name="ocr-warmup", daemon=True
         ).start()
 
+    follower_config = FieldFollowerConfig()
+    if getattr(args, "stop_to_turn_angle", None) is not None:
+        follower_config = replace(
+            follower_config, stop_to_turn_angle=args.stop_to_turn_angle)
+        # Said out loud, because the whole point of the flag is that the
+        # recording cannot say which arm of an A/B it is.
+        print(f"steering: stop_to_turn_angle "
+              f"{follower_config.stop_to_turn_angle:g} deg "
+              f"(default {FieldFollowerConfig().stop_to_turn_angle:g})")
     nav = NavigationResources(graphs={}, planners={}, targets=[],
-                              mode=getattr(args, "nav", "model"))
+                              mode=getattr(args, "nav", "model"),
+                              follower_config=follower_config)
     for name in sorted({leg.graph_name for leg in mission.legs}):
         nav.graphs[name] = load_named_graph(args.graph, name)
         nav.planners[name] = GraphPlanner(nav.graphs[name])
