@@ -829,17 +829,23 @@ changes in `BookResetHandler`, both scoped to a reset stamped
 `anomaly:COORDS_LOST` that has **clicked nothing yet**:
 
 * `COORDS_RECHECK_S` (3.0) — it must watch the loss CONTINUE for three seconds
-  before its first click. Chosen against what the panel needs (~0.2 s of
-  readable frames to re-lock the smoother), not against the stall, and it is a
-  rounding error beside the 10 s the watchdog already spent. **And it sits in a
-  measured gap**: replayed over all 49 `COORDS_LOST -> RESET` events in
-  `recordings/`, the time from the anomaly firing to the next REAL coordinate
-  read runs `1.88  2.09 | 5.95  6.30  7.62  8.34 ...` — p50 12.7 s, p90 36.8 s,
-  and *nothing between 2.09 and 5.95*. So the threshold has 0.9 s of clearance
-  below and 2.95 s above; it cannot be what decides an honest reset, and the
-  gap was unchanged when the corpus grew under three other agents' live runs.
-  It bounds the COST at 2 of 49 episodes standing down, which is the direction
-  that matters, since none of those recordings is the reported incident;
+  before its first click. Sized against THE RACE, not against the stall.
+  Measured over every deferral bounce off the corner in `recordings/` (47 of
+  them), the gap between *the corner serving the book again* and *the panel
+  reading again* is
+
+  ```
+  -1.6 -0.5  0.0 x6  +0.5  +1.7 x3  +1.8  +2.1 x4  +2.5  +2.6 x4 | +5.7 +5.9 +6.2 ...
+  ```
+
+  — the icon really does come back first, the panel follows within ~2.6 s, and
+  there is **nothing between +2.6 and +5.7**. Three seconds sits in that gap
+  with 0.4 s of clearance below and 2.7 s above. (A second, independent gap
+  says the same thing: time from the anomaly firing to the next real read over
+  all 49 `COORDS_LOST -> RESET` events runs `1.88 2.09 | 5.95 6.30 …`, p50
+  12.7 s. Both gaps held when the corpus grew from 258 to 264 recordings under
+  three other agents' live runs.)
+
 * `_cause_has_cleared` — any REAL coordinate read inside that window stands the
   reset down through `DEFER`, which hands the tick back to DRIVING with the
   clocks restored and no budget spent.
@@ -851,8 +857,22 @@ never resetting at all. **`untouched` only**: past the first click the reset
 owns screen state the runner cannot see. **A real read only, never the
 dead-reckoning bridge**, which reports ready for its first blind seconds
 precisely so the driving path does not notice a gap — standing a reset down on
-an estimate would abandon it on no evidence at all. This half is unconditional
-and does not care what a stall looks like on screen.
+an estimate would abandon it on no evidence at all.
+
+**How much this actually buys, stated honestly.** Of those 47 corner bounces,
+only **19** came from a `COORDS_LOST` anomaly; the other 28 are stall
+escalations, requested resets and localization escalations, whose cause a
+returning panel does not touch. And of the 18 bounces where the panel came back
+inside three seconds, only **2** were `COORDS_LOST`-context. So on the recorded
+population this fix removes **2 wrong teleports**, not twenty — and the same
+narrowing that makes it rare is what stops it abandoning the other 16 resets
+that ought to run. That is the trade, and it is the right way round: the cost
+is three seconds on every `COORDS_LOST` reset, the benefit is not teleporting a
+toon whose coordinates had already come back.
+
+None of those 49 episodes is the reported lag incident (see below), so this
+bounds the cost and the mechanism, not the benefit on the case it was built
+for.
 
 **2. And a deferral has no end.** `DEFER` hands the tick back and the anomaly
 re-fires a second later, for ever: nothing counts the laps, so a stall that

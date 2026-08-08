@@ -29,10 +29,16 @@ for `COORDS_RECHECK_S` (3.0) and stands down if a real read arrives inside it;
 and the deferral bounce, which had no end at all, is bounded by `--lag-hold`
 (180 s) into a park plus an `--auto` stand-down.
 
-The threshold is in a measured gap: over all 46 recorded `COORDS_LOST -> RESET`
-events the time to the next real read is `1.88  2.09 | 5.95  6.30  7.62 ...`,
-so 3.0 has 0.9 s of clearance below and 2.95 s above and cannot decide an
-honest reset.
+The threshold is sized against the race and sits in a measured gap. Over all 47
+deferral bounces off the corner, the gap between *the corner serving again* and
+*the panel reading again* runs `0.0 x6 … +2.6 x4 | +5.7 +5.9 …` — so the icon
+really does come back first, the panel follows inside ~2.6 s, and 3.0 has 0.4 s
+of clearance below and 2.7 s above.
+
+**What it buys is 2 wrong teleports, not twenty**, and the arithmetic is worth
+keeping: only 19 of those 47 bounces came from a `COORDS_LOST` anomaly at all,
+and only 2 of the 18 quick ones did. The same narrowing that makes the fix rare
+is what stops it abandoning the 16 resets that ought to run.
 
 **The discriminator this did NOT ship is the interesting part.** "A live client
 keeps drawing", scored as frame-to-frame motion, separates a frozen client from
