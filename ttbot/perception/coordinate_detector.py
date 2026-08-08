@@ -69,6 +69,14 @@ DEFAULT_GLYPH_MATCHER = "binary"
 DECIMAL_ASPECT = (0.45, 1.8)
 DECIMAL_ASPECT_TOLERANT = (0.40, 2.4)
 
+# The reference ink height every absolute pixel constant below was calibrated
+# against: the panel drawn in the calibrated ROI measures 13-16 px of ink and
+# the median lands on 14.  `Geometry` turns each of those constants back into
+# the ratio it came from, so a panel rendered at some other scale is measured
+# in its OWN pixels.  At 14 the ratios reproduce the old numbers exactly, which
+# is what lets `scaled_geometry=False` stay byte-for-byte the shipped reader.
+REFERENCE_INK_HEIGHT = 14.0
+
 # The two knobs above are independent on purpose -- tools/ab_coordinate_detector.py
 # can move one at a time -- but a RUN wants one switch, so the profiles below
 # are what `--coord-detector` selects.  "shipped" must stay byte-for-byte the
@@ -84,10 +92,39 @@ COORD_DETECTOR_PROFILES = {
         "matcher": "grey",
         "decimal_aspect": DECIMAL_ASPECT_TOLERANT,
         "verify_row_keys": True,
+        "scaled_geometry": False,
+    },
+    # v2 plus `Geometry`: every pixel tolerance measured in the ROI's own ink
+    # height instead of the calibrated ROI's 14 px.  This is what a LOCATED
+    # roi needs -- the locator's whole job is to hand the reader the panel
+    # wherever and at whatever size it is drawn, and v2 can only read one
+    # size.  See the Geometry docstring for what the fixed constants cost.
+    "v3": {
+        "matcher": "grey",
+        "decimal_aspect": DECIMAL_ASPECT_TOLERANT,
+        "verify_row_keys": True,
+        "scaled_geometry": True,
     },
 }
-# **`v2` IS THE DEFAULT** (2026-08-06, after the live session in FM-79).
-# `--coord-detector shipped` restores the old reader for a run.
+# **`v3` IS THE DEFAULT** (2026-08-08).  `--coord-detector v2` restores the
+# reader every recording on disk was made with, and `shipped` the one before
+# that.
+#
+# It is the default because the LOCATOR is: `panel_locator` hands the reader
+# the bubble wherever and at whatever size the camera drew it, and v2 can only
+# read one size, so tracking under v2 leaves most of what it finds unread
+# (4 018 pose-complete frames against v3's 4 183 over the same 8 114).
+#
+# What the switch costs at the CALIBRATED window is measured and is nearly
+# nothing: over 4 000 random recorded frames read at the fixed ROI the two
+# profiles return the identical reading on 3 974, and the 26 that differ are
+# all single marginal rows, in both directions.  On
+# `eval/coordinate_ground_truth.json` they are indistinguishable -- 203 of 206
+# correct with one wrong apiece.  The consumer to watch is
+# `combat_controller.coordinate_panel_readable`, which builds a bare
+# `CoordinateReader()` and whose debounce FM-37/FM-45 calibrated on those
+# marginal rows; nothing measured moves it, but it is the one place where a
+# 0.65% change in what a degraded window reports could matter.
 #
 # What the constructor defaults do NOT do is follow it: a bare
 # `CoordinateDetector()` is still the shipped reader, because two callers build
@@ -99,7 +136,7 @@ COORD_DETECTOR_PROFILES = {
 # quietly recalibrating someone else's detector from a flag it cannot see is
 # how a fix becomes two bugs.  `CoordinateReader` installs the run's choice
 # explicitly, which is the seam that keeps both true.
-DEFAULT_COORD_PROFILE = "v2"
+DEFAULT_COORD_PROFILE = "v3"
 
 
 def detector_for_profile(name: str, **overrides) -> "CoordinateDetector":
@@ -118,6 +155,130 @@ def detector_for_profile(name: str, **overrides) -> "CoordinateDetector":
 # ON the baseline; X's `(` and z's `)` hang ~4 px (0.27 of a 15 px glyph)
 # under it.  See _numeric_row_slots -- this is FM-69's whole fix.
 DIGIT_MAX_DESCENT_FRAC = 0.15
+
+
+@dataclass(frozen=True)
+class Geometry:
+    """Every pixel measurement this module makes, in units of the row's ink.
+
+    **THE PANEL IS A BILLBOARD, SO ITS TEXT HAS NO FIXED SIZE.**  The bubble
+    hangs over the toon's head and is drawn at whatever the camera gives it:
+    9 px of ink when the camera has pulled back (FM-70) and 20-25 px with the
+    camera close, which is the ordinary case since ``--no-tab`` stopped
+    swinging it away.  Every constant here was measured at the calibrated
+    ROI's 14 px and then written down as a raw pixel count, so each of them
+    silently encodes "and the panel is drawn this big".
+
+    What that costs is not recall, it is CORRECTNESS, and the decimal anchor is
+    the sharpest case.  A row registers on its decimal point; a row that does
+    not register is not abstained, it is DELETED, and the rows are keyed
+    top-down -- so every row below moves up a key and the panel publishes a
+    complete, plausible, wrong pose.  That is FM-77 exactly, reached through
+    scale instead of through aspect.  Measured on
+    ``recordings/20260804-183900-flight/rec_284352843.jpg`` (ink 23 px, whole
+    bubble as the ROI): the dots rasterise **6 x 5**, the ``w <= 5`` test drops
+    every one of them, only the two rows whose dot happened to land at 5 x 5
+    register, and the panel reading ``(-247.795 / 49.381 / -0.500) H: 40.130``
+    comes back as ``x=-247.795, y=40.130`` -- x right, y the HEADING, and
+    nothing downstream able to tell.
+
+    So the constants become ratios of the ROI's own median ink height.  At the
+    reference 14 px each ratio reproduces its old value to the pixel, which is
+    why ``scaled_geometry=False`` can stay the shipped reader byte for byte.
+
+    The floors are not decoration: at 9 px of ink a ratio alone would ask for
+    sub-pixel gaps, and every one of these tests is a tolerance rather than a
+    measurement, so the floor is what keeps a small panel merely hard to read
+    instead of impossible.
+    """
+
+    unit: float
+    # False = the shipped reader.  Every ratio below reproduces its old value
+    # at the reference height anyway, so this flag guards exactly one thing:
+    # `decimal_min`, which is a NEW rule rather than a rescaled old one.
+    scaled: bool = True
+
+    @classmethod
+    def fixed(cls) -> "Geometry":
+        """The shipped constants, whatever the panel is drawn at."""
+        return cls(REFERENCE_INK_HEIGHT, scaled=False)
+
+    def _scaled(self, reference: int, minimum: int) -> int:
+        return max(minimum, round(reference * self.unit / REFERENCE_INK_HEIGHT))
+
+    # Ink shorter than this does not establish a baseline (it is a dot, a
+    # minus or a speck), and two such bottoms within `baseline_tolerance`
+    # are one row.
+    @property
+    def min_baseline_ink(self) -> int:
+        return self._scaled(7, 5)
+
+    @property
+    def baseline_tolerance(self) -> int:
+        return self._scaled(4, 3)
+
+    # A component belongs to a row if its bottom sits this close to the row's
+    # baseline.  Same number, different question, so it gets its own name.
+    @property
+    def row_tolerance(self) -> int:
+        return self._scaled(4, 3)
+
+    # The decimal point.  The MINIMUM is new and is not a scale fix: a 1 x 1
+    # speck of JPEG noise passes every aspect band there is, and once the ROI
+    # is the whole bubble rather than a hand-drawn box around the numbers
+    # there is noise in it (`rec_282099531`: three 1 px anchors on the avatar
+    # icon, three junk rows, no pose).
+    @property
+    def decimal_max(self) -> int:
+        return self._scaled(5, 4)
+
+    @property
+    def decimal_min(self) -> int:
+        if not self.scaled:
+            return 1
+        return max(2, round(0.13 * self.unit))
+
+    # Gaps between adjacent digit slots, walking right from the decimal and
+    # left into the integer run.
+    @property
+    def gap_right(self) -> int:
+        return self._scaled(6, 4)
+
+    @property
+    def gap_left(self) -> int:
+        return self._scaled(5, 4)
+
+    # How far left of the first integer digit the sign window reaches, and
+    # how wide a minus bar has to be to be one.
+    @property
+    def sign_window(self) -> int:
+        return self._scaled(4, 3)
+
+    @property
+    def minus_min_width(self) -> int:
+        return self._scaled(4, 3)
+
+    # A paren sits within this of the row's first/last digit (_row_parens).
+    @property
+    def paren_gap(self) -> int:
+        return self._scaled(6, 4)
+
+    # Caps on a single glyph's ink.  Applied AFTER the scale is estimated --
+    # see `_components`, which is where the chicken-and-egg is resolved.
+    @property
+    def glyph_max_width(self) -> int:
+        return self._scaled(30, 20)
+
+    @property
+    def glyph_max_height(self) -> int:
+        return self._scaled(35, 24)
+
+    @property
+    def glyph_max_area(self) -> int:
+        return max(
+            200, round(550 * (self.unit / REFERENCE_INK_HEIGHT) ** 2)
+        )
+
 
 # --- locating the panel ----------------------------------------------------
 # The bubble is white paper, so a candidate is a big near-white blob. The
@@ -232,6 +393,42 @@ class DetectionResult:
 class CoordinateDetector:
     """Recognise the four numeric rows in Toontown's coordinate panel."""
 
+    _KEYS = ("x", "y", "z", "h")
+
+    @staticmethod
+    def _x_row_index(
+        opening: list[int], closing: list[int]
+    ) -> tuple[int | None, bool]:
+        """Which registered row is ``x``, per the panel's own parentheses.
+
+        Returns ``(index, marked)``.  ``index`` of ``None`` means the marks
+        contradict each other and no keying can be trusted -- the caller drops
+        the values and keeps the baselines.  A NEGATIVE index is legitimate
+        and is the whole point of reading the closing mark: ``-1`` says x is
+        above the top of what was registered, so the first row is y, which is
+        what a bubble cut off by the top of the frame looks like.
+
+        ``marked`` says whether the panel labelled itself at all.  Unmarked is
+        the ordinary case (85 of 552 recorded frames carry an opening mark and
+        402 carry neither) and means "keyed top-down, as always" -- which is
+        only sound while the ROI is known to contain the panel's first row.
+        A caller cropping a bubble that runs off the top of the frame does not
+        know that, and it is what ``keys_must_be_marked`` is for.
+        """
+        if len(opening) > 1 or len(closing) > 1:
+            # `(` and `)` are drawn once each on the panel.  Two of either is
+            # a paren-shaped something that is not a paren.
+            return None, False
+        if opening and closing:
+            if closing[0] - opening[0] != 2:
+                return None, False
+            return opening[0], True
+        if opening:
+            return opening[0], True
+        if closing:
+            return closing[0] - 2, True
+        return 0, False
+
     def __init__(
         self,
         font_path: str | Path = DEFAULT_FONT,
@@ -242,6 +439,7 @@ class CoordinateDetector:
         matcher: str = DEFAULT_GLYPH_MATCHER,
         decimal_aspect: tuple[float, float] = DECIMAL_ASPECT,
         verify_row_keys: bool = False,
+        scaled_geometry: bool = False,
     ) -> None:
         self.font_path = Path(font_path)
         if not self.font_path.is_file():
@@ -255,6 +453,7 @@ class CoordinateDetector:
         self.matcher = matcher
         self.decimal_aspect = tuple(decimal_aspect)
         self.verify_row_keys = bool(verify_row_keys)
+        self.scaled_geometry = bool(scaled_geometry)
         # The two matchers score on different scales -- a blend of four
         # features against a Pearson correlation -- so each brings its own
         # floors and an explicit argument still overrides them.
@@ -356,47 +555,130 @@ class CoordinateDetector:
             return cv.cvtColor(image, cv.COLOR_BGRA2GRAY)
         return cv.cvtColor(image, cv.COLOR_BGR2GRAY)
 
+    @staticmethod
+    def _estimate_unit(
+        interior: Iterable[tuple[int, int, int, int, int]],
+        fallback: float = REFERENCE_INK_HEIGHT,
+    ) -> float:
+        """How tall this ROI's DIGITS are, before anything has been filtered.
+
+        The scale has to be known to apply the scale-relative caps, and the
+        caps are what leave only digits behind, so the estimate cannot use
+        them.  It uses SHAPE instead -- taller than wide, but not by much,
+        which excludes a paren (0.28), a minus (3.0) and the colon -- and says
+        nothing about size, so it cannot presume the answer.
+
+        **THE MEDIAN IS THE WRONG STATISTIC AND IT MATTERS.**  It was the
+        first thing here and it is right only while the ROI is the calibrated
+        window, which holds the four numeric rows and nothing else.  A LOCATED
+        roi is the whole bubble, and the bubble's last three lines --
+        ``Zone:``, ``Ver: ttr-live-v4.4.2``, ``District: Splat Summit`` -- are
+        mostly LOWERCASE, whose x-height is about 0.7 of a digit.  Measured on
+        ``recordings/20260808-000732-flight/rec_286220437.jpg``: 23 px of
+        x-height appears 11 times against 8 + 6 at the digits' 33-34, so the
+        median answers 23, the decimal-point ceiling comes out 8 px for dots
+        that rasterise 8-9, and a plainly legible panel reads nothing at all.
+
+        So: the TALLEST height that is drawn often enough to be a line of text
+        rather than a speck, refined to the median of its own neighbourhood.
+        Lowercase never outvotes the digits above it because it is never
+        taller than them, and JPEG noise never wins because it is never
+        repeated at one exact size.
+        """
+        heights = [
+            h
+            for _, _, w, h, _ in interior
+            if h >= 5 and 0.40 <= w / max(h, 1) <= 1.15
+        ]
+        if len(heights) < 4:
+            return fallback
+        counts: dict[int, int] = {}
+        for height in heights:
+            counts[height] = counts.get(height, 0) + 1
+        floor = max(2, 0.30 * max(counts.values()))
+        supported = [height for height, count in counts.items() if count >= floor]
+        if not supported:
+            return float(np.median(heights))
+        tallest = max(supported)
+        cluster = [
+            height
+            for height in heights
+            if 0.85 * tallest <= height <= 1.15 * tallest
+        ]
+        return float(np.median(cluster)) if cluster else float(tallest)
+
     def _components(
         self, image: np.ndarray
     ) -> tuple[
         np.ndarray,
         list[tuple[int, int, int, int, int]],
         list[tuple[int, int, int, int]],
+        Geometry,
     ]:
         gray = self._as_gray(image)
         mask = np.where(gray < self.dark_threshold, 255, 0).astype(np.uint8)
         count, labels, stats, _ = cv.connectedComponentsWithStats(mask, 8)
         height, width = mask.shape
-        components: list[tuple[int, int, int, int, int]] = []
-        border_glyphs: list[tuple[int, int, int, int]] = []
+        raw: list[tuple[int, int, int, int, int]] = []
+        border: list[tuple[int, int, int, int, int]] = []
         for label in range(1, count):
-            x, y, w, h, area = (int(v) for v in stats[label])
+            x, y, w, h, area = (int(v) for v in stats[label][:5])
             # Curves from the panel border touch the ROI edges or are much larger
             # than an individual character.
             if x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1:
-                # Glyph-sized ink cut by the LEFT border is remembered even
-                # though it cannot be read: a drifted panel's clipped minus
-                # or leading digit lives there, and the row it belongs to
-                # must abstain rather than read an unsigned, shortened
-                # number (rec_46015859: -62.943 read as +62.943).
-                if x <= 1 and w <= 30 and h <= 35 and area <= 550:
-                    border_glyphs.append((x, y, w, h))
+                if x <= 1:
+                    border.append((x, y, w, h, area))
                 continue
-            if not (1 <= w <= 30 and 1 <= h <= 35 and 1 <= area <= 550):
-                continue
-            components.append((x, y, w, h, label))
-        return labels, components, border_glyphs
+            raw.append((x, y, w, h, label))
+
+        if self.scaled_geometry:
+            # The caps are what separate a digit from the panel's outline, and
+            # the caps need the scale, which is measured off the digits: the
+            # estimate above breaks the circle by asking about SHAPE only.
+            geometry = Geometry(self._estimate_unit(raw))
+        else:
+            geometry = Geometry.fixed()
+        max_w = geometry.glyph_max_width
+        max_h = geometry.glyph_max_height
+        max_area = geometry.glyph_max_area
+
+        components = [
+            item
+            for item in raw
+            if 1 <= item[2] <= max_w and 1 <= item[3] <= max_h
+        ]
+        components = [
+            item
+            for item in components
+            if 1 <= int(stats[item[4]][4]) <= max_area
+        ]
+        # Glyph-sized ink cut by the LEFT border is remembered even though it
+        # cannot be read: a drifted panel's clipped minus or leading digit
+        # lives there, and the row it belongs to must abstain rather than read
+        # an unsigned, shortened number (rec_46015859: -62.943 read as
+        # +62.943).
+        border_glyphs = [
+            (x, y, w, h)
+            for x, y, w, h, area in border
+            if w <= max_w and h <= max_h and area <= max_area
+        ]
+        return labels, components, border_glyphs, geometry
 
     @staticmethod
     def _row_baselines(
-        components: Iterable[tuple[int, int, int, int, int]]
+        components: Iterable[tuple[int, int, int, int, int]],
+        geometry: Geometry = Geometry.fixed(),
     ) -> list[int]:
         # Full-height glyphs establish baselines; dots and minus signs are
         # attached afterwards.
-        bottoms = sorted(y + h for _, y, w, h, _ in components if h >= 7 and w >= 2)
+        floor = geometry.min_baseline_ink
+        tolerance = geometry.baseline_tolerance
+        bottoms = sorted(
+            y + h for _, y, w, h, _ in components if h >= floor and w >= 2
+        )
         groups: list[list[int]] = []
         for bottom in bottoms:
-            if not groups or bottom - round(float(np.median(groups[-1]))) > 4:
+            if not groups or bottom - round(float(np.median(groups[-1]))) > tolerance:
                 groups.append([bottom])
             else:
                 groups[-1].append(bottom)
@@ -560,6 +842,7 @@ class CoordinateDetector:
         typical_height: float,
         border_glyphs: tuple[tuple[int, int, int, int], ...] = (),
         decimal_aspect: tuple[float, float] = DECIMAL_ASPECT,
+        geometry: Geometry = Geometry.fixed(),
     ) -> tuple[
         list[tuple[int, int, int, int, int]],
         bool | None,
@@ -578,8 +861,9 @@ class CoordinateDetector:
             component
             for component in components
             if (
-                abs((component[1] + component[3]) - baseline) <= 4
-                if component[3] >= 7
+                abs((component[1] + component[3]) - baseline)
+                <= geometry.row_tolerance
+                if component[3] >= geometry.min_baseline_ink
                 else baseline - typical_height
                 <= component[1] + component[3] / 2
                 <= baseline + 2
@@ -588,8 +872,8 @@ class CoordinateDetector:
         dots = [
             component
             for component in row
-            if component[2] <= 5
-            and component[3] <= 5
+            if geometry.decimal_min <= component[2] <= geometry.decimal_max
+            and geometry.decimal_min <= component[3] <= geometry.decimal_max
             and decimal_aspect[0]
             <= component[2] / max(component[3], 1)
             <= decimal_aspect[1]
@@ -630,7 +914,7 @@ class CoordinateDetector:
             key=lambda item: item[0],
         ):
             gap = component[0] - cursor
-            if gap > 6:
+            if gap > geometry.gap_right:
                 break
             right.append(component)
             cursor = component[0] + component[2]
@@ -648,7 +932,7 @@ class CoordinateDetector:
             reverse=True,
         ):
             gap = cursor - (component[0] + component[2])
-            if gap > 5:
+            if gap > geometry.gap_left:
                 break
             left_reversed.append(component)
             cursor = component[0]
@@ -685,19 +969,19 @@ class CoordinateDetector:
         sign_window = [
             component
             for component in row
-            if 0 <= cursor - (component[0] + component[2]) <= 4
+            if 0 <= cursor - (component[0] + component[2]) <= geometry.sign_window
         ]
         minus_like = [
             component
             for component in sign_window
             if component[3] <= 0.32 * typical_height
-            and component[2] >= 4
+            and component[2] >= geometry.minus_min_width
             and component[2] / max(component[3], 1) >= 1.4
         ]
         paren_like = [
             component
             for component in flank
-            if 0 <= cursor - (component[0] + component[2]) <= 4
+            if 0 <= cursor - (component[0] + component[2]) <= geometry.sign_window
             and component[3] >= 0.68 * typical_height
             and component[2] / max(component[3], 1) <= 0.45
         ]
@@ -726,7 +1010,7 @@ class CoordinateDetector:
             # (>= 3 px) or the digits start left of a parked panel's 13-22.
             minus = False
             interior_proof = any(
-                cursor - (component[0] + component[2]) > 4
+                cursor - (component[0] + component[2]) > geometry.sign_window
                 for component in flank
             )
             if not interior_proof:
@@ -748,6 +1032,7 @@ class CoordinateDetector:
         baseline: int,
         typical_height: float,
         slots: list[tuple[int, int, int, int, int]],
+        geometry: Geometry = Geometry.fixed(),
     ) -> tuple[bool, bool]:
         """Does this row OPEN with ``(`` and/or CLOSE with ``)``?
 
@@ -774,11 +1059,12 @@ class CoordinateDetector:
         ]
         opens = any(
             component[0] + component[2] <= first + 1
-            and first - (component[0] + component[2]) <= 6
+            and first - (component[0] + component[2]) <= geometry.paren_gap
             for component in tall
         )
         closes = any(
-            component[0] >= last - 1 and component[0] - last <= 6
+            component[0] >= last - 1
+            and component[0] - last <= geometry.paren_gap
             for component in tall
         )
         return opens, closes
@@ -787,12 +1073,35 @@ class CoordinateDetector:
     def _split_touching_glyphs(
         labels: np.ndarray,
         components: Iterable[tuple[int, int, int, int, int]],
+        geometry: Geometry = Geometry.fixed(),
     ) -> list[tuple[int, int, int, int, int]]:
         """Split adjacent glyphs joined by small-font rasterisation.
 
         At some hinted sizes Impress BT's digits touch diagonally. The resulting
         component is much wider than it is tall and has clear low-density
         vertical valleys between glyphs.
+
+        **A SPLIT IS NOT A CHEAP MISTAKE**, and ``w > 1.32 * typical_width``
+        is the trigger that can make one.  It compares a glyph with the MEDIAN
+        glyph, and the median is dragged down by every ``1`` on the panel (6 px
+        against 14), so the widest real digit sits right on the line:
+        Impress BT's ``4`` is 0.86-0.92 of its own height where every other
+        digit is 0.67-0.83.  Whether it survives is then a matter of how many
+        ``1``s this particular panel happens to be showing -- measured on a
+        drawn panel at four scales, the ``4`` of ``-437.175`` survives at 14
+        and 21 px of ink and is CUT IN HALF at 18 and 29, where the left-hand
+        piece reads as a confident ``1`` (score 0.72, margin 0.33) and the
+        panel publishes ``-137.175``.
+
+        The scaled reader therefore adds one guard, and it is local rather
+        than relative: **ink no wider than 0.95 of its own height is one
+        glyph**, whatever the median says.  Measured over renderings from 18
+        to 40 px, no single digit reaches 0.93 and every joined pair starts at
+        1.07 -- ``71``, the narrowest pair there is, because a ``1`` is two
+        pixels wide.  Replacing the median rule outright was tried instead and
+        is worse: a threshold loose enough to leave the ``4`` alone stops
+        splitting ``71`` (eval tag A57 then reads ``7.154`` for ``71.154``),
+        which is the same wrong-digit failure through the other door.
         """
         components = list(components)
         ordinary_widths = [
@@ -803,10 +1112,13 @@ class CoordinateDetector:
         typical_width = (
             float(np.median(ordinary_widths)) if ordinary_widths else 9.0
         )
+        floor = geometry.min_baseline_ink if geometry.scaled else 7
         output: list[tuple[int, int, int, int, int]] = []
         for x, y, w, h, label in components:
             looks_joined = w / h >= 1.35 or w > 1.32 * typical_width
-            if h < 7 or not looks_joined:
+            if geometry.scaled and w <= 0.95 * h:
+                looks_joined = False
+            if h < floor or not looks_joined:
                 output.append((x, y, w, h, label))
                 continue
             parts = max(2, round(w / (0.9 * h)))
@@ -852,11 +1164,21 @@ class CoordinateDetector:
         self,
         image: np.ndarray,
         roi: tuple[int, int, int, int] | None = None,
+        *,
+        keys_must_be_marked: bool = False,
     ) -> DetectionResult:
         """Detect coordinates.
 
         ``roi`` is ``(x1, y1, x2, y2)`` in image pixels. Bounding boxes in the
         returned glyph diagnostics are translated back into image coordinates.
+
+        ``keys_must_be_marked`` is for a caller that cannot promise the crop
+        starts at the panel's first row -- a bubble the frame's own top edge
+        has cut, which :mod:`ttbot.perception.panel_locator` offers and the
+        old shortlist refused outright.  With it set, a reading is published
+        only if the panel's ``(`` or ``)`` said which row is which; without
+        those marks the rows are keyed by position, and position is exactly
+        what a clipped bubble has lost.  Requires ``verify_row_keys``.
         """
         if image is None or image.size == 0:
             return DetectionResult({}, (), 0.0, ())
@@ -872,13 +1194,26 @@ class CoordinateDetector:
             working = image[y1:y2, x1:x2]
             offset_x, offset_y = x1, y1
 
-        labels, components, border_glyphs = self._components(working)
-        baselines = self._row_baselines(components)
-        components = self._split_touching_glyphs(labels, components)
-        major_heights = [h for _, _, _, h, _ in components if h >= 7]
-        typical_height = (
-            float(np.median(major_heights)) if major_heights else 14.0
-        )
+        labels, components, border_glyphs, geometry = self._components(working)
+        if self.scaled_geometry:
+            # Re-measured now that the caps have thrown the panel's border and
+            # the overlays out, and used for BOTH the row geometry and
+            # `typical_height` -- two names for how big this panel is drawn,
+            # which must not be allowed to disagree.  Splitting joined glyphs
+            # (below) changes widths and not heights, so it changes nothing
+            # here and the estimate is taken once.
+            geometry = Geometry(self._estimate_unit(components, geometry.unit))
+        baselines = self._row_baselines(components, geometry)
+        components = self._split_touching_glyphs(labels, components, geometry)
+        if self.scaled_geometry:
+            typical_height = geometry.unit
+        else:
+            major_heights = [
+                h for _, _, _, h, _ in components if h >= geometry.min_baseline_ink
+            ]
+            typical_height = (
+                float(np.median(major_heights)) if major_heights else 14.0
+            )
         pending_glyphs: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
         # The component label behind each pending glyph.  The binary matcher
         # has already baked it into the mask; the grey one needs it to know
@@ -921,6 +1256,7 @@ class CoordinateDetector:
                 typical_height,
                 tuple(border_glyphs),
                 self.decimal_aspect,
+                geometry,
             )
             if decimal is None:
                 continue
@@ -932,7 +1268,11 @@ class CoordinateDetector:
                 continue
             anchor_at[decimal] = len(rows)
             rows.append((baseline, slots, minus, decimal))
-            if len(rows) == 4:
+            # Four rows is the panel; the two extra slots exist only for the
+            # re-keying below, which can find that the top rows are not the
+            # panel's at all (an overlay's ink, a clipped bubble) and needs
+            # somewhere to have kept `h`.
+            if len(rows) == (6 if self.verify_row_keys else 4):
                 break
 
         # THE PANEL LABELS ITS OWN ROWS, AND THE FIRST ONE HAS TO BE x.
@@ -958,33 +1298,75 @@ class CoordinateDetector:
         # no mark at all.  The closing paren is the reliable one -- it is at a
         # fixed depth whatever happened above it.
         #
-        # It refuses on POSITIVE evidence only, which is the whole design: rows
+        # It reads on POSITIVE evidence only, which is the whole design: rows
         # carrying no mark (a relocated ROI that cropped the paren, a
         # half-drawn bubble, a 2-row read that never reaches z) prove nothing
-        # and are left alone.  Measured over 552 recorded frames, 85 first rows
-        # open and 402 carry neither; the 8 that CLOSE at index 0 read `4.025`,
-        # `4.025`, `0.025`, `4.025`, `0.025`, `0.025`, `4.025`, `0.525` for x --
-        # every one a GROUND HEIGHT in the x slot.
+        # and are keyed top-down as before.  Measured over 552 recorded frames,
+        # 85 first rows open and 402 carry neither; the 8 that CLOSE at index 0
+        # read `4.025`, `4.025`, `0.025`, `4.025`, `0.025`, `0.025`, `4.025`,
+        # `0.525` for x -- every one a GROUND HEIGHT in the x slot, i.e. every
+        # one a genuinely shifted panel that the marks called correctly.
         #
-        # The values are dropped and the BASELINES are kept, so this reads
-        # downstream as FM-42's "structure found, value refused" and holds the
-        # ROI where it is.  Whether a persistently clipped panel should instead
-        # start FM-51's relocation search is open: it would be right when the
-        # window is genuinely misplaced and wrong for the transient tunnel case
-        # above, and nothing on disk separates them yet.
+        # THAT MEASUREMENT IS WHY THE MARKS NOW *KEY* THE ROWS AND NOT ONLY
+        # CHECK THEM (2026-08-08).  The old rule answered a mis-keyed panel by
+        # dropping every value and keeping the baselines -- FM-42's "structure
+        # found, value refused" -- which is right when the marks are the only
+        # thing that noticed something is wrong, and wasteful when they say
+        # exactly WHAT is wrong: those 8 frames each name z at index 0, so z
+        # and h were both legible and both thrown away.  It also throws away
+        # every panel with an OVERLAY on it, which is the common case now that
+        # the roi is located rather than calibrated: the friends-list avatar
+        # sits on the bubble's top-right corner
+        # (`recordings/20260807-225717-flight/rec_282099531.jpg`), registers a
+        # row of its own above `x`, and shifts all four keys.
+        #
+        # So `(` places x and `)` places z, and the rows above x -- an
+        # overlay's ink -- are dropped rather than keyed.  A row below `h` is
+        # dropped the same way, which is what the `Zone:`/`Ver:` lines are.
+        # The refusal survives for the case it was written for: marks that
+        # cannot all be true at once (two openings, or a closing that is not
+        # two rows below the opening) are a reading nobody should trust, and
+        # there the values still go and the baselines still stay.
+        row_keys: list[str | None] = [
+            self._KEYS[index] if index < len(self._KEYS) else None
+            for index in range(len(rows))
+        ]
         if self.verify_row_keys and rows:
             marks = [
-                self._row_parens(components, baseline, typical_height, slots)
+                self._row_parens(
+                    components, baseline, typical_height, slots, geometry
+                )
                 for baseline, slots, _, _ in rows
             ]
-            opening = [i for i, (opens, closes) in enumerate(marks) if opens]
-            closing = [i for i, (opens, closes) in enumerate(marks) if closes]
-            mis_keyed = (opening and opening[0] != 0) or (
-                closing and closing[0] != 2
+            x_index, marked = self._x_row_index(
+                [i for i, (opens, _) in enumerate(marks) if opens],
+                [i for i, (_, closes) in enumerate(marks) if closes],
             )
-            if mis_keyed:
+            if keys_must_be_marked and not marked:
+                # The caller cropped a bubble that runs off an edge, so
+                # "the first row is x" is an assumption rather than a fact,
+                # and an unmarked panel cannot settle it.  Measured on
+                # `recordings/20260808-000732-flight/rec_286223593.jpg`: the
+                # frame's top edge cuts x and y off a huge bubble, the three
+                # surviving rows read `0.845 / 0.025) / H: 62.878`, and keyed
+                # top-down that publishes x = 0.845 and z = 62.878 -- a
+                # complete pose, 500 units from the truth, indistinguishable
+                # from a good one.  Values go, baselines stay: downstream this
+                # is FM-42's "structure found, value refused", which holds the
+                # ROI where it is instead of starting a search.
+                x_index = None
+            if x_index is None:
+                # Unresolvable marks: drop the values, keep the keys and the
+                # baselines, exactly as this rule has always done.
                 rows = [(baseline, [], None, decimal)
                         for baseline, _, _, decimal in rows]
+            else:
+                row_keys = [
+                    self._KEYS[index - x_index]
+                    if 0 <= index - x_index < len(self._KEYS)
+                    else None
+                    for index in range(len(rows))
+                ]
 
         for baseline, slots, minus, decimal in rows:
             if not slots:
@@ -1044,8 +1426,7 @@ class CoordinateDetector:
             )
             for match in local_matches
         ]
-        lines: list[str] = []
-        values: list[float | None] = []
+        row_lines: list[str] = []
         for indices, minus, left_count in zip(
             row_indices, row_signs, row_left_counts
         ):
@@ -1065,20 +1446,32 @@ class CoordinateDetector:
             # rejected here, AFTER registration, so it still occupies its
             # x/y/z/h slot and cannot shift the rows below it up a key.
             if minus is None or not usable or len(row_matches) - left_count != 3:
-                lines.append("")
-                values.append(None)
+                row_lines.append("")
                 continue
-            line = (
+            row_lines.append(
                 ("-" if minus else "")
                 + "".join(match.character for match in row_matches[:left_count])
                 + "."
                 + "".join(match.character for match in row_matches[left_count:])
             )
-            lines.append(line)
-            values.append(self._number_from_line(line))
 
+        # Rows are reported BY KEY, not in the order they were registered:
+        # with the parens keying them (above) those two orders differ whenever
+        # something that is not a panel row registered above `x`.  A row whose
+        # key is None registered but is not part of the panel, so it is
+        # dropped here rather than published under somebody else's name.
+        keyed: dict[str, str] = {}
+        for key, line in zip(row_keys, row_lines):
+            if key is not None:
+                keyed[key] = line
+        depth = max(
+            (index for index, key in enumerate(self._KEYS) if key in keyed),
+            default=-1,
+        )
+        lines = [keyed.get(key, "") for key in self._KEYS[: depth + 1]]
         coordinates: dict[str, float] = {}
-        for key, value in zip(("x", "y", "z", "h"), values):
+        for key, line in zip(self._KEYS, lines):
+            value = self._number_from_line(line) if line else None
             if value is not None:
                 coordinates[key] = value
         accepted_scores = [match.score for match in all_matches if match.score >= self.minimum_score]

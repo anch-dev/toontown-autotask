@@ -173,6 +173,158 @@ chance events and neither recurred. The wrong paths are covered offline against
 the real recorded poses (`tests/test_wrong_entry_integration.py`), including
 the ENTERING_TUNNEL route. Also unseen live: an actual wrong tunnel (no
 recording on disk has one) and the blunder-avoidance re-shaping a route.
+## FM-85: the reader is calibrated for ONE camera, and the panel is a billboard — FIXED offline 2026-08-08 (live run pending)
+
+**Found offline**, from `recordings/20260808-000732-flight` — the first
+`--no-tab` visit tour, and the user's report was simply that the coordinate ROI
+moves drastically in it. It does, and the numbers underneath are worse than the
+report: **52.5% of that run's 5 770 ticks parsed fewer than three rows**, in
+blind streaks up to **625 ticks**, on a run whose panel is legible in nearly
+every frame the ring recorder kept.
+
+Two separate faults, and they compound.
+
+**1. The window is a rectangle and the panel is not where it is.** `filters.json`
+holds one 126x97 box measured on one camera angle. FM-51's rescue searches when
+that box has failed ten times in a row, at most once a second, and then adopts
+*another fixed box* — which the next camera movement invalidates. That run
+relocated 14 times and was blind anyway. `find_panel_candidates` also refuses,
+by design, any blob touching the top of the frame (FM-59: rows are keyed
+top-down, so a row lost off the top is DELETED and every key moves up one), and
+with the camera close that is a large fraction of the frames: on
+`rec_286358218.jpg` a panel reading `(2.200 / -3.180 / 0.000) H: 359.000` is
+plainly legible and is not offered to the reader at all.
+
+**2. Once found, the reader cannot read it.** Every pixel tolerance in
+`coordinate_detector` was measured at the calibrated window's 13-16 px of ink,
+and a bubble the camera has come close to is drawn at 20-34. The decimal anchor
+is the sharpest: `w <= 5 and h <= 5` for a dot that rasterises **6 x 5**, so the
+row does not register — and an unregistered row is not abstained, it is DELETED.
+On `rec_284352843.jpg` a panel reading `(-247.795 / 49.381 / -0.500) H: 40.130`
+comes back as **`x = -247.795, y = 40.130`**: x right, y the HEADING, a
+complete plausible pose that nothing downstream can refuse. That is FM-77
+exactly, reached through scale instead of through aspect.
+
+**Fixed** by `ttbot/perception/panel_locator.py` (track the paper every tick,
+scan only when the track is lost, offer clipped boxes) plus `Geometry`
+(`--coord-detector v3`: every tolerance in units of the panel's own ink height)
+plus keying the rows off the panel's `(` and `)` instead of merely checking
+them. docs/COORDINATE_DETECTOR.md has the design and the tables; the measurement
+is `python -m tools.ab_panel_roi replay`, over 164 recordings and 8 114 frames:
+
+| frames delivering x AND y AND h | calibrated ROI only | + today's search, **rate limit removed** | tracked |
+|---|---:|---:|---:|
+| all 164 recordings, 8 114 frames | 3 029 | 3 849 | **4 183** |
+| the eight `--no-tab` recordings, 2 448 frames | 758 | 871 | **1 219** |
+
+Three things are worth carrying forward from how this was fixed.
+
+**The dangerous direction is the one that reads MORE.** Handing the reader the
+whole bubble is handing it a crop that may start below `x`, and keyed by
+position that publishes a wrong pose rather than no pose — on
+`rec_286223593.jpg` the frame's top edge cuts x and y off a huge bubble and the
+survivors key top-down to `x = 0.845, z = 62.878`, about 500 units out. So a
+LOCATED box is published only if the panel's own marks said which row is which
+(`detect(..., keys_must_be_marked=True)`). Measured, that costs **one frame in
+1 460** across the `--no-tab` recordings.
+
+**The marks should KEY, not merely veto.** FM-79 measured that all 8 recorded
+frames whose first row CLOSES with `)` were genuinely shifted panels, and then
+threw their values away. They are not worthless: `)` at index 0 says x is two
+rows above the crop. On the live FM-79 episode that is three correct rows on
+each of 56 ticks instead of none. The refusal survives for marks that cannot
+all be true at once.
+
+**The correctness check has to know about doors.** The obvious offline check —
+consecutive readings that move further than the toon could walk — is dominated
+by artefacts: the recorder drops frames, so a pair can be eight seconds apart,
+and a pair either side of a door is two coordinate frames. Using the reckoner's
+own rule (`8 units + 3 x 20.5 x elapsed`), excluding zone changes, and ignoring
+pairs more than 2.5 s apart (the recording's own zone label lags the toon
+through a door), the jump counts are 5 / 7 / 6 for the three methods — and
+inspecting all of them, **not one of tracking's extra jumps is a located box**:
+every one is a door crossing or the single sign-flip misread on the calibrated
+window that all three methods make.
+
+### The half that only showed up between ticks
+
+**Reported after the first version was watched** (user, 2026-08-08): the toon
+still turns itself round on landing indoors "even though to the human eye the
+coordinate is very clear, just somewhat far from its usual position", and the
+ROI is visibly jumpy. Both are true and neither is about a single frame -- the
+per-frame locator was right and the policy around it was wrong three ways.
+
+**A zone crossing is not a transient miss.** `reset_roi` fires on every
+crossing and the reader then waits `RELOCATE_AFTER` (10 ticks) plus
+`RELOCATE_EVERY_S` (1 s) before it looks anywhere but the calibrated window --
+which indoors is not where the bubble is. One of those seconds usually goes on
+the loading screen, where there is nothing to find, which buys another. Two
+seconds is `indoor_visit.LOCATING`'s whole patience before it starts turning
+the toon (WIGGLE) to shake loose a panel that was never stuck: nobody had
+looked at it yet. On `recordings/20260808-000732-flight`, the run the report
+came from, three blind streaks reach 60 ticks and the longest is **170** --
+5.7 s of a parked toon with the numbers on screen. While nothing has LOCKED
+since a world change the reader now hunts: no miss streak, `ACQUIRE_EVERY_S`
+(0.2 s) between scans, 1.7 ms each and only while blind.
+
+**A refused row does not move the window.** A tracked box whose values were
+refused handed the tick back to the calibrated rectangle and took it again on
+the next tick that read. That is FM-70's own distinction -- `baselines` are
+not `coordinates` -- not applied one layer up.
+
+**What counts as progress depends on what a search costs**, and this is the
+one that cost the most. Without a locator the streak has to be `baselines`,
+because the search ADOPTS a rectangle and must not be started by a row FM-4
+merely refused. With a locator the scan adopts nothing -- it seeds a track,
+re-measured next tick and taken only if it parses more rows than we have -- so
+the question is "is there a better window", worth 1.7 ms whenever the tick did
+not LOCK. A calibrated window clipping a camera-close bubble sees three
+baselines *every tick*, so the old rule never let the search run there at all:
+918 pose-complete frames against 1 231 over the `--no-tab` recordings.
+
+**And a remeasurement is not a movement.** The box is the bbox of an
+anti-aliased, JPEG-blurred sheet of paper thresholded at one level, so its
+edges breathe by a pixel with nothing in the world moving -- half of all
+consecutive tracked pairs, median 1 px. The ROI's edges are what `_components`
+calls border ink and what `Geometry` measures scale from, so that breath can
+add or drop a row on a toon standing still. `STICKY_PX` (3) returns the held
+box unchanged below that, so the crop and the read are bit-identical; pairs
+with an unchanged box go 46.8% -> 80.5%.
+
+One lesson about the measuring rather than the bug. **The harness was a
+re-implementation of the reader**, so when the reader learned to hold a box the
+copy went on flip-flopping and the harness could not have seen the change it
+existed to measure. It drives the shipped `CoordinateReader` now. What it must
+still override is the reader's PATIENCE, and the reason is a property of the
+corpus: the ring recorder keeps ~1 frame a second out of a 30 Hz loop, so
+between two kept frames a live run has had ~30 ticks and a whole second, and
+both budgets are long spent. Counting frames as ticks measures a reader thirty
+times lazier than the real one (797 pose-complete frames against 1 231).
+**A corpus sampled coarser than the policy it is testing cannot measure that
+policy; it can only measure the decisions.**
+
+**Driven live 2026-08-08**, six sessions, A/B'd against
+`--no-panel-tracking` on the same binary. The baseline reproduces the report
+verbatim (`no coordinates indoors -- turning on the spot to shake the F1 panel
+loose`, and it never got past it); tracked, the same visit ran door to door
+with the interior identified at 0.0 units. Blind streaks long enough to arm
+that wiggle: **24 -> 6**, longest **684 -> 177 ticks**. The ROI is unchanged on
+**94.4%** of consecutive ticks, median move 0 px. `bot` 4.7 -> 7.3 ms of a
+33 ms budget, fps unchanged at the 30 cap.
+
+**And the wiggle still armed once, which turned out not to be about the
+reader at all.** On the landing frames the locator finds the bubble four ticks
+after the loading screen and reads y, z and h at once -- and refuses x, because
+indoors under `--no-tab` the camera puts the bubble so high that the x row is
+sliced in half by the top edge of the screen
+(`recordings/20260808-063132-flight/rec_9147453.jpg`). A pose needs x and y,
+so LOCATING waits and turning the toon is the correct remedy: it lowers the
+billboard into frame. The panel was never stuck; its first row was off the
+screen, which is exactly why it looks perfectly clear to a human. Not fixable
+by looking harder -- the pixels are not in the frame.
+
+`--no-panel-tracking` restores the search, and `--coord-detector v2` the
+reader every recording on disk was made with.
 
 ## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
 

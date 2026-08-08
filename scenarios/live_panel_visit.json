@@ -1,0 +1,12 @@
+{
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Cast Iron Kites",
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        }
+    ]
+}

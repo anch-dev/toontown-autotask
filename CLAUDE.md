@@ -268,9 +268,88 @@ Perception → planning → keys, one tick at a time:
   shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
   camera pulled back) before anyone chooses between rendering the digit bank
   down to 9 px and upscaling behind a margin test.
+  **THE BUBBLE IS TRACKED NOW, NOT CALIBRATED** — 2026-08-08,
+  `ttbot/perception/panel_locator.py`, docs/COORDINATE_DETECTOR.md "Where it
+  LOOKS". The ROI in `filters.json` is one 126x97 rectangle measured on one
+  camera angle, and the panel is a BILLBOARD over the toon's head: it moves
+  with the camera and it SCALES with it. FM-51's rescue answers that with
+  another FIXED rectangle — ten unreadable ticks buy one search a second, and
+  the next camera movement invalidates what it adopted. Measured over
+  `recordings/20260808-000732-flight`, the first `--no-tab` visit tour, where
+  the camera sits close and the bubble renders two to three times its
+  calibrated size: **14 relocations and still 52.5% of ticks with under three
+  rows parsed**, in blind runs up to 625 ticks. `PanelLocator` re-measures the
+  paper in a window around where it was last tick (0.70 ms), keeps the
+  calibrated window as the SECOND try because it costs one crop and is right
+  whenever the camera is ordinary, and runs a full strided scan (1.71 ms,
+  against `find_panel_candidates`' 4.81) only when tracking has lost it.
+  Replayed over 164 recordings / 8 114 frames, frames delivering x AND y AND h
+  go **3 029 (calibrated only) -> 3 849 (today's search with its rate limit
+  REMOVED, i.e. better than what runs) -> 4 183**; over the eight `--no-tab`
+  recordings, **758 -> 871 -> 1 219**. `tools/ab_panel_roi.py` is the harness
+  and `--no-panel-tracking` the way back.
+  Three things are load-bearing. **A blob is not a verdict** — the locator
+  shortlists white paper and the READER classifies it, since nothing but the
+  panel produces four rows of `int.ddd`; that seam is unchanged and is why no
+  new calibration entered the run. **A LOCATED box must be keyed by the
+  panel's own marks** (`detect(..., keys_must_be_marked=True)`): a crop of the
+  whole bubble is not a crop of four rows, it can start below `x`, and keying
+  by position there publishes a complete plausible pose hundreds of units out
+  — FM-77 through the locator. Measured, demanding the marks costs **one frame
+  in 1 460** and buys the class, so it is unconditional rather than a flag.
+  And **tracking is DROPPED, never stretched**: a refit pressed against its own
+  search window, or one that reads nothing, hands the tick back to the
+  calibrated rectangle and then to a scan, instead of following whatever white
+  thing is nearest. What did NOT move is a bare `CoordinateReader()`, which
+  still does not track — `combat_controller` builds one to ask whether the F1
+  panel is on screen at all and FM-37/FM-45 calibrated that debounce on the
+  calibrated window's numbers, so `Perception` opts in and nobody else does.
+  Correctness was checked with the reckoner's own teleport rule over the same
+  frames (`8 units + 3 x 20.5 x elapsed`, zone changes and long frame gaps
+  excluded): 5 -> 7 -> 6 implausible jumps, and **not one of the extra ones is
+  a located box** — every one is a door crossing the recording's own zone
+  label lags behind, or the single sign-flip misread on the CALIBRATED window
+  that all three methods make.
+  **AND THE READER HAD TO LEARN THAT THE PANEL HAS NO FIXED SIZE**
+  (`--coord-detector v3`, now the default; `Geometry`). Every pixel constant in
+  `coordinate_detector` was measured at the calibrated window's 13-16 px of ink
+  and written down as a raw pixel count, which silently encodes *and the panel
+  is drawn this big* — false at 9 px (FM-70) and at the 20-34 px the camera
+  gives it under `--no-tab`, which is exactly what the locator hands over. The
+  cost is CORRECTNESS, not recall, and the decimal anchor is the sharpest case:
+  a row registers on its decimal point, a row that does not register is DELETED
+  rather than abstained, and the rows below move up a key. On
+  `rec_284352843.jpg` (23 px of ink) the dots rasterise **6 x 5**, `w <= 5`
+  drops every one of them, only the two rows whose dot happened to land at 5x5
+  register, and a panel reading `(-247.795 / 49.381 / -0.500) H: 40.130`
+  publishes **x=-247.795, y=40.130** — x right, y the HEADING. FM-77 again,
+  through scale instead of through aspect. Each ratio reproduces its old value
+  at 14 px, so `shipped` and `v2` are untouched and the hand-read set is
+  identical (203/206 correct, 1 wrong, both). Three smaller rules came with it,
+  each measured rather than reasoned: **the unit is the DIGITS, not the median
+  glyph** (a located box holds the bubble's `Zone:`/`Ver:`/`District:` lines,
+  which are mostly lowercase at ~0.7 of a digit — on `rec_286220437.jpg` the
+  median answers 23 for digits that are 33 and the panel reads nothing);
+  **a 1x1 speck is not a decimal point** (a located ROI has JPEG noise and
+  overlay ink in it where the calibrated window had neither); and **ink no
+  wider than 0.95 of its own height is one glyph**, because the joined-glyph
+  splitter compares against the MEDIAN glyph, which every `1` drags down (6 px
+  against 14), so Impress BT's `4` — the widest digit at 0.86-0.92 — is cut in
+  half at some scales and its left half reads as a confident `1`. No single
+  digit reaches 0.93 and the narrowest joined pair (`71`) starts at 1.07.
+  The marks now KEY the rows rather than only checking them, which is FM-79's
+  own measurement acted on: the 8 recorded frames whose first row CLOSES were
+  every one a genuinely shifted panel, so `)` at index 0 says x is two rows
+  above the crop, not that the reading is worthless — on the live FM-79
+  episode that is three correct rows on each of 56 ticks instead of none. A
+  refusal survives for marks that cannot all be true at once (two openings, or
+  a closing that is not two rows below the opening), where the values go and
+  the baselines stay. **None of this has been driven live** — it is 164
+  recordings offline, and a real run's 30 Hz makes tracking strictly easier
+  than the recorder's ~1 Hz did.
   **THE READER HAS A SECOND IMPLEMENTATION AND IT IS NOW THE DEFAULT** —
   `--coord-detector v2`, 2026-08-06, `ttbot/perception/glyph_matcher.py`,
-  docs/COORDINATE_DETECTOR.md "Two readers". Only step 6 differs (*which digit
+  docs/COORDINATE_DETECTOR.md "Three readers". Only step 6 differs (*which digit
   is this*); the ROI, the thresholding, the baselines, the anchors, FM-42's
   sign window, FM-69's descent rule and FM-59's keying are one code path.
   **The user's report was "coordinates lost while I can clearly see them in
@@ -2715,9 +2794,9 @@ tools; read it before touching steering),
 docs/INTEGRATION.md (FSM contracts + file ownership), docs/FAILURE_MODES.md,
 docs/RECORDING.md, docs/COMBAT.md, docs/TASK_READER.md, docs/BOOK_RESET.md, docs/DASHBOARD.md,
 docs/GRAPH_STUDIO.md, docs/GRAPH_SCHEMA.md, docs/NAMETAG_YOLO.md,
-docs/COORDINATE_DETECTOR.md (**the two panel readers and how to A/B them** —
-`--coord-detector v2`, FM-76/77/79, and what the hand-read set can and cannot
-tell you),
+docs/COORDINATE_DETECTOR.md (**where the reader LOOKS and which digit it
+reads** — `panel_locator`'s tracking, the three `--coord-detector` profiles,
+FM-76/77/79, and what the hand-read set can and cannot tell you),
 docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
 table; the extracted world vs the hand graph),
 docs/CROSS_TOONTOWN.md (**the remaining work to drive a hood other than TTC** —
@@ -2772,6 +2851,27 @@ session wants watching — every `auto:` console line is one decision, and a
 stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
+
+0000. **THE PANEL IS TRACKED NOW AND IT HAS NEVER BEEN DRIVEN LIVE**
+   (2026-08-08, FM-85, docs/COORDINATE_DETECTOR.md "Where it LOOKS"). Offline
+   this is the biggest coordinate win since `v2`: over 164 recordings, frames
+   delivering x AND y AND h go **3 029 -> 4 183**, and over the eight
+   `--no-tab` recordings — the regime the user's own
+   `recordings/20260808-000732-flight` is in, camera close and the bubble two
+   to three times its calibrated size — **758 -> 1 219**. But it is 8 114
+   recorded frames at ~1 Hz, and what a live run adds is a 30 Hz gap between
+   ticks, which makes tracking strictly easier and full scans strictly rarer
+   than anything measured. So the first watched run is a MEASUREMENT, not a
+   demo: read `coord-lock` and `reckon %` off the perf line and the same three
+   telemetry ratios §000 uses (x-or-y blank with the panel found; COORDINATES
+   LOST with the panel on screen; ticks on the bridge). Two costs to watch
+   because they are the ones a recording cannot show: the tick budget (the
+   tracked read is ~4.1 ms against the calibrated window's ~2.2, and `bot` was
+   6.8-10.3 ms), and whether a scan ever lands on something that is not the
+   panel — it cannot, in principle, because the READER classifies and nothing
+   else makes four rows of `int.ddd`, but principle is not a live run.
+   `--no-panel-tracking` is the way back to the search and
+   `--coord-detector v2` the way back to the reader; they are independent.
 
 000. **`--coord-detector v2` has had its watched run and it held; what is left
    is COVERAGE, not doubt** (2026-08-06, FM-76/77/79,
