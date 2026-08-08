@@ -172,6 +172,45 @@ class TrackingTests(unittest.TestCase):
     def test_no_previous_box_means_no_track(self) -> None:
         self.assertIsNone(self.locator.track(bubble(), None))
 
+    def test_a_remeasurement_is_not_a_movement(self) -> None:
+        """The box breathes by a pixel with nothing in the world moving.
+
+        It is the bounding box of an anti-aliased, JPEG-blurred sheet of
+        paper thresholded at one level, and its edges wobble frame to frame --
+        measured over the `--no-tab` recordings, half of all consecutive
+        tracked pairs moved an edge, median 1 px.  That is not cosmetic: the
+        ROI's edges decide which ink `_components` throws away as border and
+        what scale `Geometry` measures from, so a one-pixel breath can add or
+        drop a row on a toon that is standing still.
+        """
+        frame = bubble(origin=(420, 60))
+        measured = self.locator.scan(frame)[0].box
+        nudged = (measured[0] + 2, measured[1] - 1, measured[2] + 1, measured[3])
+        tracked = self.locator.track(frame, nudged)
+        self.assertIsNotNone(tracked)
+        self.assertEqual(tracked.box, nudged, "a 2 px wobble moved the crop")
+
+    def test_but_a_real_move_is_taken_whole(self) -> None:
+        # The comparison is against the HELD box, so a bubble creeping a pixel
+        # a tick is ignored until it has crept STICKY_PX and is then adopted
+        # outright: the hysteresis cannot accumulate into a drift.
+        frame = bubble(origin=(420, 60))
+        measured = self.locator.scan(frame)[0].box
+        far = (measured[0] + 14, measured[1] + 9, measured[2] + 14, measured[3] + 9)
+        tracked = self.locator.track(frame, far)
+        self.assertIsNotNone(tracked)
+        self.assertNotEqual(tracked.box, far)
+        self.assertLessEqual(
+            max(abs(a - b) for a, b in zip(tracked.box, measured)), 2
+        )
+
+    def test_stickiness_can_be_switched_off(self) -> None:
+        exact = PanelLocator(sticky_px=0)
+        frame = bubble(origin=(420, 60))
+        measured = exact.scan(frame)[0].box
+        nudged = (measured[0] + 2, measured[1], measured[2], measured[3])
+        self.assertEqual(exact.track(frame, nudged).box, measured)
+
 
 class GeometryTests(unittest.TestCase):
     """Every tolerance in units of the row's own ink, and 14 px unchanged."""

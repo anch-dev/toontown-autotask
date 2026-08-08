@@ -57,6 +57,7 @@ import numpy as np
 
 from ttbot.paths import REPO_ROOT
 from ttbot.perception.coordinate_detector import (
+    COORD_DETECTOR_PROFILES,
     DEFAULT_COORD_PROFILE,
     detector_for_profile,
     find_panel_candidates,
@@ -144,54 +145,78 @@ def _too_far(here, there, seconds: float) -> bool:
 
 
 class Track:
-    """The `track` method's state: one located box carried between frames."""
+    """`track`, and it is the SHIPPED reader rather than a copy of it.
 
-    def __init__(
-        self,
-        detector,
-        locator: PanelLocator,
-        adopt_rows: int = 3,
-        strict: bool = False,
-    ):
-        self.detector = detector
-        self.locator = locator
-        self.adopt_rows = adopt_rows
-        # strict = demand the panel's own `(`/`)` for EVERY located box, not
-        # only for one the frame edge has cut.
-        self.strict = strict
-        self.box: tuple[int, int, int, int] | None = None
+    This used to be a re-implementation of `CoordinateReader`'s locator path,
+    which is the classic way to measure one thing and ship another -- the
+    reader learned to HOLD a tracked box whose values were refused, and the
+    copy went on flip-flopping back to the calibrated window, so the harness
+    could not have seen the change it was built to measure.  Driving the real
+    class costs one fake clock.
 
-    def _read_box(self, frame, candidate):
-        return self.detector.detect(
-            frame,
-            candidate.box,
-            keys_must_be_marked=candidate.box[1] <= 0 or self.strict,
+    **THE CORPUS CANNOT MEASURE PATIENCE, SO THE PATIENCE IS SPENT.**  The
+    reader waits `RELOCATE_AFTER` (10) ticks and `RELOCATE_EVERY_S` (1.0)
+    before it searches again -- a third of a second at 30 Hz.  The ring
+    recorder keeps about one frame a SECOND, so by the time the next kept
+    frame exists a live run has had ~30 ticks and a whole second, and both
+    budgets are long gone.  Counting frames as ticks would therefore model a
+    reader thirty times lazier than the one that ships: measured, it turns
+    1 219 pose-complete frames into 797, all of it invented latency.  So the
+    two limits are zeroed here and `--patient` puts them back for anyone who
+    wants to see that difference.
+
+    What stays unfaithful is the one direction that flatters nothing: the
+    bubble moves a full second's worth between consecutive frames, where live
+    it moves a thirtieth of that.  Tracking is measured on the hardest
+    sequence the corpus can offer.
+    """
+
+    def __init__(self, detector, locator: PanelLocator, adopt_rows: int = 3,
+                 strict: bool = False, patient: bool = False):
+        from ttbot.mission.street_runtime import CoordinateReader
+
+        self.now = 0.0
+        self.reader = CoordinateReader(
+            clock=lambda: self.now,
+            profile=detector_profile_of(detector),
+            locator=locator,
         )
+        if not patient:
+            self.reader.RELOCATE_AFTER = 0
+            self.reader.RELOCATE_EVERY_S = 0.0
+            self.reader.ACQUIRE_EVERY_S = 0.0
+        self._last_relocations = 0
+
+    def advance(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+
+    @property
+    def box(self):
+        return self.reader._tracked
 
     def read(self, frame):
-        # 1. Where it was, re-measured.  Cheapest and right nearly always.
-        candidate = self.locator.track(frame, self.box)
-        if candidate is not None:
-            result = self._read_box(frame, candidate)
-            if len(result.coordinates) >= self.adopt_rows:
-                self.box = candidate.box
-                return result, "track"
-        # 2. The calibrated window: free, and where the bubble usually is.
-        result = self.detector.detect(frame, DEFAULT_ROI)
-        if len(result.coordinates) >= self.adopt_rows:
-            self.box = None
-            return result, "fixed"
-        # 3. A full scan.  The reader is the classifier, so every shortlisted
-        #    sheet of paper is offered to it and the best read wins.
-        best, best_box, best_rows = result, None, len(result.coordinates)
-        for shortlisted in self.locator.scan(frame):
-            attempt = self._read_box(frame, shortlisted)
-            if len(attempt.coordinates) > best_rows:
-                best, best_box, best_rows = attempt, shortlisted.box, len(
-                    attempt.coordinates
-                )
-        self.box = best_box
-        return best, "scan" if best_box else "fixed"
+        result = self.reader.read(frame)[1]
+        if self.reader.relocations != self._last_relocations:
+            self._last_relocations = self.reader.relocations
+            source = "scan"
+        elif result.roi is not None and result.roi != self.reader.default_roi:
+            source = "track"
+        else:
+            source = "fixed"
+        return result, source
+
+
+def detector_profile_of(detector) -> str:
+    """Which profile name built this detector (the reader takes a name)."""
+    for name, settings in COORD_DETECTOR_PROFILES.items():
+        if (
+            settings.get("matcher") == detector.matcher
+            and tuple(settings.get("decimal_aspect")) == tuple(detector.decimal_aspect)
+            and bool(settings.get("verify_row_keys")) == detector.verify_row_keys
+            and bool(settings.get("scaled_geometry")) == detector.scaled_geometry
+        ):
+            return name
+    return DEFAULT_COORD_PROFILE
 
 
 def command_replay(args) -> int:
@@ -217,7 +242,9 @@ def command_replay(args) -> int:
         tally = {name: Counter() for name in METHODS}
         previous = {name: None for name in METHODS}
         zones = _zones(directory)
-        tracker = Track(detector, PanelLocator(), strict=args.strict)
+        tracker = Track(detector, PanelLocator(), strict=args.strict,
+                        patient=args.patient)
+        previous_stamp = _stamp(frames[0])
         for path in frames:
             image = _load(path)
             if image is None:
@@ -240,6 +267,8 @@ def command_replay(args) -> int:
             readings["search"] = best.coordinates
 
             start = time.perf_counter()
+            tracker.advance((_stamp(path) - previous_stamp) / 1000.0)
+            previous_stamp = _stamp(path)
             tracked, source = tracker.read(image)
             cost["track"] += time.perf_counter() - start
             cost[f"track_{source}"] += 1
@@ -312,6 +341,7 @@ def command_sheet(args) -> int:
         image = _load(path)
         if image is None:
             continue
+        tracker.advance(1.0)
         result, source = tracker.read(image)
         if args.only == "read" and len(result.coordinates) < 3:
             continue
@@ -361,6 +391,14 @@ def main() -> int:
     replay.add_argument("recordings", nargs="*")
     replay.add_argument("--limit", type=int, default=0, help="frames per recording")
     replay.add_argument("--from-frac", type=float, default=0.35)
+    replay.add_argument(
+        "--patient",
+        action="store_true",
+        help="leave RELOCATE_AFTER / RELOCATE_EVERY_S at their shipped values "
+        "instead of zeroing them. Models a reader that only gets one tick per "
+        "recorded frame, which is thirty times lazier than the real one -- see "
+        "the Track docstring",
+    )
     replay.add_argument("--per-recording", action="store_true")
     replay.add_argument(
         "--strict",

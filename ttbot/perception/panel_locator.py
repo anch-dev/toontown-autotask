@@ -79,6 +79,23 @@ STRIDE = 2
 # moves it by a few pixels and a fast turn by a few tens.
 TRACK_MARGIN = 0.35
 
+# **A REMEASUREMENT IS NOT A MOVEMENT.**  The box is the bounding box of an
+# anti-aliased, JPEG-blurred sheet of paper thresholded at one level, so its
+# edges breathe by a pixel or two from frame to frame with nothing in the world
+# having moved: measured over the four `--no-tab` recordings, half of all
+# consecutive tracked pairs move an edge and the median move is 1 px.  That
+# costs more than it looks, because the ROI's edges are what `_components`
+# calls border ink and what `Geometry` measures the panel's scale from -- so a
+# one-pixel breath can change which glyphs exist and what size the reader
+# thinks they are, which is a row appearing and disappearing on a toon that is
+# standing still.  Below this, the previously held box is returned UNCHANGED,
+# so the crop is bit-identical and so is the read.
+#
+# Against the HELD box rather than against the last measurement, which is what
+# makes it drift-free: a bubble creeping a pixel a tick is ignored until it has
+# crept `STICKY_PX`, and then the new measurement is taken whole.
+STICKY_PX = 3
+
 
 @dataclass(frozen=True)
 class PanelCandidate:
@@ -132,12 +149,14 @@ class PanelLocator:
         max_area_frac: float = MAX_AREA_FRAC,
         stride: int = STRIDE,
         allow_clipped: bool = True,
+        sticky_px: int = STICKY_PX,
     ) -> None:
         self.white_level = white_level
         self.min_side = min_side
         self.max_area_frac = max_area_frac
         self.stride = max(1, stride)
         self.allow_clipped = allow_clipped
+        self.sticky_px = max(0, sticky_px)
         # Reporting only: how the last frame's box was arrived at.
         self.last_source: str = "none"
 
@@ -235,6 +254,10 @@ class PanelLocator:
         )
         if touches:
             return None
+        if max(abs(a - b) for a, b in zip(box, previous)) <= self.sticky_px:
+            # Same paper, re-measured: hand back the box the caller already
+            # has, so the crop -- and therefore the read -- is unchanged.
+            box = previous
         return self._as_candidate(box, area, width, height)
 
     # -- shared -------------------------------------------------------------

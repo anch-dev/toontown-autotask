@@ -637,6 +637,23 @@ class CoordinateReader:
     # (see `read`, FM-70).
     RELOCATE_AFTER = 10
     RELOCATE_EVERY_S = 1.0
+    # ...but a WORLD CHANGE is not a transient miss, and the two must not be
+    # answered at the same pace.  A zone crossing is the one moment the
+    # calibrated window's prior is worthless BY CONSTRUCTION -- the camera the
+    # bubble was last measured under is gone and the new one is unknown -- so
+    # while nothing has locked since a `reset_roi` the reader hunts, ignoring
+    # the miss streak and searching five times a second instead of once.
+    #
+    # This is what the toon standing still indoors is about.  A door crossing
+    # calls `reset_roi`, the calibrated window misses (indoors the bubble
+    # renders large and high), the streak needs 10 ticks and the search one
+    # second -- and one of those seconds is usually spent on the loading
+    # screen, where there is nothing to find, which buys another.  Two
+    # seconds of that is `indoor_visit.LOCATING`'s whole patience before it
+    # starts turning the toon to shake the panel loose, and the panel was
+    # never stuck: nobody had looked at it yet.  A strided scan is 1.7 ms, so
+    # five a second is under 1% of the tick budget and only while blind.
+    ACQUIRE_EVERY_S = 0.2
     # Rows a candidate must parse before it replaces the calibrated ROI.  Three
     # is what the mission's own lock test accepts (`coordinate_panel_readable`);
     # demanding four would refuse the very degraded panels this exists for.
@@ -689,6 +706,10 @@ class CoordinateReader:
         self._tracked: tuple[int, int, int, int] | None = None
         self._misses = 0
         self._last_search = float("-inf")
+        # Nothing has locked since the last world change: hunt (see
+        # ACQUIRE_EVERY_S).  True at construction because a run's first tick
+        # is a world change with no world before it.
+        self._acquiring = True
         # Reporting only: how many times the ROI has been moved, and where to.
         self.relocations = 0
         self.on_relocate = None
@@ -727,6 +748,7 @@ class CoordinateReader:
         # A world change is also the one moment a search is worth paying for
         # immediately, so it does not inherit the last one's rate limit.
         self._last_search = float("-inf")
+        self._acquiring = True
 
     def read(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         coordinate_frame = frame
@@ -738,9 +760,29 @@ class CoordinateReader:
                 interpolation=cv.INTER_AREA,
             )
         if self.locator is not None:
-            tracked = self._read_tracked(coordinate_frame)
-            if tracked is not None:
+            tracked, locked = self._read_tracked(coordinate_frame)
+            if locked:
                 self._misses = 0
+                self._acquiring = False
+                return coordinate_frame, tracked
+            if tracked is not None:
+                # THE BOX IS HELD, THE MISS IS STILL COUNTED, and both halves
+                # matter.  A tracked box that finds the panel's STRUCTURE and
+                # has its values refused is in the right place -- that is
+                # FM-70's own distinction, one layer up -- so handing the tick
+                # back to the calibrated rectangle would move the window off a
+                # panel it can see, and then move it back on the next tick
+                # that reads.  Measured over the four `--no-tab` recordings,
+                # that flip-flop is 111 of 1 400 frames, and a window that
+                # changes SHAPE every few ticks is the jumpiness the dashboard
+                # shows.  But holding for ever would mean never searching
+                # again, so the streak still runs underneath and a long enough
+                # one buys a scan exactly as it does on the fixed path.
+                self._misses += 1
+                relocated = self._maybe_relocate(coordinate_frame)
+                if relocated is not None:
+                    tracked = relocated
+                self._acquiring &= self._rows(tracked) < self.ADOPT_MIN_ROWS
                 return coordinate_frame, tracked
         result = self.filter.detector.detect(coordinate_frame, self.roi)
         # A row REJECTED is the window's friend; a row NOT THERE is not.
@@ -763,13 +805,38 @@ class CoordinateReader:
         # the window (structure found, value refused -- unchanged), and only a
         # window that cannot SEE a lockable panel starts the clock.
         found = len(getattr(result, "baselines", ()) or ())
-        if found >= self.ADOPT_MIN_ROWS or not self.relocate:
+        # WHAT COUNTS AS PROGRESS DEPENDS ON WHAT A SEARCH COSTS.
+        #
+        # Without a locator the streak is `baselines`, and it has to be: the
+        # search ADOPTS a rectangle, so it must not be started by a row FM-4 or
+        # FM-42 merely refused (structure found, value refused -- the window is
+        # in the right place and moving it would chase OCR noise, FM-70).
+        #
+        # With a locator none of that is true.  The scan adopts nothing -- it
+        # seeds a track that is re-measured next tick and only if it parses
+        # more rows than what we already have -- so the question stops being
+        # "is this window wrong" and becomes "is there a better one", and the
+        # answer is worth 1.7 ms whenever this tick did not LOCK.  It matters
+        # in exactly the case the locator exists for: a calibrated window
+        # clipping a camera-close bubble still sees three baselines every
+        # tick, so the old rule never let the search run.  Measured over the
+        # eight `--no-tab` recordings, that alone is 918 pose-complete frames
+        # against 1 219.
+        if self.locator is not None:
+            progressed = self._rows(result) >= self.ADOPT_MIN_ROWS
+        else:
+            progressed = found >= self.ADOPT_MIN_ROWS
+        if progressed or not self.relocate:
             self._misses = 0
-            return coordinate_frame, result
-        self._misses += 1
-        relocated = self._maybe_relocate(coordinate_frame)
-        if relocated is not None:
-            result = relocated
+        else:
+            self._misses += 1
+            relocated = self._maybe_relocate(coordinate_frame)
+            if relocated is not None:
+                result = relocated
+        # A LOCK, not a look: the hunt above ends on rows delivered, never on
+        # structure found.  A window that can see a panel it cannot read is
+        # exactly the state a zone crossing needs to keep searching out of.
+        self._acquiring &= self._rows(result) < self.ADOPT_MIN_ROWS
         return coordinate_frame, result
 
     def _read_located(
@@ -786,27 +853,38 @@ class CoordinateReader:
         """
         return self.filter.detector.detect(frame, box, keys_must_be_marked=True)
 
-    def _read_tracked(self, frame: np.ndarray) -> DetectionResult | None:
+    def _read_tracked(
+        self, frame: np.ndarray
+    ) -> tuple[DetectionResult | None, bool]:
         """The cheap per-tick path: re-measure the bubble where it was.
 
-        ``None`` means "I have nothing better than the ordinary window",
-        which is also what the very first tick of a run returns.
+        Returns ``(result, locked)``.  ``(None, False)`` means "I have nothing
+        to offer and the calibrated window should have the tick", which is
+        also what a run's very first tick returns.  ``(result, False)`` is the
+        third answer and the one worth having: the box is over a PANEL --
+        three rows of structure -- whose values this tick refused.  That is
+        not a reason to move the window, only a reason to keep counting.
         """
         candidate = self.locator.track(frame, self._tracked)
         if candidate is None:
-            return None
+            return None, False
         result = self._read_located(frame, candidate.box)
-        if self._rows(result) < self.ADOPT_MIN_ROWS:
-            return None
-        self._tracked = candidate.box
-        return result
+        if self._rows(result) >= self.ADOPT_MIN_ROWS:
+            self._tracked = candidate.box
+            return result, True
+        if len(getattr(result, "baselines", ()) or ()) >= self.ADOPT_MIN_ROWS:
+            self._tracked = candidate.box
+            return result, False
+        return None, False
 
     def _maybe_relocate(self, frame: np.ndarray) -> DetectionResult | None:
         """Look elsewhere for the panel.  None = kept the current ROI."""
-        if self._misses < self.RELOCATE_AFTER:
+        hunting = self._acquiring and self.locator is not None
+        if not hunting and self._misses < self.RELOCATE_AFTER:
             return None
         now = self.clock()
-        if now - self._last_search < self.RELOCATE_EVERY_S:
+        every = self.ACQUIRE_EVERY_S if hunting else self.RELOCATE_EVERY_S
+        if now - self._last_search < every:
             return None
         self._last_search = now
         if self.locator is not None:
@@ -854,8 +932,14 @@ class CoordinateReader:
             if best is None or rows > best[0]:
                 best = (rows, candidate.box, attempt)
         if best is None:
+            # The CALIBRATED window is the last thing tried and it has to be
+            # tried here, because a held track no longer falls through to it:
+            # a bubble that has come home would otherwise be invisible to
+            # every path at once.  It is one crop, and finding it there is the
+            # same answer as dropping the track.
+            homed = self.filter.detector.detect(frame, self.default_roi)
             self._tracked = None
-            return None
+            return homed if self._rows(homed) >= self.ADOPT_MIN_ROWS else None
         _, box, attempt = best
         previous, self._tracked = self._tracked, box
         self._misses = 0

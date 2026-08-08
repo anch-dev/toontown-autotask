@@ -1146,14 +1146,41 @@ class CoordinateReaderTrackingTests(unittest.TestCase):
         self.assertIsNone(CoordinateReader().locator)
         self.assertIsNotNone(self.reader().locator)
 
-    def test_a_displaced_panel_reads_on_the_tick_after_the_search(self) -> None:
+    def test_a_displaced_panel_reads_on_the_very_first_tick(self) -> None:
+        """A world change does not get to spend ten ticks looking away.
+
+        The miss streak exists so a transient OCR failure does not buy a
+        search, and a zone crossing is not that: it is the one moment the
+        calibrated window's prior is worthless BY CONSTRUCTION.  Ten ticks
+        plus a one-second rate limit is what the toon spent standing in a
+        doorway with the numbers plainly on screen -- long enough for
+        `indoor_visit.LOCATING` to stop waiting and start turning it round.
+        """
         reader = self.reader()
-        first = self.tick(reader, self.displaced)
-        self.assertEqual(first.coordinates, {}, "nothing found yet")
-        for _ in range(reader.RELOCATE_AFTER):
-            result = self.tick(reader, self.displaced)
+        self.assertTrue(reader._acquiring, "a run starts in a world it has not seen")
+        result = self.tick(reader, self.displaced)
         self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertEqual(reader.relocations, 1)
         self.assertIsNotNone(reader._tracked)
+        self.assertFalse(reader._acquiring, "a LOCK ends the hunt")
+
+    def test_the_hunt_ends_on_a_lock_and_never_on_a_look(self) -> None:
+        # A window that can SEE a panel it cannot read is exactly the state a
+        # fresh zone has to keep searching out of, so structure alone must not
+        # clear the flag -- only rows delivered.
+        reader = self.reader()
+        for _ in range(4):
+            self.tick(reader, self.blank)
+        self.assertTrue(reader._acquiring)
+        self.tick(reader, self.normal)
+        self.assertFalse(reader._acquiring)
+
+    def test_the_hunt_is_re_armed_by_the_next_world_change(self) -> None:
+        reader = self.reader()
+        self.tick(reader, self.normal)
+        self.assertFalse(reader._acquiring)
+        reader.reset_roi()
+        self.assertTrue(reader._acquiring)
 
     def test_the_panel_moving_again_costs_no_second_search(self) -> None:
         """The whole point: a moved bubble is TRACKED, not re-searched.
@@ -1203,6 +1230,45 @@ class CoordinateReaderTrackingTests(unittest.TestCase):
         self.assertIsNotNone(reader._tracked)
         reader.reset_roi()
         self.assertIsNone(reader._tracked)
+
+    def test_a_refused_row_holds_the_tracked_box_where_it_is(self) -> None:
+        """The ROI must not move because a GLYPH was hard to read.
+
+        The window is over the panel -- three rows of structure -- and only
+        this tick's values were refused.  Handing the tick back to the
+        calibrated rectangle there means the window leaves a panel it can see
+        and comes back on the next tick that reads, which is a crop that
+        changes shape every few ticks for no reason in the world.  It is
+        FM-70's own distinction (`baselines` are not `coordinates`) applied
+        one layer up.
+        """
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        held = reader._tracked
+        self.assertIsNotNone(held)
+        # Nick one digit out of the y row: the rows all still register, and
+        # only y's value is lost -- the same fixture shape the fixed path uses.
+        refused = self.displaced.copy()
+        x1, y1, x2, y2 = held
+        refused[y1 + 26: y1 + 44, x1 + 30: x1 + 46] = (70, 130, 190)
+        result = self.tick(reader, refused)
+        self.assertEqual(reader._tracked, held, "the box moved off a live panel")
+        self.assertEqual(result.roi, held)
+        self.assertGreaterEqual(len(result.baselines), 3)
+
+    def test_but_a_held_box_still_counts_its_misses(self) -> None:
+        # Holding for ever would mean never searching again, so the streak
+        # runs underneath the hold exactly as it does on the fixed path.
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        before = reader._misses
+        blanked = self.displaced.copy()
+        x1, y1, x2, y2 = reader._tracked
+        blanked[y1:y2, x1 + 24:x2] = (255, 255, 255)   # paper, no numbers
+        self.tick(reader, blanked)
+        self.assertGreater(reader._misses, before)
 
     def test_a_reader_that_cannot_key_rows_refuses_the_locator(self) -> None:
         """`shipped` has no `verify_row_keys`, so a located box is unsafe.
