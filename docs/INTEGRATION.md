@@ -442,7 +442,10 @@ Per tick, in order:
    b. IDLE short-circuit (poll TaskProvider, keys off);
    c. battle-signal preempt (unchanged);
    d. any state in `HANDLER_STATES` (BATTLE first, then the rest) → run the
-      state handler;
+      state handler. A `DEFER` also calls `on_defer(kind, detail)` LAST, after
+      the hand-back has written its state: that is the live loop's only view of
+      a recovery that cannot start, and it is what bounds the LAG bounce
+      (FM-87, `--lag-hold`; the callback may park the runner);
    d2. a `teleport_to` leg with a RESET handler available → enter RETURNING
        (before ACQUIRING/DRIVING: the shortcut needs no lock and no route);
    e. **DRIVING → poll anomaly detectors first**, then an unclaimed

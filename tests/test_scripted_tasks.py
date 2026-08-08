@@ -58,17 +58,83 @@ class TestRoundTrip(unittest.TestCase):
         doc = json.loads((Path(__file__).resolve().parent.parent / "scenarios"
                           / "example_injected_task.json").read_text())
         tasks = st.tasks_from_document(doc)
-        self.assertEqual(len(tasks), 2)
+        self.assertEqual(len(tasks), 5)
         self.assertEqual(tasks[0].kind, "DEFEAT_COG")
         self.assertEqual(tasks[0].cog, "Bloodsucker")
-        self.assertEqual(tasks[1].kind, "VISIT")
-        self.assertEqual(tasks[1].location.building, "Jest for Laughs")
+        self.assertEqual(tasks[-1].kind, "VISIT")
+        self.assertEqual(tasks[-1].location.building, "Jest for Laughs")
+
+    def test_example_file_documents_level_and_department(self):
+        """The example is the schema doc for 'min_level' / 'dept'; it must
+        actually carry both, and the ``_about`` keys beside them must be the
+        ignored-unknown-key case rather than something that parses."""
+        doc = json.loads((Path(__file__).resolve().parent.parent / "scenarios"
+                          / "example_injected_task.json").read_text())
+        tasks = st.tasks_from_document(doc)
+        self.assertIn(3, [t.min_level for t in tasks])          # 'Level 3+ Cogs'
+        self.assertIn("Cashbots", [t.cog for t in tasks])       # department plural
+        self.assertIn("Sellbot", [t.dept for t in tasks])       # generic word + dept
+        # every task object in the file carries an _about that must not survive
+        self.assertTrue(all("_about" in entry for entry in doc["tasks"]))
+        self.assertFalse(any(hasattr(t, "_about") for t in tasks))
 
     def test_document_shapes(self):
         one = {"kind": "VISIT"}
         self.assertEqual(len(st.tasks_from_document(one)), 1)
         self.assertEqual(len(st.tasks_from_document([one, one])), 2)
         self.assertEqual(len(st.tasks_from_document({"tasks": [one]})), 1)
+
+
+class TestUnknownKeysAreNamed(unittest.TestCase):
+    """A key that does nothing looks exactly like one that does something.
+
+    The schema is CLOSED and unknown keys are dropped, which is right; dropping
+    them in silence is what let `"level": 1` sit in a shipped scenario meaning
+    nothing, two characters away from the ``min_level`` that was meant.
+    """
+
+    def test_a_stray_field_is_reported(self):
+        self.assertEqual(
+            st.unknown_keys({"kind": "DEFEAT_COG", "level": 1,
+                             "type": "Cashbot"}),
+            ["level", "type"],
+        )
+
+    def test_the_comment_convention_is_exempt(self):
+        # `_about` / `_run` are how the shipped scenarios carry prose: JSON has
+        # no comments, and warning about them would train the warning away.
+        self.assertEqual(
+            st.unknown_keys({"kind": "VISIT", "_about": "x", "_run": "y"}), []
+        )
+
+    def test_a_stray_location_field_is_reported_by_path(self):
+        self.assertEqual(
+            st.unknown_keys({"kind": "VISIT",
+                             "location": {"street": "Loopy Lane",
+                                          "neighborhood": "TTC"}}),
+            ["location.neighborhood"],
+        )
+
+    def test_every_shipped_scenario_is_clean(self):
+        scenarios = Path(__file__).resolve().parent.parent / "scenarios"
+        for path in sorted(scenarios.glob("*.json")):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            entries = (doc["tasks"] if isinstance(doc, dict) and "tasks" in doc
+                       else doc if isinstance(doc, list) else [doc])
+            for index, entry in enumerate(entries):
+                self.assertEqual(st.unknown_keys(entry), [],
+                                 f"{path.name} task {index}")
+
+    def test_the_document_parser_warns_and_still_parses(self):
+        said: list[str] = []
+        tasks = st.tasks_from_document(
+            {"tasks": [{"kind": "VISIT"}, {"kind": "DEFEAT_COG", "level": 3}]},
+            warn=said.append,
+        )
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(len(said), 1)
+        self.assertIn("task 1", said[0])
+        self.assertIn("level", said[0])
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +230,57 @@ class TestScriptedProvider(unittest.TestCase):
         self.assertTrue((self.dir / "inject.json.invalid").exists())
 
 
+class TestTheProviderSaysWhatItDid(unittest.TestCase):
+    """Every load outcome reaches the console.
+
+    An injected run cannot notice a failed load for itself: the queue just
+    stays empty, the picker offers the book's tasks, and the run is
+    indistinguishable from one that ignored the flag -- which is how a mistyped
+    path reads (user, 2026-08-07).
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+        self.said: list[str] = []
+
+    def tearDown(self):
+        for p in self.dir.glob("*"):
+            p.unlink()
+        self.dir.rmdir()
+
+    def _provider(self):
+        return st.ScriptedTaskProvider(self.path, log=self.said.append)
+
+    def test_a_load_says_how_many_it_found(self):
+        _write(self.path, [{"kind": "VISIT"}, {"kind": "VISIT"}], 1_000)
+        self._provider().poll()
+        self.assertTrue(any("2 task(s)" in line for line in self.said),
+                        self.said)
+
+    def test_a_path_that_is_not_there_says_so(self):
+        # The startup check is what makes this fatal; the provider's job is
+        # only never to fail quietly.
+        self._provider()._reload()
+        self.assertTrue(any("could not read" in line for line in self.said),
+                        self.said)
+
+    def test_retiring_the_file_says_so(self):
+        # It RENAMES the user's file -- a checked-in scenarios/*.json included
+        # -- so the same command run again finds nothing there.
+        _write(self.path, {"kind": "VISIT"}, 1_000)
+        provider = self._provider()
+        provider.ack(provider.poll())
+        self.assertTrue(any("renamed to" in line for line in self.said),
+                        self.said)
+
+    def test_a_stray_field_reaches_the_same_log(self):
+        _write(self.path, {"kind": "DEFEAT_COG", "level": 3}, 1_000)
+        self._provider().poll()
+        self.assertTrue(any("unknown field" in line for line in self.said),
+                        self.said)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -226,3 +343,34 @@ class TestAckAdvancesTheQueue(unittest.TestCase):
         provider.poll()
         provider.ack(Task(kind="RECOVER"))
         self.assertEqual(len(provider), 2)
+
+
+class TheWarnHookTests(unittest.TestCase):
+    """`tasks_from_document(doc, warn=...)` -- a parameter main already passed.
+
+    `navigate_mission`'s startup validation (the fix for "a bad --inject-task
+    path is invisible") calls this with `warn=`, and on committed main the
+    function took no such argument -- so EVERY `--inject-task` run died with a
+    TypeError before it reached the game. These are the callee's side of a call
+    that already existed.
+    """
+
+    def test_the_keyword_is_accepted_at_all(self) -> None:
+        # The regression, stated at its bluntest.
+        st.tasks_from_document({"tasks": []}, warn=lambda _msg: None)
+
+    def test_it_is_optional(self) -> None:
+        # ScriptedTaskProvider._load and every existing caller pass nothing.
+        self.assertEqual(len(st.tasks_from_document({"tasks": [{"kind": "VISIT"}]})), 1)
+
+    def test_a_document_with_no_tasks_key_says_it_read_one_task(self) -> None:
+        # Legal (the one-task shorthand) and also exactly what a mistyped
+        # "task": [...] looks like, which is the whole reason to say it out loud.
+        said: list = []
+        st.tasks_from_document({"kind": "VISIT"}, warn=said.append)
+        self.assertTrue(said and "ONE task" in said[0], said)
+
+    def test_a_proper_document_says_nothing(self) -> None:
+        said: list = []
+        st.tasks_from_document({"tasks": [{"kind": "VISIT"}]}, warn=said.append)
+        self.assertEqual(said, [])

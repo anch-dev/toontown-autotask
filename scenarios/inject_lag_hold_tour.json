@@ -1,0 +1,44 @@
+{
+    "_about": "FM-87's live vehicle. NOT a test of hunting or visiting -- a way to make COORDS_LOST happen, because that anomaly is the only thing that exercises either half of the fix and it cannot be provoked directly. Two generators, cheapest first: a generic PUNCHLINE PLACE hunt, which is where the recordings say a lost lock actually comes from (FM-72: the follower's own +-15-20 unit envelope reaches the shopfronts on that street, the camera clips inside a wall and the F1 bubble goes off-screen -- four such wedges in an hour, live 2026-08-05); then a visit tour, for zone crossings and for the lag the user says doing things accelerates.",
+    "_watch": [
+        "REGRESSION, and it is the one that matters: an ordinary COORDS_LOST must STILL teleport home, ~3s later than before. Console: 'ANOMALY COORDS_LOST -> RESET', then 'reset: watching the coordinate loss for 3s', then 'click open book', then 'returned to playground'.",
+        "THE FIX: a COORDS_LOST whose panel returns inside the window must stand down instead. Console: 'RESET deferred: the coordinate panel came back before the book opened'. Offline this is 2 of 46 recorded episodes, so it is the rarer branch -- its absence in a short run proves nothing.",
+        "'lag: ... -- parking the run' must NOT appear unless something really stalls for 3 minutes.",
+        "fps and the 'bot' ms band unchanged: the window costs no per-tick work."
+    ],
+    "_run": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --battle-ui v2 --battle-live",
+    "_phase_b": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --lag-hold 1",
+    "_why_phase_b": "The give-up needs a recovery that cannot start for MINUTES and a real one cannot be provoked -- but the bound is a flag. MEASURED FIRST, because 5 was a guess and a bad one: over all 264 recordings there are 47 deferral bounces and the LONGEST is 4.4s (p50 0.0s -- most are a single lap, which can never accumulate at any threshold). So --lag-hold 5 would almost certainly never have tripped. At 1 the four recorded multi-lap shapes (4.4s/10 laps, 2.4s/6, 1.9s/6, 1.5s/16) all would. Run this SECOND and briefly: it ends with the run parked on purpose.",
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "count": 6,
+            "progress": [
+                0,
+                6
+            ],
+            "location": {
+                "street": "Punchline Place"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Cast Iron Kites",
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "The Laughin' Place",
+                "street": "Silly Street"
+            },
+            "slot": 1
+        }
+    ],
+    "_the_give_up_has_never_been_reachable": "Worth saying plainly: zero of those 47 bounces lasted over 60s, let alone 180. The give-up guards a state no recording on disk contains -- which is consistent with the rest of FM-87 (none of the 49 COORDS_LOST episodes is the reported lag either). It is there because a real connection stall lasts minutes by definition and the bounce had no end at all, not because the corpus demanded it."
+}

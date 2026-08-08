@@ -349,6 +349,43 @@ path is picked up. A malformed file is renamed `<path>.invalid` and `poll`
 returns None. Rewriting the file replaces any un-acked tasks. See
 `scenarios/example_injected_task.json`.
 
+**Nothing about a load is silent any more** (2026-08-07). A provider handed a
+path that is not there loads nothing, the picker offers the book's tasks
+instead, and the run is indistinguishable from one that ignored the flag —
+which is exactly how a mistyped path reads, and it printed not one word:
+`--inject-task inject_10_cogs_punchline.json` run from the repo root, for a
+file that lives in `scenarios/`. Three things now say so.
+
+* **`--inject-task` is READ AT STARTUP**, before anything is built and by
+  `tasks_from_document` directly rather than through the provider (whose
+  reload would rename a file it cannot parse — right for a drop watched
+  mid-run, wrong for a check that should leave the user's file alone). A
+  missing or unparseable path is `parser.error`, the same "resolve everything
+  before a key is pressed" rule the leg targets follow; a file that parses to
+  **zero** tasks only warns, since an empty document is how a run is armed for
+  a task dropped later. A good one prints what it loaded.
+* **Every reload logs** — the count, or the failure and where the file was
+  moved to, or the `.consumed` rename. That rename matters: it renames the
+  user's file, a checked-in `scenarios/*.json` included, so the same command
+  run a second time finds nothing there.
+* **An unknown key is named** (`unknown_keys`). The schema is closed and
+  unknown keys are dropped, which is right and was silent: `"level": 3` next
+  to a `count` looks exactly like the `min_level` that was meant, and the hunt
+  then carries no floor at all. `_`-prefixed keys are the comment convention
+  (`_about`, `_run`) and are exempt. A test asserts every shipped scenario is
+  clean.
+
+The field list above is **closed and unknown keys are dropped silently**, so a
+hand-written `"level"` / `"type"` parses fine and means nothing. Cog level is
+`min_level` — a floor (`"Level 5+ Cogs"`), never an exact level — and cog type
+is the department, said either as a plural in `cog` (`"Cashbots"`, what the card
+prints) or as `dept` beside a generic cog word (`"cog": "Cogs", "dept":
+"Cashbot"`); beside a *named* cog the resolver derives it and `dept` is ignored.
+Either form picks the street by suit split when `location.street` is omitted and
+arms homing on that department's eight cog **names**, never on the department
+word — `task_resolver.homing_spec`, FM-14. The example file works all four
+shapes.
+
 ### `ttbot/tasks/live_task_reader.py` — the End-key glue
 
 `LiveTaskProvider(capture_fn, key_press_fn, sleep_fn=…, clock_fn=…, reader=…)`:

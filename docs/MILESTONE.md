@@ -10,6 +10,50 @@ destination, **model-based navigation over the game's own collision geometry**
 getting there, cog detection avoiding (or seeking) fights, and a state machine
 noticing when anything goes wrong.
 
+## LAG no longer costs the run its position (2026-08-08, FM-87)
+
+User-reported: *"LAG / prolonged lack of shticker book leads to a backtoPG
+reset... instead, hold off, the situation may recover itself. if it never
+recovers for several minutes, the bot ends gracefully."*
+
+The chain was working as designed and still wrong at the end. A stall blanks
+the F1 panel, `COORDS_LOST` fires at 10 s, the reset finds no Shticker book
+icon and DEFERs (FM-58) — and then the stall ends and **both signals come back
+within a tick of each other, with the icon always first**, because it is a
+template match on static chrome while the panel needs an F1 press, an OCR pass
+and five smoother samples. So "the corner serves the book again" was the tick
+the teleport committed on, and nothing re-examined the evidence for it.
+
+Two fixes: a `COORDS_LOST` reset that has clicked nothing re-proves its cause
+for `COORDS_RECHECK_S` (3.0) and stands down if a real read arrives inside it;
+and the deferral bounce, which had no end at all, is bounded by `--lag-hold`
+(180 s) into a park plus an `--auto` stand-down.
+
+The threshold is sized against the race and sits in a measured gap. Over all 47
+deferral bounces off the corner, the gap between *the corner serving again* and
+*the panel reading again* runs `0.0 x6 … +2.6 x4 | +5.7 +5.9 …` — so the icon
+really does come back first, the panel follows inside ~2.6 s, and 3.0 has 0.4 s
+of clearance below and 2.7 s above.
+
+**What it buys is 2 wrong teleports, not twenty**, and the arithmetic is worth
+keeping: only 19 of those 47 bounces came from a `COORDS_LOST` anomaly at all,
+and only 2 of the 18 quick ones did. The same narrowing that makes the fix rare
+is what stops it abandoning the 16 resets that ought to run.
+
+**The discriminator this did NOT ship is the interesting part.** "A live client
+keeps drawing", scored as frame-to-frame motion, separates a frozen client from
+a driving one by two orders of magnitude — and is useless, because a blind bot
+releases its keys, so the toon stands still and the scene goes quiet for a
+reason that has nothing to do with the client. Blind-but-live medians 0.22
+against a frozen client's 0.11. The prototype would have parked 15 of the 45
+recorded episodes the reset chain recovers today; `lag_hold.py`'s docstring
+keeps the measurement so nobody rebuilds it.
+
+**Still to do:** no recording on disk shows the reported incident — all 45 are
+panel failures with the world plainly still moving — so the live run is what
+this wants, and what it must show first is the REGRESSION check: an ordinary
+`COORDS_LOST` still teleporting, three seconds later.
+
 ## A busy NPC is bumped again instead of ending the run (2026-08-06, FM-80)
 
 User-reported, watched live: an NPC already talking to another player answers

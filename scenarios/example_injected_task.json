@@ -1,6 +1,42 @@
 {
+    "_about": [
+        "The injection schema by example. Full field list: ttbot/tasks/scripted_tasks.py",
+        "module docstring; what each field MEANS downstream: ttbot/tasks/task_resolver.py.",
+        "Copy ONE of these tasks into a file of your own -- dropping this whole file in",
+        "queues all five, one after another.",
+        "",
+        "UNKNOWN KEYS ARE SILENTLY IGNORED. task_from_json reads a fixed field list and",
+        "drops everything else without an error, so a hand-written 'level' or 'type' key",
+        "parses fine and does nothing at all. The real names are 'min_level' and 'dept'.",
+        "",
+        "COG LEVEL is 'min_level': a FLOOR ('Level 5+ Cogs'), never an exact level --",
+        "the game prints no other form and nothing downstream can ask for one. It is",
+        "applied LENIENTLY while homing (cog_avoidance: only a level actually READ below",
+        "the floor drops the lock, an unread level keeps it, FM-18) and again in",
+        "battle_report.hunt_verdict, so a cog read below the floor banks no defeat (FM-20).",
+        "",
+        "COG TYPE is the department -- 'Sellbot', 'Cashbot', 'Lawbot' or 'Bossbot' -- and",
+        "there are two ways to say it, because the card has two ways of printing it:",
+        "  * 'cog': 'Cashbots'  -- the plural the WANTED card prints for a whole",
+        "    department. task_resolver derives dept from it; leave 'dept' unset.",
+        "  * 'dept': 'Cashbot'  -- alongside a GENERIC cog word, or on its own. This is",
+        "    the only case where 'dept' is load-bearing.",
+        "Beside a NAMED cog ('cog': 'Bloodsucker') 'dept' is redundant and ignored for",
+        "homing: the resolver looks the department up in COG_DEPARTMENTS, and the",
+        "specific-name case is tested first (task_resolver.homing_spec).",
+        "",
+        "Either way the department picks the street when 'location.street' is omitted",
+        "(the densest suit split in data/street_cog_spawns.json) and arms homing on that",
+        "department's eight cog NAMES -- never on the word 'Cashbot', which no nametag",
+        "classifier can return. That translation is homing_spec, and getting it wrong is",
+        "FM-14: a hunt armed on the literal card word walks past every cog on the street.",
+        "",
+        "A COUNT with no name is the opposite trade: see inject_10_cogs_punchline.json --",
+        "homing on any name at all makes the toon skip every group that is not it."
+    ],
     "tasks": [
         {
+            "_about": "A NAMED cog. The name carries the department (Bloodsucker is a Lawbot) and its own level range, so neither 'dept' nor 'min_level' belongs here.",
             "kind": "DEFEAT_COG",
             "cog": "Bloodsucker",
             "count": 6,
@@ -11,6 +47,40 @@
             "slot": 1
         },
         {
+            "_about": "A LEVEL floor on a generic hunt -- the card's '4 Level 3+ Cogs'. Any cog counts as long as its plate reads 3 or higher; a plate that never read counts too.",
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "min_level": 3,
+            "count": 4,
+            "progress": [0, 4],
+            "location": {
+                "street": "Punchline Place"
+            },
+            "slot": 1
+        },
+        {
+            "_about": "A DEPARTMENT hunt, said the way the card says it. No street given, so the resolver picks the one where Cashbots are densest.",
+            "kind": "DEFEAT_COG",
+            "cog": "Cashbots",
+            "count": 5,
+            "progress": [0, 5],
+            "slot": 1
+        },
+        {
+            "_about": "The same department said the other way: a generic cog word plus 'dept', with a level floor on top. Equivalent to the card '3 Level 2+ Sellbots'.",
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "dept": "Sellbot",
+            "min_level": 2,
+            "count": 3,
+            "progress": [0, 3],
+            "location": {
+                "street": "Silly Street"
+            },
+            "slot": 1
+        },
+        {
+            "_about": "Not a hunt at all -- a VISIT takes an npc and a building, and none of the cog fields apply.",
             "kind": "VISIT",
             "npc": "Flippy",
             "location": {

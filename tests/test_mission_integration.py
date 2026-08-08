@@ -430,6 +430,66 @@ class DeferredRecoveryTests(unittest.TestCase):
         self.assertNotIn("reset", names)
         self.assertIn("handler_defer", names)
 
+    def test_every_defer_is_reported_so_the_bounce_can_be_bounded(self) -> None:
+        """FM-87: the bounce has no end of its own, so somebody must count it.
+
+        LAG blanks the coordinate panel AND hides the Shticker book icon, so
+        the watchdog escalates into a reset the game will not serve and the two
+        bounce off each other for as long as the stall lasts. The live loop
+        parks the run after `--lag-hold` seconds of it, and this callback is
+        the only thing that tells it a lap happened.
+        """
+        seen: list = []
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+        runner.on_defer = lambda kind, detail: seen.append((kind, detail))
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(seen, [("COORDS_LOST", "no book icon")])
+
+    def test_a_watcher_that_parks_the_run_is_obeyed(self) -> None:
+        """The callback may PARK, so it runs LAST -- after the hand-back has
+        finished writing the state it is parking out of."""
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+        runner.on_defer = lambda kind, detail: runner.park()
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
+    def test_a_raising_watcher_cannot_break_the_run(self) -> None:
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+
+        def boom(kind, detail):
+            raise RuntimeError("nope")
+
+        runner.on_defer = boom
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
+    def test_a_HOLD_is_reported_too_and_it_is_the_worse_case(self) -> None:
+        """FM-87, found live: the unwatched branch was the one that wedges.
+
+        A reset with no deferral origin -- `request_reset`, or RETURNING --
+        cannot hand the tick back, so it HOLDS. That branch was left out of
+        `on_defer` on the reasoning that a hold is "a wait somebody is
+        running". Live 2026-08-08 a requested reset held there for **256
+        seconds** with the give-up armed at 1 s and never fired it, because
+        nothing counted the laps. A bounce at least keeps driving; a hold
+        stands still until a human arrives.
+        """
+        seen: list = []
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")] * 4)
+        runner = MissionRunner(
+            loopylane_loop(), handlers={MissionRunner.RESET: handler})
+        runner.on_defer = lambda kind, detail: seen.append((kind, detail))
+        runner.request_reset("survey named no graphed playground")
+        self.assertEqual(runner.state, MissionRunner.RESET)
+        for t in (1.0, 2.0, 3.0):
+            runner.update(obs(t, ready=True), snap(t, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.RESET, "should be holding")
+        self.assertEqual(len(seen), 3, f"the hold went uncounted: {seen}")
+        self.assertEqual(seen[0], ("RESET", "no book icon"))
+
     def test_a_battle_confirmed_during_the_churn_is_entered(self) -> None:
         # The question the whole design turns on: the blind window ends in the
         # good state the run was waiting to be able to see.  _battle_ticks is

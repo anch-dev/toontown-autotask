@@ -7,7 +7,14 @@ ticks and notifications: no game, no dashboard, no book.
 import unittest
 
 from ttbot.mission import auto_pilot
-from ttbot.mission.auto_pilot import PARK, REFRESH, START, SURVEY, AutoPilot
+from ttbot.mission.auto_pilot import (
+    NOTHING,
+    PARK,
+    REFRESH,
+    START,
+    SURVEY,
+    AutoPilot,
+)
 
 
 class FakeClock:
@@ -419,6 +426,38 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(idle(auto).action, SURVEY)
 
 
+class StandDownFromOutsideTests(unittest.TestCase):
+    """`stand_down` is called by the LOOP, which knows things this module cannot.
+
+    Not decoration: `navigate_mission._leave_this_zone` has called it since
+    FM-66 and FM-87's give-up is the second caller, so without the method both
+    of those die with an AttributeError at the exact moment they are trying to
+    end a run tidily. Committed `main` at 632429b had the call and not the
+    method, which is why this test exists at all.
+    """
+
+    def test_it_parks_and_says_so(self) -> None:
+        auto, _clock = pilot()
+        auto.stand_down("the game stopped responding")
+        self.assertIn("stopped responding", auto.parked or "")
+
+    def test_a_parked_pilot_does_nothing_further(self) -> None:
+        auto, _clock = pilot()
+        auto.note_options([Option("a")], full=True)
+        auto.stand_down("the game stopped responding")
+        self.assertFalse(idle(auto), "acted after standing down")
+
+    def test_it_is_idempotent_for_one_reason(self) -> None:
+        # The conditions this exists for are true on every tick afterwards, so
+        # one stand-down has to be one event, not one line per tick.
+        lines: list = []
+        auto = AutoPilot(clock=FakeClock(), log=lines.append)
+        for _ in range(5):
+            auto.stand_down("the game stopped responding")
+        self.assertEqual(
+            len([line for line in lines if "standing down" in line]), 1)
+
+
 class OptionShapeTests(unittest.TestCase):
     """The pilot reads options duck-typed; these are the fallbacks."""
 
@@ -452,6 +491,7 @@ class AutoRequestedTests(unittest.TestCase):
             self.idle = False
             self.inject_task = None
             self.mission = None
+            self.task_mission = False
             self.__dict__.update(kwargs)
 
     def requested(self, **kwargs) -> bool:
@@ -467,8 +507,24 @@ class AutoRequestedTests(unittest.TestCase):
     def test_idle_means_the_user_wants_the_buttons(self) -> None:
         self.assertFalse(self.requested(idle=True))
 
-    def test_an_injected_task_is_the_users_own_plan(self) -> None:
-        self.assertFalse(self.requested(inject_task="tasks.json"))
+    def test_an_injected_task_is_driven_rather_than_opted_out_of(self) -> None:
+        # It used to opt OUT, and the pairing was incoherent: auto off does not
+        # turn the placeholder mission off, and the provider is polled in IDLE
+        # only, so a bare --inject-task run drove loopylane-danger-loop and
+        # never asked for the injected card at all.
+        self.assertTrue(self.requested(inject_task="tasks.json"))
+
+    def test_the_buttons_are_still_one_word_away(self) -> None:
+        # The two-stage confirm workflow (DASHBOARD.md): INIT, look at what
+        # resolved, START.
+        self.assertFalse(self.requested(inject_task="tasks.json", idle=True))
+        self.assertFalse(self.requested(inject_task="tasks.json", auto=False))
+
+    def test_task_mission_runs_the_injected_task_itself(self) -> None:
+        # The dev shortcut activates the executor directly, so there is no
+        # hand-off for auto to make.
+        self.assertFalse(self.requested(inject_task="tasks.json",
+                                        task_mission=True))
 
     def test_naming_a_mission_asks_for_that_mission(self) -> None:
         self.assertFalse(self.requested(mission="loopylane-loop"))
@@ -477,6 +533,43 @@ class AutoRequestedTests(unittest.TestCase):
         self.assertTrue(self.requested(auto=True, idle=True,
                                        mission="loopylane-loop"))
         self.assertFalse(self.requested(auto=False))
+
+
+class StandDownTests(unittest.TestCase):
+    """Parking from OUTSIDE the decide cycle.
+
+    For conditions this module cannot see: above all "the toon is in a zone
+    nothing can drive it out of", which is established by a book reading the
+    live loop takes.
+    """
+
+    def _auto(self):
+        lines = []
+        return AutoPilot(clock=lambda: 0.0, log=lines.append), lines
+
+    def test_it_parks_and_says_why(self) -> None:
+        auto, lines = self._auto()
+        auto.stand_down("Donald's Dock is not a place the bot can work from")
+        self.assertIn("Donald's Dock", auto.parked)
+        self.assertTrue(any("standing down" in line for line in lines))
+
+    def test_a_parked_pilot_stops_acting(self) -> None:
+        # Parking does not end the RUN -- the buttons stay live and the
+        # supervisor's stand-down watchdog is what decides what happens next.
+        # It ends the pilot's own decisions, which is the whole mechanism.
+        auto, _ = self._auto()
+        auto.stand_down("nowhere to work")
+        self.assertEqual(auto.tick(busy=False, driving=False), NOTHING)
+        self.assertIn("nowhere to work", auto.describe())
+
+    def test_repeating_the_same_reason_is_one_event(self) -> None:
+        # The condition is usually true on every tick afterwards; the console
+        # line belongs on the edge.
+        auto, lines = self._auto()
+        for _ in range(5):
+            auto.stand_down("nowhere to work")
+        self.assertEqual(
+            len([line for line in lines if "standing down" in line]), 1)
 
 
 if __name__ == "__main__":

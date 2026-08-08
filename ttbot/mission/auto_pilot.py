@@ -429,3 +429,18 @@ class AutoPilot:
         self.parked = reason
         self.log(f"auto: standing down -- {reason}")
         return AutoDecision(PARK, reason=reason)
+
+    def stand_down(self, reason: str) -> None:
+        """Park from OUTSIDE the decide cycle: the loop knows something we don't.
+
+        ``tick`` refuses to act once ``parked`` is set, so this is the whole
+        mechanism.  It exists for conditions that are not visible in the task
+        list or the clock -- "the toon is in a zone nothing can drive it out
+        of", established by a book reading the loop takes; and FM-87's
+        give-up, established by a recovery that has been unable to start for
+        minutes.  Idempotent, because those conditions are usually true on
+        every tick afterwards and one stand-down is one event.
+        """
+        if self.parked == reason:
+            return
+        self._park(reason)

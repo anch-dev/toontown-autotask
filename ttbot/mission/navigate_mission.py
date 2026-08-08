@@ -74,6 +74,7 @@ from ttbot.combat import battle_report
 from ttbot.tasks import bot_init
 from ttbot.tasks.bot_init import SOURCE_JSON, InitRunner as BotInitRunner
 from ttbot.recovery import laff_recovery
+from ttbot.recovery import lag_hold
 from ttbot.dashboard import dashboard_ui
 from ttbot.dashboard.dashboard_ui import DANGER as DASH_DANGER, WARN as DASH_WARN
 from ttbot.tasks import preflight as preflight_mod
@@ -1860,6 +1861,14 @@ class MissionRunner:
         # Not before this time may the deferred anomaly re-enter its recovery
         # (see DEFER_RETRY_S / _trigger_anomaly).
         self._defer_retry_at: float = 0.0
+        # Called on every DEFER as ``(kind, detail)``. The live loop uses it to
+        # bound the episode: a recovery that cannot start has no end of its own
+        # (FM-87), and a run bouncing DRIVING <-> RESET once a second for
+        # minutes is not recovering, it is only spending laps. Optional and
+        # assigned after construction, because the loop's handler is a closure
+        # over locals this object does not exist for yet; None keeps the pure
+        # state-machine tests exactly as they were.
+        self.on_defer = None
         self._handler_command: ControlCommand | None = None
         self._handler_hold_forward = False
         self._handler_detail = ""
@@ -1995,6 +2004,21 @@ class MissionRunner:
         else:
             self._enter(self.DRIVING, now, reason="leg advance")
 
+    def _rebase_clocks(self, previous_now: float | None, now: float) -> None:
+        """Push every deadline forward by this tick, as if it had not happened.
+
+        For a tick where a missing coordinate lock is somebody's DESIGN rather
+        than a fault -- today only the bot's own book over the panel
+        (``panel_blocked``).  Leaving the clocks to run instead is how a
+        post-battle re-read once failed a mission with "no coordinate lock
+        within 15s" while the bot was holding the book itself (FM-22).
+        """
+        elapsed = 0.0 if previous_now is None else now - previous_now
+        for attr in ("state_entered", "_last_progress", "_coords_lost_since"):
+            value = getattr(self, attr)
+            if value is not None:
+                setattr(self, attr, value + elapsed)
+
     def _note_progress(self, observation: Observation) -> None:
         if observation.distance_to_target is None:
             return
@@ -2079,11 +2103,7 @@ class MissionRunner:
             # excluded too and falls through to the entry below: the book read
             # is worthless once the screen belongs to a fight, and the fight is
             # the thing that has to be dealt with.
-            elapsed = 0.0 if previous_now is None else now - previous_now
-            for attr in ("state_entered", "_last_progress", "_coords_lost_since"):
-                value = getattr(self, attr)
-                if value is not None:
-                    setattr(self, attr, value + elapsed)
+            self._rebase_clocks(previous_now, now)
             return self._directive(observation, release_keys=True)
         if observation.coordinates_ready:
             self._coords_lost_since = None
@@ -2919,10 +2939,23 @@ class MissionRunner:
         detail = result.detail or "no detail"
         if self._defer_origin is None:
             # Nowhere to hand it back to (RETURNING, or a handler entered by a
-            # direct caller). Hold, which is the pre-DEFER behaviour.
+            # direct caller such as request_reset). Hold, which is the pre-DEFER
+            # behaviour -- but COUNT it, because this branch is the WORSE of
+            # the two and used to be the unwatched one.
+            #
+            # Live 2026-08-08, and it is the reason to run these things: a
+            # REQUESTED reset ("survey named no graphed playground") met a
+            # corner that would not serve the book and held here for **256
+            # seconds** with `--lag-hold 1` armed, because the give-up was
+            # wired only to the bouncing branch. The argument for leaving this
+            # one out was that a hold "is a wait somebody is running, not a lap
+            # being spent" -- exactly backwards. A bounce at least hands the
+            # tick back and keeps driving; a hold with no origin stands still
+            # for ever, which IS the disease FM-87 is named after.
             if now - self._defer_logged_at >= 30.0:
                 self._defer_logged_at = now
                 print(f"{state}: {detail} (no deferral origin -- holding)")
+            self._note_defer(state, detail)
             return True
         origin, entered, progress, best = self._defer_origin
         self._exit_handler(state, snapshot)
@@ -2950,7 +2983,29 @@ class MissionRunner:
         self._last_progress = progress
         self._best_distance = best
         self._defer_origin = None
+        self._note_defer(state, detail)
         return result.release_keys
+
+    def _note_defer(self, state: str, detail: str) -> None:
+        """Tell the loop one recovery could not start (see ``on_defer``).
+
+        LAST in ``_defer_handler``, because the callback may PARK the runner
+        (FM-87's give-up) and the hand-back above must have finished writing
+        the state it is parking out of.
+
+        Called from BOTH branches -- the bounce and the no-origin hold.  It
+        was the bounce only, on the reasoning that a hold "is a wait somebody
+        is running"; a live run held for 256 s in the hold branch with the
+        give-up armed and never fired it.  A hold is the worse of the two: the
+        bounce hands the tick back and the run keeps driving, while this one
+        stands still until a human arrives.
+        """
+        if self.on_defer is None:
+            return
+        try:
+            self.on_defer(self._defer_kind or state, detail)
+        except Exception as exc:              # pragma: no cover - defensive
+            print(f"defer watch raised: {exc!r}")
 
     def _reset_landing_fallback(self) -> str | None:
         """Where a COMPLETED reset must have landed when it could not read it.
@@ -3922,6 +3977,19 @@ def build_parser() -> argparse.ArgumentParser:
         "keys when the coordinate panel goes unreadable or reads a "
         "teleport (default: %(default)s; 0 disables the bridge and "
         "restores the old release-the-keys-immediately behaviour)",
+    )
+    parser.add_argument(
+        "--lag-hold",
+        type=float,
+        default=lag_hold.GIVE_UP_SECONDS,
+        metavar="SECONDS",
+        help="how long one recovery may go on being unable to START before "
+        "the run parks and stands down (default: %(default)s). The case "
+        "is LAG: the coordinates go, the watchdog escalates into the book "
+        "reset, and the game will not serve the book either -- so the "
+        "reset defers and the two bounce off each other for as long as "
+        "the stall lasts, with no end of their own. 0 restores the "
+        "unbounded bounce",
     )
     parser.add_argument(
         "--no-visualization",
@@ -5079,6 +5147,11 @@ def main() -> None:
     # ask -- see _check_area_is_workable.
     area_escape_stamp = None
     area_escape_asked_at = 0.0
+    # THE GAME IS NOT SERVING, so the escape from it cannot run either: how
+    # long the same recovery has been bouncing off a condition it cannot fix
+    # (FM-87). None with --lag-hold 0.
+    lag = (lag_hold.DeferralWatch(give_up_s=float(args.lag_hold))
+           if float(args.lag_hold) > 0 else None)
     # Which survey ``init_runner`` is running, so the one landing function can
     # tell a full INIT from the cheap tasks-only refresh a finished task asks
     # for. They share the worker (and therefore the "book already open" guard);
@@ -5679,6 +5752,45 @@ def main() -> None:
             # IS, and only the survey reads the "You are in:" box.
             auto.require_full_survey("teleported out of an ungraphed zone")
         return True
+
+    def _watch_a_recovery_that_cannot_start(kind, detail) -> None:
+        """One DEFER: is the run only spending laps now?
+
+        ``HandlerResult.DEFER`` is the FSM saying "I could not start and I
+        changed nothing", and its commonest cause is the one the user reported
+        -- the coordinates are gone AND the game will not serve the Shticker
+        book, so the reset that every watchdog escalates into cannot run.  That
+        is the right thing to do for a stall that clears; it had no end for one
+        that does not, and a run bouncing between DRIVING and RESET once a
+        second is not making progress, it is only making console.
+
+        So: park, say why, and stand ``--auto`` down for the supervisor, which
+        is the graceful end rather than teleporting a toon nobody can see.
+        Deliberately NOT trying to name the cause -- while the corner refuses
+        the book the recovery cannot run whatever the cause is, so waiting
+        costs nothing that was not already lost and the only question left is
+        when to stop.
+        """
+        if lag is None:
+            return
+        verdict = lag.deferred(now, kind=kind, detail=detail)
+        if not verdict.give_up:
+            return
+        lag.clear()
+        reason = verdict.describe()
+        print(f"lag: {reason} -- parking the run")
+        emit_event("lag_hold", {"event": "give-up", "kind": kind,
+                                "seconds": round(verdict.seconds, 1),
+                                "detail": detail})
+        pin_moment(f"gave up waiting: {reason}")
+        if window is not None:
+            window.set_message("game not responding - stopped", DASH_DANGER)
+        runner.park()
+        if auto is not None:
+            # The supervisor's stand-down watchdog matches on `auto: standing
+            # down`, and a client that is not serving is exactly the condition
+            # a fresh process cannot fix but a restart can.
+            auto.stand_down(reason)
 
     def apply_init_report(report, error) -> None:
         """Land a finished survey on the widgets (mission thread only)."""
@@ -6936,6 +7048,10 @@ def main() -> None:
         return last_failure
 
     armed_home: HomeTarget | None = None
+    # Assigned here rather than passed to the constructor: the watcher is a
+    # closure over locals (window, auto, lag) that do not exist when the runner
+    # is built, several hundred lines above.
+    runner.on_defer = _watch_a_recovery_that_cannot_start
 
     try:
         while True:

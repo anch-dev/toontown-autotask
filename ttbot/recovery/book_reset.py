@@ -375,6 +375,23 @@ class BookResetResult:
     # behind it and reset in a loop (FM-55).  The bot must never be unaware it
     # is at home, so every such path says so here.
     at_estate: bool = False
+    # WHERE THE TELEPORT ACTUALLY LANDED, read off the map page AFTER the
+    # destination drew -- as opposed to ``location``, which is the reading taken
+    # BEFORE the button was clicked and is therefore a prediction.
+    #
+    # The prediction is sound for an ordinary graphed street ("Back to
+    # Playground" goes to the playground of the zone you are in) and wrong in
+    # exactly the cases a reset exists to escape.  The Go Home detour is the
+    # sharpest: it is taken PRECISELY because Back to Playground would land the
+    # toon in a playground the bot cannot work from (FM-66), so the estate route
+    # deliberately ends somewhere ELSE -- and ``location`` still named the zone
+    # that was fled.  A wrong-tunnel arrival is the other: the pre-teleport read
+    # names a street the bot never planned to be on, and inferring a landing
+    # from it is inferring from a surprise.
+    #
+    # None means the confirming read did not happen or did not resolve; callers
+    # fall back to ``location`` exactly as they did before this field existed.
+    landing: Optional[LocationReading] = None
 
 
 # ---------------------------------------------------------------------------
@@ -881,10 +898,28 @@ def read_location_by_template(
         frame: Optional[np.ndarray]) -> Optional[LocationReading]:
     """Template-match the "You are in:" box; None means "let OCR decide".
 
-    Returns a reading only when BOTH lines resolved (the street line as a
-    street or the literal "Playground") and nothing disagreed -- a partial
-    answer here would cost the caller the street half of CurrentArea, which
-    seeds the graph every plan runs in.
+    **The playground line ARBITRATES the street line** (FM-83, 2026-08-07), and
+    without that the reader loses whole zones. Line 2 was matched against all
+    twenty streets at once, and at HUD size several of them are near-anagrams
+    of each other: on a live map page plainly reading *Donald's Dock /
+    Barnacle Boulevard* the winner was **"Baritone Boulevard" (0.7110)** over
+    the truth (0.6099) -- a street belonging to Minnie's Melodyland, so the
+    two lines then "disagreed" and the whole reading was refused, with line 1
+    having read `Donald's Dock` at **0.7623** against a 0.4531 runner-up. A
+    confident answer thrown away for want of a second one.
+
+    Restricted to the read playground's own three streets, the truth wins at
+    0.6099 with a 0.197 margin. That is the rule ``_snap_location`` (the OCR
+    path) has always applied -- "prefer streets belonging to the resolved
+    playground" -- and this path simply never had it. The unrestricted pass
+    stays as the fallback for a line 1 that does not resolve, where a street
+    naming its own playground is the only signal there is.
+
+    Both lines resolving is still the good case. When only the PLAYGROUND
+    does, a playground-only reading is returned rather than None: it cannot
+    name a coordinate frame, and ``bot_init.location_graph_key(strict=True)``
+    refuses to pretend otherwise, but "which hood is this, and can the bot
+    work here at all" is the question a lost toon most needs answered.
     """
     if frame is None or getattr(frame, "size", 0) == 0:
         return None
@@ -895,19 +930,8 @@ def read_location_by_template(
         return None                      # no cv2/PIL -> OCR's problem
     if len(strips) < 2:
         return None
-    # Line 2 first: the strong signal, and it usually settles the playground.
-    (l2_score, l2_text), l2_second = _best_two(
-        reader, strips[1], list(vocab.ALL_STREETS) + [PLAYGROUND_WORD])
-    if (l2_score < LOC_TMPL_LINE2_ACCEPT
-            or l2_score - l2_second < LOC_TMPL_LINE2_MARGIN):
-        return None
-    in_pg = l2_text == PLAYGROUND_WORD
-    street = None if in_pg else l2_text
-    owner = None
-    if street is not None:
-        owner = next((pg for pg, streets in vocab.STREETS.items()
-                      if street in streets), None)
-    # Line 1: crop the shared prefix off, then match the playground names.
+    # Line 1 FIRST now: it is what narrows line 2's vocabulary from twenty
+    # streets to three. Crop the shared prefix off, then match the names.
     pg_read, pg_score = None, 0.0
     prefix_score, _px0, px1 = reader._locate(strips[0], LOCATION_PREFIX)
     if (prefix_score >= LOC_TMPL_PREFIX_ACCEPT
@@ -920,6 +944,40 @@ def read_location_by_template(
             if (best >= LOC_TMPL_PG_ACCEPT
                     and best - second >= LOC_TMPL_PG_MARGIN):
                 pg_read, pg_score = text, best
+
+    def _line2(candidates):
+        (score, text), second = _best_two(reader, strips[1], candidates)
+        if (score < LOC_TMPL_LINE2_ACCEPT
+                or score - second < LOC_TMPL_LINE2_MARGIN):
+            return None, 0.0
+        return text, score
+
+    l2_text, l2_score = None, 0.0
+    if pg_read is not None:
+        l2_text, l2_score = _line2(
+            list(vocab.STREETS.get(pg_read, ())) + [PLAYGROUND_WORD])
+    if l2_text is None:
+        # No playground to narrow with (or its own streets did not match):
+        # ask the whole vocabulary, exactly as before.
+        l2_text, l2_score = _line2(
+            list(vocab.ALL_STREETS) + [PLAYGROUND_WORD])
+
+    if l2_text is None:
+        if pg_read is None:
+            return None
+        # PLAYGROUND ONLY. Deliberately not in_playground: the second line was
+        # not read, so whether the toon is in the hub or on one of its streets
+        # is exactly what is unknown.
+        return LocationReading(pg_read, None,
+                               f"{LOCATION_PREFIX} {pg_read} / ?",
+                               float(pg_score), in_playground=False)
+
+    in_pg = l2_text == PLAYGROUND_WORD
+    street = None if in_pg else l2_text
+    owner = None
+    if street is not None:
+        owner = next((pg for pg, streets in vocab.STREETS.items()
+                      if street in streets), None)
     if street is not None:
         if pg_read is not None and pg_read != owner:
             return None                  # the two lines disagree -> OCR
@@ -1455,6 +1513,31 @@ class BookResetMachine:
     state) each wait is treated as instantly satisfied, exactly as
     ``BookResetActions._wait_until`` does.
 
+    **Then it reads the map page AGAIN, on the far side** (``verify_landing``,
+    stages LAND_LOAD -> OPEN -> MAP_TAB -> READ -> LAND_CLOSE).  The blackout
+    proves a teleport STARTED and nothing else; where it ended used to be
+    inferred from the reading taken before the click, on the rule that "Back to
+    Playground goes to the playground of the zone you are in".  That rule is
+    true for an ordinary graphed street and false in the two cases a reset is
+    most often escaping: the Go Home detour deliberately lands somewhere the
+    pre-teleport reading does not name (FM-66 -- it is taken BECAUSE the
+    original zone's playground is unusable), and a toon that arrived by a
+    tunnel nobody planned was never where the runner thought it was to begin
+    with.  The book is the bot's only sensor for "which zone is this", so the
+    honest answer is to ask it once more rather than to reason about it.
+
+    The pass is bounded (``LANDING_BUDGET_S``) and every failure inside it is
+    NON-fatal: the teleport has already succeeded, so a landing that will not
+    read finishes successfully with ``landing=None`` and the caller falls back
+    to the old prediction.  It must never turn a completed reset into a failed
+    one.
+
+    ``read_only`` is the same machine with the button left unclicked: OPEN ->
+    MAP_TAB -> READ -> LAND_CLOSE, reporting the reading as ``landing``.  It
+    exists so a caller that has just been relocated by something it did not
+    plan can ask *where am I* without also being teleported to a playground for
+    the answer.
+
     OPEN also owns two guards against the Options phone (FM-43).  The corner
     is clicked only once the book icon is POSITIVELY confirmed there
     (:func:`corner_serves_book` -- closed or hover template); anything else in
@@ -1507,12 +1590,38 @@ class BookResetMachine:
     GO_HOME, HOME_LOAD = "go-home", "home-load"
     SETTINGS = "settings-x"
     CLOSE = "close-book"
+    # The landing pass: wait out the teleport, then re-run OPEN -> MAP_TAB ->
+    # READ over the DESTINATION and close the book again.
+    LAND_LOAD, LAND_CLOSE = "land-load", "land-close"
+
+    # How long the landing pass may take before it gives up and reports the
+    # teleport with no confirming read.  A bound, not a budget: the teleport
+    # has already succeeded by then, so every second spent here is spent on an
+    # answer the reset can do without -- and the OPEN stage's corner guard
+    # holds INDEFINITELY by design, which is right for a reset that has not
+    # started and wrong for a read that is only confirming one.
+    LANDING_BUDGET_S = 30.0
 
     def __init__(self, actions: "BookResetActions", *, time_fn=None,
                  allow_in_place: bool = False,
-                 force_go_home: bool = False) -> None:
+                 force_go_home: bool = False,
+                 verify_landing: bool = True,
+                 read_only: bool = False) -> None:
         self.a = actions
         self.allow_in_place = allow_in_place
+        # Re-read the map page once the destination has drawn, and report THAT
+        # as the landing (see BookResetResult.landing).  Off restores the old
+        # "finish at the blackout and infer where we must be" behaviour.
+        self.verify_landing = verify_landing
+        # READ THE LOCATION AND TELEPORT NOWHERE: open -> map page -> read ->
+        # close, reported as a BookResetResult whose ``landing`` is the reading.
+        # This is the whole machine minus the button, and it exists because the
+        # book is the bot's ONLY sensor for "which zone am I in" -- a caller
+        # that has just been relocated by something it did not plan (a tunnel
+        # walked into by accident) needs the answer without also being
+        # teleported to a playground for it.  Tick-based like everything else
+        # here, so it never freezes the mission loop.
+        self.read_only = read_only
         # Take the ESTATE route even though Back to Playground is drawn.
         # "Back to playground" means the playground of the zone you are IN, so
         # in a zone the bot cannot work from -- Goofy Speedway, live
@@ -1540,9 +1649,14 @@ class BookResetMachine:
         # and whether the button was drawn is the useful half of a failure.
         self._went_home = False
         self._saw_back_button = True
+        # The landing pass is running (OPEN/MAP_TAB/READ are being re-run over
+        # the DESTINATION, not the origin), and when it must give up.
+        self._landing_pass = False
+        self._landing_deadline: Optional[float] = None
         # Outputs (mirror run_book_reset's BookResetResult fields).
         self.book_opened = False
         self.location: Optional[LocationReading] = None
+        self.landing: Optional[LocationReading] = None
         self.teleport_initiated = False
         self.result: Optional[BookResetResult] = None
 
@@ -1579,6 +1693,29 @@ class BookResetMachine:
             result = replace(result, at_estate=True)
         self.result = result
         return self.DONE
+
+    def _finish_landing(self, why: str) -> str:
+        """End a landing pass that could not confirm where the toon landed.
+
+        THE TELEPORT ALREADY HAPPENED, so this is never a failed reset: the
+        book is back, the toon is in a playground, and the only thing missing
+        is the confirming read.  Reporting failure here would send the runner
+        into ``_fail("reset failed")`` over an optional extra.  So it finishes
+        successfully with ``landing=None`` and the caller falls back to the
+        pre-teleport prediction, which is what it used before this pass existed.
+        """
+        self.a.log(f"landing read: {why} - falling back to the reading taken "
+                   "before the teleport")
+        return self._finish(BookResetResult(
+            True, True, True, self.location,
+            f"returned to playground; landing unconfirmed ({why})"))
+
+    def _landing_expired(self, now: float) -> bool:
+        return (
+            self._landing_pass
+            and self._landing_deadline is not None
+            and now >= self._landing_deadline
+        )
 
     def _click_until_step(self, frac, label, predicate, now) -> str:
         """One tick of "click ``frac`` until ``predicate`` holds": ``"next"``
@@ -1651,6 +1788,14 @@ class BookResetMachine:
                                "forming?)" if detect_options_icon(frame)
                                else "book icon not confirmed in its corner")
                         self.a.log(f"{why}: the book cannot be opened yet")
+                    if self._landing_expired(now):
+                        # The landing pass does not get the indefinite hold
+                        # below: the reset it is confirming has already
+                        # succeeded, and waiting forever for an optional read
+                        # keeps the runner in RESET, where it polls no
+                        # detectors and cannot enter BATTLE.
+                        return self._finish_landing(
+                            "the book icon never came back after the teleport")
                     if self._attempts == 0 and not self.book_opened:
                         # Nothing clicked, nothing opened: safe to hand back.
                         return self.DEFER
@@ -1670,6 +1815,8 @@ class BookResetMachine:
                 BOOK_TOGGLE_FRAC, "open book",
                 lambda f: detect_book_state(f).is_open, now)
             if step == "failed":
+                if self._landing_pass:
+                    return self._finish_landing("could not re-open the book")
                 return self._finish(BookResetResult(
                     False, False, False, None, "could not open book"))
             if step == "next":
@@ -1704,6 +1851,8 @@ class BookResetMachine:
                 MAP_TAB_FRAC, "goto map page",
                 lambda f: detect_book_state(f).is_map, now)
             if step == "failed":
+                if self._landing_pass:
+                    return self._finish_landing("could not reach the map page")
                 return self._finish(BookResetResult(
                     False, False, True, None, "could not reach map page"))
             if step == "next":
@@ -1713,6 +1862,31 @@ class BookResetMachine:
 
         if self._stage == self.READ:
             frame = self.a.capture_fn()
+            if self._landing_pass:
+                # The destination's own map page: this is the ANSWER, not a
+                # prediction, so it is kept whether or not the pre-teleport
+                # reading resolved -- the whole point is that the two can
+                # legitimately disagree (the Go Home detour lands somewhere
+                # else on purpose).  An unresolved read leaves ``landing``
+                # None and the caller falls back, as before.
+                fresh = self.a._read_location(frame)
+                if fresh is not None and fresh.resolved:
+                    self.landing = fresh
+                    self.a.log(f"landed in {fresh.where}")
+                self._stage = self.LAND_CLOSE
+                self._reset_stage()
+                return self.BUSY
+            if self.read_only:
+                # Nowhere to teleport to: the reading IS the errand.  Reported
+                # as ``landing`` too, so one caller-side rule ("prefer the
+                # landing") covers both machines.
+                fresh = self.a._read_location(frame)
+                if fresh is not None and fresh.resolved:
+                    self.location = fresh
+                    self.landing = fresh
+                self._stage = self.LAND_CLOSE
+                self._reset_stage()
+                return self.BUSY
             # Second pass (post-Go-Home) reads the ESTATE, which snaps onto no
             # playground: keep the reading taken before the detour, which names
             # the playground the toon was in -- and is where the book's own
@@ -1771,7 +1945,61 @@ class BookResetMachine:
                 return self._finish(BookResetResult(
                     True, False, True, self.location,
                     "already in the playground - no teleport needed",
-                    in_place=True))
+                    in_place=True,
+                    # Nothing moved, and the read that authorised the in-place
+                    # finish was taken where the toon is STANDING -- so it is
+                    # a landing observation in every sense that matters.
+                    landing=self.location))
+            return self.BUSY
+
+        if self._stage == self.LAND_LOAD:
+            # Wait out the teleport blackout; the destination has drawn once
+            # the frame is not black.  NO fixed settle after it, unlike
+            # HOME_LOAD: the OPEN stage's corner guard is a strictly better
+            # one, because it waits for POSITIVE evidence that the game will
+            # serve the book (FM-43's icon match) rather than for a duration
+            # somebody guessed.  The landing budget is what bounds it.
+            if self.a.dry_run:
+                self._stage = self.OPEN
+                self._reset_stage()
+                return self.BUSY
+            if is_black_screen(self.a.capture_fn()):
+                if now >= (self._deadline or now):
+                    return self._finish_landing(
+                        "the destination never finished loading")
+                return self.BUSY
+            self._stage = self.OPEN
+            self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.LAND_CLOSE:
+            # An open book covers the F1 panel and the runner parks on this
+            # DONE expecting to see coordinates again, so the read is not over
+            # until the book is shut.
+            step = self._click_until_step(
+                BOOK_TOGGLE_FRAC, "close book",
+                lambda f: not detect_book_state(f).is_open, now)
+            if step == "failed":
+                if self.read_only:
+                    return self._finish(BookResetResult(
+                        False, False, True, self.location,
+                        "read the location but the book would not close"))
+                return self._finish_landing(
+                    "the book would not close after the teleport")
+            if step == "next":
+                if self.read_only:
+                    where = (self.location.where if self.location
+                             else "an unreadable location")
+                    return self._finish(BookResetResult(
+                        True, False, True, self.location,
+                        f"read the map page: {where}",
+                        landing=self.landing))
+                where = (self.landing.where if self.landing
+                         else "an unreadable location")
+                return self._finish(BookResetResult(
+                    True, True, True, self.location,
+                    f"returned to playground; landed in {where}",
+                    landing=self.landing))
             return self.BUSY
 
         if self._stage == self.GO_HOME:
@@ -1832,6 +2060,17 @@ class BookResetMachine:
         return self.BUSY
 
     def _finish_back(self) -> str:
+        if self.teleport_initiated and self.verify_landing:
+            # DO NOT GUESS WHERE THAT WENT.  The blackout says the teleport
+            # started, nothing more; the map page on the far side is the only
+            # thing that says where it ended, and it is one book open away.
+            now = self._time_fn()
+            self._landing_pass = True
+            self._landing_deadline = now + self.LANDING_BUDGET_S
+            self._stage = self.LAND_LOAD
+            self._reset_stage()
+            self._deadline = now + self.a.zone_load_timeout
+            return self.BUSY
         if self.teleport_initiated:
             detail = "teleport initiated"
         elif not self._saw_back_button:
@@ -1899,10 +2138,17 @@ class BookResetHandler(BaseStateHandler):
         playground_graphs: Optional[dict] = None,
         available_graphs=None,
         reset_context_fn=None,
+        graph_key_fn=None,
     ) -> None:
         self.actions = actions
         self.log = log
         self.reset_context_fn = reset_context_fn
+        # ``LocationReading -> graphs.json key``, injected so this module keeps
+        # its light imports (``bot_init.location_graph_key`` pulls in the task
+        # resolver).  None keeps the old playground-only mapping, which is all
+        # a Back-to-Playground landing can ever be -- the callback matters for
+        # the read-only machine, whose reading can name a STREET.
+        self.graph_key_fn = graph_key_fn
         self._allow_in_place = False
         self._force_go_home = False
         # Where the return lands, resolved so the runner can localize against
@@ -1923,6 +2169,12 @@ class BookResetHandler(BaseStateHandler):
         self.last_result: Optional[BookResetResult] = None
         self._battle_hold = False
         self._estate_retries = 0
+        # Why this reset is running (``MissionRunner.reset_context``), captured
+        # at entry.  Read by the cause-has-cleared check in ``step``.
+        self._context = ""
+        # When this reset first SAW the lost lock it was started for -- the
+        # re-check window's clock (COORDS_RECHECK_S).
+        self._lost_since: Optional[float] = None
 
     def enter(self, snapshot: TickSnapshot) -> None:
         self._done = False
@@ -1939,6 +2191,8 @@ class BookResetHandler(BaseStateHandler):
                 context = self.reset_context_fn() or ""
             except Exception:                 # pragma: no cover - defensive
                 context = ""
+        self._context = context
+        self._lost_since = None
         self._force_go_home = any(
             marker in context for marker in self.GO_HOME_MARKERS
         )
@@ -1977,31 +2231,164 @@ class BookResetHandler(BaseStateHandler):
         return None
 
     def _resolve_playground_graph(
-        self, location: Optional[LocationReading]
+        self, location: Optional[LocationReading], observed: bool = False
     ) -> tuple[Optional[str], str]:
-        """(graph_key, why) for the playground the reset landed in.
+        """(graph_key, why) for the area the reset landed in.
 
         Returns (None, reason) -- park in IDLE without a graph swap -- when the
         location could not be read, has no graph mapping, or maps to a graph
         that is not in graphs.json.
+
+        **``observed`` decides which question the reading answers**, and
+        getting this backwards would be worse than having no landing read at
+        all.  An OBSERVED landing says where the toon IS, so it is resolved
+        street-first: whatever the second line names is the frame the toon
+        stands in.  A PREDICTED one is the reading taken before the button was
+        clicked -- it names where the toon WAS, and what happened next was a
+        teleport to that zone's PLAYGROUND, so its street half must be
+        discarded.  Resolving "Toontown Central / Punchline Place" to
+        ``punchlineplace`` here would hand the runner the street graph for a
+        toon that has just been teleported off it.
         """
         if location is None or not location.playground:
             return None, "playground unknown (no location reading)"
-        graph = self.playground_graphs.get(location.playground)
+        graph = None
+        if observed and self.graph_key_fn is not None:
+            try:
+                graph = self.graph_key_fn(location)
+            except Exception:                 # pragma: no cover - defensive
+                graph = None
+        if graph is None:
+            graph = self.playground_graphs.get(location.playground)
         if graph is None:
             return None, f"no graph for playground {location.playground!r}"
         available = self._available_graph_names()
         if available is not None and graph not in available:
             return None, f"playground graph {graph!r} is not in graphs.json"
-        return graph, f"playground {location.playground!r} -> graph {graph!r}"
+        return graph, f"{location.where or location.playground} -> graph {graph!r}"
+
+    def _landing_reading(
+        self, result: BookResetResult
+    ) -> tuple[Optional[LocationReading], bool]:
+        """(the reading that says where the toon IS, was it OBSERVED there?).
+
+        The landing read wins whenever it exists -- it is the map page of the
+        destination, taken after it drew -- and the pre-teleport reading is the
+        fallback it always was.  The bool travels with it because the two are
+        different KINDS of evidence and the caller must be able to say so: an
+        observation can be trusted onward, a prediction is what put the runner
+        in the wrong zone in the first place.
+        """
+        landing = getattr(result, "landing", None)
+        if landing is not None and landing.resolved:
+            return landing, True
+        return result.location, False
 
     def _book_untouched(self) -> bool:
         """True while this reset has changed nothing about the game.
 
         No machine yet means no tick has run, which is the most untouched a
-        reset can be.
+        reset can be.  A machine that cannot answer (a test double) counts as
+        TOUCHED: every caller uses this to decide whether the reset may be
+        abandoned, and abandoning one that has already clicked something is the
+        expensive mistake.
         """
-        return self._machine is None or self._machine.untouched
+        return self._machine is None or bool(
+            getattr(self._machine, "untouched", False))
+
+    # The one reset cause a working coordinate panel DISPROVES.  Matched on
+    # MissionRunner's own stamp rather than on free text, so a rewording of a
+    # failure message can never silently widen it.
+    COORDS_LOST_CONTEXT = "anomaly:COORDS_LOST"
+
+    # How long a COORDS_LOST reset must watch the loss CONTINUE before it may
+    # click anything.  This is what actually wins the race at the end of a lag
+    # stall (FM-87): the coordinate panel and the book icon come back within a
+    # tick or two of each other, but the icon wins every time -- it is a
+    # template match on a static corner, while the panel needs an F1 press, an
+    # OCR pass and five smoother samples.  Without the wait, "the corner serves
+    # the book again" IS the tick the teleport commits on, and the evidence for
+    # it is never re-examined.
+    #
+    # Three seconds is chosen against what the panel needs, not against the
+    # stall: the smoother locks in ~0.2 s of readable frames once the client
+    # resumes, and the run has already spent 10 s in the watchdog plus however
+    # long the deferral lasted, so this is a rounding error on the cost of the
+    # thing it prevents.  It is spent on every COORDS_LOST reset, including the
+    # honest ones -- wedges, clipped cameras -- which is the price of not
+    # needing to tell them apart.
+    #
+    # AND IT IS SIZED AGAINST THE RACE, on measurement rather than on the
+    # reasoning above alone.  Over every deferral bounce off the corner in
+    # ``recordings/`` (47), the gap between THE CORNER SERVING THE BOOK AGAIN
+    # and THE PANEL READING AGAIN is
+    #
+    #   -1.6 -0.5  0.0 x6  +0.5  +1.7 x3  +1.8  +2.1 x4  +2.5  +2.6 x4
+    #        |  +5.7  +5.9  +6.2  +6.2  +8.7 ...
+    #
+    # -- the icon does come back first, the panel follows inside ~2.6 s, and
+    # there is NOTHING between +2.6 and +5.7.  Three seconds sits in that gap
+    # with 0.4 s below and 2.7 s above.  A second, independent distribution
+    # agrees: time from the anomaly to the next real read over all 49
+    # ``COORDS_LOST -> RESET`` events is ``1.88 2.09 | 5.95 6.30 ...``, p50
+    # 12.7 s.  Both gaps held when the corpus grew 258 -> 264 recordings under
+    # three other agents' live runs.
+    #
+    # WHAT IT BUYS, honestly: of those 47 bounces only 19 came from a
+    # COORDS_LOST anomaly (the rest are stall escalations, requested resets,
+    # localization escalations -- causes a returning panel does not touch), and
+    # of the 18 whose panel returned inside three seconds only 2 were
+    # COORDS_LOST-context.  So this removes 2 wrong teleports on the recorded
+    # population, not twenty; and the same narrowing that makes it rare is what
+    # stops it abandoning the other 16 resets that ought to run.
+    COORDS_RECHECK_S = 3.0
+
+    def _still_lost(self, snapshot: TickSnapshot) -> bool:
+        """Has the loss held long enough to be worth a teleport?
+
+        Only for a COORDS_LOST reset that has clicked nothing.  Any other
+        cause, or any reset already under way, answers True at once: a wedge is
+        just as wedged three seconds later, and a reset past its first click
+        owns screen state the runner cannot see.
+        """
+        if snapshot is None:
+            return True
+        if self.COORDS_LOST_CONTEXT not in (self._context or ""):
+            return True
+        if not self._book_untouched():
+            return True
+        now = getattr(snapshot, "now", None)
+        if now is None:
+            return True
+        if self._lost_since is None:
+            self._lost_since = float(now)
+            # Say it ONCE, on the tick the window opens.  Three silent seconds
+            # in RESET are indistinguishable from a reset that has wedged, and
+            # this is the one line that tells a watched run which of the two
+            # branches below it is about to take.
+            self.log(f"reset: watching the coordinate loss for "
+                     f"{self.COORDS_RECHECK_S:.0f}s before spending a "
+                     "teleport on it (the panel comes back slower than the "
+                     "book icon does)")
+        return float(now) - self._lost_since >= self.COORDS_RECHECK_S
+
+    def _cause_has_cleared(self, snapshot: TickSnapshot) -> bool:
+        """Is this reset's whole justification gone, with nothing yet clicked?
+
+        ``real`` coordinates only: ``TickSnapshot.coordinates_ready`` is the
+        BRIDGED flag, and dead reckoning reports ready for its first few blind
+        seconds precisely so the driving path does not notice a gap.  Standing
+        a reset down on the bridge would abandon it on the strength of an
+        estimate -- the third consumer that has to see through it.
+        """
+        if snapshot is None:
+            return False
+        if self.COORDS_LOST_CONTEXT not in (self._context or ""):
+            return False
+        if not self._book_untouched():
+            return False
+        return (bool(getattr(snapshot, "coordinates_ready", False))
+                and not getattr(snapshot, "dead_reckoned", False))
 
     def step(self, snapshot: TickSnapshot) -> HandlerResult:
         if self._done:
@@ -2033,6 +2420,35 @@ class BookResetHandler(BaseStateHandler):
                          "it resolves")
             return HandlerResult.busy(release_keys=True)
         self._battle_hold = False
+        if self._cause_has_cleared(snapshot):
+            # THE PANEL CAME BACK BEFORE THE BOOK OPENED, so the only reason
+            # this reset exists is gone.  Hand the tick back and drive on.
+            #
+            # This is the ending of a connection stall, and without the check
+            # it is the ending that costs the run.  A stall blanks the
+            # coordinate readout AND hides the Shticker book icon, so the
+            # watchdog fires, the reset DEFERs off the missing corner (FM-58)
+            # and bounces there for as long as the stall lasts -- and then the
+            # client comes back and both return together.  Whichever of the two
+            # the bot notices FIRST wins the tick: seeing the icon commits the
+            # teleport, seeing the panel means there was never anything to fix.
+            # Nothing re-asked the question, so the teleport won on a race, and
+            # a toon mid-street was walked home for a stall that had already
+            # ended (user report, 2026-08-08; FM-87).
+            #
+            # Only COORDS_LOST qualifies, and the narrowness is the point: a
+            # readable panel DISPROVES a lost lock and nothing else.  A stall,
+            # an off-graph pose, a failed mission, a wedge -- every other cause
+            # is just as true with the coordinates back, and abandoning those
+            # would be a way of never resetting at all.
+            self._machine = None
+            return HandlerResult.defer(
+                "the coordinate panel came back before the book opened")
+        if not self._still_lost(snapshot):
+            # Watching the loss CONTINUE before spending a teleport on it.
+            # Cheap, and it is what gives the branch above a window to fire in
+            # at all -- see COORDS_RECHECK_S.
+            return HandlerResult.busy(release_keys=True)
         try:
             if self._machine is None:
                 self._machine = BookResetMachine(
@@ -2063,7 +2479,17 @@ class BookResetHandler(BaseStateHandler):
             where = f" (was in {loc.playground}"
             where += f" / {loc.street})" if loc.street else ")"
         if result.teleport_initiated or getattr(result, "in_place", False):
-            graph, why = self._resolve_playground_graph(loc)
+            # WHERE THE TOON IS, which is not the same reading as `where`
+            # above: that one says where it WAS, and is only ever a prediction
+            # of the destination.
+            landed_loc, observed = self._landing_reading(result)
+            graph, why = self._resolve_playground_graph(landed_loc, observed)
+            if observed and result.teleport_initiated:
+                self.log(f"reset: the map page on the far side reads "
+                         f"{landed_loc.where} - that is where the toon IS")
+            elif result.teleport_initiated:
+                self.log("reset: the landing did not read; falling back to the "
+                         "playground of the zone the toon left")
             if graph is None:
                 self.log(f"reset: parking in IDLE, no graph swap ({why})")
             else:
@@ -2074,7 +2500,7 @@ class BookResetHandler(BaseStateHandler):
             # `where` not `playground`: keeps the sub-location ("/ Playground")
             # so the dashboard's AREA row stays as specific after a reset as it
             # is after INIT.
-            reset_area = loc.where if loc else None
+            reset_area = landed_loc.where if landed_loc else None
             done_note = (
                 f"already in playground{where} - no teleport needed"
                 if getattr(result, "in_place", False)

@@ -230,8 +230,23 @@ def tasks_from_document(
 ) -> "list[Task]":
     """Parse a whole injection document (object / list / {'tasks': [...]}).
 
-    ``warn`` is called once per task that carries keys this schema does not
-    read; the tasks parse either way (see :func:`unknown_keys`).
+    ``warn`` is an optional ``str -> None`` for anything survivable -- a
+    document that parsed but is probably not what was meant.  It exists
+    because ``navigate_mission`` ALREADY PASSES IT: the startup validation
+    behind "a bad --inject-task path is invisible" calls
+    ``tasks_from_document(doc, warn=...)``, so without the parameter EVERY
+    ``--inject-task`` run died with a TypeError before it reached the game.
+    Optional, so ``ScriptedTaskProvider._load`` and every existing test are
+    unchanged.
+
+    It reports the two things this function can honestly see, and they were
+    written on two different branches, which is why both are here.  A document
+    with **no ``tasks`` key** was read as a SINGLE task: legal -- it is the
+    one-task shorthand -- and also exactly what a mistyped ``"task": [...]``
+    looks like, which parses to one task with no recognised fields instead of
+    the several that were meant.  And a task carrying **keys this schema does
+    not read** (see :func:`unknown_keys`), one call per task; those parse
+    either way, which is the whole problem with them.
     """
     if isinstance(doc, dict) and "tasks" in doc:
         entries = doc["tasks"]
@@ -239,6 +254,9 @@ def tasks_from_document(
         entries = doc
     else:
         entries = [doc]
+        if warn is not None and isinstance(doc, dict):
+            warn("no 'tasks' key -- reading the whole document as ONE task "
+                 f"(keys: {', '.join(sorted(map(str, doc))) or 'none'})")
     if not isinstance(entries, list):
         raise ValueError("injection document 'tasks' must be a list")
     if warn is not None:

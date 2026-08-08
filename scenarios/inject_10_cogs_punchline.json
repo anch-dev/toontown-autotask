@@ -1,0 +1,14 @@
+{
+    "_about": "Defeat 10 cogs on Punchline Place. A GENERIC hunt on purpose -- a named cog arms homing on that NAME (task_resolver.homing_spec) and the toon walks past every group that is not it, which is the opposite of what a 10-cog count wants. Paired with the temporary --gag-policy sound-first: sound is a GROUP gag, so a 2+ cog roster is where it earns its place, which also means --battle-ui v2 (v1 RUNS from 2+ cogs and banks one defeat per fight however many died). An injected list is never consumed, so --auto re-offers this same card after the ack; expect to stop the run by hand. NOTE: this card carried 'level': 1 and 'type': 'Cashbot' for a while, which are not schema fields -- unknown keys parse silently and do nothing. The real names are 'min_level' and 'dept'; scenarios/example_injected_task.json shows both, and neither belongs on a deliberately generic hunt.",
+    "_run": ".\\venv\\Scripts\\python.exe navigate_mission.py --inject-task scenarios/inject_10_cogs_punchline.json --gag-policy sound-first --battle-ui v2 --battle-live",
+    "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "count": 10,
+            "progress": [0, 10],
+            "location": {"street": "Punchline Place"},
+            "slot": 1
+        }
+    ]
+}
