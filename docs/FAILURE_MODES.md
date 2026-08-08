@@ -888,6 +888,31 @@ while the corner refuses the book the reset cannot run whatever the cause is,
 so waiting costs nothing that was not already lost and the only question left
 is when to stop waiting.
 
+### What the first live run found: the give-up was watching the wrong branch
+
+**Live 2026-08-08, and it is the reason to drive these things.** With
+`--lag-hold 1` armed — a deliberately tiny bound, so that any bounce at all
+would trip it — a run held in `RESET` for **256 seconds** and the give-up never
+fired.
+
+`_defer_handler` has two branches. A deferral WITH an origin *bounces*: it
+hands the tick back to DRIVING and the run keeps moving. A deferral with **no**
+origin — `request_reset`, `RETURNING` — has nowhere to hand it back to, so it
+*holds* inside the handler. `on_defer` was wired only to the bouncing one, with
+a docstring arguing the hold "is a wait somebody is running, not a lap being
+spent".
+
+That is exactly backwards, and it is the branch a stall is *most* likely to
+reach: a client that is not serving makes missions fail, and a failed mission
+is a REQUESTED reset. The bounce at least drives; the hold stands still until a
+human arrives — which is the disease this whole failure mode is named after.
+`_note_defer` is now called from both branches.
+
+The trigger was incidental but worth recording: the toon was on Seaweed Street
+in Donald's Dock, a zone nothing can route out of, so the workable-area gate
+requested the escape reset — and the corner would not serve the book. Two
+independent things the bot cannot fix, meeting.
+
 ### The discriminator that was tried, measured, and thrown away
 
 Do not rebuild this. The obvious way to hold *only* for lag is **"a live client
