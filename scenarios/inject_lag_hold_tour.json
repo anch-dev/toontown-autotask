@@ -1,16 +1,22 @@
 {
-    "_about": "FM-87 live vehicle. Not a test of visiting -- a way to keep the toon crossing zones for a long time, because that is what makes the client hiccup (user, 2026-08-08: 'actually doing stuff in game seems to accelerate lags and crashes'). Every entry is a door or tunnel transition, which is where COORDS_LOST actually fires.",
+    "_about": "FM-87's live vehicle. NOT a test of hunting or visiting -- a way to make COORDS_LOST happen, because that anomaly is the only thing that exercises either half of the fix and it cannot be provoked directly. Two generators, cheapest first: a generic PUNCHLINE PLACE hunt, which is where the recordings say a lost lock actually comes from (FM-72: the follower's own +-15-20 unit envelope reaches the shopfronts on that street, the camera clips inside a wall and the F1 bubble goes off-screen -- four such wedges in an hour, live 2026-08-05); then a visit tour, for zone crossings and for the lag the user says doing things accelerates.",
     "_watch": [
-        "REGRESSION: an ordinary COORDS_LOST must STILL teleport home, ~3s later than before. Console: ANOMALY COORDS_LOST -> RESET, a pause, then 'click open book', then 'returned to playground'.",
-        "THE FIX: a COORDS_LOST whose panel comes back inside the window must DEFER instead. Console: 'RESET deferred: the coordinate panel came back before the book opened'.",
-        "A 'lag: ... -- parking the run' line must NOT appear in a healthy run.",
-        "fps and the 'bot' ms band unchanged (the re-check adds no per-tick work)."
+        "REGRESSION, and it is the one that matters: an ordinary COORDS_LOST must STILL teleport home, ~3s later than before. Console: 'ANOMALY COORDS_LOST -> RESET', then 'reset: watching the coordinate loss for 3s', then 'click open book', then 'returned to playground'.",
+        "THE FIX: a COORDS_LOST whose panel returns inside the window must stand down instead. Console: 'RESET deferred: the coordinate panel came back before the book opened'. Offline this is 2 of 46 recorded episodes, so it is the rarer branch -- its absence in a short run proves nothing.",
+        "'lag: ... -- parking the run' must NOT appear unless something really stalls for 3 minutes.",
+        "fps and the 'bot' ms band unchanged: the window costs no per-tick work."
     ],
-    "_run": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json",
+    "_run": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --battle-ui v2 --battle-live",
     "tasks": [
+        {
+            "kind": "DEFEAT_COG",
+            "cog": "Cogs",
+            "count": 6,
+            "progress": [0, 6],
+            "location": {"street": "Punchline Place"},
+            "slot": 1
+        },
         {"kind": "VISIT", "location": {"building": "Cast Iron Kites", "street": "Loopy Lane"}, "slot": 1},
-        {"kind": "VISIT", "location": {"building": "Seltzer Bottles and Cans", "street": "Loopy Lane"}, "slot": 1},
-        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"}, "slot": 1},
-        {"kind": "VISIT", "location": {"building": "All Smiles Tooth Repair", "street": "Silly Street"}, "slot": 1}
+        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"}, "slot": 1}
     ]
 }
