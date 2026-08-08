@@ -724,16 +724,41 @@ ttc 48/48, sillystreet 88/88, loopylane 62/62 all unchanged; **punchlineplace
 losses, donaldsdreamland 15/16 → 14/16 and minniesmelodyland 18/21 → 17/21, both
 in playgrounds nothing can route to yet. Every interior stays 4/4.
 
-**The cog rate is the one thing none of this measures, and it is the thing to
-check live.** Cogs are not in the model, and follower constants do not move the
-route — the field is unchanged — so the only mechanisms by which they could
-raise cog exposure are time on the street and distance from the road's centre,
-which is what "ticks" and "clearance" above are. But `apply_heading_bias` also
-re-derives forward from this threshold applied to the avoidance-biased error, so
-a tighter cone makes the toon square up before walking into a chosen gap. That
-should be the safe direction, and it is ~0.1 s of extra pause at the measured
-91 deg/s — but it is reasoning, not a measurement. The check is an injected cog
-hunt scored with `tools/ab_nav_report.py`.
+#### Cog exposure, as far as offline can take it
+
+There is one honest offline proxy and it is already in the data: the DNA names
+the 20×20 **battle cells** a street fight is held on, and `extract_world` writes
+them to `data/world/<zone>.json`. A follower constant cannot move the route (the
+field is unchanged), so the only way it can change cog exposure is by changing
+how long the toon spends and where — which is what ticks spent standing inside a
+battle cell counts. Over the same 246 paired drives, against the new 50:
+
+| cone | ticks | cog-cell ticks |
+| --- | --- | --- |
+| 35 | −21 | −3.8% |
+| 45 | −6 | +0.2% |
+| **50** | 0 | 0 |
+| 55 | +4 | +2.3% |
+| 60 (was shipped) | +10 | **+4.1%** |
+| 75 | +17 | −4.6% |
+| 90 | +16 | −9.1% |
+
+So **60 → 50 lowers it by 4%**, which is the direction the constraint needed.
+But read the bottom of the table before generalising: 75 and 90 lower it too,
+while being 16–17 ticks slower and leaving 88–89 drives nearer a wall. The proxy
+is not monotone in the cone because two effects fight — a longer drive is more
+total exposure, and *stopping to turn inside a cell* is more exposure in that
+cell — so "tighter is safer" is not a rule this supports. What it supports is
+the one comparison that matters: the value being replaced is worse.
+
+**It is still a proxy.** A battle cell is where a fight is HELD, which is
+correlated with where cogs walk but is not a cog; the simulation has no cogs, no
+avoidance running and no other toons. And `apply_heading_bias` re-derives the
+forward key from this same threshold applied to the avoidance-BIASED error, so a
+tighter cone also makes the toon square up before walking into a chosen gap —
+reasoned to be the safe direction, and ~0.1 s of extra pause at the measured
+91 deg/s, but not measured. The real check is an injected cog hunt scored with
+`tools/ab_nav_report.py`.
 
 #### The arrival radius, which was NOT changed
 

@@ -25,13 +25,20 @@ Three measures, because "better" is three things here and they trade:
   its time in the shopfronts where the wedges and the doors are. A change that
   cuts clearance is a change that has to be argued for live.
 * **arrivals** — the floor. Nothing that loses one is worth any of the above.
+* **cog-cell ticks** — ticks spent standing in a **battle cell**. The DNA names
+  the 20x20 patches a street battle happens on and ``extract_world`` already
+  writes them to ``data/world/<zone>.json``, so "where the cogs are" is real
+  world-space data and not a guess. It is the closest thing to a cog rate that
+  exists offline: the follower cannot move the route (the field is unchanged),
+  so the only way a steering constant can change cog exposure is by changing
+  how long the toon spends, and where, and this counts exactly that.
 
-What this CANNOT measure is the cog rate itself. Cogs are not in the model, and
-follower constants do not move the route (the field is unchanged), only how
-tightly the toon tracks it — so the mechanism by which they could raise cog
-exposure is time on the street and distance from the road's centre, which is
-what the two measures above are. The live check is an injected cog hunt scored
-with ``tools/ab_nav_report.py``.
+It is a proxy and not the thing. A battle cell is where a fight is HELD, which
+is correlated with where cogs walk but is not a cog; the model has no cogs in
+it, no avoidance running, and no other toons. A change that raises this number
+should be assumed to raise the cog rate; a change that does not raise it still
+wants the live check, which is an injected cog hunt scored with
+``tools/ab_nav_report.py``.
 """
 
 from __future__ import annotations
@@ -58,17 +65,29 @@ ARRIVAL = 8.0
 DEFAULT_ZONES = ("ttc", "sillystreet", "loopylane", "punchlineplace")
 
 
-def drive(region, field, start, goal, config):
+def battle_cells(region):
+    """(x, y, half-width, half-height) for every battle cell in the zone."""
+    return [(float(c["x"]), float(c["y"]),
+             float(c.get("w", 20.0)) / 2.0, float(c.get("h", 20.0)) / 2.0)
+            for c in getattr(region, "battle_cells", ()) or ()]
+
+
+def in_a_cog_cell(cells, point):
+    return any(abs(point[0] - x) <= hw and abs(point[1] - y) <= hh
+               for x, y, hw, hh in cells)
+
+
+def drive(region, field, start, goal, config, cells=()):
     """One simulated drive. Returns None if it never arrived."""
     follower = FieldFollower(region, goal, field=field, config=config)
     position, heading = tuple(start), 0.0
     clearance = float("inf")
-    turning = outside = stuck = 0
+    turning = outside = stuck = cog = 0
     for step in range(MAX_STEPS):
         command = follower.update(position, heading)
         if command.arrived:
             return {"ticks": step, "clearance": clearance,
-                    "turning": turning, "outside": outside}
+                    "turning": turning, "outside": outside, "cog": cog}
         if not command.forward and (command.left or command.right):
             turning += 1
         nxt, heading = advance_simulation(position, heading, command)
@@ -79,6 +98,8 @@ def drive(region, field, start, goal, config):
         else:
             stuck = 0
         position = nxt
+        if cells and in_a_cog_cell(cells, position):
+            cog += 1
         if region.contains(position):
             clearance = min(clearance, region.boundary_margin(position))
         else:
@@ -106,11 +127,13 @@ def run(zones, configs, labels):
     out = {label: [] for label in labels}
     for key in zones:
         region = load_region(key)
+        cells = battle_cells(region)
         for field, start, goal in pairs_for(region):
             for label, config in zip(labels, configs):
                 out[label].append(
                     (key, drive(region, field, start, goal,
-                                replace(config, arrival_radius=ARRIVAL))))
+                                replace(config, arrival_radius=ARRIVAL),
+                                cells=cells)))
     return out
 
 
@@ -120,7 +143,7 @@ def report(out, baseline, zones):
     print(f"{total} pairs over {', '.join(zones)}; "
           f"paired against `{baseline}`\n")
     head = (f"  {'config':<34} {'arrived':>9}  {'ticks':>16}  "
-            f"{'clearance':>15}  {'turn-in-place':>13}")
+            f"{'clearance':>15}  {'cog-cell ticks':>22}")
     print(head)
     print("  " + "-" * (len(head) - 2))
     for label, rows in out.items():
@@ -133,13 +156,14 @@ def report(out, baseline, zones):
         d_clear = [a["clearance"] - b["clearance"] for a, b in shared]
         ticks = statistics.median(a["ticks"] for a, _b in shared)
         clear = statistics.median(a["clearance"] for a, _b in shared)
-        turn = sum(a["turning"] for a, _b in shared) / max(
-            1, sum(a["ticks"] for a, _b in shared))
+        cog = sum(a["cog"] for a, _b in shared)
+        cog_base = sum(b["cog"] for _a, b in shared)
         worse = sum(1 for d in d_clear if d < -0.05)
         print(f"  {label:<34} {arrived:>4}/{total:<4}  "
               f"{ticks:7.0f} ({statistics.median(d_ticks):+5.1f})  "
               f"{clear:6.2f} ({statistics.median(d_clear):+5.2f})  "
-              f"{turn:11.1%}   n={len(shared)} closer-to-a-wall={worse}")
+              f"{cog:8d} ({cog - cog_base:+6d}, {(cog - cog_base) / max(1, cog_base):+.1%})"
+              f"   n={len(shared)} closer-to-a-wall={worse}")
 
 
 def main(argv=None):
