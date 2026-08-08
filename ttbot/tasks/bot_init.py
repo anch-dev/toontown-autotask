@@ -236,6 +236,62 @@ def street_graph_key(street_name: Optional[str], graph_path: Any) -> Optional[st
     return key if key in _graph_keys(graph_path) else None
 
 
+def location_graph_key(
+    location: Any,
+    graph_path: Any,
+    playground_graphs: Optional[dict] = None,
+    *,
+    strict: bool = False,
+) -> Optional[str]:
+    """graphs.json key for a book "You are in:" reading -- STREET first.
+
+    The one translation from what the map page says to what the planner can
+    key on, so every consumer of a location reading answers the question the
+    same way.  ``run_init`` had it inline and was the only caller; the RESET
+    landing read and the wrong-zone identify step need the identical rule, and
+    three copies of it would drift.
+
+    Street first because a toon standing on a street is in that STREET's
+    coordinate frame: reporting the playground graph for a toon on Silly
+    Street is what let a Loopy Lane cog task plan in the ttc frame and drive
+    off the graph.  The playground graph is the fallback -- for a reading whose
+    second line is the literal "Playground", and for a street nobody has
+    graphed, where naming the playground is at least true about the hood.
+
+    None means "no graph for this", which is a real answer and not a failure:
+    it is what an ungraphed playground (Donald's Dock) looks like, and callers
+    treat it as "the bot cannot work here".
+
+    ``strict`` refuses the playground fallback for a reading that NAMED a
+    street the bot has not graphed.  The lenient answer ("you are somewhere in
+    Toontown Central") is right for a dashboard label and wrong as a
+    coordinate frame -- a toon on an ungraphed TTC street is not in ttc's
+    frame, and saying it is claims a localization nobody has.  INIT keeps the
+    lenient rule it has always had; callers that are establishing where to
+    PLAN from ask strictly.
+    """
+    if location is None:
+        return None
+    from ttbot.recovery.book_reset import PLAYGROUND_GRAPHS
+
+    mapping = PLAYGROUND_GRAPHS if playground_graphs is None else playground_graphs
+    street = getattr(location, "street", None)
+    playground = getattr(location, "playground", None)
+    key = street_graph_key(street, graph_path)
+    if key is not None:
+        return key
+    if strict and street and street != book_reset_playground_word():
+        return None
+    if strict and not street and not getattr(location, "in_playground", False):
+        # A PLAYGROUND-ONLY reading: the box named the hood but its second line
+        # did not read, so whether the toon is in the hub or on one of its
+        # streets is exactly what is unknown -- and those are different
+        # coordinate frames. Good enough to answer "can the bot work in this
+        # hood at all", never good enough to plan in.
+        return None
+    return mapping.get(playground)
+
+
 def _graph_keys(graph_path: Any) -> set:
     try:
         return task_resolver._available_graphs(Path(graph_path))
@@ -430,10 +486,11 @@ def run_init(
             # it is what the runner adopts as CurrentArea and what every "where
             # am I / can I plan here" check keys on. Reporting the playground
             # graph for a toon on Silly Street is what let a Loopy Lane cog task
-            # start planning in the ttc frame and drive off the graph.
-            report.area_graph = street_graph_key(
-                report.area_street, graph_path
-            ) or report.playground_graph
+            # start planning in the ttc frame and drive off the graph. Shared
+            # with the RESET landing read (location_graph_key), because the two
+            # must answer a map page identically or the belief changes meaning
+            # depending on which reader took it.
+            report.area_graph = location_graph_key(loc, graph_path, mapping)
             if report.area_name and report.area_graph is None:
                 report.errors.append(
                     f"playground {report.area_name!r} has no graph mapping"

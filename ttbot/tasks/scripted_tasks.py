@@ -33,9 +33,13 @@ A task object (every field optional except ``kind``; omitted fields take the
       "activity": null,           # RECOVER_ACTIVITY only ("Fishing")
       "summary": null,
       "count": 6,
-      "min_level": null,
+      "min_level": null,           # cog LEVEL floor ("Level 5+ Cogs"); a
+                                   #   floor only, there is no exact-level form
       "stories": null,
-      "dept": null,
+      "dept": null,                # cog TYPE: Sellbot|Cashbot|Lawbot|Bossbot,
+                                   #   load-bearing only beside a GENERIC cog
+                                   #   word (a department plural in `cog`, or a
+                                   #   named cog, already says it)
       "progress": [2, 6],            # [n, m] or null
       "location": {                  # any subset; omitted -> defaults
         "building": null,
@@ -53,6 +57,16 @@ A task object (every field optional except ``kind``; omitted fields take the
       "raw_lines": [],
       "raw_fields": []               # list on disk; a set on the Task
     }
+
+That field list is CLOSED and an unknown key is DROPPED -- a hand-written
+``"level"`` or ``"type"`` parses without complaint and does nothing, which is
+how a hunt gets injected meaning neither.  ``scenarios/
+example_injected_task.json`` is the worked example of the two that were meant
+(``min_level`` / ``dept``).  It is no longer dropped in SILENCE: every unknown
+key is named on the console (``unknown_keys``), because a field that does
+nothing and a field that does something look identical in a JSON file.  Keys
+beginning with ``_`` are exempt and are the comment convention -- ``_about`` /
+``_run`` in the shipped scenarios -- since JSON has no comments.
 
 File lifecycle
 --------------
@@ -77,13 +91,47 @@ from __future__ import annotations
 import json
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from ttbot.tasks.task_reader import Location, Task
 
 # Location boolean flags with a default of False (emitted only when True).
 _LOCATION_FLAGS = ("anywhere", "any_street", "any_neighborhood", "toon_hq")
+
+# The CLOSED field lists, kept beside the readers that consume them so a schema
+# change cannot leave the "you wrote a key that does nothing" check behind.
+_TASK_FIELDS = frozenset({
+    "kind", "npc", "cog", "item", "activity", "summary", "count", "min_level",
+    "stories", "dept", "progress", "location", "slot", "supported",
+    "confidence", "field_confidence", "raw_lines", "raw_fields",
+})
+_LOCATION_FIELDS = frozenset({"building", "street", "playground",
+                              *_LOCATION_FLAGS})
+
+
+def unknown_keys(data: Any, *, prefix: str = "") -> list[str]:
+    """Keys in a task object that this module reads for nothing.
+
+    The schema is closed and unknown keys are dropped, which is the right
+    behaviour and a terrible thing to do quietly: ``"level": 3`` next to a
+    ``count`` looks exactly like the ``min_level`` that was meant, and the
+    injected hunt then carries no floor at all.  ``_``-prefixed keys are the
+    comment convention (``_about`` / ``_run``) and are not reported.
+    """
+    if not isinstance(data, dict):
+        return []
+    out = [
+        f"{prefix}{key}" for key in data
+        if not str(key).startswith("_") and key not in _TASK_FIELDS
+    ]
+    location = data.get("location")
+    if isinstance(location, dict):
+        out += [
+            f"{prefix}location.{key}" for key in location
+            if not str(key).startswith("_") and key not in _LOCATION_FIELDS
+        ]
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -177,19 +225,13 @@ def task_from_json(data: dict[str, Any]) -> "Task":
     )
 
 
-def tasks_from_document(doc: Any, warn: Any = None) -> "list[Task]":
+def tasks_from_document(
+    doc: Any, *, warn: Optional[Callable[[str], None]] = None
+) -> "list[Task]":
     """Parse a whole injection document (object / list / {'tasks': [...]}).
 
-    ``warn`` is a STOPGAP and belongs to somebody else's branch.  `main` at
-    632429b calls this with ``warn=lambda msg: ...`` from
-    `navigate_mission.main`, and this signature does not take it -- the caller
-    half of the `--inject-task` work landed and the callee half did not, so
-    **every `--inject-task` run on main dies with a TypeError before it
-    reaches the game**.  Accepting and ignoring it restores exactly main's own
-    behaviour, because nothing here detects the unknown keys the real version
-    reports.  Whoever owns `--inject-task` should overwrite this whole
-    function at merge; it is here only so a panel-tracking live test could
-    reach an interior at all.
+    ``warn`` is called once per task that carries keys this schema does not
+    read; the tasks parse either way (see :func:`unknown_keys`).
     """
     if isinstance(doc, dict) and "tasks" in doc:
         entries = doc["tasks"]
@@ -199,6 +241,12 @@ def tasks_from_document(doc: Any, warn: Any = None) -> "list[Task]":
         entries = [doc]
     if not isinstance(entries, list):
         raise ValueError("injection document 'tasks' must be a list")
+    if warn is not None:
+        for index, entry in enumerate(entries):
+            stray = unknown_keys(entry)
+            if stray:
+                warn(f"task {index}: unknown field(s) {', '.join(stray)} "
+                     f"- ignored (see scripted_tasks' JSON schema)")
     return [task_from_json(entry) for entry in entries]
 
 
@@ -212,8 +260,10 @@ class ScriptedTaskProvider:
     See the module docstring for the file lifecycle and JSON schema.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path,
+                 log: Callable[..., None] = print) -> None:
         self.path = Path(path)
+        self.log = log
         self._queue: "deque[Task]" = deque()
         self._loaded_mtime_ns: int | None = None
 
@@ -225,16 +275,32 @@ class ScriptedTaskProvider:
             return None
 
     def _reload(self) -> None:
+        """Re-read the backing file.  EVERY outcome says so on the console.
+
+        A load that fails is the one thing an injected run cannot notice for
+        itself: the queue simply stays empty, the picker offers the book's
+        tasks instead, and the run looks like a normal one that ignored the
+        flag -- which is exactly how a mistyped path reads (user, 2026-08-07:
+        ``--inject-task inject_10_cogs_punchline.json`` for a file that lives
+        in ``scenarios/``).  There is no such thing as a quiet miss here.
+        """
         try:
             doc = json.loads(self.path.read_text(encoding="utf-8"))
-            tasks = tasks_from_document(doc)
+            tasks = tasks_from_document(
+                doc, warn=lambda msg: self.log(f"inject: {self.path}: {msg}")
+            )
         except (OSError, ValueError) as exc:
-            self._quarantine(".invalid", exc)
+            moved = self._quarantine(".invalid", exc)
+            self.log(
+                f"inject: could not read {self.path} - {exc!r}"
+                + (f"; moved to {moved.name}" if moved is not None else "")
+            )
             self._queue.clear()
             self._loaded_mtime_ns = None
             return
         self._queue = deque(tasks)
         self._loaded_mtime_ns = self._current_mtime_ns()
+        self.log(f"inject: loaded {len(tasks)} task(s) from {self.path}")
 
     def _quarantine(self, suffix: str, reason: object | None = None) -> Path | None:
         """Rename the backing file out of the way (consumed / invalid)."""
@@ -313,7 +379,15 @@ class ScriptedTaskProvider:
         if not self._queue:
             # Whole file consumed: retire it so it is not reloaded and a
             # fresh drop at the same path is noticed on the next poll.
-            self._quarantine(".consumed")
+            #
+            # SAY SO. This renames the user's file -- including a checked-in
+            # `scenarios/*.json` -- so the same command run a second time finds
+            # nothing there, which reads as "injection stopped working" and is
+            # otherwise entirely silent.
+            moved = self._quarantine(".consumed")
+            if moved is not None:
+                self.log(f"inject: {self.path.name} is finished - renamed to "
+                         f"{moved.name} (rename it back to run it again)")
             self._loaded_mtime_ns = None
 
     def pending(self) -> "list[Task]":
