@@ -226,3 +226,34 @@ class TestAckAdvancesTheQueue(unittest.TestCase):
         provider.poll()
         provider.ack(Task(kind="RECOVER"))
         self.assertEqual(len(provider), 2)
+
+
+class TheWarnHookTests(unittest.TestCase):
+    """`tasks_from_document(doc, warn=...)` -- a parameter main already passed.
+
+    `navigate_mission`'s startup validation (the fix for "a bad --inject-task
+    path is invisible") calls this with `warn=`, and on committed main the
+    function took no such argument -- so EVERY `--inject-task` run died with a
+    TypeError before it reached the game. These are the callee's side of a call
+    that already existed.
+    """
+
+    def test_the_keyword_is_accepted_at_all(self) -> None:
+        # The regression, stated at its bluntest.
+        st.tasks_from_document({"tasks": []}, warn=lambda _msg: None)
+
+    def test_it_is_optional(self) -> None:
+        # ScriptedTaskProvider._load and every existing caller pass nothing.
+        self.assertEqual(len(st.tasks_from_document({"tasks": [{"kind": "VISIT"}]})), 1)
+
+    def test_a_document_with_no_tasks_key_says_it_read_one_task(self) -> None:
+        # Legal (the one-task shorthand) and also exactly what a mistyped
+        # "task": [...] looks like, which is the whole reason to say it out loud.
+        said: list = []
+        st.tasks_from_document({"kind": "VISIT"}, warn=said.append)
+        self.assertTrue(said and "ONE task" in said[0], said)
+
+    def test_a_proper_document_says_nothing(self) -> None:
+        said: list = []
+        st.tasks_from_document({"tasks": [{"kind": "VISIT"}]}, warn=said.append)
+        self.assertEqual(said, [])

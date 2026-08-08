@@ -1,0 +1,16 @@
+{
+    "_about": "FM-87 live vehicle. Not a test of visiting -- a way to keep the toon crossing zones for a long time, because that is what makes the client hiccup (user, 2026-08-08: 'actually doing stuff in game seems to accelerate lags and crashes'). Every entry is a door or tunnel transition, which is where COORDS_LOST actually fires.",
+    "_watch": [
+        "REGRESSION: an ordinary COORDS_LOST must STILL teleport home, ~3s later than before. Console: ANOMALY COORDS_LOST -> RESET, a pause, then 'click open book', then 'returned to playground'.",
+        "THE FIX: a COORDS_LOST whose panel comes back inside the window must DEFER instead. Console: 'RESET deferred: the coordinate panel came back before the book opened'.",
+        "A 'lag: ... -- parking the run' line must NOT appear in a healthy run.",
+        "fps and the 'bot' ms band unchanged (the re-check adds no per-tick work)."
+    ],
+    "_run": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Cast Iron Kites", "street": "Loopy Lane"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Seltzer Bottles and Cans", "street": "Loopy Lane"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "All Smiles Tooth Repair", "street": "Silly Street"}, "slot": 1}
+    ]
+}

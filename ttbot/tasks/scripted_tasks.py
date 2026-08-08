@@ -177,14 +177,33 @@ def task_from_json(data: dict[str, Any]) -> "Task":
     )
 
 
-def tasks_from_document(doc: Any) -> "list[Task]":
-    """Parse a whole injection document (object / list / {'tasks': [...]})."""
+def tasks_from_document(doc: Any, warn=None) -> "list[Task]":
+    """Parse a whole injection document (object / list / {'tasks': [...]}).
+
+    ``warn`` is an optional ``str -> None`` for anything survivable -- a
+    document that parsed but is probably not what was meant.  It exists
+    because ``navigate_mission`` ALREADY PASSES IT: the startup validation
+    behind "a bad --inject-task path is invisible" calls
+    ``tasks_from_document(doc, warn=...)``, so without the parameter EVERY
+    ``--inject-task`` run died with a TypeError before it reached the game.
+    Optional, so ``ScriptedTaskProvider._load`` and every existing test are
+    unchanged.
+
+    What it reports is the one thing this function can honestly see: a
+    document with no ``tasks`` key, so the whole object was read as a SINGLE
+    task.  That is legal -- it is the one-task shorthand -- and it is also
+    exactly what a mistyped ``"task": [...]`` looks like, which parses to one
+    task with no recognised fields instead of the several that were meant.
+    """
     if isinstance(doc, dict) and "tasks" in doc:
         entries = doc["tasks"]
     elif isinstance(doc, list):
         entries = doc
     else:
         entries = [doc]
+        if warn is not None and isinstance(doc, dict):
+            warn("no 'tasks' key -- reading the whole document as ONE task "
+                 f"(keys: {', '.join(sorted(map(str, doc))) or 'none'})")
     if not isinstance(entries, list):
         raise ValueError("injection document 'tasks' must be a list")
     return [task_from_json(entry) for entry in entries]
