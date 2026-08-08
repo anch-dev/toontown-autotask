@@ -635,8 +635,8 @@ class IndoorVisitTests(unittest.TestCase):
     identification step has exactly one candidate and cannot wobble.
     """
 
-    def _visit(self, dest=None, **kwargs):
-        runner = FakeRunner()
+    def _visit(self, dest=None, runner=None, **kwargs):
+        runner = runner or FakeRunner()
         # Carries a kind, because the executor derives the screen it expects
         # the NPC to open from it (`npc_interaction.expectation_for`).
         visit = type("_VisitTask", (), {"kind": "VISIT"})()
@@ -2352,6 +2352,7 @@ class WrongDoorVisitTests(IndoorVisitTests):
     """
 
     def _wrong_door(self, **kwargs):
+        kwargs.setdefault("runner", ResettableRunner())
         kwargs.setdefault("wrong_door_dwell_s", 2.0)
         kwargs.setdefault(
             "wrong_door_interiors",
@@ -2448,6 +2449,52 @@ class WrongDoorVisitTests(IndoorVisitTests):
         # the book was asked at all.
         _, _, ex, _, _ = self._wrong_door(wrong_door_ready=None)
         self.assertEqual(ex.phase, ex.INSIDE)
+
+    def _finish_the_walk_out(self, ex, t0):
+        """Drive one wrong-door visit all the way back out onto the street."""
+        self._locate(ex, position=(1.0, 1.0), t0=t0)
+        self._arrive(ex, t0=t0 + 6.0)
+        self._tick(ex, t0 + 9.0)
+        self._tick(ex, t0 + 12.0)
+        self._walk_out(ex, t0=t0 + 22.0)
+
+    def _wrong_door_again(self, ex, t):
+        """Another episode: back to DRIVING, then into RECOVER DOOR again."""
+        self._tick(ex, t, state="DRIVING")
+        return self._tick(ex, t + 0.5, state="RECOVER DOOR", ready=False,
+                          black=True)
+
+    def test_a_repeated_wrong_door_returns_to_the_playground(self):
+        # THE WALK-OUT IS A GOOD RECOVERY AND A TERRIBLE LOOP: it replans the
+        # leg that went wrong from the street it went wrong on, so a door the
+        # route genuinely brushes reproduces itself. Live 2026-08-08 the same
+        # nameless Loopy Lane door took the toon twice in ninety seconds at a
+        # pose identical to the decimal.
+        runner, _, ex, _, _ = self._wrong_door(max_wrong_door_visits=2)
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self._finish_the_walk_out(ex, 3.0)
+        self._wrong_door_again(ex, 60.0)
+        self.assertEqual(ex.phase, ex.INSIDE, "the second one is still fine")
+        self.assertEqual(runner.reset_requests, [])
+        self._finish_the_walk_out(ex, 63.0)
+        self._wrong_door_again(ex, 120.0)
+        self.assertEqual(len(runner.reset_requests), 1)
+        self.assertIn("wrong building", runner.reset_requests[0])
+        self.assertIsNone(ex._indoor, "it walked into a fourth one anyway")
+
+    def test_the_count_is_per_task_not_per_run(self):
+        _, _, ex, _, _ = self._wrong_door(max_wrong_door_visits=1)
+        self.assertEqual(ex._wrong_door_visits, 1)
+        ex._start_plan(ex.plan)
+        self.assertEqual(ex._wrong_door_visits, 0)
+
+    def test_a_refused_return_fails_the_task_loudly(self):
+        runner, _, ex, _, _ = self._wrong_door(max_wrong_door_visits=1,
+                                               max_resets=0)
+        self._finish_the_walk_out(ex, 3.0)
+        self._wrong_door_again(ex, 60.0)
+        self.assertFalse(ex.active)
+        self.assertIn("wrong building", ex.failure_reason or "")
 
 
 class VisitEnteredTheWrongDoorTests(IndoorVisitTests):

@@ -229,6 +229,25 @@ class TickSnapshot:
     battle: bool = False
     plan_failure: "Optional[PlanFailure]" = None
     dead_reckoned: bool = False
+    # ``CurrentArea.graph_key`` -- which graph the runner believes the toon is
+    # standing in (None when the area is ungraphed or unknown).  Additive, and
+    # a BELIEF rather than a reading: it is here so a handler can ask whether
+    # what it just observed AGREES with it.  Wrong-door recovery is the case
+    # it was added for -- a black screen is a door and a tunnel alike, and the
+    # difference is whether the zone on the far side is still this one.
+    area_graph: Optional[str] = None
+    # WHERE THIS LEG IS DRIVING TO, in the zone's own coordinates -- the same
+    # point the follower seeds its field at (``navigate_mission._target_point``,
+    # so an extracted approach in preference to a hand-placed graph node).
+    # Additive, and here for one question: a black screen is only the
+    # transition the leg meant if the toon was standing at the leg's own
+    # entrance when it happened (see :mod:`ttbot.mission.entry_check`).
+    target_point: Optional[Point] = None
+    # Does ARRIVING on this leg mean crossing into another zone?  The leg's own
+    # ``drive_through`` flag rather than a sniff of its description: a detector
+    # that has to parse "(drive through)" out of a string is one rename away
+    # from silently exempting every tunnel leg there is.
+    drive_through: bool = False
 
 
 @runtime_checkable
