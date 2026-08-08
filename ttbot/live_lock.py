@@ -145,9 +145,17 @@ def read_holder(root: Path | None = None) -> dict | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         # A half-written holder file is still a held lock; say so rather than
-        # letting a parse error read as "free".
+        # letting a parse error read as "free".  The stand-in is dated by the
+        # file's OWN mtime, not by zero: a heartbeat of 0 is infinitely stale,
+        # so the next agent along would break a hold that was written a second
+        # ago.  With the mtime it ages exactly like a readable one -- respected
+        # while it is fresh, breakable once nothing has touched it.
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            stamp = time.time()
         return {"owner": "<unreadable>", "label": "<unreadable>", "pids": [],
-                "heartbeat": 0.0, "acquired": 0.0, "session_hold": True}
+                "heartbeat": stamp, "acquired": stamp, "session_hold": True}
 
 
 def _write_holder(root: Path, holder: dict) -> None:
