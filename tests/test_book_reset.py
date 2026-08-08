@@ -628,8 +628,10 @@ class TestBookResetHandler(unittest.TestCase):
 
     # -- the cause has cleared before anything was clicked -----------------
 
-    def _coords_lost_handler(self):
+    def _coords_lost_handler(self, log=None):
         handler = self._handler(make_frame(is_open=True, is_map=True))
+        if log is not None:
+            handler.log = log
         handler.reset_context_fn = lambda: "anomaly:COORDS_LOST"
         handler.enter(self._snap())
         return handler
@@ -704,6 +706,15 @@ class TestBookResetHandler(unittest.TestCase):
         # still answered with the teleport it always was.
         handler.step(self._snap_with(now=3.1))
         self.assertFalse(handler._book_untouched())
+
+    def test_the_window_says_it_is_waiting_exactly_once(self):
+        """Three silent seconds in RESET look like a reset that has wedged."""
+        lines: list = []
+        handler = self._coords_lost_handler(log=lines.append)
+        for t in (0.0, 0.5, 1.0, 2.0):
+            handler.step(self._snap_with(now=t))
+        watching = [line for line in lines if "watching the coordinate loss" in line]
+        self.assertEqual(len(watching), 1, lines)
 
     def test_the_window_is_only_spent_on_a_coords_lost_reset(self):
         """A wedge escalation must not pay for a race it cannot be in."""

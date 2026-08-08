@@ -2352,6 +2352,14 @@ class BookResetHandler(BaseStateHandler):
             return True
         if self._lost_since is None:
             self._lost_since = float(now)
+            # Say it ONCE, on the tick the window opens.  Three silent seconds
+            # in RESET are indistinguishable from a reset that has wedged, and
+            # this is the one line that tells a watched run which of the two
+            # branches below it is about to take.
+            self.log(f"reset: watching the coordinate loss for "
+                     f"{self.COORDS_RECHECK_S:.0f}s before spending a "
+                     "teleport on it (the panel comes back slower than the "
+                     "book icon does)")
         return float(now) - self._lost_since >= self.COORDS_RECHECK_S
 
     def _cause_has_cleared(self, snapshot: TickSnapshot) -> bool:
