@@ -740,6 +740,36 @@ class TestBookResetHandler(unittest.TestCase):
         handler.step(self._snap_with(now=0.0))
         self.assertFalse(handler._book_untouched())
 
+    def test_a_returning_leg_is_not_delayed_or_stood_down(self):
+        """RETURNING borrows this handler, and it is not a recovery.
+
+        A leg carrying `teleport_to` uses the book as a SHORTCUT -- the whole
+        point is that it needs no coordinate lock and no route. Making it wait
+        three seconds, or standing it down because the panel is readable (it
+        usually is!), would break the one non-recovery state that comes
+        through here.
+        """
+        for context in ("returning", "escalated:RETURNING"):
+            handler = self._handler(make_frame(is_open=True, is_map=True))
+            handler.reset_context_fn = lambda c=context: c
+            handler.enter(self._snap())
+            handler.step(self._snap_with(now=0.0, coordinates_ready=True))
+            self.assertFalse(handler._book_untouched(),
+                             f"{context} was made to wait")
+
+    def test_a_failure_message_mentioning_lost_coordinates_is_not_the_anomaly(self):
+        """`requested:mission failed (coordinates lost for 45s ...)` is a
+        REQUESTED reset, not the COORDS_LOST anomaly, and must not get the
+        window. Matching on MissionRunner's own `anomaly:` stamp rather than on
+        free text is what keeps a reworded failure message out of here.
+        """
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        handler.reset_context_fn = lambda: (
+            "requested:mission failed (coordinates lost for 45s while driving)")
+        handler.enter(self._snap())
+        handler.step(self._snap_with(now=0.0, coordinates_ready=True))
+        self.assertFalse(handler._book_untouched())
+
     def test_conforms_to_state_handler_protocol(self):
         handler = self._handler(make_frame(is_open=True, is_map=True))
         self.assertIsInstance(handler, StateHandler)
