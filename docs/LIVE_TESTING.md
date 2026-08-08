@@ -194,8 +194,11 @@ name, and that is what everyone else reads to find out who is driving.
 
 ```
 git worktree add ../toontown-worktrees/<name> -b <name>
-cmd /c mklink /J "..\toontown-worktrees\<name>\venv" "<main>\venv"
-cmd /c mklink /J "..\toontown-worktrees\<name>\recordings" "<main>\recordings"
+```
+```powershell
+# PowerShell, NOT Bash: `cmd /c mklink /J` from Git Bash silently does nothing.
+New-Item -ItemType Junction -Path "<wt>\venv"       -Target "<main>\venv"
+New-Item -ItemType Junction -Path "<wt>\recordings" -Target "<main>\recordings"
 ```
 
 Both junctions matter. `venv/` is gitignored, so a fresh worktree has no

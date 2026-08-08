@@ -56,11 +56,18 @@ which is `f2648c3` **plus the live lock** (`ttbot/live_lock.py`, the guarded
 shims, docs/LIVE_TESTING.md, docs/WORKTREE_SPLIT.md). The lock touches no file
 any agent edited, so it cannot conflict with the patch you are about to apply.
 
-Then two junctions, and they are not optional:
+Then two junctions, and they are not optional. **Use the PowerShell tool for
+this, not Bash** — `cmd /c mklink /J ...` from Git Bash silently does nothing,
+because MSYS rewrites the `/J` switch into a path and `mklink` then reads the
+line as something else entirely. It prints no error; you just find no junction
+afterwards. (Rehearsed, 2026-08-08.)
 
-```
-cmd /c mklink /J "..\toontown-worktrees\<name>\venv" "C:\Users\algan work\Documents\toontown-autotask\venv"
-cmd /c mklink /J "..\toontown-worktrees\<name>\recordings" "C:\Users\algan work\Documents\toontown-autotask\recordings"
+```powershell
+$main = "C:\Users\algan work\Documents\toontown-autotask"
+$wt   = "C:\Users\algan work\Documents\toontown-worktrees\<name>"
+foreach ($l in @("venv","recordings")) {
+    New-Item -ItemType Junction -Path (Join-Path $wt $l) -Target (Join-Path $main $l)
+}
 ```
 
 `venv/` is gitignored, so a fresh worktree has **no interpreter at all** and
