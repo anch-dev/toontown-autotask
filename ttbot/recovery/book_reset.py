@@ -2317,6 +2317,20 @@ class BookResetHandler(BaseStateHandler):
     # thing it prevents.  It is spent on every COORDS_LOST reset, including the
     # honest ones -- wedges, clipped cameras -- which is the price of not
     # needing to tell them apart.
+    #
+    # AND IT SITS IN A MEASURED GAP.  Replayed over every ``COORDS_LOST ->
+    # RESET`` in ``recordings/`` (46 of them), the time from the anomaly firing
+    # to the next REAL coordinate read is:
+    #
+    #     1.88  2.09  |  5.95  6.30  7.62  8.34  8.47  8.47  8.58  ...
+    #
+    # -- p50 12.2 s, p90 36.8 s, and NOTHING AT ALL between 2.09 and 5.95.  So
+    # this threshold has 0.9 s of clearance below it and 2.95 s above: it
+    # cannot be the thing that decides an honest reset, and the two episodes it
+    # does catch are the shape it was built for (the panel was back before the
+    # teleport was justified).  Those recordings are all pre-fix, and none of
+    # them is the reported lag incident, so this bounds the COST rather than
+    # demonstrating the benefit.
     COORDS_RECHECK_S = 3.0
 
     def _still_lost(self, snapshot: TickSnapshot) -> bool:
