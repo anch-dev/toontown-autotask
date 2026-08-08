@@ -177,8 +177,20 @@ def task_from_json(data: dict[str, Any]) -> "Task":
     )
 
 
-def tasks_from_document(doc: Any) -> "list[Task]":
-    """Parse a whole injection document (object / list / {'tasks': [...]})."""
+def tasks_from_document(doc: Any, warn: Any = None) -> "list[Task]":
+    """Parse a whole injection document (object / list / {'tasks': [...]}).
+
+    ``warn`` is a STOPGAP and belongs to somebody else's branch.  `main` at
+    632429b calls this with ``warn=lambda msg: ...`` from
+    `navigate_mission.main`, and this signature does not take it -- the caller
+    half of the `--inject-task` work landed and the callee half did not, so
+    **every `--inject-task` run on main dies with a TypeError before it
+    reaches the game**.  Accepting and ignoring it restores exactly main's own
+    behaviour, because nothing here detects the unknown keys the real version
+    reports.  Whoever owns `--inject-task` should overwrite this whole
+    function at merge; it is here only so a panel-tracking live test could
+    reach an interior at all.
+    """
     if isinstance(doc, dict) and "tasks" in doc:
         entries = doc["tasks"]
     elif isinstance(doc, list):

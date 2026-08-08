@@ -101,8 +101,85 @@ inspecting all of them, **not one of tracking's extra jumps is a located box**:
 every one is a door crossing or the single sign-flip misread on the calibrated
 window that all three methods make.
 
-**Not yet run live.** `--no-panel-tracking` restores the search, and
-`--coord-detector v2` the reader every recording on disk was made with.
+### The half that only showed up between ticks
+
+**Reported after the first version was watched** (user, 2026-08-08): the toon
+still turns itself round on landing indoors "even though to the human eye the
+coordinate is very clear, just somewhat far from its usual position", and the
+ROI is visibly jumpy. Both are true and neither is about a single frame -- the
+per-frame locator was right and the policy around it was wrong three ways.
+
+**A zone crossing is not a transient miss.** `reset_roi` fires on every
+crossing and the reader then waits `RELOCATE_AFTER` (10 ticks) plus
+`RELOCATE_EVERY_S` (1 s) before it looks anywhere but the calibrated window --
+which indoors is not where the bubble is. One of those seconds usually goes on
+the loading screen, where there is nothing to find, which buys another. Two
+seconds is `indoor_visit.LOCATING`'s whole patience before it starts turning
+the toon (WIGGLE) to shake loose a panel that was never stuck: nobody had
+looked at it yet. On `recordings/20260808-000732-flight`, the run the report
+came from, three blind streaks reach 60 ticks and the longest is **170** --
+5.7 s of a parked toon with the numbers on screen. While nothing has LOCKED
+since a world change the reader now hunts: no miss streak, `ACQUIRE_EVERY_S`
+(0.2 s) between scans, 1.7 ms each and only while blind.
+
+**A refused row does not move the window.** A tracked box whose values were
+refused handed the tick back to the calibrated rectangle and took it again on
+the next tick that read. That is FM-70's own distinction -- `baselines` are
+not `coordinates` -- not applied one layer up.
+
+**What counts as progress depends on what a search costs**, and this is the
+one that cost the most. Without a locator the streak has to be `baselines`,
+because the search ADOPTS a rectangle and must not be started by a row FM-4
+merely refused. With a locator the scan adopts nothing -- it seeds a track,
+re-measured next tick and taken only if it parses more rows than we have -- so
+the question is "is there a better window", worth 1.7 ms whenever the tick did
+not LOCK. A calibrated window clipping a camera-close bubble sees three
+baselines *every tick*, so the old rule never let the search run there at all:
+918 pose-complete frames against 1 231 over the `--no-tab` recordings.
+
+**And a remeasurement is not a movement.** The box is the bbox of an
+anti-aliased, JPEG-blurred sheet of paper thresholded at one level, so its
+edges breathe by a pixel with nothing in the world moving -- half of all
+consecutive tracked pairs, median 1 px. The ROI's edges are what `_components`
+calls border ink and what `Geometry` measures scale from, so that breath can
+add or drop a row on a toon standing still. `STICKY_PX` (3) returns the held
+box unchanged below that, so the crop and the read are bit-identical; pairs
+with an unchanged box go 46.8% -> 80.5%.
+
+One lesson about the measuring rather than the bug. **The harness was a
+re-implementation of the reader**, so when the reader learned to hold a box the
+copy went on flip-flopping and the harness could not have seen the change it
+existed to measure. It drives the shipped `CoordinateReader` now. What it must
+still override is the reader's PATIENCE, and the reason is a property of the
+corpus: the ring recorder keeps ~1 frame a second out of a 30 Hz loop, so
+between two kept frames a live run has had ~30 ticks and a whole second, and
+both budgets are long spent. Counting frames as ticks measures a reader thirty
+times lazier than the real one (797 pose-complete frames against 1 231).
+**A corpus sampled coarser than the policy it is testing cannot measure that
+policy; it can only measure the decisions.**
+
+**Driven live 2026-08-08**, six sessions, A/B'd against
+`--no-panel-tracking` on the same binary. The baseline reproduces the report
+verbatim (`no coordinates indoors -- turning on the spot to shake the F1 panel
+loose`, and it never got past it); tracked, the same visit ran door to door
+with the interior identified at 0.0 units. Blind streaks long enough to arm
+that wiggle: **24 -> 6**, longest **684 -> 177 ticks**. The ROI is unchanged on
+**94.4%** of consecutive ticks, median move 0 px. `bot` 4.7 -> 7.3 ms of a
+33 ms budget, fps unchanged at the 30 cap.
+
+**And the wiggle still armed once, which turned out not to be about the
+reader at all.** On the landing frames the locator finds the bubble four ticks
+after the loading screen and reads y, z and h at once -- and refuses x, because
+indoors under `--no-tab` the camera puts the bubble so high that the x row is
+sliced in half by the top edge of the screen
+(`recordings/20260808-063132-flight/rec_9147453.jpg`). A pose needs x and y,
+so LOCATING waits and turning the toon is the correct remedy: it lowers the
+billboard into frame. The panel was never stuck; its first row was off the
+screen, which is exactly why it looks perfectly clear to a human. Not fixable
+by looking harder -- the pixels are not in the frame.
+
+`--no-panel-tracking` restores the search, and `--coord-detector v2` the
+reader every recording on disk was made with.
 
 ## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
 
