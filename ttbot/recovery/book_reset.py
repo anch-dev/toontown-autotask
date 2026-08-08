@@ -2319,12 +2319,14 @@ class BookResetHandler(BaseStateHandler):
     # needing to tell them apart.
     #
     # AND IT SITS IN A MEASURED GAP.  Replayed over every ``COORDS_LOST ->
-    # RESET`` in ``recordings/`` (46 of them), the time from the anomaly firing
-    # to the next REAL coordinate read is:
+    # RESET`` in ``recordings/`` (49 episodes, 44 of which ever read again),
+    # the time from the anomaly firing to the next REAL coordinate read is:
     #
     #     1.88  2.09  |  5.95  6.30  7.62  8.34  8.47  8.47  8.58  ...
     #
-    # -- p50 12.2 s, p90 36.8 s, and NOTHING AT ALL between 2.09 and 5.95.  So
+    # -- p50 12.7 s, p90 36.8 s, and NOTHING AT ALL between 2.09 and 5.95.  The
+    # gap held unchanged when the corpus grew from 258 recordings to 264 under
+    # three other agents' live runs, which is the reason to believe it.  So
     # this threshold has 0.9 s of clearance below it and 2.95 s above: it
     # cannot be the thing that decides an honest reset, and the two episodes it
     # does catch are the shape it was built for (the panel was back before the

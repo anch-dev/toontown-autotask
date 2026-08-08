@@ -832,13 +832,14 @@ changes in `BookResetHandler`, both scoped to a reset stamped
   before its first click. Chosen against what the panel needs (~0.2 s of
   readable frames to re-lock the smoother), not against the stall, and it is a
   rounding error beside the 10 s the watchdog already spent. **And it sits in a
-  measured gap**: replayed over all 46 `COORDS_LOST -> RESET` events in
+  measured gap**: replayed over all 49 `COORDS_LOST -> RESET` events in
   `recordings/`, the time from the anomaly firing to the next REAL coordinate
-  read runs `1.88  2.09 | 5.95  6.30  7.62  8.34 ...` — p50 12.2 s, p90 36.8 s,
+  read runs `1.88  2.09 | 5.95  6.30  7.62  8.34 ...` — p50 12.7 s, p90 36.8 s,
   and *nothing between 2.09 and 5.95*. So the threshold has 0.9 s of clearance
-  below and 2.95 s above; it cannot be what decides an honest reset. It bounds
-  the COST at 2 of 46 episodes standing down, which is the direction that
-  matters, since none of those recordings is the reported incident;
+  below and 2.95 s above; it cannot be what decides an honest reset, and the
+  gap was unchanged when the corpus grew under three other agents' live runs.
+  It bounds the COST at 2 of 49 episodes standing down, which is the direction
+  that matters, since none of those recordings is the reported incident;
 * `_cause_has_cleared` — any REAL coordinate read inside that window stands the
   reset down through `DEFER`, which hands the tick back to DRIVING with the
   clocks restored and no budget spent.
