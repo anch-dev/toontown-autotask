@@ -100,6 +100,7 @@ from typing import Callable, Iterable, Optional, Sequence
 from ttbot.mission import entry_check
 from ttbot.mission.mission_contracts import (
     DRIVING,
+    ENTERING_TUNNEL,
     AnomalyEvent,
     AnomalyKind,
     BaseStateHandler,
@@ -223,10 +224,21 @@ class WrongInteriorDetector:
         except Exception:                     # pragma: no cover - defensive
             return None
 
+    #: The runner polls detectors in DRIVING; this one also wants
+    #: ENTERING_TUNNEL, and the reason is measured rather than tidy. That state
+    #: holds forward BLIND at a doorway, after an arrival that is only a
+    #: proximity event on a standoff several units out -- and live 2026-08-08,
+    #: with the door-entry sequencer in the tree, EVERY door crossing of a whole
+    #: run went DRIVING -> ENTERING TUNNEL -> DONE, so a check polled in DRIVING
+    #: alone ran exactly zero times on a run full of door entries. Nothing else
+    #: opts in: "have I stalled" and "are my coordinates lost" are questions a
+    #: doorway answers wrongly on purpose.
+    POLL_STATES = (DRIVING, ENTERING_TUNNEL)
+
     def check(self, snapshot: TickSnapshot) -> Optional[AnomalyEvent]:
-        # Detectors are only polled in DRIVING, but stay defensive so a direct
-        # caller (or a future poll site) can't fire us mid-tunnel.
-        if snapshot.state != DRIVING:
+        # Stay defensive: a direct caller (or a future poll site) must not be
+        # able to fire this from a state where the geometry means nothing.
+        if snapshot.state not in self.POLL_STATES:
             return None
         black = bool(snapshot.black_screen)
         was_black = self._prev_black
@@ -247,7 +259,17 @@ class WrongInteriorDetector:
         # black at all) is not a fresh event.
         if not black or was_black:
             return None
-        drive_through = self._leg_is_drive_through(snapshot)
+        # ENTERING_TUNNEL is reached ONLY by arriving at a drive-through leg's
+        # own target (``MissionRunner.update``), so a crossing is expected there
+        # by construction and the leg flag is not consulted. It matters which
+        # way round this is: "a leg walking to a waypoint, so ANY black screen
+        # is wrong" is the one branch that fires without needing the geometry to
+        # agree, and letting a mislabelled snapshot reach it in this state would
+        # turn every legitimate tunnel entry into an anomaly.
+        drive_through = (
+            snapshot.state == ENTERING_TUNNEL
+            or self._leg_is_drive_through(snapshot)
+        )
         # The pose has to belong to the zone the crossing happened in, or the
         # table is being asked about a position from somewhere else entirely.
         position = (

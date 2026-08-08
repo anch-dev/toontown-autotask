@@ -2220,7 +2220,23 @@ class MissionRunner:
                         now,
                     )
         elif self.state == self.ENTERING_TUNNEL:
-            if observation.black_screen:
+            event = self._poll_detectors(snapshot)
+            if event is not None:
+                # THIS STATE HOLDS FORWARD BLIND AT A DOORWAY, which is why it
+                # needs asking at all. It is entered by ARRIVING at the leg's
+                # target -- so the crossing is usually that target's, and the
+                # entry check answers EXPECTED and nothing happens -- but the
+                # arrival is a proximity event on a standoff several units out
+                # and the hold that follows is aimed at whatever heading the
+                # toon had. Live 2026-08-08, with the door-entry sequencer in
+                # the tree, EVERY door crossing of a whole run went DRIVING ->
+                # ENTERING TUNNEL -> DONE, so a check polled only in DRIVING ran
+                # exactly zero times on a run full of door entries. Only
+                # detectors that opt in (POLL_STATES) are asked here; the stall
+                # and coords-lost watchdogs are deliberately not among them.
+                release_keys = True
+                self._trigger_anomaly(event, now, snapshot)
+            elif observation.black_screen:
                 release_keys = True
                 self._advance(now, via_transition=True)
             elif (
@@ -2412,10 +2428,22 @@ class MissionRunner:
 
         Returns None without a snapshot (the pure state-machine tests) or when
         no detector is registered, so the default runner never diverts.
+
+        **A detector may ask to be polled in more than DRIVING**, by declaring
+        ``POLL_STATES``; everything without one keeps DRIVING and only DRIVING,
+        which is where every watchdog in the tree was calibrated. The opt-in
+        exists because ENTERING_TUNNEL is a state the runner DRIVES in -- it
+        holds forward blind at a doorway -- so "is this the entrance I meant"
+        is a live question there, while "have I stalled" and "are my
+        coordinates lost" are not: the first is answered by the arrival that
+        put the runner here and the second is what a doorway does on purpose.
         """
         if snapshot is None or not self.detectors:
             return None
         for detector in self.detectors:
+            wanted = getattr(detector, "POLL_STATES", None)
+            if wanted is not None and snapshot.state not in wanted:
+                continue
             event = detector.check(snapshot)
             if event is not None:
                 return event

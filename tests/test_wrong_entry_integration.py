@@ -155,6 +155,50 @@ class WrongEntryChainTests(unittest.TestCase):
         self._drive(2.5, (-580.0, -30.0), None)
         self.assertEqual(self.runner.state, MissionRunner.DRIVING)
 
+    def _arrive(self, now, position, target):
+        """A tick the follower reports ARRIVED on -> ENTERING_TUNNEL."""
+        leg = self.runner.leg
+        snapshot = TickSnapshot(
+            now=now, state=self.runner.state, leg_index=self.runner.leg_index,
+            leg_description=leg.description, position=position,
+            coordinates_ready=True,
+            area_graph=self.runner.current_area.graph_key,
+            target_point=target, drive_through=leg.drive_through,
+        )
+        return self.runner.update(
+            Observation(now=now, coordinates_ready=True, arrived=True), snapshot
+        )
+
+    # -- the state the live run actually crossed in -------------------------
+
+    def test_a_wrong_door_reached_through_entering_tunnel_still_fires(self) -> None:
+        # LIVE 2026-08-08: with the door-entry sequencer in the tree, EVERY door
+        # crossing of a whole run went DRIVING -> ENTERING TUNNEL -> DONE, so a
+        # check polled in DRIVING alone ran exactly zero times on a run full of
+        # door entries. That state holds forward BLIND from a standoff several
+        # units out, which is how a neighbour's mat gets crossed at.
+        self._enter_loopylane()
+        door = point("loopylane", "Seltzer Bottles and Cans")
+        self._drive(3.0, (-140.0, 92.0), door)
+        self._arrive(3.2, (-137.0, 96.5), door)
+        self.assertEqual(self.runner.state, MissionRunner.ENTERING_TUNNEL)
+        # ...and the blind hold carries it onto the neighbour's mat instead.
+        self._drive(3.4, (-161.5, 67.0), door)
+        self._tick(3.5, black=True, target=door)
+        self.assertEqual(self.runner.state, MissionRunner.RECOVER_DOOR)
+        self.assertEqual(self.detector.last_crossing.verdict, entry_check.WRONG)
+
+    def test_arriving_at_its_own_door_through_entering_tunnel_is_expected(self) -> None:
+        self._enter_loopylane()
+        door = point("loopylane", "Seltzer Bottles and Cans")
+        self._drive(3.0, (-140.0, 92.0), door)
+        self._arrive(3.2, (-137.0, 96.5), door)
+        self.assertEqual(self.runner.state, MissionRunner.ENTERING_TUNNEL)
+        self._tick(3.3, black=True, target=door)
+        self.assertEqual(self.runner.state, MissionRunner.DONE)
+        self.assertEqual(self.detector.last_crossing.verdict,
+                         entry_check.EXPECTED)
+
     # -- what the handler then does ----------------------------------------
 
     def test_a_wrong_door_is_identified_without_the_book(self) -> None:

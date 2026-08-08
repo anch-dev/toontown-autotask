@@ -108,11 +108,23 @@ class WrongInteriorDetectorTests(unittest.TestCase):
         self.assertIsNone(det.check(snap(black_screen=True, now=0.2)))
         self.assertIsNone(det.check(snap(black_screen=True, now=0.3)))
 
-    def test_transition_during_entering_tunnel_does_not_fire(self) -> None:
+    def test_entering_tunnel_expects_a_crossing_whatever_the_leg_says(self) -> None:
+        # ENTERING_TUNNEL is reached only by ARRIVING at a drive-through leg's
+        # own target, so a crossing there is expected by construction. With no
+        # entrance table there is nothing to judge it against and the answer
+        # must be silence -- NOT the "a waypoint leg's black screen is always
+        # wrong" branch, which would fire on every legitimate tunnel entry.
         det = WrongInteriorDetector(drive_through_legs=set())
-        # Detector is only meant to fire in DRIVING.
         self.assertIsNone(
             det.check(snap(state=ENTERING_TUNNEL, black_screen=True, now=0.1))
+        )
+        self.assertEqual(det.last_crossing.verdict, entry_check.UNKNOWN)
+
+    def test_it_is_not_polled_outside_its_two_states(self) -> None:
+        det = WrongInteriorDetector(drive_through_legs=set())
+        self.assertEqual(det.POLL_STATES, (DRIVING, ENTERING_TUNNEL))
+        self.assertIsNone(
+            det.check(snap(state=ACQUIRING, black_screen=True, now=0.1))
         )
 
     def test_re_edge_after_recovery_returns_to_driving(self) -> None:
