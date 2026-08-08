@@ -33,10 +33,12 @@ from ttbot.mission.mission_contracts import (
 from ttbot.navigation.navigation import GraphPlanner, OffGraphError
 from ttbot.mission.navigate_mission import (
     AdjacentTarget,
+    CurrentArea,
     Leg,
     Mission,
     MissionRunner,
     Observation,
+    area_contradicts_graph,
 )
 
 
@@ -399,6 +401,89 @@ class RecoveryThroughTheRunnerTests(unittest.TestCase):
                     Observation(now=now, coordinates_ready=True), snap(now)
                 )
         self.assertEqual(runner.state, MissionRunner.RESET)
+
+
+class RelocatedToonTests(unittest.TestCase):
+    """A KNOWN relocation refutes the premise, so there is nothing to wiggle at.
+
+    Live 2026-08-07 (`recordings/20260807-183913-flight`): the toon tunnelled
+    from Punchline Place to Barnacle Boulevard, door recovery read the book and
+    said so, and three wiggle rounds then walked it from 56.6 to 100.8 units
+    off the punchlineplace graph before escalating to the reset it should have
+    gone to at once.
+    """
+
+    def _snap(self, now=0.0):
+        return TickSnapshot(now=now, state="RECOVER LOCALIZATION",
+                            leg_index=0, leg_description="leg",
+                            position=(1.0, 2.0), coordinates_ready=True)
+
+    def test_a_known_relocation_escalates_on_the_first_tick(self) -> None:
+        handler = LocalizationRecovery(
+            relocated_fn=lambda: "the book put the toon in Donald's Dock",
+            log=lambda *a: None)
+        handler.enter(self._snap())
+        result = handler.step(self._snap(0.1))
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+        self.assertIn("Donald's Dock", result.detail)
+        self.assertEqual(handler.attempt, 1, "the budget must not be spent")
+
+    def test_nothing_known_still_wiggles(self) -> None:
+        for fn in (None, lambda: None, lambda: ""):
+            with self.subTest(fn=fn):
+                handler = LocalizationRecovery(relocated_fn=fn,
+                                               log=lambda *a: None)
+                handler.enter(self._snap())
+                self.assertEqual(handler.step(self._snap(0.1)).status,
+                                 HandlerResult.BUSY)
+
+    def test_a_raising_callback_still_wiggles(self) -> None:
+        # This module's job is the wiggle; failing to ask must never cost it.
+        def boom():
+            raise RuntimeError("no runner")
+
+        handler = LocalizationRecovery(relocated_fn=boom, log=lambda *a: None)
+        handler.enter(self._snap())
+        self.assertEqual(handler.step(self._snap(0.1)).status,
+                         HandlerResult.BUSY)
+
+
+class AreaContradictsGraphTests(unittest.TestCase):
+    """Which beliefs are allowed to contradict the leg being planned."""
+
+    def _area(self, graph=None, name=None, source="reset"):
+        return CurrentArea(graph_key=graph, name=name, source=source)
+
+    def test_an_observed_ungraphed_area_contradicts(self) -> None:
+        # The live shape: the book named a real place with no graph, so "which
+        # graph" is unanswerable and "not this one" is not in doubt.
+        why = area_contradicts_graph(
+            self._area(None, "Donald's Dock / Barnacle Boulevard"),
+            "punchlineplace")
+        self.assertIsNotNone(why)
+        self.assertIn("Donald's Dock", why)
+
+    def test_an_observed_different_graph_contradicts(self) -> None:
+        self.assertIsNotNone(
+            area_contradicts_graph(self._area("sillystreet"), "loopylane"))
+
+    def test_the_same_graph_does_not(self) -> None:
+        self.assertIsNone(
+            area_contradicts_graph(self._area("loopylane"), "loopylane"))
+
+    def test_a_transition_or_a_guess_never_contradicts(self) -> None:
+        # SOURCE_TRANSITION is the leg's own expectation written back and
+        # SOURCE_START is seeded from mission structure: letting either
+        # contradict the leg would be the mission arguing with itself.
+        for source in (CurrentArea.SOURCE_TRANSITION, CurrentArea.SOURCE_START,
+                       CurrentArea.SOURCE_UNKNOWN):
+            with self.subTest(source=source):
+                self.assertIsNone(area_contradicts_graph(
+                    self._area(None, "somewhere", source), "punchlineplace"))
+
+    def test_nothing_to_compare_against_is_nothing_known(self) -> None:
+        self.assertIsNone(area_contradicts_graph(None, "loopylane"))
+        self.assertIsNone(area_contradicts_graph(self._area("ttc"), None))
 
 
 if __name__ == "__main__":
