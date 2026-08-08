@@ -186,34 +186,54 @@ cheapest fix if that happens is for each branch to keep its own paragraphs and
 resolve at merge time — which is fine, because the paragraphs are additive and
 sit in different sections.
 
-## Nobody has claimed these yet
+## The leftovers — RESOLVED 2026-08-08
 
-Somebody has to say whose they are, or they get dropped on the floor when main
-is reset:
+Everything that no branch claimed has an owner now, and the reason it mattered
+turned out to be sharper than "somebody should take these": **three of them
+were the missing halves of code all four branches had already taken.**
 
-- `ttbot/mission/street_runtime.py` (+117) — `HeldKey`, i.e. the indoor
-  `WIGGLE`/`BACK_OFF` work.
-- `docs/NAVIGATION.md` (+102), `docs/RECORDING.md` (+1),
-  `docs/TASK_READER.md` (+37).
-- `ttbot/tasks/task_executor.py` (+49), `ttbot/tasks/bot_init.py` (+65),
-  `ttbot/recovery/localization_recovery.py` (+37) and their tests — each of
-  these plausibly belongs to two different features.
-- **Five deleted reference captures, and the two halves go opposite ways.**
-  Measured, not guessed:
-  - The three `assets/reference_ui/tasks/ttr-screenshot-*.png`, deleted there
-    and re-added at the top of `assets/reference_ui/`, are a **fix and must be
-    carried**. On committed `main` those three make
-    `test_indoor_ui.IdentificationTests.test_no_reference_frame_without_a_ui_matches_one`
-    fail three times; moving them out of the directory that test sweeps is
-    what makes the suite green. Whoever owns the indoor UI takes them.
-  - The two `assets/reference_ui/combat/fm68_*_not_a_gag_panel.png` are a
-    **loss and should be restored**. `tests/test_combat.py`'s
-    `SceneryIsNotTheGagPanelTests` guards each with
-    `skipUnless(os.path.exists(...))`, so deleting them did not fail anything
-    — it turned FM-68's two regression tests into silent skips (16 → 18).
-    They are also cited by name in CLAUDE.md and docs/COMBAT.md as that bug's
-    evidence.
-- `algans_notes.md` (+21) — the user's own file. Leave it in main.
+`f2648c3` — the agents' own last commit before the split — calls three things
+that did not exist, because each caller was committed while its callee stayed
+in the working tree:
+
+| `navigate_mission.py` | calls | committed state |
+| --- | --- | --- |
+| 4368 | `tasks_from_document(..., warn=…)` | signature was `(doc)` |
+| 4513, 4562 | `bot_init.location_graph_key(...)` | function did not exist |
+| 4609 | `relocated_fn=…` | `LocalizationRecovery` did not accept it |
+
+Every branch took those `navigate_mission.py` hunks, so every branch inherited
+a start-up that raises. **The suite ran 3 021 tests through it without
+noticing**, because `main()` is the one thing in this repo with no unit tests
+— which is the argument for moving code out of it, and is why this stayed
+invisible until four checkouts disagreed about a signature.
+
+So they went to `main` (commit `ac9e487`), where the callers already were, and
+each worktree took them by **merging main** rather than by four copies of one
+patch: `ttbot/tasks/bot_init.py`, `ttbot/recovery/localization_recovery.py`,
+`ttbot/tasks/scripted_tasks.py` and their tests.
+
+Also to `main` (`fa5f8c0`), as repo hygiene belonging to no feature: the three
+`assets/reference_ui/tasks/ttr-screenshot-*.png` **moved** out of the
+directory `test_indoor_ui` sweeps (with them in it, that test failed three
+times on every branch), and the two
+`assets/reference_ui/combat/fm68_*_not_a_gag_panel.png` **restored** — their
+deletion failed nothing, it turned FM-68's two regression tests into silent
+skips (16 → 18), which is why the skip count is worth watching and not only
+the failures.
+
+To `lag-hold`, which already owned `scripted_tasks.py` and `auto_pilot.py`:
+the four `scenarios/*.json` and `docs/TASK_READER.md`.
+
+`algans_notes.md` is the user's and stays in `main`.
+
+**Merging main is now the way to be up to date**, and it is one command per
+worktree. Two branches conflicted on `scripted_tasks.py` and both resolutions
+are worth knowing: `panel-tracking` had written a stopgap `warn` it labelled
+as somebody else's to overwrite, so main's version replaced it whole; while
+`lag-hold` and `main` had independently written **different** warnings — a
+document with no `tasks` key, and a task carrying keys the schema does not
+read — so that one resolved as the union, and both now fire.
 
 ## When you are done
 
@@ -250,12 +270,16 @@ deliberately left behind.
 
 ## The finish (the user, or one agent with the user's say-so)
 
-Only once all four have confirmed:
+**Ready as of 2026-08-08**: every path still dirty in the main checkout is one
+a branch has committed, except `algans_notes.md`. Nothing would be lost, and
+the tag holds it all anyway. Only once all four have confirmed:
 
 ```
 cd "C:\Users\algan work\Documents\toontown-autotask"
+git stash push -- algans_notes.md       # the one file that is not a branch's
 git checkout -- . && git clean -fd      # DESTRUCTIVE; recoverable from the tag
-git status                              # must be clean
+git stash pop
+git status                              # only algans_notes.md
 ```
 
 Then each branch merges into `main` in whatever order, and
