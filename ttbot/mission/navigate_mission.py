@@ -502,11 +502,62 @@ class StandTarget:
         return self.name or "a spot"
 
 
+@dataclass(frozen=True)
+class TunnelTarget:
+    """A tunnel MOUTH, named by the game, which the hand graph may not know.
+
+    :class:`DoorTarget`'s sibling one door-kind over, and it exists because
+    walking between hoods crosses zones nobody has graphed: fourteen of
+    Toontown's seventeen streets and six of its seven playgrounds have an
+    extracted region and no ``graphs.json`` entry, so the tunnel out of them
+    had a position and no way to be aimed at.
+
+    ``labels`` is what the hand graph MIGHT call this tunnel, most-specific
+    first, and :meth:`resolve` returns the node whenever one of them lands --
+    so every tunnel leg the bot already drives resolves to the same node id,
+    the same route and the same arrival as before.  It has to be a list
+    because the labels are inconsistent by history: Silly Street calls the way
+    home ``ttc``, Loopy Lane calls the same tunnel ``ttc-tunnel``, Seaweed
+    Street ``dd-tunnel``, and Alto Avenue labels its LOOPY LANE tunnel
+    ``ttc``.  The first entry is the label the extraction itself inherited
+    from the nearest graph node, which is that exact tunnel's own name where
+    there is one; the rest are the historical guesses.
+
+    ``dest`` is where it comes out (a zone key, derived from the DNA) and is
+    what the leg is REALLY about; it is carried for the describe() line and
+    for the entry check, never resolved against.
+
+    Frozen, so it is hashable and can BE the resolved target id.
+    """
+
+    labels: tuple[str, ...] = ()
+    point: tuple[float, float] | None = None
+    dest: str = ""
+
+    def resolve(self, graph: nx.Graph):
+        for label in self.labels:
+            try:
+                return resolve_target_node(graph, label)
+            except ValueError:
+                continue
+        if self.point is None:
+            raise ValueError(
+                "None of " + (", ".join(f'"{label}"' for label in self.labels)
+                              or "(no labels)")
+                + " labels a node in this graph and the extracted world has "
+                  f"no tunnel to {self.dest or 'that zone'} here")
+        return self
+
+    def describe(self) -> str:
+        return (f"the tunnel to {self.dest}" if self.dest
+                else " or ".join(self.labels) or "a tunnel")
+
+
 # Targets that can BE their own resolved id, carrying a world point instead of
 # a graph node.  Every place that has to ask "did this leg resolve to something
 # the graph planner cannot route to" asks it of this tuple, so adding a third
 # kind is one entry rather than a search for `isinstance(..., DoorTarget)`.
-POINT_TARGETS = (DoorTarget, StandTarget)
+POINT_TARGETS = (DoorTarget, StandTarget, TunnelTarget)
 
 
 @dataclass(frozen=True)
@@ -1216,10 +1267,19 @@ DOOR_PIVOT_DEGREES = 55.0
 # converging into it.
 DOOR_ALIGN_THROUGH_UNITS = 4.0
 
-# Playground graph keys, for door_entry_applies. Source of truth is
-# book_reset.PLAYGROUND_GRAPHS (display name -> key); kept local exactly as
-# task_missions.PLAYGROUND_GRAPHS does, so the driving path adds no import.
-PLAYGROUND_GRAPH_KEYS: frozenset[str] = frozenset({"ttc"})
+# Playground graph keys, for door_entry_applies. DERIVED from the extracted
+# world (``ttbot.world_index``, a stdlib-only leaf) rather than listed, exactly
+# as task_missions.PLAYGROUND_GRAPHS and book_reset.PLAYGROUND_GRAPHS now are
+# -- one rule, four tables, so a playground becomes known everywhere by being
+# extracted (docs/CROSS_TOONTOWN.md §2). The literal is the fallback for an
+# install with no data/world/, which is what this used to be outright.
+def _playground_graph_keys() -> frozenset[str]:
+    from ttbot import world_index
+
+    return world_index.playground_keys() or frozenset({"ttc"})
+
+
+PLAYGROUND_GRAPH_KEYS: frozenset[str] = _playground_graph_keys()
 
 
 def area_contradicts_graph(current_area, graph_name: str | None) -> str | None:
@@ -1618,6 +1678,12 @@ class Directive:
     jump: bool = False
 
 
+# The stand-in for "this zone has no hand graph".  Module-level and shared,
+# because it is immutable in practice (nothing ever adds a node to it) and
+# building one per call would allocate on the driving path.
+_EMPTY_GRAPH = nx.Graph(name="(no hand graph)")
+
+
 @dataclass
 class NavigationResources:
     """The graphs, planners and per-leg targets the live loop steers against.
@@ -1666,6 +1732,10 @@ class NavigationResources:
     follower_config: FieldFollowerConfig = field(
         default_factory=FieldFollowerConfig)
     _keepout_cache: dict = field(default_factory=dict)
+    # Zones this run has established have no hand graph -- see ``ensure_graph``.
+    # Remembered so the load is not retried (and the note not reprinted) on
+    # every mission swap through a zone the walk merely passes through.
+    ungraphed: set[str] = field(default_factory=set)
     # Entrances this run has already been swallowed by, per zone.  A door that
     # captured the toon once will capture it again from the same route -- live
     # 2026-08-08 the same nameless Loopy Lane door took the toon twice in
@@ -1687,13 +1757,85 @@ class NavigationResources:
         return True
 
     def graph_for(self, leg: Leg) -> nx.Graph:
-        return self.graphs[leg.graph_name]
+        """This leg's hand graph, or an EMPTY one when the zone has none.
+
+        Fourteen streets and six playgrounds have an extracted region and no
+        ``graphs.json`` entry, and a cross-hood walk crosses them
+        (docs/CROSS_TOONTOWN.md §4).  An empty graph is the honest stand-in
+        rather than None: every caller here asks it either ``node in
+        graph.nodes`` (False, correctly -- there is no such node) or
+        ``graph.nodes(data=True)`` (nothing to iterate).  Returning None would
+        turn each of those into an AttributeError at a different call site.
+
+        Such a leg is driven by the FLOW FIELD, which needs the region and not
+        the graph.  If the field cannot be built, ``plan_leg`` refuses with the
+        POINT_TARGETS message rather than falling back to a graph planner that
+        has nothing to plan on.
+        """
+        graph = self.graphs.get(leg.graph_name)
+        return _EMPTY_GRAPH if graph is None else graph
 
     def planner_for_leg(self, leg: Leg) -> GraphPlanner:
         return self.planners[leg.graph_name]
 
     def target_for(self, leg_index: int) -> Hashable:
         return self.targets[leg_index]
+
+    def ensure_graph(self, graphs_path, name: str, log=print) -> bool:
+        """Load ``name``'s hand graph, or record that the zone simply has none.
+
+        True when a graph (and its planner) are loaded.  **False is a normal
+        answer**: twenty of the thirty extracted zones have no ``graphs.json``
+        entry, and a cross-hood walk crosses them, so a leg planned in one is
+        driven on the flow field with ``graph_for`` handing back an empty graph
+        (docs/CROSS_TOONTOWN.md §4).
+
+        A zone with NEITHER a graph nor a region still raises, exactly as it
+        did: that is a mission naming a place this repo has never heard of, and
+        swallowing it would turn a clear "Unknown graph" into a leg that plans
+        nothing for a reason nobody can see.  ``--nav graph`` reaches the same
+        raise, because it has no region either way.
+
+        The planner is built BEFORE the graph is stored, as ``ensure_graphs``
+        always did: it validates the graph, and a graph left in ``graphs``
+        without its planner turns a clear routing error into a KeyError at the
+        first ``plan()``.
+        """
+        if name in self.graphs:
+            return True
+        if name in self.ungraphed:
+            return False
+        try:
+            graph = load_named_graph(graphs_path, name)
+        except (ValueError, OSError) as error:
+            if self.region_for(name) is None:
+                raise
+            self.ungraphed.add(name)
+            log(f"nav: {name} has no hand graph; driving it on the extracted "
+                f"world ({error})")
+            return False
+        self.planners[name] = GraphPlanner(graph)
+        self.graphs[name] = graph
+        return True
+
+    def region_for(self, name: str):
+        """The extracted walkable region for a zone key, or None."""
+        if self.mode != "model":
+            return None
+        if name not in self.regions:
+            from ttbot.navigation.world_region import load_region
+            self.regions[name] = load_region(name)
+        return self.regions[name]
+
+    def resolve_targets(self, mission) -> list:
+        """Every leg's target id, resolved against whatever graph it has.
+
+        ``graph_for``'s empty stand-in is what makes an ungraphed leg resolve
+        at all: a :class:`TunnelTarget` / :class:`DoorTarget` /
+        :class:`StandTarget` finds no node in it and answers with ITSELF,
+        carrying the extracted world point the field is seeded from.
+        """
+        return [leg.target.resolve(self.graph_for(leg)) for leg in mission.legs]
 
     def region_for_leg(self, leg: Leg):
         """The extracted walkable region for this leg's zone, or None.
@@ -1708,13 +1850,7 @@ class NavigationResources:
         loaded and still resolve the leg TARGETS -- only the goal point and the
         steering come from the model.
         """
-        if self.mode != "model":
-            return None
-        name = leg.graph_name
-        if name not in self.regions:
-            from ttbot.navigation.world_region import load_region
-            self.regions[name] = load_region(name)
-        return self.regions[name]
+        return self.region_for(leg.graph_name)
 
     def masked_region(self, region, hazards):
         """``region`` with hazard discs cut out of the walkable mask.
@@ -4866,13 +5002,10 @@ def main() -> None:
                               mode=getattr(args, "nav", "model"),
                               follower_config=follower_config)
     for name in sorted({leg.graph_name for leg in mission.legs}):
-        nav.graphs[name] = load_named_graph(args.graph, name)
-        nav.planners[name] = GraphPlanner(nav.graphs[name])
+        nav.ensure_graph(args.graph, name)
     # Resolve every leg target now so a bad mission fails before any key is
     # pressed (adjacent waypoints are looked up from the loaded graphs).
-    nav.targets = [
-        leg.target.resolve(nav.graphs[leg.graph_name]) for leg in mission.legs
-    ]
+    nav.targets = nav.resolve_targets(mission)
 
     # ===================== INTEGRATION SEAM =============================
     # navigate_mission.py is owned by the FSM/integration agent. Later
@@ -5165,7 +5298,7 @@ def main() -> None:
     visualizer = (
         None
         if args.no_visualization
-        else GraphVisualizer(nav.graphs[mission.legs[0].graph_name])
+        else GraphVisualizer(nav.graph_for(mission.legs[0]))
     )
     window_title = f"Mission: {mission.name}"
     controller = KeyController(enabled=not args.dry_run)
@@ -5599,20 +5732,13 @@ def main() -> None:
     # completion, acks it, and polls the next one. With no task it stays
     # dormant and the runner drives the static --mission exactly as before.
     def ensure_graphs(new_mission) -> None:
-        for name in {leg.graph_name for leg in new_mission.legs}:
-            if name not in nav.graphs:
-                graph = load_named_graph(args.graph, name)
-                # Build the planner FIRST: it validates the graph, and a graph
-                # left in `graphs` without its planner turns a clear routing
-                # error into a KeyError at the first plan() call.
-                nav.planners[name] = GraphPlanner(graph)
-                nav.graphs[name] = graph
+        for name in sorted({leg.graph_name for leg in new_mission.legs}):
+            nav.ensure_graph(args.graph, name)
 
     def planner_for(street_key: str):
-        if street_key not in nav.planners:
-            nav.graphs[street_key] = load_named_graph(args.graph, street_key)
-            nav.planners[street_key] = GraphPlanner(nav.graphs[street_key])
-        return nav.planners[street_key]
+        if nav.ensure_graph(args.graph, street_key):
+            return nav.planners[street_key]
+        raise ValueError(f"{street_key} has no hand graph to plan on")
 
     # ---- INIT survey + the START gate --------------------------------------
     # INIT answers "where am I / how healthy / what gags / what tasks" without
@@ -6284,15 +6410,12 @@ def main() -> None:
         # NEW legs against the OLD `targets` -- which is how a Silly Street task
         # silently walked the toon to Loopy Lane instead of refusing.
         ensure_graphs(new_mission)
-        new_targets = [
-            leg.target.resolve(nav.graphs[leg.graph_name])
-            for leg in new_mission.legs
-        ]
+        new_targets = nav.resolve_targets(new_mission)
         runner.load_mission(new_mission)
         nav.targets = new_targets
         nonlocal displayed_area_key
         if visualizer is not None:
-            visualizer.graph = nav.graphs[new_mission.legs[0].graph_name]
+            visualizer.graph = nav.graph_for(new_mission.legs[0])
             visualizer.refresh(recalculate_viewport=True)
             # load_mission re-seeded CurrentArea to the new leg 0; keep the
             # dashboard-follow tracker in step so it doesn't re-switch.
@@ -6421,13 +6544,17 @@ def main() -> None:
             return
         if key not in nav.graphs:
             try:
-                nav.graphs[key] = load_named_graph(args.graph, key)
-                nav.planners[key] = GraphPlanner(nav.graphs[key])
+                # False here is an EXTRACTED zone with no hand graph, which is
+                # a perfectly good thing to display: the map column draws the
+                # region and ignores the graph whenever `render` is handed one
+                # (dashboard's "The map column"), so an empty graph shows the
+                # right picture rather than no picture.
+                nav.ensure_graph(args.graph, key)
             except (KeyError, ValueError, OSError) as exc:
                 # Area names a graph we cannot load: keep the current display.
                 print(f"dashboard: cannot load area graph {key!r}: {exc!r}")
                 return
-        visualizer.graph = nav.graphs[key]
+        visualizer.graph = nav.graphs.get(key, _EMPTY_GRAPH)
         visualizer.refresh(recalculate_viewport=True)
         displayed_area_key = key
 

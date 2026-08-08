@@ -1494,8 +1494,8 @@ class FailurePathTests(unittest.TestCase):
         runner.state = "ACQUIRING"
         provider = StaticTaskProvider([task])
         dest = ResolvedDestination(
-            resolvable=True, target_kind=COG, street="altoavenue",
-            street_name="Alto Avenue", cog_spec=CogSpec(name="Cog"),
+            resolvable=True, target_kind=COG, street="nowherestreet",
+            street_name="Nowhere Street", cog_spec=CogSpec(name="Cog"),
         )
         ex = _make(runner, provider, resolve_map={task: dest})
         ex.pre_update((0.0, 0.0))

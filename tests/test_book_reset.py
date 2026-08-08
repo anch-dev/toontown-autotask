@@ -1927,9 +1927,12 @@ class TestThePlaygroundArbitratesTheStreet(unittest.TestCase):
         self.assertEqual(result.status, HandlerResult.DONE)
         self.assertEqual(handler.zone_verdict, DoorRecoveryHandler.TUNNEL)
         self.assertIn("Donald's Dock", result.reset_area)
-        # Ungraphed, so no key -- and that is what the loop's workable-area
-        # gate turns into "teleport out of here, then stand down".
-        self.assertIsNone(result.reset_graph)
+        # And it now HAS a key. Barnacle Boulevard is extracted, so the reading
+        # names a coordinate frame the bot can plan in and the run replans
+        # there instead of teleporting out and standing down
+        # (docs/CROSS_TOONTOWN.md §3). Before 2026-08-08 this was None, which
+        # is what the loop's workable-area gate turned into the escape.
+        self.assertEqual(result.reset_graph, "barnacleboulevard")
 
 
 # --------------------------------------------------------------------------

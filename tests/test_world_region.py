@@ -29,6 +29,24 @@ def interior_zones():
             if (load_region(k) or square_region()).kind == "interior"]
 
 
+def hood_zones():
+    """Playgrounds and streets -- everything a HOOD is made of.
+
+    ``outdoor_zones`` one category narrower, and for the same reason its
+    docstring gives.  A COG HQ COURTYARD and a MINIGAME HUB are not small
+    streets either: the game ships them as props over a terrain model with no
+    landmarks and no pond, and the four courtyards carry no ``linktunnel`` at
+    all (you enter from Oak Street / Polar Place / Pajama Place / the golf hub,
+    and the way back is whatever the courtyard itself provides).  So "every
+    zone carries its hazards" and "cutting them severs no tunnel" are questions
+    those zones cannot answer, not invariants they break.  They are extracted
+    anyway, because a toon can be standing in one -- FM-66 -- and everything
+    zone-generic still applies to them.
+    """
+    return [k for k in outdoor_zones()
+            if (load_region(k) or square_region()).kind in ("playground", "street")]
+
+
 class ContainsTests(unittest.TestCase):
     def test_inside_and_outside(self):
         region = square_region()
@@ -354,8 +372,14 @@ class ShippedZoneTests(unittest.TestCase):
         A building the game gives no name is a building with no NPC in it, so
         no VISIT, DELIVER or COMPLETE card can ever send the toon there.  An
         unnamed door WITH an NPC would be a task the bot could not route.
+
+        Goofy Speedway's kart shop is the one exception in the game and is
+        excluded by name -- ``tests.test_building_names.KART_SHOP`` has the
+        measurement and the reason it is not given one.
         """
         for key in available_zones():
+            if key == "goofyspeedway":
+                continue
             region = load_region(key)
             for door in region.doors:
                 if not door.building:
@@ -379,7 +403,7 @@ class HazardPropTests(unittest.TestCase):
             self.skipTest("no data/world (run tools.extract_world)")
 
     def test_every_zone_carries_its_hazards(self):
-        for key in outdoor_zones():
+        for key in hood_zones():
             region = load_region(key)
             self.assertTrue(region.hazards, f"{key} extracted no hazards")
 
@@ -465,7 +489,7 @@ class HazardPropTests(unittest.TestCase):
 
     def test_cutting_every_hazard_severs_nothing(self):
         from ttbot.navigation.field_planner import FlowField
-        for key in outdoor_zones():
+        for key in hood_zones():
             region = load_region(key)
             masked = region.with_keepout(
                 [(h.x, h.y, h.r) for h in region.hazards])

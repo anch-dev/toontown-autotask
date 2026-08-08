@@ -41,6 +41,11 @@ from ttbot.mission.task_missions import (
 )
 from ttbot.tasks.task_resolver import COG, DOOR, NONE, CogSpec, ResolvedDestination
 from ttbot.tasks import task_vocab as vocab
+
+
+def _graphed_keys() -> frozenset:
+    """Keys graphs.json actually holds -- a strict subset of the world's."""
+    return frozenset(json.loads(Path(GRAPHS_JSON).read_text()))
 # --- synthetic graphs.json fixtures ----------------------------------------
 # Real graphs.json cannot express the shapes the refusals are about (a
 # one-tunnel street, an ungraphed neighbour), so build them.
@@ -375,7 +380,12 @@ class ShuttleLabelTests(unittest.TestCase):
     """
 
     def test_every_graphed_street_yields_two_shuttle_labels(self) -> None:
-        for street in sorted(supported_streets()):
+        # GRAPHED, which since docs/CROSS_TOONTOWN.md §3 is a strict subset of
+        # ``supported_streets`` -- a street known only to the extracted world
+        # is routable (a DOOR leg is driven on the field) and has no shuttle,
+        # because a patrol's ends are waypoints BESIDE the tunnels and only a
+        # hand graph has those.
+        for street in sorted(supported_streets() & _graphed_keys()):
             labels = shuttle_labels(street)
             self.assertEqual(len(labels), 2, street)
 
@@ -389,7 +399,7 @@ class ShuttleLabelTests(unittest.TestCase):
             self.assertEqual(shuttle_labels(street), expected, street)
 
     def test_labels_resolve_to_real_waypoints_on_their_own_graph(self) -> None:
-        for street in sorted(supported_streets()):
+        for street in sorted(supported_streets() & _graphed_keys()):
             graph = load_graph(GRAPHS_JSON, street)
             nodes = [
                 AdjacentTarget(label).resolve(graph)
@@ -419,14 +429,24 @@ class StreetPlaygroundDerivationTests(unittest.TestCase):
     """The street -> playground map is read off the playground graphs."""
 
     def test_ttc_streets_are_discovered_from_its_tunnel_labels(self) -> None:
-        self.assertEqual(
-            street_playgrounds(),
-            {"loopylane": "ttc", "sillystreet": "ttc", "punchlineplace": "ttc"},
-        )
+        attached = street_playgrounds()
+        for street in ("loopylane", "sillystreet", "punchlineplace"):
+            self.assertEqual(attached.get(street), "ttc", street)
 
-    def test_a_tunnel_to_an_ungraphed_area_is_not_supported(self) -> None:
-        """ttc labels a goofyspeedway tunnel, but there is no such graph."""
-        self.assertNotIn("goofyspeedway", supported_streets())
+    def test_a_hub_hangs_off_its_playground_too(self) -> None:
+        """Goofy Speedway is one tunnel from Toontown Central.
+
+        It used to be excluded, because it had no graph and an approach leg
+        there could be planned and not driven. It is extracted now, so it can
+        be driven -- and that is the whole of FM-66, where a toon stranded in
+        Goofy Speedway had nothing in the bot able to get it out.
+        """
+        self.assertEqual(street_playgrounds().get("goofyspeedway"), "ttc")
+        self.assertIn("goofyspeedway", supported_streets())
+
+    def test_a_zone_neither_graphed_nor_extracted_is_not_supported(self) -> None:
+        self.assertNotIn("nowhere", supported_streets())
+        self.assertNotIn("sellbothq", street_playgrounds())
 
     def test_a_newly_graphed_street_needs_no_code_change(self) -> None:
         with _graphs_file({
@@ -436,7 +456,9 @@ class StreetPlaygroundDerivationTests(unittest.TestCase):
                 [(0, 1), (1, 2), (2, 3)],
             ),
         }) as path:
-            self.assertEqual(supported_streets(path), {"newstreet"})
+            # The extracted world contributes the rest of the game, so this
+            # states what the GRAPH adds rather than the whole set.
+            self.assertIn("newstreet", supported_streets(path))
             self.assertEqual(shuttle_labels("newstreet", path), ("far", "ttc"))
 
 
@@ -449,13 +471,28 @@ class RefusalTests(unittest.TestCase):
 
     def test_unsupported_street_is_refused(self) -> None:
         dest = ResolvedDestination(
-            resolvable=True, target_kind=COG, street="altoavenue",
-            street_name="Alto Avenue", cog_spec=CogSpec(name="Cog"),
+            resolvable=True, target_kind=COG, street="nowherestreet",
+            street_name="Nowhere Street", cog_spec=CogSpec(name="Cog"),
         )
         with self.assertRaises(UnsupportedTaskError) as cm:
             build_task_mission(dest, start_on_street=False)
-        self.assertIn("Alto Avenue", str(cm.exception))
+        self.assertIn("Nowhere Street", str(cm.exception))
         self.assertIn("not graphed", str(cm.exception))
+
+    def test_a_cog_hunt_on_an_extracted_but_ungraphed_street_is_refused(self):
+        """Routable is not the same as PATROLLABLE.
+
+        Alto Avenue has an extracted region, so a VISIT there is driven on the
+        field -- but a cog patrol shuttles between waypoints BESIDE the two
+        tunnels and only a hand graph has those, so it refuses by name.
+        """
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=COG, street="baritoneboulevard",
+            street_name="Baritone Boulevard", cog_spec=CogSpec(name="Cog"),
+        )
+        with self.assertRaises(UnsupportedTaskError) as cm:
+            build_task_mission(dest, start_on_street=False)
+        self.assertIn("patrol", str(cm.exception))
 
     def test_visit_on_silly_street_routes_through_its_own_tunnel(self) -> None:
         dest = ResolvedDestination(
@@ -466,7 +503,7 @@ class RefusalTests(unittest.TestCase):
         plan = build_task_mission(dest, start_on_street=False)
         approach, door = plan.mission.legs
         self.assertEqual(approach.graph_name, "ttc")
-        self.assertEqual(approach.target.label, "sillystreet")
+        self.assertEqual(approach.target.dest, "sillystreet")
         self.assertEqual(door.graph_name, "sillystreet")
 
     def test_cog_hunt_on_a_one_tunnel_street_is_refused(self) -> None:
@@ -566,7 +603,7 @@ class CurrentGraphApproachTests(unittest.TestCase):
         self.assertEqual(legs[0].graph_name, "sillystreet")
         self.assertTrue(legs[0].drive_through)
         self.assertEqual(legs[1].graph_name, "ttc")
-        self.assertEqual(legs[1].target.label, "loopylane")
+        self.assertEqual(legs[1].target.dest, "loopylane")
         # The cycle must still start at the first shuttle leg, not the prefix.
         self.assertEqual(plan.mission.cycle_from, 2)
 
@@ -1140,8 +1177,16 @@ class AreaIsWorkableTests(unittest.TestCase):
         self.assertFalse(tm.area_is_workable(None))
         self.assertFalse(tm.area_is_workable(""))
 
-    def test_a_zone_with_no_graph_is_not(self) -> None:
-        self.assertFalse(tm.area_is_workable("goofyspeedway"))
+    def test_a_zone_with_no_way_out_is_not(self) -> None:
+        """A Cog HQ courtyard is a one-way door.
+
+        You enter one from Oak Street / Polar Place / Pajama Place / the golf
+        hub and the game ships no outbound ``linktunnel`` at all, so a toon in
+        one cannot walk anywhere -- which is exactly what "the run cannot
+        continue from here" means.
+        """
+        self.assertFalse(tm.area_is_workable("sellbothq"))
+        self.assertFalse(tm.area_is_workable("nowhere"))
 
     def test_a_graphed_street_with_no_playground_tunnel_is_not(self) -> None:
         # Graphed is not the same question. Built on a temp graphs.json so it
@@ -1161,3 +1206,125 @@ class AreaIsWorkableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CrossHoodWalkTests(unittest.TestCase):
+    """Walking from one hood to another, docs/CROSS_TOONTOWN.md §4.
+
+    ``_prefix``'s fifth case used to raise *"no route between playgrounds
+    yet"*.  It is now a breadth-first walk over the game's own tunnel graph,
+    emitting the SAME playground -> tunnel leg the bot already drives, once per
+    zone crossed.
+    """
+
+    def _cog_dest(self, street="loopylane", name="Loopy Lane"):
+        return ResolvedDestination(
+            resolvable=True, target_kind=COG, street=street, street_name=name,
+            cog_spec=CogSpec(name="Cog", count=2),
+        )
+
+    def test_a_toon_in_another_hood_is_walked_home(self) -> None:
+        """Barnacle Boulevard's far tunnel comes out on Punchline Place, so
+        the route does NOT detour through Donald's Dock: the search is minimal
+        in TUNNEL CROSSINGS, and each one is a loading screen plus the length
+        of a street past every cog on it."""
+        plan = build_task_mission(self._cog_dest(),
+                                  current_graph="barnacleboulevard")
+        prefix = plan.mission.legs[:plan.mission.cycle_from]
+        self.assertEqual(
+            [(leg.graph_name, leg.target.dest) for leg in prefix],
+            [("barnacleboulevard", "punchlineplace"),
+             ("punchlineplace", "ttc"),
+             ("ttc", "loopylane")],
+        )
+
+    def test_every_leg_plans_in_the_zone_it_runs_in(self) -> None:
+        """The whole reason a sibling street walks back out first."""
+        plan = build_task_mission(self._cog_dest(),
+                                  current_graph="lullabylane")
+        prefix = plan.mission.legs[:plan.mission.cycle_from]
+        for leg, nxt in zip(prefix, prefix[1:]):
+            self.assertEqual(leg.target.dest, nxt.graph_name)
+
+    def test_the_first_hop_off_a_street_offers_the_book_teleport(self) -> None:
+        """Only when the first hop IS the toon's own playground: Pajama Place
+        has one other tunnel and it goes to Cashbot HQ, so the walk starts by
+        going home -- which the book does in one click."""
+        plan = build_task_mission(self._cog_dest(),
+                                  current_graph="pajamaplace")
+        first = plan.mission.legs[0]
+        self.assertEqual(first.graph_name, "pajamaplace")
+        self.assertEqual(first.teleport_to, "donaldsdreamland")
+
+    def test_a_hop_that_is_not_the_way_home_is_walked(self) -> None:
+        """Lullaby Lane's other tunnel goes to Tenor Terrace, which is the way
+        to Toontown Central -- the playground is the wrong direction."""
+        plan = build_task_mission(self._cog_dest(),
+                                  current_graph="lullabylane")
+        first = plan.mission.legs[0]
+        self.assertEqual(first.target.dest, "tenorterrace")
+        self.assertIsNone(first.teleport_to)
+
+    def test_a_hub_is_walked_out_of_rather_than_teleported(self) -> None:
+        """FM-66: Back to Playground could not get a toon out of Goofy
+        Speedway -- it detoured through the estate and came back."""
+        legs = tm._cross_hood_legs("goofyspeedway", "loopylane")
+        self.assertIsNone(legs[0].teleport_to)
+        self.assertEqual(legs[0].graph_name, "goofyspeedway")
+
+    def test_avoidance_follows_the_zone_the_leg_runs_in(self) -> None:
+        for leg in tm._cross_hood_legs("barnacleboulevard", "loopylane"):
+            self.assertEqual(leg.avoidance,
+                             leg.graph_name not in tm.PLAYGROUND_GRAPHS,
+                             leg.graph_name)
+
+    def test_a_zone_with_no_way_out_refuses_and_says_so(self) -> None:
+        with self.assertRaises(UnsupportedTaskError) as cm:
+            tm._cross_hood_legs("sellbothq", "ttc")
+        self.assertIn("no walking route", str(cm.exception))
+        self.assertIn("no tunnel out", str(cm.exception))
+
+    def test_a_playground_door_in_another_hood_gets_the_walk(self) -> None:
+        """A playground DOOR needs no tunnel leg once the toon is IN that
+        playground -- but it does need to get there."""
+        dest = ResolvedDestination(
+            resolvable=True, target_kind=DOOR, street="ttc",
+            street_name="Toontown Central", door_node=11, building="Toon HQ",
+        )
+        plan = build_task_mission(dest, current_graph="seaweedstreet")
+        self.assertEqual(
+            [leg.graph_name for leg in plan.mission.legs],
+            ["seaweedstreet", "donaldsdock", "barnacleboulevard",
+             "punchlineplace", "ttc"],
+        )
+        self.assertEqual(plan.mission.legs[0].teleport_to, "donaldsdock")
+        self.assertIsInstance(plan.mission.legs[-1].target, DoorTarget)
+
+
+class TunnelTargetTests(unittest.TestCase):
+    """Two sources, graph first -- ``_door_target``'s rule for a tunnel."""
+
+    def test_a_graphed_tunnel_resolves_to_the_same_node_as_before(self) -> None:
+        for street, expected in (("sillystreet", 34), ("loopylane", 0)):
+            graph = load_graph(GRAPHS_JSON, street)
+            leg = _return_leg(street, "ttc")
+            self.assertEqual(leg.target.resolve(graph), expected, street)
+
+    def test_an_ungraphed_tunnel_resolves_to_its_extracted_mouth(self) -> None:
+        target = tm._tunnel_target("barnacleboulevard", "donaldsdock")
+        resolved = target.resolve(nav_mission._EMPTY_GRAPH)
+        self.assertIs(resolved, target)
+        self.assertIsNotNone(target.point)
+
+    def test_the_extraction_supplies_the_label_the_guess_would_miss(self) -> None:
+        """Alto Avenue calls its Minnie's tunnel ``mml`` and its LOOPY LANE
+        one ``ttc`` -- so guessing ``<dest>``/``<dest>-tunnel`` would miss the
+        first and land on the wrong tunnel for the second."""
+        target = tm._tunnel_target("altoavenue", "minniesmelodyland")
+        self.assertEqual(target.labels[0], "mml")
+
+    def test_a_tunnel_neither_source_knows_refuses_with_a_reason(self) -> None:
+        target = tm._tunnel_target("nowhere", "nowhereelse")
+        with self.assertRaises(ValueError) as cm:
+            target.resolve(nav_mission._EMPTY_GRAPH)
+        self.assertIn("nowhereelse", str(cm.exception))

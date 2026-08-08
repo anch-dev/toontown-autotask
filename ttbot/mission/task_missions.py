@@ -8,13 +8,28 @@ loads into the runner, plus the metadata the executor needs to drive the task
 to completion (door node for the visit-then-exit dance, defeat count + homing
 spec for a cog hunt).
 
-Routing is limited by what ``graphs.json`` holds: a street is supported when it
-is graphed AND a graphed playground has a tunnel node labelled with its key.
-That is read off the graphs (:func:`street_playgrounds`), not hand-listed, so
-graphing a new street makes it routable with no code change here.  Every other
-street is refused with a clear reason, surfaced on the dashboard.  The
-playground approach is a single playground -> tunnel leg; with only ttc graphed
-there is still no inter-playground router.
+Routing reads TWO sources and neither is hand-listed here.  A street is
+supported when it hangs off a playground -- which ``graphs.json`` records as a
+tunnel node labelled with the street's key, and which the extracted world
+derives from the game's own DNA for the twenty-four zones no graph covers
+(:func:`street_playgrounds`).  So graphing a street, or merely extracting one,
+makes it routable with no code change here; anything neither source knows is
+refused with a clear reason, surfaced on the dashboard.
+
+**Transport between hoods is WALKING** (docs/CROSS_TOONTOWN.md).  Toontown is
+one connected walking graph and the DNA names every tunnel, so the fifth case
+of :func:`_prefix` -- the toon is in another hood -- is a breadth-first search
+over that graph (:func:`_cross_hood_legs`) emitting the SAME playground ->
+tunnel leg the bot has always driven, once per zone crossed.  Nothing about
+steering, the flow field, the gap planner or the door guard changes; every leg
+still plans in the coordinate frame it runs in.  A zone with an extracted
+region and no hand graph is driven on the field, with the leg aimed at the
+extracted tunnel mouth (:class:`~navigate_mission.TunnelTarget`).
+
+Two things a route still cannot do: a COG PATROL needs a hand graph, because
+its ends are the waypoints BESIDE the two tunnels and only a graph has those;
+and a COG HQ COURTYARD is a one-way door, since the game ships no outbound
+tunnel from any of the four.
 
 Leg shapes
 ----------
@@ -100,23 +115,36 @@ from ttbot.navigation.graph_io import (
 )
 from ttbot.mission.navigate_mission import (
     AdjacentTarget,
-    AnyLabelTarget,
     DoorTarget,
     HomeTarget,
     LabelTarget,
     Leg,
     Mission,
     StandTarget,
+    TunnelTarget,
 )
 from ttbot.tasks import task_resolver as tr
 GRAPHS_JSON = tr.GRAPHS_JSON
 
-# Playground graphs. A DOOR target on one of these (Toon HQ, and the gag shop
-# once it is graphed) is reached WITHOUT a tunnel leg -- the toon is already
-# standing in the playground, so the mission is the single door leg. Source of
-# truth for the name->key mapping is book_reset.PLAYGROUND_GRAPHS; this is the
-# set of its values, kept local so task_missions stays import-light.
-PLAYGROUND_GRAPHS: frozenset[str] = frozenset({"ttc"})
+# Playground graphs. A DOOR target on one of these (Toon HQ, the gag shop) is
+# reached WITHOUT a tunnel leg -- the toon is already standing in the
+# playground, so the mission is the single door leg.
+#
+# DERIVED from the extracted world rather than listed (docs/CROSS_TOONTOWN.md
+# §2): ``ttbot.world_index`` reads the ``kind`` and ``name`` every extracted
+# zone carries, so a playground becomes routable by being extracted and there
+# is no table here to forget. The literal below is the fallback for an install
+# with no ``data/world/`` -- exactly what this constant used to be.
+_DEFAULT_PLAYGROUND_GRAPHS = frozenset({"ttc"})
+
+
+def _playground_graphs() -> frozenset[str]:
+    from ttbot import world_index
+
+    return world_index.playground_keys() or _DEFAULT_PLAYGROUND_GRAPHS
+
+
+PLAYGROUND_GRAPHS: frozenset[str] = _playground_graphs()
 
 # How close an indoor leg must get before it calls itself arrived. PathFollower
 # defaults to 7.0, which is calibrated for streets; the graphed interiors are
@@ -161,28 +189,42 @@ def _tunnel_labels(entry: dict[str, Any]) -> list[str]:
 
 
 def street_playgrounds(graphs_path: Path | str = GRAPHS_JSON) -> dict[str, str]:
-    """street key -> playground key, read off the graphed playgrounds.
+    """street key -> playground key: everything that hangs off a playground.
 
-    A playground graph labels each of its tunnel nodes with the graph key of the
-    street behind it, so graphs.json already records which streets hang off a
-    playground; graphing a new one makes it routable with no table to edit here.
-    Needed in both directions: to pick the tunnel leg INTO a street, and to walk
-    a toon standing on the WRONG street back out to the playground first.
+    **Two sources, graph first** (docs/CROSS_TOONTOWN.md §3).  A playground
+    graph labels each of its tunnel nodes with the graph key of the street
+    behind it, so graphs.json already records the attachment for the six zones
+    it covers; the extracted world records the same fact for all thirty, and
+    derives it from the DNA (``tunnel.dest_key``) instead of from a hand label.
+    The graph answers first because its labels are what a leg TARGET is
+    resolved against and they are inconsistent by history -- Silly Street calls
+    the way home ``ttc`` and Loopy Lane calls the same tunnel ``ttc-tunnel``,
+    and Alto Avenue calls its LOOPY LANE tunnel ``ttc``.
 
-    A tunnel to something not graphed (ttc's ``goofyspeedway``) is skipped -- an
-    approach leg there could be planned but not driven.
+    Needed in both directions: to pick the tunnel leg INTO a street, and to
+    walk a toon standing on the WRONG street back out to the playground first.
+
+    A HUB counts as a street here, deliberately: Goofy Speedway and the golf
+    hub hang off a playground by exactly one tunnel and the only question this
+    answers is "which way is home".  Goofy Speedway is where FM-66 stranded a
+    toon with nothing in the bot able to get it out, and it is now one leg.
     """
     graphs = _load_graphs(graphs_path)
-    return {
+    out = {
         street: playground
         for playground in sorted(PLAYGROUND_GRAPHS)
         for street in _tunnel_labels(graphs.get(playground, {}))
         if street in graphs and street not in PLAYGROUND_GRAPHS
     }
+    from ttbot import world_index
+
+    for street, playground in world_index.parent_playgrounds().items():
+        out.setdefault(street, playground)
+    return out
 
 
 def supported_streets(graphs_path: Path | str = GRAPHS_JSON) -> frozenset[str]:
-    """Streets a mission can actually route to (graphed + a playground tunnel)."""
+    """Streets a mission can route to (graphed, or extracted and attached)."""
     return frozenset(street_playgrounds(graphs_path))
 
 
@@ -286,7 +328,17 @@ def area_is_workable(
         return False
     if graph_key in PLAYGROUND_GRAPHS:
         return True
-    return graph_key in supported_streets(graphs_path)
+    if graph_key in supported_streets(graphs_path):
+        return True
+    # Neither graphed nor hanging directly off a playground -- but the walking
+    # graph may still get out of it in several hops, which is the whole of §4.
+    # A COG HQ COURTYARD is where this says False and means it: you enter one
+    # from Oak Street / Polar Place / Pajama Place / the golf hub and the game
+    # ships no outbound tunnel, so a toon in one cannot walk anywhere.
+    from ttbot import world_index
+
+    return any(world_index.route(graph_key, playground) is not None
+               for playground in sorted(PLAYGROUND_GRAPHS))
 
 
 def shuttle_labels(
@@ -324,13 +376,46 @@ def _playground_of(
     return street_playgrounds(graphs_path).get(graph)
 
 
+def _tunnel_target(zone: str, dest: str,
+                   extra_labels: Sequence[str] = ()) -> "TunnelTarget":
+    """Aim at the tunnel out of ``zone`` that comes out in ``dest``.
+
+    TWO SOURCES, graph first, exactly as a door has (:func:`_door_target`).
+    The labels are tried against the hand graph and the winning NODE is what
+    the leg drives to, so every tunnel leg the bot already drives is unchanged
+    to the node id; only a zone the graph never recorded falls through to the
+    extracted approach point, which the flow field is seeded from.
+
+    The FIRST label is the extraction's own -- inherited by position from the
+    nearest hand-graphed tunnel node, i.e. that exact tunnel's real name where
+    one exists.  That matters more than it sounds: the historical guesses
+    (``dest`` and ``dest-tunnel``) miss on three of the six graphed streets,
+    and on Alto Avenue the guess ``ttc`` would land on the wrong tunnel
+    entirely -- its graph labels the LOOPY LANE tunnel ``ttc``.  Asking the
+    extraction first means the label and the geometry describe the same hole
+    in the ground.
+    """
+    from ttbot import world_index
+
+    place = world_index.zone(zone)
+    tunnel = place.tunnel_to(dest) if place is not None else None
+    labels = [tunnel.label] if tunnel is not None and tunnel.label else []
+    labels += [dest, f"{dest}-tunnel", *extra_labels]
+    return TunnelTarget(
+        labels=tuple(dict.fromkeys(label for label in labels if label)),
+        point=tunnel.approach if tunnel is not None else None,
+        dest=dest,
+    )
+
+
 # The playground approach leg, generalised from ``loopylane_loop``: drive from
 # the playground into the target street's tunnel (avoidance off -- the
 # playground has no cogs and toon nametags false-positive the detector).  The
 # playground graph labels each tunnel node with the street's graph key, so the
 # street key doubles as the label to steer at.
 def _playground_leg(street: str, graphs_path: Path | str = GRAPHS_JSON) -> Leg:
-    return Leg(_playground_of(street, graphs_path) or "ttc", LabelTarget(street),
+    playground = _playground_of(street, graphs_path) or "ttc"
+    return Leg(playground, _tunnel_target(playground, street),
                drive_through=True, avoidance=False)
 
 
@@ -348,11 +433,91 @@ def _return_leg(street: str, playground: str) -> Leg:
     It remains a walkable leg, and is driven as one whenever no book-reset
     handler is registered (``--no-watchdogs``): the target is still the tunnel
     home.  The label is ambiguous by history -- Silly Street calls the tunnel
-    ``ttc``, Loopy Lane ``ttc-tunnel`` -- so ask for either (AnyLabelTarget).
+    ``ttc``, Loopy Lane ``ttc-tunnel`` -- so :func:`_tunnel_target` asks for
+    every spelling and falls back to the extracted mouth.
     Avoidance is on: this leg runs on a street, where cogs live.
+
+    **The shortcut is offered from a STREET and nowhere else.**  Goofy Speedway
+    and the golf hub hang off a playground by one tunnel exactly as a street
+    does, and the button does not work there: FM-66 is a toon stranded in Goofy
+    Speedway, where *Back to Playground* detoured through the estate and came
+    back to the zone it had fled.  Walking out is the whole answer for those
+    two, so the hint is simply not given and the leg is driven on foot.
     """
-    return Leg(street, AnyLabelTarget((playground, f"{playground}-tunnel")),
-               drive_through=True, avoidance=True, teleport_to=playground)
+    return Leg(street, _tunnel_target(street, playground),
+               drive_through=True, avoidance=True,
+               teleport_to=playground if _is_street(street) else None)
+
+
+def _is_street(key: str) -> bool:
+    """Is ``key`` one of a playground's STREETS (rather than a hub)?
+
+    Unknown counts as a street, so every zone the extraction has not covered
+    behaves exactly as it did before it covered the rest of the game.
+    """
+    from ttbot import world_index
+
+    place = world_index.zone(key)
+    return place is None or place.kind not in world_index.HUB_KINDS
+
+
+def _crossing_leg(zone: str, dest: str,
+                  graphs_path: Path | str = GRAPHS_JSON) -> Leg:
+    """One hop of a cross-hood walk: through ``zone`` and into ``dest``.
+
+    The same leg the bot has always driven to reach a street, with the target
+    read off the game's own tunnel table instead of a hand label.  Avoidance
+    follows the zone it runs IN, not where it is going: a playground has no
+    cogs and its toon nametags false-positive the detector, a street has cogs.
+    """
+    return Leg(zone, _tunnel_target(zone, dest), drive_through=True,
+               avoidance=zone not in PLAYGROUND_GRAPHS)
+
+
+def _cross_hood_legs(
+    start: str, goal: str, graphs_path: Path | str = GRAPHS_JSON,
+) -> tuple[Leg, ...]:
+    """Walk from ``start`` to ``goal`` across hoods, one leg per zone crossed.
+
+    **Transport is WALKING** (docs/CROSS_TOONTOWN.md).  Toontown is one
+    connected walking graph -- the DNA names every tunnel -- so a route between
+    hoods is not a new kind of travel, it is the ordinary playground->tunnel
+    leg the bot drives today, applied more times.  Nothing about steering,
+    the flow field, the gap planner or the door guard changes.
+
+    Two properties are load-bearing and both are already true of every other
+    prefix here:
+
+    * **Every leg plans in its own zone.**  That is why a toon on a sibling
+      street walks back out through its tunnel before anything else is
+      planned; a cross-hood route is the same rule applied five times over.
+    * **A route that cannot be made REFUSES rather than guessing.**
+      :func:`world_index.route` drops any hop into a zone nothing has
+      extracted, so a truncated route is impossible; what it can still return
+      is None, and that says which end it could not reach.
+
+    The first hop is the book's ``Back to Playground`` where it can be: a toon
+    on a street of its own hood is one click from that hood's playground, and
+    the walk to the tunnel is pure overhead (see :func:`_return_leg`).  A Cog
+    HQ courtyard is the one place with no route out at all -- the game ships
+    no outbound tunnel -- and that surfaces here as the refusal.
+    """
+    from ttbot import world_index
+
+    path = world_index.route(start, goal)
+    if path is None:
+        raise UnsupportedTaskError(
+            f"no walking route from {world_index.display_name(start) or start}"
+            f" to {world_index.display_name(goal) or goal}"
+            f" ({world_index.unreachable_reason(start, goal)})")
+    legs: list[Leg] = []
+    for zone, dest in zip(path, path[1:]):
+        home = _playground_of(zone, graphs_path)
+        if home == dest and zone != dest:
+            legs.append(_return_leg(zone, dest))
+        else:
+            legs.append(_crossing_leg(zone, dest, graphs_path))
+    return tuple(legs)
 
 
 # ---------------------------------------------------------------------------
@@ -719,11 +884,16 @@ def _prefix(
     is derived from it and ``start_on_street`` is ignored; when it is None the
     old ``start_on_street`` guess stands.
 
-    Four cases, and the third is the one this exists for: a toon on a SIBLING
+    Five cases, and the third is the one this exists for: a toon on a SIBLING
     street (on Silly Street with a Loopy Lane cog task) used to get the bare
     playground leg, which planned ttc-graph routes against Silly Street
     coordinates and drove off the graph.  It now walks back out the tunnel
     first, so every leg runs in the coordinate frame it was planned in.
+
+    The fifth -- the toon is in a DIFFERENT HOOD -- used to raise outright.
+    It is now a walk over the game's own tunnel graph
+    (:func:`_cross_hood_legs`), which is the same rule as the third applied as
+    many times as it takes.
     """
     if current_graph is None:
         return () if start_on_street else (_playground_leg(street, graphs_path),)
@@ -738,11 +908,28 @@ def _prefix(
         # playground (the pre-existing behaviour) rather than refuse outright.
         return (_playground_leg(street, graphs_path),)
     if home != playground:
-        raise UnsupportedTaskError(
-            f"toon is in {home} but the task is in {playground}"
-            " (no route between playgrounds yet)"
-        )
+        return _cross_hood_legs(current_graph, street, graphs_path)
     return (_return_leg(current_graph, home), _playground_leg(street, graphs_path))
+
+
+def _approach_legs(
+    zone: str, current_graph: str | None,
+    graphs_path: Path | str = GRAPHS_JSON,
+) -> tuple[Leg, ...]:
+    """Get the toon into ``zone`` itself, for a target that IS in a playground.
+
+    A playground DOOR (Toon HQ, the gag shop) and a fishing DOCK are both
+    "walk into this playground and then a few units more", so neither needs a
+    tunnel leg once the toon is standing in the right one.  Both used to
+    handle only the one case they could: the toon out on a street of that
+    same playground.  A toon in another hood got no approach at all and the
+    mission was planned in a frame it was not standing in.
+    """
+    if current_graph is None or current_graph == zone:
+        return ()
+    if _playground_of(current_graph, graphs_path) == zone:
+        return (_return_leg(current_graph, zone),)
+    return _cross_hood_legs(current_graph, zone, graphs_path)
 
 
 def _refuse_unverified_cast() -> None:
@@ -817,10 +1004,7 @@ def build_task_mission(
         # A toon out on a street still has to get back into the playground
         # before a playground door leg means anything -- by the book where it
         # can (see _return_leg), on foot otherwise.
-        approach: tuple[Leg, ...] = ()
-        if current_graph is not None and current_graph != street:
-            if _playground_of(current_graph, graphs_path) == street:
-                approach = (_return_leg(current_graph, street),)
+        approach = _approach_legs(street, current_graph, graphs_path)
         mission = Mission(
             name=f"task-visit-{dest.door_node or dest.building}",
             legs=approach + (
@@ -860,10 +1044,7 @@ def build_task_mission(
             raise UnsupportedTaskError(
                 "fishing task resolved without a dock and a fisherman"
             )
-        approach: tuple[Leg, ...] = ()
-        if current_graph is not None and current_graph != street:
-            if _playground_of(current_graph, graphs_path) == street:
-                approach = (_return_leg(current_graph, street),)
+        approach = _approach_legs(street, current_graph, graphs_path)
         mission = Mission(
             name=f"task-fish-{dock}",
             legs=approach + (

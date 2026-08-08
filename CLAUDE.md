@@ -818,22 +818,70 @@ Perception → planning → keys, one tick at a time:
   door guard in `steer_leg` and the visualizer all reach for
   `nav.graphs[leg.graph_name]`, so an interior with a region and no graph
   cannot be routed yet.
-  **A second playground is a `ZONES` entry and a re-run** — `donaldsdock` is
-  extracted and passes every zone-generic test, all 5 doors named. Nothing
-  routes there: `street_playgrounds`/`supported_streets` still read
-  `graphs.json` and there is no inter-playground router, so
-  `build_task_mission` refuses it by name. **ALL SIX playgrounds are extracted
-  as of 2026-08-08** (`daisygardens`, `minniesmelodyland`, `thebrrrgh`,
-  `donaldsdreamland` joined them) and it was four list entries, for the POND:
-  every one ships four to eight `fishing_spot*` boards and an
-  `npc_fisherman_origin_0`, which is all a fishing task needs, and a fishing
-  card names no place — so the data is ready ahead of the transport. Still
-  unrouted for the same reason, and two things want a look before anyone
-  drives them: **Minnie's Melodyland's pond is off the region** (all seven
-  boards 0.74-0.75 units outside, the fisherman 1.13; every other playground's
-  are inside), and `evaluate_field_nav` arrives 21/21 / 15/16 / 18/21 / 16/21
-  with the failures all Toon HQ and Pet Shop approaches, the same shape as
-  Donald's Dock's.
+  **THE WHOLE GAME IS EXTRACTED AND ROUTABLE, AND NONE OF IT HAS BEEN DRIVEN**
+  (2026-08-08, docs/CROSS_TOONTOWN.md). Thirty outdoor zones: all 7 playgrounds,
+  all 17 streets, Goofy Speedway, Acorn Acres, the golf hub and the four Cog HQ
+  courtyards. **Transport between hoods is WALKING** — Toontown is one connected
+  walking graph, the DNA names every tunnel, and a cross-hood route is the same
+  playground→tunnel leg the bot already drove, once per zone crossed. Nothing in
+  the navigation stack changed.
+  Four things carry it. **§0 was a one-line parse bug that blocked everything**:
+  TTR's XML converter omits an attribute whose value is ZERO, so four street
+  DNAs — including Tenor Terrace, the only way into Donald's Dreamland — died on
+  `int(sp.get("id"))`; `ttr_dna._num` defaults them, as `_xyz` and `_heading`
+  always did. **`ttbot/world_index.py` is the one rule the four
+  "the playground is TTC" tables now derive from** — a stdlib-only leaf that
+  reads `data/world/*.json` as an index (key, human NAME, kind, and every tunnel
+  with the key of the zone on the other side) rather than as geometry; the
+  display name is written by `extract_world` and must be the `task_vocab`
+  spelling verbatim, because that is the closed vocabulary the book's location
+  box is matched against, so read the other way this IS the book's name→key map.
+  **`street_playgrounds` takes two sources, graph first** — the hand labels are
+  what a leg TARGET resolves against and they are inconsistent by history, so
+  the extraction only fills in the twenty-four zones no graph covers; a HUB
+  counts as a street here, which is the whole of FM-66 (Goofy Speedway is one
+  tunnel from home and `area_is_workable` now says so). And **a zone with a
+  region and no hand graph is DRIVABLE**: `NavigationResources.ensure_graph`
+  records the absence instead of raising, `graph_for` hands back an empty
+  `nx.Graph` so `node in graph.nodes` is False at every call site, and the leg
+  runs on the flow field aimed at `TunnelTarget`'s extracted mouth — whose FIRST
+  label is the extraction's own, because the guesses `<dest>`/`<dest>-tunnel`
+  miss on three of the six graphed streets and on Alto Avenue the guess `ttc`
+  lands on the wrong tunnel (its graph labels the LOOPY LANE one that).
+  Two extraction bugs the new zones found, both the same one — `shapely.contains`
+  and the 1-unit raster are not the same test, and `APPROACH_MARGIN`'s fallback
+  was ordered by DISTANCE, which is arbitrary among candidates that all hug the
+  edge. Ordering it by how far INSIDE a candidate sits moves **5 of 561 doors
+  and 3 of 58 tunnels**, all by 0.5-1.0 units, all in newly extracted zones,
+  **nothing in Toontown Central or on its streets**.
+  Validated two ways: **0 door and 0 tunnel approaches off the walkable region
+  anywhere**, and `evaluate_field_nav` **1 243/1 269 (98.0%)** with *not one of
+  the 26 failures starting at a tunnel* — so every crossing a route uses is
+  drivable. The 26 are **pocketed doors**, 43 of 561 in Alto Avenue (11), Pajama
+  Place (19), Lullaby Lane (10) and Baritone Boulevard (3), plus the playground
+  Toon HQ / shop approaches of the four new hoods. That costs a VISIT to those
+  buildings and costs a passing route nothing.
+  Two things a route still cannot do: a **cog PATROL needs a hand graph** (its
+  ends are the waypoints BESIDE the tunnels), and a **Cog HQ courtyard is a
+  one-way door** — the game ships no outbound `linktunnel` from any of the four,
+  so `area_is_workable` is False there and a route may end in one and never pass
+  through it.
+  **`data/street_cog_spawns.json` is derived from the GAME now**, not the wiki:
+  `tools/street_cog_spawns.py` reads open-toontown's `SuitPlannerBase.
+  SuitHoodInfo` for all 17 streets and reproduces the three hand-collected TTC
+  rows to the percent (`KNOWN_ROWS` asserts it every refresh; the department
+  order is `c,l,m,s` = Bossbot/Lawbot/Cashbot/Sellbot and getting it wrong swaps
+  two silently). **The data came with a hazard so it came with a guard**: the
+  table carries the LEVEL band, and Polar Place is 85% Lawbot at levels **7-9**
+  against Loopy Lane's 70% at 1-3, so `_best_street_for_dept` ranks the toon's
+  OWN HOOD first and `_resolve_cog` passes `DEFAULT_COG_PLAYGROUND` (`ttc`) when
+  the location is unknown — same shape as `DEFAULT_FISHING_PLAYGROUND`.
+  What is NOT done is docs/CROSS_TOONTOWN.md §6, and it cannot be done offline:
+  `whole_line_score`'s calibration was measured on the 12 location boxes in
+  `recordings/`, all Toontown Central, so a hood with longer or shorter street
+  names is untested — and the stake went UP, because the derived table now maps
+  all seven playgrounds, so a misread is a wrong graph key rather than a refusal.
+  Capture a location box per hood on the first cross-hood run.
 - **Cog avoidance + homing (VFH)**: `ttbot/navigation/gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
   steering targets the free gap nearest the route pull. A locked homing target
@@ -2383,10 +2431,13 @@ Perception → planning → keys, one tick at a time:
   point, never both. **`npc_fisherman_origin_0` exactly, never a prefix** —
   Donald's Dock also ships `npc_fisherman_april_toons_origin`, a seasonal NPC —
   and he is a bare `DCS` prop, which is why `ttr_dna.parse_scene` now carries
-  prop NAMES (`props` is a 5-tuple). None of it is routable yet: the candidate
-  list is still `PLAYGROUND_GRAPH_NAMES & available_graphs` and a leg needs a
-  graphs.json entry, so Toontown Central remains the only pond the bot can
-  reach and the other five are data waiting for transport.
+  prop NAMES (`props` is a 5-tuple). **All six ponds are routable as of
+  2026-08-08** and none has been fished live: `_resolve_activity`'s candidate
+  list is graphed OR extracted, the toon's own playground is tried first, and
+  the walk to another hood is the cross-hood router (docs/CROSS_TOONTOWN.md).
+  So `DEFAULT_FISHING_PLAYGROUND` is finally what its name says — the fallback
+  for a toon whose own playground has no pond either source knows — rather than
+  the only answer.
   **`HAZARD_PROPS` matches by PREFIX now, and the exact-match table was a live
   bug**: a board's code carries the hood (`fishing_spot_BR`, `fishing_spot_DL`)
   and four playgrounds add `fishing_spot_extra*`, so it knew one spelling of
@@ -2871,8 +2922,10 @@ reads** — `panel_locator`'s tracking, the three `--coord-detector` profiles,
 FM-76/77/79, and what the hand-read set can and cannot tell you),
 docs/FISHING.md, docs/DOOR_NAMES_HANDOFF.md (building names off the game's own
 table; the extracted world vs the hand graph),
-docs/CROSS_TOONTOWN.md (**the remaining work to drive a hood other than TTC** —
-transport is one task, the map teleport; everything else is data and re-runs),
+docs/CROSS_TOONTOWN.md (**driving a hood other than TTC — BUILT, NEVER DRIVEN** —
+Toontown's full tunnel topology derived from the DNA, what landed in §0-§5 and
+§7 with its measurements, the pocketed-door defect, what the first live run
+should point at, and why the map teleport is still parked),
 docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
 sheets an AI agent can read off any recording).
 Also on disk, none of them current work: docs/PERF_HANDOFF.md (the lag hunt,
@@ -2924,6 +2977,23 @@ stand-down prints its reason and leaves the buttons live.
 
 Next, in order:
 
+00000. **THE WHOLE GAME IS ROUTABLE AND NOT ONE ZONE OUTSIDE TTC HAS BEEN
+   DRIVEN** (2026-08-08, docs/CROSS_TOONTOWN.md "The first live run"). Offline
+   this is complete: 30 zones extracted, the four playground tables derived,
+   routing reading the extracted world, the cross-hood walk, and the suit table
+   for all 17 streets — 3 291 unit tests, 0 approaches off the region,
+   `evaluate_field_nav` 1 243/1 269 with no failure starting at a tunnel. What
+   a live run adds is everything a simulation cannot: whether the flow field
+   drives a zone with no hand graph, whether the entry check names the tunnel
+   it crossed at, whether the map column draws a region for a zone the
+   visualizer has no graph for, and whether the book's location box READS in a
+   hood its calibration never saw (docs/CROSS_TOONTOWN.md §6 — the one item
+   that cannot be done offline, and the stake went up because a misread is now
+   a wrong graph key rather than a refusal). First run: `--record`, Toontown
+   Central → Donald's Dock, three crossings, one of them ungraphed. Watch for
+   `nav: <zone> has no hand graph; driving it on the extracted world`, and
+   capture a location box per hood while you are there.
+
 0000. **THE PANEL IS TRACKED NOW AND IT HAS NEVER BEEN DRIVEN LIVE**
    (2026-08-08, FM-85, docs/COORDINATE_DETECTOR.md "Where it LOOKS"). Offline
    this is the biggest coordinate win since `v2`: over 164 recordings, frames
@@ -2960,8 +3030,17 @@ Next, in order:
    **second cog defeat and the book VERIFY trip** (a TTR server outage ended
    the run first), and any **playground** leg. Each is one injected task.
 
-00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
-   2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot
+00. **SUPERSEDED BY WALKING, 2026-08-08 — kept for the measurement.** FM-66's
+   stranded toon now has an ordinary escape: Goofy Speedway is EXTRACTED, hangs
+   off Toontown Central by one tunnel, and `area_is_workable("goofyspeedway")`
+   is True, so the route out is a single drive-through leg on the flow field
+   (docs/CROSS_TOONTOWN.md §3/§4). **Not driven live.** The map teleport stays
+   parked for the reason at the bottom of that doc — it is unlocked
+   progressively and the bot cannot tell which destinations are open — and
+   becomes an OPTIMISATION rather than an escape: five crossings to Donald's
+   Dreamland is real time, and that is now the argument for it. The original
+   entry, whose click measurement is the only one anybody has:
+   *The toon reached **Goofy Speedway** and nothing in the bot
    could get it out: every option reads "current playground is unknown or
    ungraphed" so `--auto` stands down and nothing drives; the AFK kick returns
    the toon to the same zone; and the book's own Go Home detour reaches the
@@ -2972,10 +3051,11 @@ Next, in order:
    into Toontown Central. That is the general escape from any zone the bot will
    never graph, and `_ask_the_book_for_a_way_home` should use it instead of the
    reset. Needs a click target measured per playground (only TTC's is known)
-   and the book-state care `BookResetMachine` already has. **Find out how the
-   toon got there first**, though: `ttc` has a tunnel to Goofy Speedway and
-   `street_playgrounds` deliberately skips it, so no planned route enters it —
-   and the answer is FM-67: an **unstick** episode in the playground walked the
+   and the book-state care `BookResetMachine` already has.* **How the toon got
+   there is still worth knowing** and is unchanged by any of this: no planned
+   route entered Goofy Speedway then (and none does now either — it is a
+   destination nothing resolves to, only a place to be got out of); the answer
+   is FM-67, an **unstick** episode in the playground that walked the
    toon through a tunnel nothing routed it to, the black screen read as a door
    entry, and the door's NAMED interior was believed 89.8 units out of the
    building. The named-door spawn check now catches the second half; whether

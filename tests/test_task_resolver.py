@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ttbot.tasks import task_resolver as tres
 from ttbot.tasks.task_reader import Location, Task
+from ttbot.tasks import task_vocab
 
 # Frozen snapshot of graphs.json (loopylane/altoavenue/seaweedstreet + the
 # labelled TTC playground). The live graphs.json is the user's working data --
@@ -228,7 +229,14 @@ class TestResolveCog(unittest.TestCase):
         task = Task(kind="DEFEAT_COG", cog="Cogs", min_level=5, count=10)
         dest = _resolve(task)
         self.assertTrue(dest.resolvable)
-        self.assertIn(dest.street, {"loopylane"})
+        # A graphed street in the toon's own hood. Which of the three it is
+        # has never mattered -- a generic hunt has no share to rank on -- and
+        # since the suit table covers all seventeen streets it is decided by
+        # zone order rather than by the old file's key order.
+        self.assertIn(dest.street_name,
+                      task_vocab.STREETS["Toontown Central"])
+        self.assertIn(dest.street,
+                      tres._available_graphs(Path(tres.GRAPHS_JSON)))
         self.assertEqual(dest.cog_spec.min_level, 5)
 
     def test_progress_supplies_count(self):

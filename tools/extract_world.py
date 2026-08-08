@@ -96,13 +96,13 @@ WALL_DOT = 0.30
 DOOR_STANDOFF = 4.0
 
 ZONES = [
-    {"key": "ttc", "dna": "toontown_central_sz.xml", "hood": "TT",
+    {"key": "ttc", "name": "Toontown Central", "dna": "toontown_central_sz.xml", "hood": "TT",
      "kind": "playground", "zone": 2000},
-    {"key": "sillystreet", "dna": "toontown_central_2100.xml", "hood": "TT",
+    {"key": "sillystreet", "name": "Silly Street", "dna": "toontown_central_2100.xml", "hood": "TT",
      "kind": "street", "zone": 2100},
-    {"key": "loopylane", "dna": "toontown_central_2200.xml", "hood": "TT",
+    {"key": "loopylane", "name": "Loopy Lane", "dna": "toontown_central_2200.xml", "hood": "TT",
      "kind": "street", "zone": 2200},
-    {"key": "punchlineplace", "dna": "toontown_central_2300.xml", "hood": "TT",
+    {"key": "punchlineplace", "name": "Punchline Place", "dna": "toontown_central_2300.xml", "hood": "TT",
      "kind": "street", "zone": 2300},
     # A SECOND HOOD, and it needed no code: ``HOOD_STORAGE`` already covers
     # TT/DD/MM/DG/BR/DL and the names come out of the same table, so this is a
@@ -110,7 +110,7 @@ ZONES = [
     # inter-playground router and no hand graph -- but the doors, the names and
     # the walkable region are all real, which is what makes the next
     # playground a data question rather than a code one.
-    {"key": "donaldsdock", "dna": "donalds_dock_sz.xml", "hood": "DD",
+    {"key": "donaldsdock", "name": "Donald's Dock", "dna": "donalds_dock_sz.xml", "hood": "DD",
      "kind": "playground", "zone": 1000},
     # The remaining four playgrounds, 2026-08-08, and they are here for the
     # POND: every one ships four to seven ``fishing_spot*`` boards and an
@@ -123,14 +123,88 @@ ZONES = [
     # Nothing routes here yet: ``street_playgrounds``/``supported_streets``
     # read graphs.json, and there is no inter-playground router
     # (docs/CROSS_TOONTOWN.md).
-    {"key": "daisygardens", "dna": "daisys_garden_sz.xml", "hood": "DG",
+    {"key": "daisygardens", "name": "Daisy Gardens", "dna": "daisys_garden_sz.xml", "hood": "DG",
      "kind": "playground", "zone": 5000},
-    {"key": "minniesmelodyland", "dna": "minnies_melody_land_sz.xml", "hood": "MM",
+    {"key": "minniesmelodyland", "name": "Minnie's Melodyland", "dna": "minnies_melody_land_sz.xml", "hood": "MM",
      "kind": "playground", "zone": 4000},
-    {"key": "thebrrrgh", "dna": "the_burrrgh_sz.xml", "hood": "BR",
+    {"key": "thebrrrgh", "name": "The Brrrgh", "dna": "the_burrrgh_sz.xml", "hood": "BR",
      "kind": "playground", "zone": 3000},
-    {"key": "donaldsdreamland", "dna": "donalds_dreamland_sz.xml", "hood": "DL",
+    {"key": "donaldsdreamland", "name": "Donald's Dreamland", "dna": "donalds_dreamland_sz.xml", "hood": "DL",
      "kind": "playground", "zone": 9000},
+    # THE OTHER FOURTEEN STREETS, 2026-08-08 (docs/CROSS_TOONTOWN.md §1).
+    # Transport between hoods is WALKING -- every hood is reachable on foot
+    # through the tunnels the DNA names -- so a cross-hood route is a sequence
+    # of ordinary street legs and every street on it needs a region to plan in.
+    # Four of these could not be parsed at all until ``ttr_dna._num`` (§0), and
+    # one of those four, Tenor Terrace, is the ONLY way into Donald's Dreamland.
+    # Keys are ``task_resolver.graph_key`` of the street's own name, so the two
+    # already hand-graphed (``altoavenue``, ``seaweedstreet``) land on the key
+    # their graph already uses.
+    {"key": "barnacleboulevard", "name": "Barnacle Boulevard", "dna": "donalds_dock_1100.xml", "hood": "DD",
+     "kind": "street", "zone": 1100},
+    {"key": "seaweedstreet", "name": "Seaweed Street", "dna": "donalds_dock_1200.xml", "hood": "DD",
+     "kind": "street", "zone": 1200},
+    {"key": "lighthouselane", "name": "Lighthouse Lane", "dna": "donalds_dock_1300.xml", "hood": "DD",
+     "kind": "street", "zone": 1300},
+    {"key": "elmstreet", "name": "Elm Street", "dna": "daisys_garden_5100.xml", "hood": "DG",
+     "kind": "street", "zone": 5100},
+    {"key": "maplestreet", "name": "Maple Street", "dna": "daisys_garden_5200.xml", "hood": "DG",
+     "kind": "street", "zone": 5200},
+    {"key": "oakstreet", "name": "Oak Street", "dna": "daisys_garden_5300.xml", "hood": "DG",
+     "kind": "street", "zone": 5300},
+    {"key": "altoavenue", "name": "Alto Avenue", "dna": "minnies_melody_land_4100.xml", "hood": "MM",
+     "kind": "street", "zone": 4100},
+    {"key": "baritoneboulevard", "name": "Baritone Boulevard", "dna": "minnies_melody_land_4200.xml", "hood": "MM",
+     "kind": "street", "zone": 4200},
+    {"key": "tenorterrace", "name": "Tenor Terrace", "dna": "minnies_melody_land_4300.xml", "hood": "MM",
+     "kind": "street", "zone": 4300},
+    {"key": "walrusway", "name": "Walrus Way", "dna": "the_burrrgh_3100.xml", "hood": "BR",
+     "kind": "street", "zone": 3100},
+    {"key": "sleetstreet", "name": "Sleet Street", "dna": "the_burrrgh_3200.xml", "hood": "BR",
+     "kind": "street", "zone": 3200},
+    {"key": "polarplace", "name": "Polar Place", "dna": "the_burrrgh_3300.xml", "hood": "BR",
+     "kind": "street", "zone": 3300},
+    {"key": "lullabylane", "name": "Lullaby Lane", "dna": "donalds_dreamland_9100.xml", "hood": "DL",
+     "kind": "street", "zone": 9100},
+    {"key": "pajamaplace", "name": "Pajama Place", "dna": "donalds_dreamland_9200.xml", "hood": "DL",
+     "kind": "street", "zone": 9200},
+    # THE WALKABLE NON-HOOD ZONES.  A minigame is not a walkable area; the hub
+    # attached to it is, and a toon can be standing in one -- FM-66 stranded a
+    # toon in Goofy Speedway with nothing in the bot able to get it out.  So
+    # these are extracted for the same reason a street is: to be a place a route
+    # can pass through and, above all, leave.  ``goofyspeedway`` is the key the
+    # Toontown Central graph already labels its own tunnel with.
+    {"key": "goofyspeedway", "name": "Goofy Speedway", "dna": "goofy_speedway_sz.xml", "hood": "GS",
+     "kind": "hub", "zone": 8000},
+    # A PLAYGROUND, not a hub, and the vocabulary settled it rather than a
+    # judgement: ``task_vocab.PLAYGROUNDS`` already lists Acorn Acres (with an
+    # empty street list), so the book's "You are in:" box can name it and the
+    # derived tables below must agree with what localization can read.  It also
+    # ships a pond and an ``npc_fisherman_origin_0`` like every other
+    # playground.  Goofy Speedway and the golf hub are NOT in that vocabulary
+    # and stay hubs.
+    {"key": "acornacres", "name": "Chip 'n Dale's Acorn Acres", "dna": "outdoor_zone_sz.xml", "hood": "OZ",
+     "kind": "playground", "zone": 6000},
+    {"key": "golfzone", "name": "Chip 'n Dale's MiniGolf", "dna": "golf_zone_sz.xml", "hood": "GZ",
+     "kind": "hub", "zone": 17000},
+    # THE COG HQ COURTYARDS, and they are a ONE-WAY DOOR: you enter from Oak
+    # Street / Polar Place / Pajama Place / the golf hub, and not one of the
+    # four ships an outbound ``linktunnel`` of its own (measured -- their DNA
+    # holds props and nothing else).  So a route may end in one and may never
+    # pass THROUGH one, which is a property of the extracted tunnel graph rather
+    # than a rule anybody has to write down: :func:`tools.world_graph.route`
+    # finds no edge out.  Extracted because a toon that gets in has to be able
+    # to stand, plan and be recognised somewhere.
+    {"key": "bossbothq", "name": "Bossbot HQ", "dna": "cog_hq_bossbot_sz.xml", "hood": "COG_BOSSBOT",
+     "kind": "cog_hq", "zone": 10000},
+    {"key": "sellbothq", "name": "Sellbot HQ", "dna": "cog_hq_sellbot_sz.xml", "hood": "COG_SELLBOT",
+     "kind": "cog_hq", "zone": 11000},
+    {"key": "cashbothq", "name": "Cashbot HQ", "dna": "cog_hq_cashbot_sz.xml", "hood": "COG_CASHBOT",
+     "kind": "cog_hq", "zone": 12000},
+    {"key": "lawbothq", "name": "Lawbot HQ", "dna": "cog_hq_lawbot_sz.xml", "hood": "COG_LAWBOT",
+     "kind": "cog_hq", "zone": 13000},
+    {"key": "sellbothq_factory", "name": "Sellbot Factory Exterior", "dna": "cog_hq_sellbot_11200.xml",
+     "hood": "COG_SELLBOT", "kind": "cog_hq", "zone": 11200},
 ]
 
 # Branch zone -> the key this extractor writes it under.  Declared rather than
@@ -902,9 +976,28 @@ def resolve_approaches(doors, region, body=None, verbose=True):
             # A PREFERENCE with a fallback, never a filter: a door whose only
             # standoff hugs an edge is still a door, and dropping it would
             # trade a bad approach for no approach.
+            #
+            # **And when NOTHING clears the margin, the fallback is ordered by
+            # it rather than by distance** (2026-08-08).  The nearest-first
+            # order is right among equals and arbitrary among a set that all
+            # hug the edge: Pajama Place's Toon HQ ``door_origin_0`` took its
+            # 3.0-unit standoff, which ``shapely.contains`` accepts and the
+            # 1-unit raster the bot steers on refuses -- the exact disagreement
+            # APPROACH_MARGIN exists for -- while the 2.5 in the same list sits
+            # a whole cell inside.  Sorting the fallback by how far inside it
+            # is picks that one.  Measured over all 561 doors in the thirty
+            # extracted zones it moves **5**, every one from a 3.0 standoff to
+            # the 2.5 beside it (0.5 units) and every one in a zone extracted
+            # for the cross-hood walk: Donald's Dock and Donald's Dreamland's
+            # Gag Shops, and the Toon HQs of Donald's Dreamland, Lullaby Lane
+            # and Pajama Place.  Nothing in Toontown Central or on its three
+            # streets moves at all, because every door there has at least one
+            # standoff that clears the margin outright.
             clear = [pair for pair in walkable
                      if Point(pair[1]).distance(region.boundary) >= APPROACH_MARGIN]
-            pool = clear or walkable
+            pool = clear or sorted(
+                walkable,
+                key=lambda pair: -Point(pair[1]).distance(region.boundary))
             on_body = [pair for pair in pool if body.contains(Point(pair[1]))]
             dist, cand = (on_body or pool)[0]
             # NOMINAL-FIRST, and it is not merely an ordering: it means
@@ -1088,17 +1181,35 @@ def extract_tunnels(scene, resolver, region):
         # edge rather than inside it, and `contains` is false by a hair.  A
         # navigation target has to be somewhere the toon can stand, so step
         # back along the tunnel axis until it is.
+        # ``APPROACH_MARGIN`` applies here for the reason it applies to a door
+        # (:func:`resolve_approaches`), and Pajama Place's Cashbot HQ mouth is
+        # the case that found it: the nearest contained step back was 4.0 units
+        # and sat a hundredth of a unit inside the polygon edge, which
+        # ``shapely`` accepts and the 1-unit raster ``WalkableRegion`` steers on
+        # refuses -- so the extraction shipped a tunnel approach the field
+        # could not be seeded at.  A preference with a fallback ordered by the
+        # same measure, exactly as a door's is.  Measured over all 58 extracted
+        # tunnels it moves **3**, by 0.5 to 1.0 units, and all three are the Cog
+        # HQ mouths (Oak Street, Pajama Place, Polar Place) -- nothing in
+        # Toontown Central, on its streets, or on any route between hoods.
         ax, ay = ttr_dna.rotate(0.0, -1.0, tun.heading)
         stand = (mx, my)
         if not region.contains(Point(stand)):
             for sign in (1.0, -1.0):
-                for dist in _STANDOFFS:
-                    cand = (mx + ax * dist * sign, my + ay * dist * sign)
-                    if region.contains(Point(cand)):
-                        stand = cand
-                        break
-                if stand != (mx, my):
-                    break
+                walkable = [
+                    (mx + ax * dist * sign, my + ay * dist * sign)
+                    for dist in _STANDOFFS
+                    if region.contains(
+                        Point((mx + ax * dist * sign, my + ay * dist * sign)))
+                ]
+                if not walkable:
+                    continue
+                clear = [p for p in walkable
+                         if Point(p).distance(region.boundary) >= APPROACH_MARGIN]
+                stand = (clear or sorted(
+                    walkable,
+                    key=lambda p: -Point(p).distance(region.boundary)))[0]
+                break
         out.append({
             "name": tun.name, "code": tun.code, "dest_hood": tun.dest_hood,
             "dest_zone": tun.dest_zone, "heading": round(tun.heading, 2),
@@ -1225,6 +1336,15 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
 
     payload = {
         "key": spec["key"],
+        # The zone's HUMAN name, and it is not decoration: it is the one place
+        # the key<->display-name join is written down, so ``ttbot.world_index``
+        # can derive every "which playgrounds are there" table from committed
+        # data instead of four hand-listed copies of ``{"Toontown Central":
+        # "ttc"}`` (docs/CROSS_TOONTOWN.md §2).  For a playground or a street it
+        # must be the string ``task_vocab`` uses VERBATIM, because that is the
+        # closed vocabulary the Shticker book's "You are in:" box is read
+        # against -- a test asserts it.
+        "name": spec.get("name") or spec["key"],
         "zone": scene.zone,
         "kind": spec["kind"],
         "hood": spec["hood"],
@@ -1511,6 +1631,7 @@ def extract_interior(spec, verbose=True):
 
     payload = {
         "key": spec["key"],
+        "name": spec.get("name") or spec["key"],
         "zone": 0,          # an interior zone is per BUILDING, not per layout
         "kind": "interior",
         # Its own hood, so ``validate_world`` never forgives a pose for landing

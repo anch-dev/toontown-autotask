@@ -237,10 +237,30 @@ PAGE_MAP = "map"        # book open on the map page
 PAGE_OTHER = "other"    # book open on some other page (no reference capture)
 
 # Playground display name (as the "You are in:" box reads it, task_vocab
-# closed vocabulary) -> graphs.json graph key.  Only Toontown Central is
-# graphed today; every other playground stays absent (an ungraphed reset
-# destination parks the bot in IDLE, it does not fail -- see FM-10).
-PLAYGROUND_GRAPHS = {"Toontown Central": "ttc"}
+# closed vocabulary) -> graphs.json graph key.  DERIVED from the extracted
+# world (``ttbot.world_index``) rather than listed: every playground the
+# extractor has covered writes its own display name into
+# ``data/world/<key>.json``, and that name is the ``task_vocab`` spelling the
+# location box is matched against -- so this table and the vocabulary cannot
+# drift apart (docs/CROSS_TOONTOWN.md §2).
+#
+# It used to be the literal ``{"Toontown Central": "ttc"}``, which is the
+# fallback kept below for an install with no ``data/world/``: a reset
+# destination this table cannot name parks the bot in IDLE rather than
+# failing (FM-10), so an empty table degrades exactly as a stripped install
+# always did.
+_DEFAULT_PLAYGROUND_GRAPHS = {"Toontown Central": "ttc"}
+
+
+def _playground_graphs() -> dict:
+    from ttbot import world_index
+
+    names = world_index.playground_names()
+    return {name: key for key, name in names.items()} or dict(
+        _DEFAULT_PLAYGROUND_GRAPHS)
+
+
+PLAYGROUND_GRAPHS = _playground_graphs()
 
 # The word the book prints on line 2 when the toon is in the playground hub
 # rather than on one of its streets.
