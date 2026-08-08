@@ -10,6 +10,14 @@ The graphs are SYNTHETIC and written to a temp file.  The live ``graphs.json``
 has no pond in it yet -- that is the user's next Graph Studio job -- so testing
 against it would only ever assert the refusal, and the refusal is the least
 interesting half.
+
+**So is the WORLD directory, and it has to be** (2026-08-08).  The resolver now
+falls back to ``data/world/<key>.json`` for a playground the graph has not
+labelled, and the shipped ``ttc.json`` carries a real pond -- so a fixture that
+writes a pondless synthetic ``ttc`` graph and leaves ``world_dir`` defaulted is
+not testing a pondless playground at all, it is testing the fallback.  Every
+refusal test therefore points at an EMPTY world dir, and the fallback gets
+fixtures of its own (:class:`ExtractedPondTests`).
 """
 
 from __future__ import annotations
@@ -82,19 +90,34 @@ def _loopylane():
 
 
 class GraphFixture(unittest.TestCase):
-    """A temp graphs.json per test class; ``self.graphs`` is its path."""
+    """A temp graphs.json per test class, plus an EMPTY extracted-world dir.
+
+    ``self.world`` is empty unless ``WORLD`` names zones to write, so a class
+    that means "this playground has no pond" gets one -- see the module
+    docstring.  Every ``tres.resolve`` call in this file passes it.
+    """
 
     GRAPHS: dict = {}
+    WORLD: dict = {}
 
     @classmethod
     def setUpClass(cls):
         cls._dir = tempfile.TemporaryDirectory()
         cls.graphs = Path(cls._dir.name) / "graphs.json"
         cls.graphs.write_text(json.dumps(cls.GRAPHS))
+        cls.world = Path(cls._dir.name) / "world"
+        cls.world.mkdir()
+        for key, payload in cls.WORLD.items():
+            (cls.world / f"{key}.json").write_text(json.dumps(payload))
 
     @classmethod
     def tearDownClass(cls):
         cls._dir.cleanup()
+
+    def resolve(self, task=None, **kwargs):
+        kwargs.setdefault("world_dir", self.world)
+        return tres.resolve(task if task is not None else _fishing_task(),
+                            self.graphs, **kwargs)
 
 
 def _fishing_task(**kwargs):
@@ -113,7 +136,7 @@ class ResolveFishingTests(GraphFixture):
     GRAPHS = {"ttc": _ttc(), "loopylane": _loopylane()}
 
     def test_a_fishing_card_resolves_to_a_dock_and_a_fisherman(self):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.target_kind, tres.DOCK)
         self.assertEqual(dest.street, "ttc")
@@ -124,8 +147,7 @@ class ResolveFishingTests(GraphFixture):
         self.assertIn("fishing", dest.describe())
 
     def test_the_toons_own_playground_is_preferred(self):
-        dest = tres.resolve(_fishing_task(), self.graphs,
-                            current_graph="loopylane")
+        dest = self.resolve(current_graph="loopylane")
         # A street resolves to its own playground, which here is the only one.
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.street, "ttc")
@@ -135,8 +157,8 @@ class ResolveFishingTests(GraphFixture):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "graphs.json"
             path.write_text(json.dumps({"ttc": _ttc(extra_docks=(2, 3))}))
-            first = tres.resolve(_fishing_task(), path)
-            again = tres.resolve(_fishing_task(), path)
+            first = tres.resolve(_fishing_task(), path, world_dir=self.world)
+            again = tres.resolve(_fishing_task(), path, world_dir=self.world)
         self.assertEqual(first.dock_node, 10)
         self.assertEqual(again.dock_node, first.dock_node)
 
@@ -154,7 +176,7 @@ class ResolveFishingTests(GraphFixture):
             entry["edges"].append(
                 {"start": 0, "end": 30, "distance": 13.0, "width": 1.0})
             path.write_text(json.dumps({"ttc": entry}))
-            dest = tres.resolve(_fishing_task(), path)
+            dest = tres.resolve(_fishing_task(), path, world_dir=self.world)
         self.assertTrue(dest.resolvable, dest.reason)
         self.assertEqual(dest.dock_node, 30)
         self.assertEqual(dest.fisherman_node, 10)
@@ -162,14 +184,14 @@ class ResolveFishingTests(GraphFixture):
 
     def test_an_unsupported_activity_is_still_refused(self):
         """Reading the "by:" label buys the refusal; only Fishing was added."""
-        dest = tres.resolve(_fishing_task(activity="Gardening"), self.graphs)
+        dest = self.resolve(_fishing_task(activity="Gardening"))
         self.assertFalse(dest.resolvable)
         self.assertEqual(dest.target_kind, tres.NONE)
         self.assertIn("gardening", dest.reason)
         self.assertIn("not supported", dest.reason)
 
     def test_an_unreadable_activity_is_still_refused(self):
-        dest = tres.resolve(_fishing_task(activity=None), self.graphs)
+        dest = self.resolve(_fishing_task(activity=None))
         self.assertFalse(dest.resolvable)
         self.assertIn("not supported", dest.reason)
 
@@ -196,7 +218,7 @@ class RefuseDoorTypedPondTests(GraphFixture):
     GRAPHS = {"ttc": _entry}
 
     def test_it_refuses_and_says_retype_not_missing(self):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         self.assertFalse(dest.resolvable)
         self.assertEqual(dest.target_kind, tres.DOCK)
         self.assertIn("fishing-pod-1", dest.reason)
@@ -210,7 +232,7 @@ class RefuseUngraphedPondTests(GraphFixture):
     GRAPHS = {"ttc": _ttc(dock=False, fisherman=False)}
 
     def test_it_refuses_and_names_the_missing_labels(self):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         self.assertFalse(dest.resolvable)
         self.assertEqual(dest.target_kind, tres.DOCK)
         self.assertIn(tres.FISHING_DOCK_LABEL, dest.reason)
@@ -218,7 +240,7 @@ class RefuseUngraphedPondTests(GraphFixture):
         self.assertIn("Graph Studio", dest.reason)
 
     def test_the_mission_layer_refuses_it_too_rather_than_half_building(self):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         with self.assertRaises(task_missions.UnsupportedTaskError):
             task_missions.build_task_mission(dest, graphs_path=self.graphs)
 
@@ -227,16 +249,157 @@ class HalfGraphedPondTests(GraphFixture):
     GRAPHS = {"ttc": _ttc(fisherman=False)}
 
     def test_a_dock_with_no_fisherman_refuses_by_name(self):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         self.assertFalse(dest.resolvable)
         self.assertIn(tres.FISHERMAN_LABEL, dest.reason)
         self.assertNotIn("casting spot", dest.reason)
 
     def test_an_unresolved_dock_describes_its_REASON_not_a_null_node(self):
         """The dashboard's target line is where a graphing job gets reported."""
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         self.assertNotIn("node None", dest.describe())
         self.assertIn(tres.FISHERMAN_LABEL, dest.describe())
+
+
+def _world_pond(docks=((-94.92, 31.42), (-77.52, 46.98)),
+                fisherman=(-68.0, -2.0)):
+    """The ``fishing`` block ``tools/extract_world.py`` writes for a zone.
+
+    Board order is the EXTRACTOR's -- sorted by position -- because a DNA prop
+    has no label to sort on and the destination has to be the same board every
+    run.
+    """
+    return {
+        "key": "ttc", "zone": 2000, "kind": "playground",
+        "walkable": [], "bounds": [-200.0, -200.0, 200.0, 200.0],
+        "doors": [], "tunnels": [], "hazards": [], "obstacles": [],
+        "fishing": {
+            "docks": [{"code": "fishing_spot", "x": x, "y": y}
+                      for x, y in docks],
+            "fisherman": ({"node": "npc_fisherman_origin_0",
+                           "x": fisherman[0], "y": fisherman[1],
+                           "heading": 0.0} if fisherman else None),
+        },
+    }
+
+
+class ExtractedPondTests(GraphFixture):
+    """A playground the hand graph never labelled, fished off the DNA.
+
+    Which is every playground but Toontown Central: the DNA names four to
+    eight ``fishing_spot*`` boards and one ``npc_fisherman_origin_0`` in all
+    six, while ``graphs.json`` labels a pond in exactly one.
+    """
+
+    GRAPHS = {"ttc": _ttc(dock=False, fisherman=False)}
+    WORLD = {"ttc": _world_pond()}
+
+    def test_the_extracted_pond_resolves_when_the_graph_has_no_labels(self):
+        dest = self.resolve()
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.target_kind, tres.DOCK)
+        self.assertIsNone(dest.dock_node)
+        self.assertIsNone(dest.fisherman_node)
+        self.assertEqual(dest.dock_point, (-94.92, 31.42))
+        self.assertEqual(dest.fisherman_point, (-68.0, -2.0))
+        self.assertIn("extracted world", dest.reason)
+
+    def test_the_board_is_the_first_by_POSITION_and_stays_that_way(self):
+        """Any board fishes the same pond; it must be the SAME one every run."""
+        first, again = self.resolve(), self.resolve()
+        self.assertEqual(first.dock_point, again.dock_point)
+        self.assertEqual(first.dock_point, (-94.92, 31.42))
+
+    def test_the_leg_drives_to_the_point_and_says_so_on_the_dashboard(self):
+        plan = task_missions.build_task_mission(
+            self.resolve(), graphs_path=self.graphs, current_graph="ttc")
+        self.assertEqual(plan.dock_point, (-94.92, 31.42))
+        self.assertEqual(plan.fisherman_point, (-68.0, -2.0))
+        target = plan.mission.legs[0].target
+        self.assertIsNone(target.node)
+        self.assertEqual(target.point, (-94.92, 31.42))
+        self.assertNotIn("node None", plan.describe)
+
+    def test_the_walk_back_and_the_walk_to_sell_carry_the_point_too(self):
+        """The loop rebuilds both missions per lap; a point-only pond must
+        survive that, or the second bucket has nowhere to go."""
+        plan = task_missions.build_task_mission(
+            self.resolve(), graphs_path=self.graphs, current_graph="ttc")
+        dock = task_missions.build_dock_mission(
+            plan.playground_graph, plan.dock_node, plan.dock_point)
+        sell = task_missions.build_fisherman_mission(
+            plan.playground_graph, plan.fisherman_node, plan.fisherman_point)
+        self.assertEqual(dock.legs[0].target.point, (-94.92, 31.42))
+        self.assertEqual(sell.legs[0].target.point, (-68.0, -2.0))
+
+
+class ExtractedPondNeverOutranksTheGraphTests(GraphFixture):
+    """The graph wins where it has an answer, and it is not a tie-break.
+
+    The two sources are not two descriptions of one thing: a pond has four to
+    eight boards, and the graph labelled whichever one somebody stood on.  The
+    Toontown Central pond has been fished live from ``fishing-pod-1``; taking
+    the extraction's first-by-position instead would silently move it.
+    """
+
+    GRAPHS = {"ttc": _ttc()}
+    WORLD = {"ttc": _world_pond()}
+
+    def test_the_graphed_node_wins_and_no_point_rides_along(self):
+        dest = self.resolve()
+        self.assertEqual(dest.dock_node, 10)
+        self.assertEqual(dest.fisherman_node, 11)
+        self.assertIsNone(dest.dock_point)
+        self.assertIsNone(dest.fisherman_point)
+        self.assertNotIn("extracted world", dest.reason)
+
+    def test_a_HALF_graphed_pond_takes_one_from_each(self):
+        """The graph answers first PER END, not all-or-nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graphs.json"
+            path.write_text(json.dumps({"ttc": _ttc(fisherman=False)}))
+            dest = tres.resolve(_fishing_task(), path, world_dir=self.world)
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.dock_node, 10)
+        self.assertIsNone(dest.dock_point)
+        self.assertIsNone(dest.fisherman_node)
+        self.assertEqual(dest.fisherman_point, (-68.0, -2.0))
+
+
+class ShippedPondsTests(unittest.TestCase):
+    """The committed ``data/world`` -- every playground has a pond in it.
+
+    The point of extracting Daisy Gardens and the rest before there is any way
+    to travel to them: the data is ready ahead of the transport
+    (docs/CROSS_TOONTOWN.md).
+    """
+
+    PLAYGROUNDS = ("ttc", "donaldsdock", "daisygardens", "minniesmelodyland",
+                   "thebrrrgh", "donaldsdreamland")
+
+    def _fishing(self, key):
+        from ttbot.navigation.world_region import WORLD_DIR
+        path = Path(WORLD_DIR) / f"{key}.json"
+        if not path.exists():
+            self.skipTest(f"{key} not extracted")
+        return json.loads(path.read_text(encoding="utf-8")).get("fishing") or {}
+
+    def test_every_playground_has_boards_and_a_fisherman(self):
+        for key in self.PLAYGROUNDS:
+            fishing = self._fishing(key)
+            self.assertGreaterEqual(len(fishing.get("docks") or []), 4, key)
+            self.assertIsNotNone(fishing.get("fisherman"), key)
+
+    def test_the_toontown_central_board_is_the_one_that_was_fished_live(self):
+        """FM-54: 948 and 7761 consecutive ticks fishing from this pose."""
+        docks = {(d["x"], d["y"]) for d in self._fishing("ttc")["docks"]}
+        self.assertIn((-77.52, 46.98), docks)
+
+    def test_the_seasonal_fisherman_is_not_mistaken_for_the_real_one(self):
+        """Donald's Dock also ships ``npc_fisherman_april_toons_origin``."""
+        fisherman = self._fishing("donaldsdock")["fisherman"]
+        self.assertEqual(fisherman["node"], "npc_fisherman_origin_0")
+        self.assertEqual((fisherman["x"], fisherman["y"]), (-12.5, 178.0))
 
 
 # --- the legs --------------------------------------------------------------
@@ -245,7 +408,7 @@ class FishingMissionTests(GraphFixture):
     GRAPHS = {"ttc": _ttc(), "loopylane": _loopylane()}
 
     def _plan(self, **kwargs):
-        dest = tres.resolve(_fishing_task(), self.graphs)
+        dest = self.resolve()
         return task_missions.build_task_mission(
             dest, graphs_path=self.graphs, **kwargs)
 
@@ -392,7 +555,7 @@ class ExecutorFishingTests(GraphFixture):
         task = _fishing_task()
         runner.current_task = task
         runner.state = "ACQUIRING"
-        dest = tres.resolve(task, self.graphs)
+        dest = tres.resolve(task, self.graphs, world_dir=self.world)
         loaded = []
 
         def on_load(mission):

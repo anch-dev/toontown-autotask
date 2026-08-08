@@ -232,6 +232,13 @@ class ResolvedDestination:
     # defaulted, so every existing consumer is unaffected.
     dock_node: Any | None = None
     fisherman_node: Any | None = None
+    # The same two as WORLD COORDINATES, when only the extracted world knows
+    # them. Exclusive with the nodes above rather than additive to them, unlike
+    # ``door_point``: a door's two sources describe one doorway, while a pond's
+    # describe different BOARDS, so carrying both would let the leg drive to
+    # one and the whitelist reason about the other (see `_fishing_nodes`).
+    dock_point: tuple[float, float] | None = None
+    fisherman_point: tuple[float, float] | None = None
     activity: str | None = None        # what the card said to do ('Fishing')
     reason: str = ""
 
@@ -244,13 +251,16 @@ class ResolvedDestination:
         if self.target_kind == COG:
             spec = self.cog_spec.describe() if self.cog_spec else "cogs"
             return f"{where}: defeat {spec}"
-        if self.target_kind == DOCK and self.dock_node is not None:
-            # Guarded on the node, not on ``resolvable``: an unresolved DOCK
+        if self.target_kind == DOCK and (self.dock_node is not None
+                                         or self.dock_point is not None):
+            # Guarded on the dock, not on ``resolvable``: an unresolved DOCK
             # has nothing to describe but its reason, and hiding that behind
             # "fishing at the dock (node None)" is how a graphing job the user
             # has to do goes unreported on the dashboard.
             what = (self.activity or "fish").lower()
-            return f"{where}: {what} at the dock (node {self.dock_node})"
+            spot = (f"node {self.dock_node}" if self.dock_node is not None
+                    else f"{self.dock_point}")
+            return f"{where}: {what} at the dock ({spot})"
         if self.target_kind == TUNNEL:
             return f"{where}: take the tunnel"
         # NONE / unresolvable
@@ -330,7 +340,7 @@ def _graph_doors(graphs_path: Path,
     return cache[name]
 
 
-_WORLD_CACHE: dict[str, list[dict[str, Any]]] = {}
+_WORLD_CACHE: dict[str, Any] = {}
 
 
 def _world_doors(key: str, world_dir: Path | str = WORLD_DIR) -> list[dict[str, Any]]:
@@ -348,6 +358,93 @@ def _world_doors(key: str, world_dir: Path | str = WORLD_DIR) -> list[dict[str, 
         except (OSError, ValueError):
             data = {}
         _WORLD_CACHE[ck] = [d for d in data.get("doors", ()) if d.get("building")]
+    return _WORLD_CACHE[ck]
+
+
+def world_door_points(
+    key: str, world_dir: Path | str = WORLD_DIR
+) -> list[tuple[float, float]]:
+    """EVERY door in ``data/world/<key>.json`` as its approach point.
+
+    The complete door set for a zone, straight from the game's own DNA, and
+    the only table a "which door did the toon cross at" question may be asked
+    against. Two reasons it is not the hand graph:
+
+    * **Completeness.** On the streets the two agree exactly (30/23/43), but
+      the TTC playground has **9** extracted doors against the hand graph's
+      **2** -- and the seven the graph never recorded (Library, School House,
+      Bank, Clothing Shop, Pet Shop, Toon Hall) are precisely the ones a
+      playground VISIT now routes to.
+    * **Agreement.** Where both know a door they disagree by up to 7.1 units
+      (loopylane), which is a large fraction of the margin such a question
+      turns on. Mixing the two sources would compare a toon's position against
+      a table drawn to two different conventions.
+
+    ``_world_doors`` cannot serve this: it keeps only doors with a *building*
+    name, and 5 doors on every TTC street have none (cog buildings and
+    untitled landmarks). A nameless door is still a door the toon can walk
+    into, so leaving them out would make a neighbour invisible and the answer
+    wrong in the safe-looking direction.
+
+    The ``approach`` point (the standoff the toon actually stands on), never
+    the door's own origin: it is what a ``ResolvedDestination.door_point``
+    carries, so the target and the table are the same convention -- and every
+    extracted door has one.
+    """
+    ck = f"{world_dir}|{key}|points"
+    if ck not in _WORLD_CACHE:
+        try:
+            data = json.loads(Path(world_dir, f"{key}.json").read_text(
+                encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        points = []
+        for door in data.get("doors", ()):
+            approach = door.get("approach")
+            if approach and len(approach) >= 2:
+                points.append((float(approach[0]), float(approach[1])))
+            elif door.get("x") is not None and door.get("y") is not None:
+                points.append((float(door["x"]), float(door["y"])))
+        _WORLD_CACHE[ck] = points
+    return _WORLD_CACHE[ck]
+
+
+def world_fishing(
+    key: str, world_dir: Path | str = WORLD_DIR
+) -> tuple[list[tuple[float, float]], tuple[float, float] | None]:
+    """``(dock boards, fisherman)`` out of ``data/world/<key>.json``.
+
+    The pond as the game describes it, for a playground the hand graph has not
+    labelled -- which is every playground but Toontown Central.  Both come
+    straight out of the DNA (``tools/extract_world.extract_fishing``): a board
+    is a ``fishing_spot*`` prop and the prop's own origin IS the pose the toon
+    fishes from, confirmed to 0.02 units against the one hand-graphed pond and
+    against FM-54's live run; the fisherman is the ``npc_fisherman_origin_0``
+    DCS node, one per playground in all six.
+
+    The board ORDER is the extractor's -- sorted by position -- and is the
+    whole of "which board".  Any board fishes the same pond, so there is
+    nothing to choose between them, but it has to be the SAME board on every
+    run or a re-extraction silently moves the destination.
+
+    Plain JSON rather than ``world_region``, for ``_world_doors``' reason: that
+    module rasterises the whole zone on construction and this is two points.
+    """
+    ck = f"{world_dir}|{key}|fishing"
+    if ck not in _WORLD_CACHE:
+        try:
+            data = json.loads(Path(world_dir, f"{key}.json").read_text(
+                encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        fishing = data.get("fishing") or {}
+        docks = [(float(d["x"]), float(d["y"]))
+                 for d in fishing.get("docks") or () if "x" in d and "y" in d]
+        man = fishing.get("fisherman")
+        _WORLD_CACHE[ck] = (
+            docks,
+            (float(man["x"]), float(man["y"])) if man else None,
+        )
     return _WORLD_CACHE[ck]
 
 
@@ -679,21 +776,54 @@ def _resolve_cog(task: "Task", graphs_path: Path,
         reason=note or f"farm {spec.describe()} on {street}")
 
 
-def _fishing_nodes(
-    graphs_path: Path, key: str
-) -> tuple[Any | None, Any | None, list[str]]:
-    """``(dock, fisherman, problems)`` in one playground graph; None for absent.
+@dataclass(frozen=True)
+class _FishingSpot:
+    """One end of a fishing trip, however this repo happens to know it.
 
-    Read off ordinary node LABELS, which is what makes a pond graph data rather
-    than a table in this file: label a board ``fishing_dock`` (anything
-    starting ``fishing``) and the spot the fisherman stands at ``fisherman``,
-    and that playground fishes with no code change here -- the same property
-    `interior_problems` gives interiors.
+    Exactly ``_DoorCandidate``'s shape and for the same reason: the hand graph
+    and the extracted world are two tables for one thing, and a caller wants
+    whichever exists without asking which.  ``known`` is the only question the
+    resolver puts to it.
+    """
+
+    node: Any | None = None
+    point: tuple[float, float] | None = None
+    from_world: bool = False
+
+    @property
+    def known(self) -> bool:
+        return self.node is not None or self.point is not None
+
+
+def _fishing_nodes(
+    graphs_path: Path, key: str, world_dir: Path | str = WORLD_DIR
+) -> tuple[_FishingSpot, _FishingSpot, list[str]]:
+    """``(dock, fisherman, problems)`` for one playground; unknown ends empty.
+
+    **The hand graph answers first and the extracted world answers the rest**,
+    which is ``_door_candidates``' rule and is not merely tidiness here: the
+    two sources describe DIFFERENT BOARDS.  A door's graph node and its
+    extracted approach are two descriptions of one doorway, so preferring the
+    extracted one is an improvement; a pond has four to eight boards and the
+    graph labelled whichever one somebody stood on, so preferring the
+    extraction would silently move the destination of the one pond that has
+    been fished live.  Toontown Central therefore keeps ``fishing-pod-1`` and
+    ``fisherman`` byte-for-byte, and only a playground the graph never
+    labelled is driven off the DNA.
+
+    The graph half is read off ordinary node LABELS, which is what makes a pond
+    graph data rather than a table in this file: label a board ``fishing_dock``
+    (anything starting ``fishing``) and the spot the fisherman stands at
+    ``fisherman``, and that playground fishes with no code change here -- the
+    same property `interior_problems` gives interiors.
 
     Several boards is the normal case -- a pond has a whole jetty -- so the
     dock label is a prefix and the FIRST by label wins.  Any board fishes the
     same pond, so there is nothing to choose between them; taking the first
-    sorted one only matters because it must be the same board every run.
+    sorted one only matters because it must be the same board every run.  The
+    extracted half applies the identical rule one table over, sorting by
+    POSITION (see :func:`world_fishing`) because a DNA prop has no label to
+    sort on.
 
     A labelled node typed as an ENTRANCE (``door``/``tunnel``) is a problem,
     not a match -- the exact mistake the shipped TTC pond was first graphed
@@ -708,14 +838,14 @@ def _fishing_nodes(
     """
     from ttbot.navigation.graph_io import load_graph
 
-    try:
-        graph = load_graph(Path(graphs_path), key)
-    except (OSError, ValueError):
-        return None, None, []
     docks: list[tuple[str, Any]] = []
     fisherman: Any | None = None
     problems: list[str] = []
-    for node, data in graph.nodes(data=True):
+    try:
+        graph = load_graph(Path(graphs_path), key)
+    except (OSError, ValueError):
+        graph = None
+    for node, data in (graph.nodes(data=True) if graph is not None else ()):
         label = data.get("label")
         if not label:
             continue
@@ -735,11 +865,19 @@ def _fishing_nodes(
         else:
             fisherman = node
     docks.sort(key=lambda pair: pair[0])
-    return (docks[0][1] if docks else None), fisherman, problems
+    world_docks, world_fisherman = world_fishing(key, world_dir)
+    dock = (_FishingSpot(node=docks[0][1]) if docks
+            else _FishingSpot(point=world_docks[0], from_world=True)
+            if world_docks else _FishingSpot())
+    man = (_FishingSpot(node=fisherman) if fisherman is not None
+           else _FishingSpot(point=world_fisherman, from_world=True)
+           if world_fisherman else _FishingSpot())
+    return dock, man, problems
 
 
 def _resolve_activity(
-    task: "Task", graphs_path: Path, current_graph: str | None = None
+    task: "Task", graphs_path: Path, current_graph: str | None = None,
+    world_dir: Path | str = WORLD_DIR,
 ) -> ResolvedDestination:
     """"Recover 4 Goldfish by: Fishing" -> a dock and a fisherman.
 
@@ -757,9 +895,13 @@ def _resolve_activity(
     ``CurrentArea.graph_key``; a street resolves to its own playground, and an
     unknown area falls through to the default.
 
-    **A playground with no such nodes refuses, naming the missing label.**  That
-    is the honest failure until the pond is graphed: the alternative -- guessing
-    a node near the water -- walks the toon into the pond and never casts.
+    **A playground with no such nodes refuses, naming the missing label** -- and
+    it still does, because a playground with an extracted world does not reach
+    the refusal at all (:func:`_fishing_nodes`).  That is the honest failure for
+    a pond neither source knows: the alternative -- guessing a node near the
+    water -- walks the toon into the pond and never casts.  The message now
+    says which of the two tables was consulted, since "graph it in Graph
+    Studio" is the wrong instruction for a zone that only wants extracting.
     """
     what = (task.activity or "that activity")
     if what not in vocab.SUPPORTED_ACTIVITIES:
@@ -783,37 +925,47 @@ def _resolve_activity(
 
     problems: list[str] = []
     for key in order:
-        dock, fisherman, node_problems = _fishing_nodes(graphs_path, key)
+        dock, fisherman, node_problems = _fishing_nodes(
+            graphs_path, key, world_dir)
         name = PLAYGROUND_GRAPH_NAMES.get(key, key)
-        if dock is not None and fisherman is not None:
+        if dock.known and fisherman.known:
+            where = " (from the extracted world)" if (
+                dock.from_world or fisherman.from_world) else ""
             return ResolvedDestination(
                 resolvable=True, target_kind=DOCK, playground=name,
                 street=key, street_name=name,
-                dock_node=dock, fisherman_node=fisherman,
+                dock_node=dock.node, fisherman_node=fisherman.node,
+                dock_point=dock.point, fisherman_point=fisherman.point,
                 activity=what,
-                reason=f"{what.lower()} at {name}'s pond "
-                       f"(dock node {dock}, fisherman node {fisherman})")
+                reason=f"{what.lower()} at {name}'s pond{where} "
+                       f"(dock {dock.node if dock.node is not None else dock.point}, "
+                       f"fisherman {fisherman.node if fisherman.node is not None else fisherman.point})")
         if node_problems:
             # A labelled-but-entrance-typed node is the more actionable story
             # than "no node labelled": the label IS there, the type is wrong.
             problems.append(f"{key}: " + "; ".join(node_problems))
             continue
         missing = []
-        if dock is None:
+        if not dock.known:
             missing.append(
                 f"{FISHING_DOCK_LABEL!r} (the casting spot; anything starting "
                 f"{FISHING_DOCK_PREFIX!r})"
             )
-        if fisherman is None:
+        if not fisherman.known:
             missing.append(f"{FISHERMAN_LABEL!r} (who buys the bucket)")
-        problems.append(f"{key} has no node labelled " + " or ".join(missing))
+        extracted = "and data/world/%s.json has no pond either" % key if (
+            key in _world_keys(world_dir)) else (
+            "and %s has not been extracted (tools/extract_world.py)" % key)
+        problems.append(f"{key} has no node labelled " + " or ".join(missing)
+                        + " " + extracted)
     return ResolvedDestination(
         resolvable=False, target_kind=DOCK,
         playground=PLAYGROUND_GRAPH_NAMES.get(order[0], order[0]),
         street=order[0], street_name=PLAYGROUND_GRAPH_NAMES.get(order[0]),
         activity=what,
         reason="; ".join(problems)
-               + " - graph the pond in Graph Studio to enable fishing")
+               + " - graph the pond in Graph Studio, or extract the zone, to "
+                 "enable fishing")
 
 
 def _playground_graph_of(
@@ -877,7 +1029,7 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     if kind in ("DEFEAT_COG", "WANTED", "RECOVER"):
         return _resolve_cog(task, graphs_path, spawns_path)
     if kind == "RECOVER_ACTIVITY":
-        return _resolve_activity(task, graphs_path, current_graph)
+        return _resolve_activity(task, graphs_path, current_graph, world_dir)
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":

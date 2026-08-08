@@ -181,7 +181,74 @@ Central. `evaluate_field_nav` on ttc: **45/48 → 48/48**, the three
 is unchanged to the decimal — same normal `(-0.26, -0.97)`, same approach
 `(-83.86, -95.47)` — and is no longer in a pocket.
 
-#### What it did NOT fix, which was the other half of the report
+### A door is a hole in the building (2026-08-08)
+
+`door_throats` — no landmark's own barrier may seal its own doorway. For nearly
+every building this changes nothing, because the DNA models the door gap in the
+façade geometry. `hqTT` is the exception and it is what the live "the bot
+enters Toon HQ at the corner of the door" report turned out to be.
+
+**Measured first.** Free walkable span across the doorway, stepped at 0.25:
+
+| depth out | Toon HQ `door_origin_0` | Gag Shop (live-tested) |
+| --- | --- | --- |
+| 0.0 | blocked | 28.00 |
+| 1.0 | **0.75** | 28.00 |
+| 2.0 | 28.00 | 23.50 |
+
+A 0.75-unit gap is narrower than the toon, so the region offered a corner and
+not a middle — and the recordings say the bot took it. Over **179 door-leg
+episodes** on disk that got within 8 units of their door (one vote each, the
+closest pose):
+
+| | n | median lateral | crosses the door plane? |
+| --- | --- | --- | --- |
+| Toon HQ `door_origin_0` | 99 | **+4.86** | no (−4.14) |
+| Gag Shop | 33 | +0.37 | **yes** (+1.53) |
+| pooled, excluding Toon HQ | 74 | −1.55 | — |
+
+So there is no general right-hand bias to chase: pooled without HQ it is 9
+right against 35 left and the sign varies per door. It is that building's
+geometry.
+
+The carve is **a disc on the door origin**, `DOOR_THROAT_RADIUS` 2.0, and each
+word is load-bearing:
+
+* **A disc, not a corridor along the normal.** At region-build time the outward
+  direction is not known — `door_origins` gives every door of a landmark the
+  building's single heading and only `resolve_approaches` discovers later that
+  `hqTT`'s two doorways face opposite ways. A corridor carved "outward" would
+  have gone into the courtyard for exactly the door this exists for.
+* **2.0**, bounded from both sides: the toon needs more than `TOON_RADIUS` 1.2
+  of half-width to pass, and the solid-building probe starts at 3.0 units in,
+  which a 2.0 disc cannot reach.
+* **The region may only grow INSIDE a throat.** `keep_reachable` builds it both
+  ways and the carved version contributes only where it overlaps the discs.
+  Without that bound the carve is not local: it reconnects slivers the fragment
+  filter had dropped.
+
+Result: Toon HQ's throat goes **0.75 → 3.50** at one unit out, **centred at
++0.00** at every depth, clearance at the door origin 0.00 → 1.40. Gag Shop and
+Toon Hall are untouched. Region growth is +0.02% to +0.36% per zone, **zero
+door approaches move**, the solid-building probe is byte-identical to before
+the carve, recall goes up by 5 poses across the two zones with recordings, and
+`evaluate_field_nav` is unchanged at 361/381 with ttc still 48/48.
+
+**Two rules fell out of it, and both are general.** Nominal-first in
+`resolve_approaches` is not an ordering, it means *prefer outward, always* —
+picking the nearer standoff across the two directions instead moved **89**
+doors onto a 2.5-unit standoff INSIDE their building, because a building is not
+solid here (its floors are walkable and only the façade line is subtracted, so
+the first point past the wall's buffer is always the closest). And **a
+standoff may not land in another doorway's throat**: Donald's Dock's two Toon HQ
+doorways are 10.3 units apart, `_STANDOFFS` reaches 10, so door 0's furthest
+standoff sat 0.33 units from door 1's origin — unreachable before only because
+that doorway was sealed — and nominal-first took it, moving the approach 14
+units onto the far side of the building. `validate_world`'s solid-building
+probe caught it, and skips a probe landing in a neighbouring doorway for the
+same reason.
+
+#### What the camera baffles did NOT fix, which was the other half of the report
 
 Toon HQ being "entered at the corner of the door, not the centre" is **not** the
 baffles, and the flipped normal on `door_origin_0` is **not** a bug.
@@ -201,11 +268,12 @@ Two data points, contradictory.)
 What genuinely pinches that door is `hqTT_inner_sphere_collision`: radius 9 at
 (30.95, 31.28), mask `0x1`, **no camera bit**, whose disc buffered by
 `TOON_RADIUS` reaches ~1.3 units past `door_origin_0`. So the walkable throat in
-front of the HQ door is a ~1-unit sliver — the hand-graphed node in it has
+front of the HQ door was a ~1-unit sliver — the hand-graphed node in it has
 clearance exactly **1.00** — and 88 recorded poses sit inside what the region
 calls solid. The sphere is a real barrier over most of its extent (no recorded
 pose has ever been in the courtyard it seals) and only its curvature overshoots
-the doorway. **Left alone**: it wants its own decision, not a mask test.
+the doorway, so it is **not deleted**: `door_throats` above unseals the doorway
+and leaves the courtyard sealed.
 
 `resolve_approaches` now records `approach_mirrored` per door and prints a NOTE,
 so a silent flip can never again look like a normal extraction. Every zone flips

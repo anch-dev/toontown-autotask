@@ -222,6 +222,8 @@ class Scene:
     landmarks: list = field(default_factory=list)
     flats: list = field(default_factory=list)
     streets: list = field(default_factory=list)
+    # ``(code, name, pos, heading, zone)`` -- see ``parse_scene`` for why the
+    # name is carried.
     props: list = field(default_factory=list)
     tunnels: list = field(default_factory=list)
     battle_cells: list = field(default_factory=list)
@@ -319,7 +321,14 @@ def parse_scene(path: str) -> Scene:
                         dest_zone=int(parts[2]) if parts[2].isdigit() else -1,
                         pos=_xyz(child), heading=_heading(child)))
                 else:
-                    scene.props.append((child.get("code"), _xyz(child),
+                    # NAME as well as code.  Most props are identified by their
+                    # code (``fishing_spot``, ``prop_party_gate``), but the one
+                    # that says where a playground's fisherman STANDS is a bare
+                    # ``DCS`` -- an empty transform node, no geometry, no code
+                    # of its own -- and ``npc_fisherman_origin_0`` is the only
+                    # thing that distinguishes it from every other DCS in the
+                    # scene.  Dropping the name made that prop unfindable.
+                    scene.props.append((child.get("code"), name, _xyz(child),
                                         _heading(child), zone))
             else:
                 walk(child, zone)

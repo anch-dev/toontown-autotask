@@ -225,6 +225,95 @@ class ShippedZoneTests(unittest.TestCase):
         self.assertLess(inner.approach[0], inner.x)
         self.assertGreater(outer.approach[0], outer.x)
 
+    def _door_span(self, region, door, depth):
+        """Free walkable span across a doorway, ``depth`` units out from it."""
+        rx, ry = -door.ny, door.nx
+
+        def run(side):
+            step = 0.0
+            while step < 14.0:
+                step += 0.25
+                point = (door.x + door.nx * depth + rx * step * side,
+                         door.y + door.ny * depth + ry * step * side)
+                if not region.contains(point):
+                    return step - 0.25
+            return 14.0
+
+        return run(-1.0) + run(+1.0)
+
+    def test_a_doorway_is_wide_enough_to_walk_through(self):
+        """``door_throats``: a landmark's barriers may not seal its own door.
+
+        Toon HQ is the building this exists for.  ``hqTT_inner_sphere_collision``
+        is a radius-9 SPHERE approximating the inner courtyard -- a circle does
+        not stop where a wall would, so buffered by the toon radius its edge
+        overran ``door_origin_0`` and left a **0.75-unit** gap one unit out from
+        the door, against the live-tested gag shop's 28 at every depth.  A gap
+        narrower than the toon offers a corner and not a middle, and over 99
+        recorded approaches to that door the median lateral offset was +4.86
+        units with the closest pose never crossing the door plane.
+        """
+        for key in outdoor_zones():
+            region = load_region(key)
+            for door in region.doors:
+                if not door.building:
+                    continue
+                spans = [self._door_span(region, door, d) for d in (0.0, 1.0)]
+                self.assertGreaterEqual(
+                    max(spans), 1.5,
+                    f"{key}: {door.building!r} {door.position} has no walkable "
+                    f"doorway (spans {spans} at 0 and 1 units out)")
+
+    def test_the_toon_hq_doorway_is_open_and_CENTRED(self):
+        """The carve is a disc on the origin, so the throat cannot be lopsided.
+
+        Its midpoint being 0.00 is the half that answers the live report: the
+        toon was aiming at a corner because a corner was all the region left.
+        """
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        door = sorted((d for d in region.doors if d.building == "Toon HQ"),
+                      key=lambda d: d.x)[0]
+        self.assertGreater(region.clearance(door.position), 1.0)
+        rx, ry = -door.ny, door.nx
+
+        def edge(depth, side):
+            step = 0.0
+            while step < 14.0:
+                step += 0.25
+                if not region.contains((door.x + door.nx * depth + rx * step * side,
+                                        door.y + door.ny * depth + ry * step * side)):
+                    return step - 0.25
+            return 14.0
+
+        for depth in (0.0, 1.0):
+            left, right = edge(depth, -1.0), edge(depth, +1.0)
+            self.assertGreaterEqual(left + right, 1.5, f"depth {depth}")
+            self.assertAlmostEqual((right - left) / 2.0, 0.0, delta=0.5,
+                                   msg=f"the throat is lopsided at depth {depth}")
+
+    def test_a_standoff_never_lands_in_a_NEIGHBOURING_doorway(self):
+        """Donald's Dock's two Toon HQ doorways are 10.3 units apart.
+
+        ``_STANDOFFS`` reaches 10, so one door's furthest standoff landed 0.33
+        units from the other's origin -- inside the hole the throat carve had
+        just opened for it -- and the nominal-first search took it, moving the
+        approach 14 units onto the far side of the building.
+        """
+        for key in outdoor_zones():
+            region = load_region(key)
+            for door in region.doors:
+                for other in region.doors:
+                    if other is door:
+                        continue
+                    gap = ((door.approach[0] - other.x) ** 2
+                           + (door.approach[1] - other.y) ** 2) ** 0.5
+                    self.assertGreater(
+                        gap, 2.0,
+                        f"{key}: {door.building!r}'s approach {door.approach} "
+                        f"sits in {other.building!r}'s doorway")
+
     def test_the_gag_shop_detour_is_untouched(self):
         """The live-tested control: the one shop trip the bot has driven.
 

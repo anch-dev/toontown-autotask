@@ -10,8 +10,11 @@ the whole map would score 100% -- so this reports both directions:
   hundreds of ticks and tick-counting turns a single bad spot into 3% of the
   run.  Poses the dead-reckoner bridged are excluded: they are integrated,
   not seen.
-* precision: the centre of every landmark building must NOT be walkable, and
-  every door approach and tunnel mouth MUST be.
+* precision: the INSIDE of every landmark building must NOT be walkable, and
+  every door approach and tunnel mouth MUST be.  The docstring promised the
+  first of those from the day this file was written and the code never did it
+  (noticed 2026-08-08, when dropping the camera baffles made it the test that
+  mattered); :func:`solid_building_report` is it.
 * names: the extracted door names against the hand graph's, which is the only
   independent ground truth on disk for them.  A disagreement is reported, never
   resolved -- several of them are the GRAPH being wrong (it says "Monkey
@@ -110,6 +113,107 @@ def door_name_report(key, world, graphs):
 
 def _flat(text):
     return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+# How far behind a door's own plane to probe for walkable ground.  The door
+# origin sits ON the façade, so anything past it along the INWARD normal is
+# inside the building -- and a building is the one place in a zone that is
+# certainly not walkable, whatever else the region gets wrong.  Several depths
+# because a shallow one is inside the doorway's own recess (the toon really can
+# stand a step into a doorway) and a deep one leaves a small landmark out the
+# back, so the shape of the answer across the sweep is the finding, not any
+# single number.
+BUILDING_PROBE_DEPTHS = (3.0, 5.0, 8.0, 12.0)
+# ``extract_world.DOOR_THROAT_RADIUS``, restated rather than imported: this
+# module is deliberately free of panda3d and shapely-heavy extractor imports.
+DOOR_THROAT_RADIUS = 2.0
+
+
+def solid_building_report(world, region):
+    """The precision half: a building's inside must not be walkable ground.
+
+    Recall alone cannot fail -- a region covering the whole map contains every
+    recorded pose -- so something has to say the region STOPS somewhere, and
+    the landmark buildings are the only structures in a zone whose interior is
+    known solid without asking the geometry that is under test.
+
+    Probed from the DOORS rather than from the landmark's own ``pos``, which is
+    not its centre (a DNA landmark is placed by a corner along the street) and
+    is not in the payload anyway.  A door origin is on the façade plane with a
+    normal that says which way is out, so stepping the other way is a point
+    inside the building by construction.
+
+    **A flipped normal reads as a false alarm here and that is deliberate**: a
+    door whose ``approach_mirrored`` is set has had its normal reversed, so the
+    "inward" probe walks OUTWARD, into open ground -- which is exactly the
+    thing worth surfacing, since a flip is either a mirrored model or a fenced
+    façade and this report cannot tell which.  They are counted separately so
+    an ordinary hole in a wall is not hidden among them.
+
+    A probe that lands in ANOTHER doorway is skipped, for the reason
+    ``extract_world.resolve_approaches`` skips a standoff there: it is that
+    door's hole, not a hole in this wall.  Donald's Dock's two Toon HQ doorways
+    are 10.3 units apart, so the deepest probe walks straight through the
+    building and out of its sibling.
+    """
+    doors = world.get("doors") or []
+    if not doors:
+        return
+    others = [(d["x"], d["y"]) for d in doors]
+    rows = []
+    for depth in BUILDING_PROBE_DEPTHS:
+        hit, hit_mirrored = [], []
+        for d in doors:
+            nx, ny = d.get("nx", 0.0), d.get("ny", 0.0)
+            if not (nx or ny):
+                continue
+            probe = (d["x"] - nx * depth, d["y"] - ny * depth)
+            if not region.contains(Point(probe)):
+                continue
+            if any(o != (d["x"], d["y"])
+                   and math.dist(probe, o) <= DOOR_THROAT_RADIUS
+                   for o in others):
+                continue
+            name = (d.get("building") or d.get("code") or "?")[:22]
+            (hit_mirrored if d.get("approach_mirrored") else hit).append(name)
+        rows.append((depth, hit, hit_mirrored))
+    print(f"  solid buildings: {len(doors)} door(s) probed inward at "
+          + ", ".join(f"{d:g}" for d in BUILDING_PROBE_DEPTHS) + " units")
+    for depth, hit, hit_mirrored in rows:
+        note = ""
+        if hit_mirrored:
+            note = (f"; {len(hit_mirrored)} more behind a FLIPPED normal "
+                    f"(the probe ran outward): {sorted(set(hit_mirrored))}")
+        print(f"    {depth:5.1f} units in: {len(hit)} walkable "
+              f"{sorted(set(hit))[:6]}{note}")
+
+
+def fishing_report(world, region):
+    """The pond, and whether a fishing task could be driven here.
+
+    Two points and one question each.  A dock board is where the toon STANDS to
+    cast, so it has to be inside the walkable region or the leg can never
+    arrive -- the boards are also hazards the router cuts out of the mask, but
+    the leg that targets one whitelists its own hazard
+    (``navigate_mission._hazard_points_for``), so this is asking about the raw
+    region.  The fisherman is the same question one walk later.
+    """
+    fishing = world.get("fishing") or {}
+    docks, fisherman = fishing.get("docks") or [], fishing.get("fisherman")
+    if not docks and not fisherman:
+        return
+    off = [d for d in docks if not region.contains(Point((d["x"], d["y"])))]
+    print(f"  fishing: {len(docks)} dock board(s), "
+          f"{len(off)} off the walkable region {[d['code'] for d in off][:4]}")
+    if docks:
+        first = docks[0]
+        print(f"    the board a task would drive to (first by position): "
+              f"({first['x']}, {first['y']}) {first['code']}")
+    if fisherman is None:
+        print("    NO npc_fisherman_origin_0 -- nothing here can sell a bucket")
+    else:
+        print(f"    fisherman ({fisherman['x']}, {fisherman['y']})  "
+              f"walkable={region.contains(Point((fisherman['x'], fisherman['y'])))}")
 
 
 def region_of(world):
@@ -259,6 +363,8 @@ def report(key, world_dir=None):
                             for d in world["doors"]) for n in gd)
             print(f"  hand graph has {len(gd)} door nodes; extracted {len(world['doors'])}; "
                   f"match distance median {ds[len(ds) // 2]:.2f} max {ds[-1]:.2f}")
+    solid_building_report(world, region)
+    fishing_report(world, region)
     door_name_report(key, world, graphs)
     return world, region
 

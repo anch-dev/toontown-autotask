@@ -627,9 +627,8 @@ Perception → planning → keys, one tick at a time:
   (30.95, 31.28), mask `0x1` with NO camera bit, whose buffered disc overruns
   `door_origin_0` by ~1.3 units — so the throat there is a 1-unit sliver (the
   hand node in it has clearance exactly 1.00) with 88 recorded poses inside
-  what the region calls solid. Left alone: the sphere is a real barrier over
-  the courtyard it seals and only its curvature overshoots, so it wants its
-  own decision rather than a mask test. `resolve_approaches` now records
+  what the region calls solid. **That is FIXED as `door_throats`, below, and
+  the sphere is not deleted.** `resolve_approaches` now records
   `approach_mirrored` and PRINTS it, so a silent flip can never look like a
   normal extraction again. And `APPROACH_MARGIN` (one raster cell) makes a
   standoff clear of the boundary beat a nearer one, because
@@ -639,6 +638,45 @@ Perception → planning → keys, one tick at a time:
   main-body rule: measured by re-extracting both ways, **four doors move, all
   in the four newly extracted playgrounds**, and nothing in TTC, its streets or
   Donald's Dock moves at all.
+  **A DOOR IS A HOLE IN THE BUILDING** — `door_throats`, 2026-08-08, the fix
+  for the live "the bot enters Toon HQ at the corner of the door rather than
+  the middle". No landmark's own barrier may seal its own doorway, which
+  changes nothing for nearly every building (the DNA models the gap in the
+  façade) and everything for `hqTT`. Measured before it was believed: the free
+  span across that doorway was **0.75 units at 1.0 out** and blocked at the
+  plane, against the live-tested gag shop's 28.00 at every depth — narrower
+  than the toon, i.e. a corner and no middle — and the recordings agree, over
+  **179 door-leg episodes** that got within 8 units of their door (one vote
+  each, the closest pose): Toon HQ `door_origin_0` **n=99, median lateral
+  +4.86, never crossing the door plane**, against the Gag Shop's n=33, +0.37,
+  crossing at +1.53. **There is no general right-hand bias**: pooled excluding
+  HQ it is median −1.55, 9 right against 35 left, and the sign varies per door.
+  The carve is a DISC on the door origin, `DOOR_THROAT_RADIUS` 2.0, and each
+  word is load-bearing — **a disc and not a corridor**, because at region-build
+  time the outward direction is not known (a corridor carved "outward" would
+  have gone into the courtyard for exactly this door); **2.0**, bounded below
+  by the toon needing more than `TOON_RADIUS` of half-width and above by the
+  solid-building probe starting 3.0 units in; and **the region may only GROW
+  INSIDE a throat**, `keep_reachable` building it both ways and taking the
+  carved one only where it overlaps the discs, because an unbounded carve
+  reconnects slivers the fragment filter had dropped. Result: the throat goes
+  **0.75 -> 3.50** and is centred at +0.00 at every depth, clearance at the
+  door origin 0.00 -> 1.40, the Gag Shop and Toon Hall untouched, **zero door
+  approaches moved anywhere**, the solid-building probe byte-identical, recall
+  up 5 poses and `evaluate_field_nav` unchanged at 361/381.
+  **Two general rules fell out of it.** `resolve_approaches`' nominal-first is
+  not an ordering, it means PREFER OUTWARD ALWAYS — taking the nearer standoff
+  across the two directions instead moved **89** doors onto a 2.5-unit standoff
+  INSIDE their building, because a building is not solid in this region (its
+  floors are walkable and only the façade LINE is subtracted, so the first
+  point past the wall's buffer always beats the doormat). And **a standoff may
+  not land in another doorway's throat**: Donald's Dock's two Toon HQ doorways
+  are 10.3 units apart and `_STANDOFFS` reaches 10, so door 0's furthest
+  standoff sat 0.33 units from door 1's origin — unreachable before only
+  because that doorway was sealed — and nominal-first took it, moving the
+  approach 14 units onto the far side of the building. The precision probe
+  caught it and skips a probe landing in a neighbour's doorway for the same
+  reason. **Not driven live.**
   **`tools/validate_world` now actually runs the precision test its docstring
   has always promised** — "the centre of every landmark building must NOT be
   walkable" was in the module docstring and in no code. `solid_building_report`

@@ -155,7 +155,58 @@ bucket 0-20 and `arrow1.png` one cast later reads 49 / 1-20.
 
 ---
 
-## Where the pond lives: the graph convention
+## Where the pond lives: the graph, then the extracted world
+
+**2026-08-08.** There are now two sources and the graph answers first. The DNA
+names every pond in the game — four to eight `fishing_spot*` boards and one
+`npc_fisherman_origin_0` in all six playgrounds — so
+`tools/extract_world.extract_fishing` writes them into
+`data/world/<key>.json` and `task_resolver._fishing_nodes` falls back to them
+when the graph has no label. A playground with an extracted world now fishes
+with nothing hand-graphed.
+
+| playground | boards | fisherman | who he is |
+| --- | --- | --- | --- |
+| Toontown Central | 4 `fishing_spot` | (−68.0, −2.0) | Fisherman Freddy |
+| Donald's Dock | 4 + 4 `_extra` | (−12.5, 178.0) | Furball |
+| Daisy Gardens | 4 | (67.1, 10.9) | Flora |
+| Minnie's Melodyland | 4 + 3 `_extra` | (−58.2, −59.2) | Fanny |
+| The Brrrgh | 4 `_BR` + 3 `_extra_BR` | (−120.5, −35.0) | Frizzy |
+| Donald's Dreamland | 4 `_DL` + 3 `_extra_DL` | (150.2, 33.7) | Freud |
+
+Three things about that fallback are load-bearing.
+
+**The prop's own origin IS the fished-from pose, and needed no derivation.**
+Toontown Central's hand-graphed `fishing-pod-1` sits at (−77.5, 47.0), its
+`fishing_spot` prop at (−77.52, 46.98), and FM-54 records a live run fishing
+from exactly (−77.52, 46.98) for 948 and then 7761 consecutive ticks. 0.02
+units, so `STAND_ARRIVAL_RADIUS` 1.25 means the same thing against either
+table. **Do not loosen it to make a new pond "work"** — the radius is a disc
+and only part of this one is boards.
+
+**The graph wins PER END, and it is not a tie-break.** A door's graph node and
+its extracted approach are two descriptions of one doorway, so the extraction
+is an improvement there; a pond has four to eight *different boards*, and the
+graph labelled whichever one somebody stood on. Taking the extraction's
+first-by-position instead would silently move the one pond that has been fished
+live. So a `ResolvedDestination` carries a `dock_node` **or** a `dock_point`,
+never both, and Toontown Central is driven byte-for-byte as it was.
+
+**`npc_fisherman_origin_0` exactly**, never a prefix: Donald's Dock also ships
+`npc_fisherman_april_toons_origin`, a seasonal event NPC. He is a `DCS` prop —
+an empty transform node with no code of its own — so `ttr_dna.parse_scene` had
+to start carrying prop NAMES for him to be findable at all.
+
+Board order is the extractor's, sorted by **position**, because a DNA prop has
+no label to sort on. Which board does not matter; that it is the same board
+every run does.
+
+A dock is now a hazard **and** a target. `navigate_mission._hazard_points_for`
+already whitelisted a hazard the leg was going to, and that keeps working
+against a point goal for free — the goal IS the hazard's centre, so the
+distance test is 0.
+
+### The graph convention (still the first answer)
 
 All graph data, so graphing a pond enables fishing there with no code change —
 the same property interiors have. Two labelled nodes in a **playground** graph:
@@ -180,21 +231,31 @@ so 7.0 would park the toon near both and get neither. Unmeasured against the
 real nodes; it borrows the interior number, which is calibrated for exactly this
 shape of target.
 
-A playground missing either label **refuses by name**:
+A playground missing either label **and with no extracted pond either** refuses
+by name, and the message now says which of the two tables was consulted —
+"graph it in Graph Studio" is the wrong instruction for a zone that only wants
+extracting:
 
 ```
 ttc has no node labelled 'fishing_dock' (the casting spot; anything starting
-'fishing') or 'fisherman' (who buys the bucket) - graph the pond in Graph
-Studio to enable fishing
+'fishing') or 'fisherman' (who buys the bucket) and data/world/ttc.json has no
+pond either - graph the pond in Graph Studio, or extract the zone, to enable
+fishing
 ```
 
 That is the honest failure. Guessing a node near the water walks the toon into
 the pond and never casts.
 
-**Which playground**: the toon's own if it has both nodes, else Toontown
+**Which playground**: the toon's own if it has both ends, else Toontown
 Central. A fishing card names no place — every playground has a pond and the
 game does not care which one the fish come out of — so the only real question is
-which pond is graphed.
+which pond the bot can reach.
+
+**Which is still only Toontown Central**, and the extracted ponds do not change
+that: the candidate list is `PLAYGROUND_GRAPH_NAMES & available_graphs`, a leg
+needs a `graphs.json` entry to plan in, and there is no inter-playground router
+(docs/CROSS_TOONTOWN.md). The five other ponds are data waiting for transport —
+which is the point of extracting them now rather than then.
 
 ---
 

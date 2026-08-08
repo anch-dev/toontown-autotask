@@ -433,7 +433,59 @@ def _poly(points):
 # --------------------------------------------------------------------------
 
 
-def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
+# How wide a hole to keep open at a landmark's own door origin.  A door IS a
+# hole in a building -- the game lets the toon through it, which is the whole
+# point of the node -- so no barrier of that building's may seal it.
+#
+# 2.0, which is a 4-unit-wide throat, and the number is bounded from both
+# sides by measurement rather than chosen: the toon needs more than
+# ``TOON_RADIUS`` 1.2 of half-width to pass (the region is already inset by it,
+# so the free span has to be positive at all), and ``validate_world``'s
+# solid-building probe starts at **3.0** units inside the façade, which a
+# 2.0 disc cannot reach.  See :func:`door_throats`.
+DOOR_THROAT_RADIUS = 2.0
+
+
+def door_throats(doors, radius=DOOR_THROAT_RADIUS):
+    """Discs at each door origin, to be subtracted from the barrier union.
+
+    **A landmark's own barriers may not seal its own doorway** (2026-08-08,
+    the Toon HQ door).  For nearly every building this changes nothing, because
+    the DNA models the door gap in the façade geometry and no barrier crosses
+    it.  ``hqTT`` is the exception and it is not a subtle one:
+    ``hqTT_inner_sphere_collision`` is a radius-9 SPHERE approximating the
+    building's inner courtyard, mask ``0x1`` with no camera bit, and a circle
+    does not stop where a wall would -- buffered by ``TOON_RADIUS`` its edge
+    overruns ``door_origin_0`` by ~1.3 units.
+
+    Measured across the doorway at 0.25-unit steps, the free span in front of
+    that door was **0.75 units at 1.0 out**, opening to 28 at 2.0 -- against
+    the live-tested Toontown Central gag shop's 28 at every depth from 0.  A
+    0.75-unit gap is narrower than the toon, so the region offered a CORNER and
+    not a middle, and the recordings say the bot took it: over 99 recorded
+    approaches to that door the median lateral offset is **+4.86 units** and the
+    closest pose never crosses the door plane, where the gag shop's 33 sit at
+    **+0.37** and do cross.  Pooled over the other doors the median is -1.55
+    with the sign varying per door, so this is that building's geometry and not
+    a steering bias.
+
+    **A DISC, not a corridor along the normal**, and that is not a detail: at
+    the time the region is built the outward direction is not known.
+    ``door_origins`` gives every door of a landmark the building's single
+    heading, and ``resolve_approaches`` only discovers later (by trying both)
+    that Toon HQ's two doorways face opposite ways -- so a corridor carved
+    "outward" would have been carved into the courtyard for exactly the door
+    this exists for.  A disc is direction-free.
+
+    It is deliberately SMALL and centred on the origin, so it cannot open a
+    building: it reaches ``radius`` inward, and the precision test that says a
+    building's inside is solid probes from 3.0 units in.
+    """
+    return [Point((d["x"], d["y"])).buffer(radius) for d in doors]
+
+
+def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
+                 verbose=True):
     floors, barriers, obstacles = [], [], []
     missing = set()
 
@@ -516,10 +568,16 @@ def build_region(scene, spec, resolver, toon_radius=TOON_RADIUS, verbose=True):
         else:
             blockers.append(LineString([ob["a"], ob["b"]]).buffer(pad))
     barrier = unary_union(blockers) if blockers else None
+    # A door is a hole in the building; no barrier of that building's may seal
+    # it.  See ``door_throats`` -- one building in the game needs this and it
+    # is the one every finished task walks into.  Returned SEPARATELY, not
+    # already subtracted, because the caller has to bound where the region is
+    # allowed to grow (``keep_reachable``).
+    throats = unary_union(door_throats(doors)) if len(doors) else None
 
     if verbose and missing:
         print(f"    unresolved codes: {sorted(missing)}")
-    return ground, barrier, obstacles, floors
+    return ground, barrier, obstacles, floors, throats
 
 
 # A pocket smaller than this is not somewhere a toon can be: the toon's own
@@ -528,7 +586,7 @@ MIN_GROUND_AREA = 25.0
 MIN_FRAGMENT_AREA = 4.0
 
 
-def keep_reachable(ground, barrier, seeds, verbose=True):
+def keep_reachable(ground, barrier, seeds, throats=None, verbose=True):
     """Drop pockets nothing can stand in, then apply the barriers.
 
     Two rules, and the ORDER is what matters.  Connectivity is judged on the
@@ -543,6 +601,17 @@ def keep_reachable(ground, barrier, seeds, verbose=True):
     4.5k square units that the hand graph routes a leg through.  Anything
     ground-sized is kept; only the slivers barrier subtraction leaves behind
     are dropped.
+
+    ``throats`` unseals the doorways (:func:`door_throats`) and it is applied
+    with an invariant: **the region may only GROW INSIDE a throat.**  The
+    region is built both ways and the carved one contributes only where it
+    overlaps the discs.  Without that bound the carve is not local -- it
+    reconnects slivers the fragment filter had dropped, and at Donald's Dock
+    that resurrected a scrap 10 units behind Toon HQ, which then won
+    :func:`resolve_approaches`' nominal-first search and moved that door's
+    approach 14 units onto the far side of the building.  A doorway being
+    passable is a statement about the doorway; anything it implies further
+    away is an accident of the fragment filter.
     """
     parts = [p for p in getattr(ground, "geoms", [ground]) if p.area >= MIN_GROUND_AREA]
     dropped = getattr(ground, "geoms", [ground])
@@ -550,12 +619,28 @@ def keep_reachable(ground, barrier, seeds, verbose=True):
     if verbose and n_dropped:
         print(f"    dropped {n_dropped} sub-{MIN_GROUND_AREA:g} ground pocket(s)")
     ground = unary_union(parts) if parts else ground
-    region = ground.difference(barrier) if barrier is not None else ground
-    frags = [p for p in getattr(region, "geoms", [region]) if p.area >= MIN_FRAGMENT_AREA]
+
+    def apply(barrier):
+        region = ground.difference(barrier) if barrier is not None else ground
+        frags = [p for p in getattr(region, "geoms", [region])
+                 if p.area >= MIN_FRAGMENT_AREA]
+        return unary_union(frags) if frags else region, region
+
+    region, raw = apply(barrier)
+    if throats is not None and barrier is not None:
+        opened, _raw = apply(barrier.difference(throats))
+        gained = opened.intersection(throats).difference(region)
+        if not gained.is_empty:
+            region = make_valid(unary_union([region, gained]))
+            if verbose:
+                print(f"    door throats: +{gained.area:,.1f} sq units unsealed "
+                      f"at {len(list(getattr(throats, 'geoms', [throats])))} "
+                      f"doorway(s)")
     if verbose:
-        print(f"    components: {len(list(getattr(region, 'geoms', [region])))} "
-              f"-> {len(frags)} after dropping sub-{MIN_FRAGMENT_AREA:g} fragments")
-    return unary_union(frags) if frags else region
+        print(f"    components: {len(list(getattr(raw, 'geoms', [raw])))} "
+              f"-> {len(list(getattr(region, 'geoms', [region])))} "
+              f"after dropping sub-{MIN_FRAGMENT_AREA:g} fragments")
+    return region
 
 
 # The waterline, read off the toon rather than chosen.  The F1 panel's third
@@ -789,7 +874,16 @@ def resolve_approaches(doors, region, body=None, verbose=True):
     pocketed = []
     mirrored = []
     for d in doors:
-        found = None
+        # A doorway's own throat is not the neighbour's doormat.  ``_STANDOFFS``
+        # reaches 10 units and Donald's Dock's two Toon HQ doorways are 10.3
+        # apart, so door 0's furthest standoff landed **0.33 units from door
+        # 1's origin** -- inside the hole ``door_throats`` had just opened for
+        # door 1 -- and nominal-first duly took it, moving that approach 14
+        # units onto the far side of the building.  Nothing about that is
+        # specific to Donald's Dock: a standoff sitting in another doorway is
+        # wrong wherever it happens, and it was only unreachable before
+        # because the neighbour's doorway was sealed.
+        others = [o for o in doors if o is not d]
         for sign in (1.0, -1.0):
             walkable = [
                 (dist, (d["x"] + d["nx"] * dist * sign,
@@ -797,6 +891,11 @@ def resolve_approaches(doors, region, body=None, verbose=True):
                 for dist in _STANDOFFS
                 if region.contains(Point((d["x"] + d["nx"] * dist * sign,
                                           d["y"] + d["ny"] * dist * sign)))
+            ]
+            walkable = [
+                (dist, p) for dist, p in walkable
+                if all(math.dist(p, (o["x"], o["y"])) > DOOR_THROAT_RADIUS
+                       for o in others)
             ]
             if not walkable:
                 continue
@@ -808,6 +907,15 @@ def resolve_approaches(doors, region, body=None, verbose=True):
             pool = clear or walkable
             on_body = [pair for pair in pool if body.contains(Point(pair[1]))]
             dist, cand = (on_body or pool)[0]
+            # NOMINAL-FIRST, and it is not merely an ordering: it means
+            # "prefer OUTWARD, always".  Tried and reverted 2026-08-08 --
+            # picking the nearer standoff across the two directions moved **89**
+            # doors, every street one of them, onto a 2.5-unit standoff INSIDE
+            # the building.  A building is not solid in this region: its floor
+            # polygons are walkable and only the façade line is subtracted, so
+            # the first point past the wall's buffer is always closer than the
+            # doormat.  The inward search is a LAST RESORT and the loop breaking
+            # on the first direction that answers is what makes it one.
             found = (cand, sign, dist, bool(on_body))
             break
         if found:
@@ -1092,15 +1200,19 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
         print(f"  {spec['key']}: {len(scene.streets)} street tiles, "
               f"{len(scene.landmarks)} landmarks, {len(scene.flats)} flats, "
               f"{len(scene.props)} props, {len(scene.tunnels)} tunnels")
-    ground, barrier, obstacles, floors = build_region(
-        scene, spec, resolver, verbose=verbose)
-
+    # Doors FIRST: the region has to know where the doorways are, because a
+    # building's own barriers must not seal them (``door_throats``).  Nothing
+    # in ``door_origins`` needs the region -- it is geometry and the names
+    # table -- so this is a reordering and not a new dependency.
     doors = door_origins(scene, resolver, names)
+    ground, barrier, obstacles, floors, throats = build_region(
+        scene, spec, resolver, doors=doors, verbose=verbose)
+
     seeds = [Point(x, y) for (kind, x, y, _z, _b) in scene.suit_points.values()
              if kind == "STREET_POINT"]
     seeds += [Point(t.pos[0], t.pos[1]) for t in scene.tunnels]
     seeds += [Point(d["x"], d["y"]) for d in doors]
-    region = keep_reachable(ground, barrier, seeds, verbose=verbose)
+    region = keep_reachable(ground, barrier, seeds, throats, verbose=verbose)
     region = region.simplify(0.01, preserve_topology=True)
 
     body = main_body(region)
