@@ -7,10 +7,12 @@ world beside `graphs.json`, and `task_missions._prefix`'s fifth case — the too
 is in another hood — is a walk over the game's own tunnel graph instead of a
 refusal.
 
-**NONE OF IT HAS BEEN DRIVEN LIVE.** Everything below is offline: 3 291 unit
-tests, `validate_world` and `evaluate_field_nav` over every zone. The first
-watched run is the deliverable, and "The first live run" at the bottom says what
-to point it at.
+**DRIVEN LIVE ONCE, 2026-08-08, and it worked in one direction.** Toontown
+Central → Punchline Place → Barnacle Boulevard on foot, including a leg planned
+and driven on the extracted region with **no hand graph at all**, ending inside
+the building it was sent to. The walk BACK failed, and not for a routing
+reason: **the toon fell in Donald's Dock harbour and drowned** — see "THE
+BLOCKER" below, which is the next thing to fix and the first thing to read.
 
 **Transport is WALKING.** Toontown is one connected walking graph — every hood,
 every Cog HQ entrance and every minigame hub is reachable on foot through
@@ -315,17 +317,22 @@ strongest argument for fixing it first.
 
 ## What is left
 
-### §6 Localization calibration outside Toontown Central — NOT DONE, needs captures
+### §6 Localization outside Toontown Central — ONE HOOD MEASURED, five to go
 
-The vocabulary spans every hood and always did, but `whole_line_score`'s
-calibration does not: FM-63 measured it over the **12 distinct location boxes in
-`recordings/`**, all Toontown Central, and the accept threshold (0.60) and the
-estate's must-refuse ceiling (0.453) sit in the gap those twelve leave. A hood
-whose street names are longer or shorter than Toontown Central's is untested.
-**This is the one item that cannot be done offline** — capture a location box per
-hood on the first cross-hood run and re-measure before trusting a reset there.
-Note the stake went up: the derived `PLAYGROUND_GRAPHS` now maps all seven
-playgrounds, so a misread is a wrong graph key rather than a silent refusal.
+`whole_line_score`'s calibration was measured (FM-63) over the **12 distinct
+location boxes in `recordings/`**, all Toontown Central, so the accept threshold
+(0.60) and the estate's must-refuse ceiling (0.453) sit in the gap those twelve
+leave. The stake went up with §2: the derived `PLAYGROUND_GRAPHS` now maps all
+seven playgrounds, so a misread is a wrong graph key rather than a silent
+refusal.
+
+**Donald's Dock reads correctly** — `init: area=Donald's Dock / Playground`,
+live 2026-08-08, first try, in a hood it was never calibrated on. So this is no
+longer a blocker; it is five more hoods to sample opportunistically as the walk
+reaches them. Also confirmed live and worth knowing: the ESTATE map page says
+**"You are at your estate"**, not "You are in:", so the prefix scores 0.3654
+against a 0.55 accept and the whole reading refuses — correct, by design, and
+the reason an INIT that lands mid-Go-Home-detour reports `area=unknown`.
 
 ### Pocketed doors: 43 of 561, in four streets and four playgrounds
 
@@ -345,21 +352,138 @@ tunnels, its graph labels 0". Turning that into a field-driven shuttle means
 inventing an "approach the tunnel and stop" target whose standoff does not
 trigger the crossing; it has not been attempted.
 
-### The first live run
+### THE BLOCKER — the toon drowns in Donald's Dock
 
-Nothing here has been driven. In order of what it would prove:
+**Harbour water is a ONE-WAY DROP and the walkable region does not know it.**
+This is what stopped the walk home, and it is the next thing to fix.
 
-1. **A cross-hood walk with `--record`**, Toontown Central → Donald's Dock: an
-   injected VISIT or a hand-run mission. Three crossings, one of them into a
-   zone with no hand graph. Watch that the leg targets resolve (the console
-   prints `nav: <zone> has no hand graph; driving it on the extracted world`),
-   that the black-screen entry check names the tunnel it crossed at, and that
-   the map column draws the region rather than a blank.
-2. **A location box per hood** for §6, which the same run collects for free.
-3. **Goofy Speedway → Toontown Central on foot**, which is FM-66's escape and
-   is now one leg.
-4. **A VISIT to a Donald's Dock building**, which exercises the extracted door
-   names, the "Toon Headquarters" spelling and the indoor half in a hood the
+Measured on `recordings/20260808-230426`, leg 1 of the return
+(`donaldsdock -> the tunnel to barnacleboulevard`). The console said *"tunnel
+entry never produced a zone transition"* and the pose was frozen at
+`(-96.9, -58.7)`. **The frames say the toon was underwater** — arms out,
+sinking, with the F1 panel plainly legible over its head:
+
+```
+(-45.798, -12.308)   H: 167.718   Zone: 1000
+```
+
+`z = -12.308`, and the extraction agrees to two decimals: `low_ground` for
+`donaldsdock` is **20,921 sq units at depth -12.33, 34.1% of the region**. So
+the model knows exactly where the harbour is. **Nothing consumes it.** The
+field COST built on `low_ground` was tried and removed on 2026-08-06 because it
+did not keep the toon dry (CLAUDE.md's pond paragraph), and the mask keepout
+that would have — the layer `GapPlanner` steers by — was never built.
+
+**The route was not at fault, so a better path will not fix it.** The straight
+segment the toon walked, `(-86.9, -52.6) -> (-95.35, -63.51)`, never crosses
+`low_ground` and lies wholly inside the walkable region, and the tunnel
+approach sits **14.2 units clear of the water** on the zone's main dry
+component. What went wrong is that the walk BEGINS **0.45 units from the
+water's edge** — on the dock lip — and the follower's ordinary ±15-20 unit
+wander (FM-72) put the toon over the side. There is no wall there in the mask,
+so nothing stopped it, and an 11.7-unit drop is not something it climbs back
+out of. In Toontown Central wading through the pond was cosmetic; here it ends
+the run.
+
+**And the obvious fix has a trap in it, measured before it was believed.**
+Cutting `low_ground` from the mask is safe in the zones this route uses and
+catastrophic in others, because `WATER_Z = -1.0` is a **Toontown Central
+calibration** ("the deepest dry ground the toon has ever stood on is the road
+at -0.50") and several hoods simply sit lower than it. Dry ground remaining
+after subtracting `low_ground`, as a share of the walkable region:
+
+| zone | water | main dry component | verdict |
+|---|---|---|---|
+| sillystreet / loopylane / punchlineplace | 1.1-1.5% | 97.9-98.5% | safe |
+| `ttc` | 10.5% | 87.9% | safe — answers CLAUDE.md's "would a keepout sever TTC" |
+| `barnacleboulevard` | 3.8% | 96.2% | safe |
+| **`donaldsdock`** | **34.4%** | **63.3%** | safe, and the zone that needs it |
+| `donaldsdreamland` | 73.1% | **8.9%** in 30 parts | **would sever the zone** |
+| `minniesmelodyland` | 98.8% | **31.9%** in 39 parts | **whole playground reads as lake** |
+| `lawbothq` / `cashbothq` | 100% / 96.9% | 0% / 3.1% | **whole zone reads as lake** |
+
+So `WATER_Z` has to become a per-zone question — ground far below that zone's
+own modal walkable height, or below its own recorded poses — before any keepout
+is switched on globally. For Donald's Dock the signal is unambiguous whatever
+the waterline: the dock is at `z ≈ -0.6` and the harbour at `-12.33`.
+
+### Read the FRAMES first, then debug
+
+Process, and it cost an hour. CLAUDE.md and docs/LIVE_TESTING.md both say the
+game screen is ground truth, and the drowning was still first diagnosed from
+console text and coordinates — *"the toon stopped 4.8 units short of the tunnel
+and held forward"*, which is true, useless, and points at tunnel geometry
+instead of at the water. `--record` had written the answer to disk twenty
+seconds before the telemetry noticed: the reader had lost the panel and the
+reckoner was replaying a stale pose, so **`telemetry.jsonl` said `raw: {}`
+while the panel in the frame read `z = -12.308`**. The first wet `z` in the
+telemetry is 20 s later, in RESET.
+
+The rule: **when a live run misbehaves, pull the frames for the ticks around it
+and LOOK at them before opening any module.** Use the telemetry to find WHICH
+frames (`leg_index`, `mission_state`, `t_ms` -> `frame`), never to decide what
+happened. A frozen pose with `dead_reckoned: true` is the reader having given
+up, not the toon standing still.
+
+### What the first live runs proved
+
+Two runs on `cross-toontown @ 4d0ef56`, 2026-08-08, both `--record`.
+
+**Toontown Central -> Donald's Dock WORKED, end to end.** `ttc ->
+punchlineplace -> barnacleboulevard`, then the door of *Soles Repaired While U
+Wait*, with the toon ending up inside it. Confirmed live:
+
+* `nav: barnacleboulevard has no hand graph; driving it on the extracted world`
+  — §3's path, printed at mission load;
+* that leg **planned and drove on the extracted region alone**, from the tunnel
+  mouth to the extracted door approach `(357.0, -56.5)` and through the door;
+* all four `entry_crossing` events verdict `expected` — including
+  `crossed at the door to Soles Repaired While U Wait, as planned` **in a zone
+  with no hand graph** — plus one honest `this zone has no extracted entrances`
+  abstention. (They are EVENTS, not console lines: grep `events.jsonl`, not the
+  log.)
+* the indoor end degraded exactly as documented: `no graphed interior for this
+  door ... walk out when done`;
+* 26-30 fps, `bot` 5.0-17.8 ms, `coord-lock` 64-100%.
+
+**§6 PASSED on its first non-Toontown-Central box**: `init: area=Donald's Dock
+/ Playground`, read off the map page in a hood `whole_line_score` was never
+calibrated on. §6 is downgraded below accordingly — five hoods still unmeasured.
+
+**§7 confirmed in an ungraphed playground**: `init: option "Pick up a task from
+Toon HQ | Donald's Dock / Toon Headquarters"`, resolved off the extracted door
+on the second spelling.
+
+### Two more findings, neither of them this change's
+
+* **A wedge in the Toontown Central playground beat `unstick_recovery` to it.**
+  The toon froze at `(26.4, 20.3)`, heading oscillating 283-340 deg, position
+  identical to the decimal, and **no `ANOMALY STALLED` ever fired**: the
+  executor's 20 s "no progress" clock got there first and spent a whole
+  Back-to-Playground reset on what the 15 s stall watchdog exists to hand to a
+  three-second jump-and-arc. Worth timing those two clocks against each other.
+* **A stand-down that does not stand down.** After the drowning: reset ->
+  *Back to Playground is not drawn in a playground* (FM-31) -> Go Home detour
+  -> the estate, whose map page reads **"You are at your estate"** and is
+  correctly in no vocabulary -> `area unknown` -> the escape loop prints
+  `the escape teleport was deferred and never ran` / `a human is needed` **for
+  ever**, at tick rate. `auto: standing down` is printed once and the loop
+  carries on.
+
+### What the next live run should do
+
+1. **Fix the water, or keep out of Donald's Dock.** Until the mask knows about
+   the harbour, any route through that playground can end in it. Cheap interim:
+   cut `low_ground` for `donaldsdock` / `ttc` / the streets only, where the
+   table above says it is safe, and leave the lower-lying hoods alone.
+2. **Get the toon home** — it was left standing in the Donald's Dock
+   playground because the bot could not walk it out, which is this bug and not
+   a separate one.
+3. **Goofy Speedway -> Toontown Central on foot**, FM-66's escape, now one leg
+   and still undriven.
+4. **A location box in the remaining five hoods**, for §6.
+5. **A VISIT to a Donald's Dock building** past the doormat: the outward run
+   stopped there correctly, and nothing beyond it is tested in a hood the hand
    graphs have never seen.
 
 ---
