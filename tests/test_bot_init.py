@@ -383,5 +383,68 @@ class InitRunnerDelayTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class LocationGraphKeyTests(unittest.TestCase):
+    """The one translation from "You are in:" to a graphs.json key.
+
+    Shared by INIT, by the RESET landing read and by wrong-zone identify, so
+    that a map page means the same thing whoever took it.
+    """
+
+    class Reading:
+        def __init__(self, playground=None, street=None, in_playground=False):
+            self.playground = playground
+            self.street = street
+            self.in_playground = in_playground
+
+    def key(self, playground=None, street=None, in_playground=None, **kwargs):
+        if in_playground is None:
+            in_playground = street is None
+        return bot_init.location_graph_key(
+            self.Reading(playground, street, in_playground),
+            task_resolver.GRAPHS_JSON, **kwargs)
+
+    def test_a_graphed_street_names_the_street(self) -> None:
+        # A toon on a street is in that STREET's coordinate frame, not its
+        # playground's.
+        self.assertEqual(
+            self.key("Toontown Central", "Loopy Lane"), "loopylane")
+
+    def test_the_playground_hub_names_the_playground(self) -> None:
+        self.assertEqual(self.key("Toontown Central", "Playground"), "ttc")
+        self.assertEqual(self.key("Toontown Central", None), "ttc")
+
+    def test_an_ungraphed_playground_has_no_key(self) -> None:
+        self.assertIsNone(self.key("Donald's Dock", "Playground"))
+
+    def test_an_ungraphed_street_rounds_up_only_when_lenient(self) -> None:
+        # Lenient is right for a dashboard label ("somewhere in Toontown
+        # Central") and wrong as a coordinate frame, which is what a caller
+        # establishing where to PLAN from is asking for.
+        self.assertEqual(self.key("Toontown Central", "Elm Street"), "ttc")
+        self.assertIsNone(
+            self.key("Toontown Central", "Elm Street", strict=True))
+
+    def test_a_graphed_street_is_unaffected_by_strict(self) -> None:
+        self.assertEqual(
+            self.key("Toontown Central", "Silly Street", strict=True),
+            "sillystreet")
+
+    def test_no_reading_is_no_key(self) -> None:
+        self.assertIsNone(
+            bot_init.location_graph_key(None, task_resolver.GRAPHS_JSON))
+
+    def test_a_playground_only_reading_names_no_frame_when_strict(self) -> None:
+        # The box named the hood but its second line did not read (FM-83's
+        # partial reading), so hub-or-street -- two different coordinate
+        # frames -- is exactly what is unknown. Good enough to answer "can the
+        # bot work in this hood", never good enough to plan in.
+        self.assertIsNone(
+            self.key("Toontown Central", None, in_playground=False,
+                     strict=True))
+        self.assertEqual(
+            self.key("Toontown Central", None, in_playground=True,
+                     strict=True), "ttc")
+
+
 if __name__ == "__main__":
     unittest.main()

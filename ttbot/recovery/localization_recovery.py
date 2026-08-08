@@ -125,8 +125,22 @@ class LocalizationRecovery(BaseStateHandler):
         turn_period: float = WIGGLE_TURN_PERIOD_S,
         max_attempts: int = MAX_ATTEMPTS,
         budget_reset_after: float = BUDGET_RESET_AFTER_S,
+        relocated_fn=None,
         log=print,
     ) -> None:
+        # ``() -> str | None``: WHY the runner already knows the toon is not on
+        # the graph being planned against -- an observed area that contradicts
+        # it -- or None when it does not know any such thing.
+        #
+        # This whole module rests on "the cheap explanation is an OCR misread,
+        # so test it before the expensive one".  A positive relocation reading
+        # REFUTES that premise, and wiggling on top of it is not merely wasted,
+        # it is harmful: live 2026-08-07 the toon tunnelled to Barnacle
+        # Boulevard, the door recovery read the book and said so, and three
+        # wiggle rounds then walked it from 56.6 to 100.8 units off the
+        # punchlineplace graph before escalating to the reset it should have
+        # gone to at once.
+        self.relocated_fn = relocated_fn
         self.round_seconds = round_seconds
         self.wiggle_on = wiggle_on
         self.wiggle_off = wiggle_off
@@ -141,6 +155,19 @@ class LocalizationRecovery(BaseStateHandler):
         # reading actually moved (a misread that "corrects" to the same wrong
         # number is worth seeing in the console).
         self._start_position = None
+
+    def _relocated(self) -> str | None:
+        """Does the runner already KNOW the toon left this graph?
+
+        A raise, or no callback at all, means "nothing known" -- the wiggle is
+        this module's job and must still happen when nobody can say otherwise.
+        """
+        if self.relocated_fn is None:
+            return None
+        try:
+            return self.relocated_fn() or None
+        except Exception:                     # pragma: no cover - defensive
+            return None
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -171,6 +198,16 @@ class LocalizationRecovery(BaseStateHandler):
     # ---- per-tick ----------------------------------------------------------
 
     def step(self, snapshot: TickSnapshot) -> HandlerResult:
+        relocated = self._relocated()
+        if relocated is not None:
+            # Not a misread: the toon really is somewhere else, and something
+            # already read that off the screen. Escalate on the FIRST tick --
+            # spending the wiggle budget here buys nothing and moves the toon
+            # further from wherever it will have to be replanned from.
+            return HandlerResult.escalate(
+                f"the position is off-graph because the toon is not on it: "
+                f"{relocated}"
+            )
         if self.attempt > self.max_attempts:
             # The budget was already spent on earlier rounds and the position
             # keeps refusing: it is real, not a misread. Hand over to the
