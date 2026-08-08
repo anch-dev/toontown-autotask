@@ -716,6 +716,22 @@ class TestBookResetHandler(unittest.TestCase):
         watching = [line for line in lines if "watching the coordinate loss" in line]
         self.assertEqual(len(watching), 1, lines)
 
+    def test_a_fight_inside_the_window_still_escapes(self):
+        """FM-58's hazard, re-checked because the window makes RESET longer.
+
+        RESET polls no detectors and BATTLE_ENTRY_STATES excludes it, so the
+        only way a fight that forms during these three seconds gets fought is
+        the battle branch at the very top of `step` handing the tick back. The
+        window sits BELOW that branch on purpose; this is the test that keeps
+        it there.
+        """
+        handler = self._coords_lost_handler()
+        handler.step(self._snap_with(now=0.0))       # window opens
+        result = handler.step(self._snap_with(now=1.0, battle=True))
+        self.assertEqual(result.status, HandlerResult.DEFER)
+        self.assertIn("battle", result.detail)
+        self.assertTrue(handler._book_untouched(), "clicked during a fight")
+
     def test_the_window_is_only_spent_on_a_coords_lost_reset(self):
         """A wedge escalation must not pay for a race it cannot be in."""
         handler = self._handler(make_frame(is_open=True, is_map=True))
