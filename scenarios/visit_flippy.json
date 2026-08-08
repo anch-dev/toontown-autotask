@@ -1,0 +1,15 @@
+{
+    "_about": "VISIT Flippy in Toon Hall, Toontown Central playground. The card the game prints for this puts the bare word 'Playground' in its STREET slot and the playground's name below it, so location pins `playground` and NO `street` -- which is what lets _resolve_visit search every known zone (the ttc playground among them) instead of a street graph. 'Toon Hall' is an EXTRACTED door (data/world/ttc.json, point [100.82, 0.97]); the hand graph never recorded it, so this leg resolves to the door point rather than a graph node.",
+    "_run": ".\\venv\\Scripts\\python.exe navigate_mission.py --inject-task scenarios/visit_flippy.json",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "npc": "Flippy",
+            "location": {
+                "building": "Toon Hall",
+                "playground": "Toontown Central"
+            },
+            "slot": 1
+        }
+    ]
+}
