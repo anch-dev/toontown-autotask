@@ -913,6 +913,42 @@ in Donald's Dock, a zone nothing can route out of, so the workable-area gate
 requested the escape reset — and the corner would not serve the book. Two
 independent things the bot cannot fix, meeting.
 
+### CONFIRMED LIVE, 2026-08-08 — including on the reported state itself
+
+The second run caught the thing all the offline work had been reasoning about
+without ever seeing: the client threw **"The server appears to be temporarily
+unavailable, still trying..."** mid-session. On those pixels, every premise of
+this failure mode is visible at once — the world behind the modal is dark, the
+**coordinate panel is gone**, and the corner shows the **Options phone, not the
+Shticker book icon**. That is the state the report describes, and it is the
+state in which the old reset chain bounces until the client returns and then
+teleports the run home.
+
+During it the give-up fired three times:
+
+```
+RESET requested: mission failed (...)
+lag: RESET has been unable to start for 1s (the book icon is not in its corner)
+     -- parking the run
+auto: standing down -- RESET has been unable to start for 1s (...)
+```
+
+— against **256 s of unbounded holding** on the same branch before the fix.
+`--lag-hold 1` was set deliberately to make the bound observable; at the
+shipped 180 s the same path fires three minutes in. Events are in
+`recordings/20260808-074450-flight` (`lag_hold` / `give-up`).
+
+**What is still not shown live** is the other half: no `COORDS_LOST` anomaly
+occurred in either session, so `COORDS_RECHECK_S` and `_cause_has_cleared` have
+still never run against a real lost lock. Offline they are 2 of 19 such
+episodes; that is the branch to watch on the next unattended night.
+
+**And it is a second reason the frame-motion discriminator was right to go.**
+Behind that modal the rendered world is dark and perfectly still — motion ~0 —
+which is exactly what a blind bot standing still also produces. The signal that
+identified this state was the pair the report itself named: no coordinates AND
+no book icon.
+
 ### The discriminator that was tried, measured, and thrown away
 
 Do not rebuild this. The obvious way to hold *only* for lag is **"a live client
