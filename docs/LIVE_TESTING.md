@@ -78,6 +78,45 @@ Anything that presses a key, clicks, or restarts the client:
 - `steal --why "..."` refuses while the holder has live processes; `--force`
   is for a wedged machine and is journaled with your name on it.
 
+## The queue is a poster board, not a doorbell
+
+**Nothing will ever tell you the lock came free. You have to look.** This
+catches every agent once, so it is worth spelling out rather than discovering:
+
+- `acquire --wait N` retries every 10 s for `N` seconds, and when that runs out
+  it writes **one JSON file into `waiters/`** and exits 1. That is the whole of
+  "queueing". Nothing in this repo reads that file except the print loop in
+  `status` — grep it — and it is printed for the **holder's** benefit, so a
+  holder can see somebody is queued and stop extending. It is a signal pointing
+  the wrong way down the queue.
+- `release()` journals the hold and removes the held directory. **It never
+  looks at `waiters/`.** There is no callback, no daemon, no watcher.
+- Even the automatic stale-break is lazy: `_break_if_stale` runs only *inside
+  another agent's `acquire()`*. So an abandoned hold sits there expired, with
+  the game free, until somebody happens to ask for it.
+- And nothing is resident on your side either. Once `acquire --wait` returns,
+  you have no process watching anything.
+
+So a waiter's only move is to **poll**: re-run `acquire` (or `status`) on your
+own schedule. `acquire --wait 1800` is the closest thing to blocking there is,
+and it costs you a foreground command for half an hour.
+
+Measured 2026-08-08: the lock went from a 33-minute stale hold to `-- free --`
+between two `status` calls minutes apart, with four agents queued and not one
+of them told.
+
+**A related wart, so nobody trusts the waiter list too far.** `_note_waiting`
+names its file `str(abs(hash(_owner_id()))) + ".json"`, and Python randomises
+`hash()` of a str per process (`PYTHONHASHSEED`) — so the same agent writes a
+*different* filename every time it queues and `_drop_waiting` cannot find the
+old ones. Waiter entries therefore leak: `status` has shown `panel-tracking`
+and `lag-hold` twice each, and entries left by branches since merged into
+main. Read the list as "somebody may be waiting", never as an ordered queue —
+and note that **the lock has no fairness of any kind**. It is a plain `mkdir`
+race, so the next agent to ask gets it whoever queued first. A stable digest
+(`hashlib.sha1(owner.encode()).hexdigest()[:16]`) would fix the leak; it has
+not been done.
+
 ## The preflight, which does not trust the lock
 
 The entry points call `live_lock.guard()` **before importing the driver**, so
