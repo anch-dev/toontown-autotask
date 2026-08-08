@@ -206,11 +206,15 @@ one capture-check — and returns `BUSY`/`DONE`, mirroring
 `combat_controller.BattleMachine`. Stages, each with a per-stage `time_fn`
 deadline (never a `sleep`): `OPEN` → `MAP_TAB` (the explicit tab click above)
 → `READ` (the "You are in:" OCR, and whether the Back-to-Playground button is
-drawn) → `BACK` (click Back to Playground, confirm the teleport blackout). With
+drawn) → `BACK` (click Back to Playground, confirm the teleport blackout) →
+`LAND_LOAD` → `OPEN` → `MAP_TAB` → `READ` → `LAND_CLOSE` (the landing pass
+below: read the map page on the far side and shut the book). With
 no button drawn, `READ` detours through `GO_HOME` → `HOME_LOAD` and re-enters
 `OPEN` at the estate (above). `run_book_reset()` remains the equivalent blocking flow for
 the CLI and its direct tests; both share the same primitives and produce the
-same `BookResetResult`.
+same `BookResetResult` — except that the blocking flow takes no landing read
+(its result's `landing` is always None), which is why the driving path uses the
+machine and the CLI's own "where am I" errand is `read_location_via_book`.
 
 `BookResetHandler` implements the `StateHandler` protocol from
 `ttbot/mission/mission_contracts.py`. Its `step()` advances a `BookResetMachine` **one
@@ -224,6 +228,52 @@ the RESET handler in `navigate_mission.main` under `--watchdogs`
 (INTEGRATION.md §7: book-reset supplies the primitive, watchdogs owns the
 wiring).
 
+### The landing pass: reading the far side of the teleport (FM-82, 2026-08-07)
+
+The blackout proves a teleport **started** and nothing else. Where it **ended**
+used to be inferred; it is now read.
+
+After `BACK` confirms the blackout, the machine continues into
+`LAND_LOAD` → `OPEN` → `MAP_TAB` → `READ` → `LAND_CLOSE`: wait for the
+destination to draw, re-open the book over it, read "You are in:" again, and
+shut the book (an open book covers the F1 panel, and the runner parks on this
+`DONE` expecting to see coordinates). The reading is reported as
+`BookResetResult.landing`, beside the pre-teleport `location`, which is kept —
+the two mean different things and both are worth having.
+
+The precondition was confirmed live by the user: **after a Back to Playground
+the book behaves normally and the map page works exactly as it always does.**
+
+Three properties are load-bearing.
+
+* **It is never fatal.** The teleport has already succeeded by the time this
+  runs, so every failure inside the pass — the destination never drawing, the
+  book not re-opening, the page not reading, the book not closing — finishes
+  *successfully* with `landing=None`, logs why, and lets the caller fall back
+  to the old prediction. Reporting failure would send the runner into
+  `_fail("reset failed")` over an optional extra.
+* **It is bounded** (`LANDING_BUDGET_S`, 30 s). The `OPEN` stage's corner guard
+  holds *indefinitely* by design (FM-43: the game hides the book icon exactly
+  while something another detector owns is happening), which is right for a
+  reset that has not started and wrong for a read that is only confirming one —
+  holding there keeps the runner in RESET, where it polls no detectors and
+  cannot enter BATTLE.
+* **There is no fixed settle after the blackout.** `HOME_LOAD` pays the estate
+  `home_settle` before touching the book; the landing pass deliberately does
+  not, because the corner guard is a strictly better settle — it waits for
+  positive evidence that the game will serve the book rather than for a
+  duration somebody guessed.
+
+`verify_landing=False` restores the old finish-at-the-blackout behaviour.
+
+**`read_only=True` is the same machine with the button left unclicked**:
+`OPEN` → `MAP_TAB` → `READ` → `LAND_CLOSE`, reporting the reading as `landing`
+and never touching Back to Playground. It exists so a caller that has just been
+relocated by something it did not plan can ask *where am I* without also being
+teleported to a playground for the answer — `door_recovery`'s `IDENTIFY` phase
+is the one user, telling a wrong door (the map page names the zone the runner
+already believes) from a tunnel (it names a different one).
+
 ### Graph localization on a completed reset (FM-10)
 
 The book's "You are in:" reading is not just logged — it decides which
@@ -233,10 +283,29 @@ still names the **street** graph it was driving; without a swap the next plan
 projects the playground-frame position onto the street graph and reads it as
 ~100–200 units off-graph, a false "MISSION FAILED" (FM-10).
 
+**Which reading, though.** Until 2026-08-07 there was only one — the map page
+read *before* the button was clicked — and turning it into a destination meant
+applying the rule *"Back to Playground goes to the playground of the zone you
+are in"*. The machine now takes a **second reading on the far side**
+(`BookResetResult.landing`, see "The landing pass" below), and the handler
+prefers it, because that rule fails in exactly the cases a reset is escaping
+(FM-82). The two are resolved by deliberately different rules:
+
+* an **observed landing** says where the toon IS, so it resolves *street-first*
+  through `bot_init.location_graph_key` — whatever the second line names is the
+  frame the toon stands in;
+* a **predicted** one (the landing did not read) names where the toon WAS, and
+  what happened next was a teleport off it, so only its playground half may be
+  used. Resolving `Toontown Central / Punchline Place` street-first here would
+  hand the runner the street graph for a toon standing in the playground —
+  FM-10, reintroduced by a landing read that could not read.
+
 On a confirmed teleport `BookResetHandler`:
 
-1. maps the read playground name to a graphs.json key via `PLAYGROUND_GRAPHS`
-   (`{"Toontown Central": "ttc"}` — only TTC is graphed today), then
+1. maps the landing (or, failing that, the predicted playground name) to a
+   graphs.json key — via the injected `graph_key_fn` for an observed landing,
+   via `PLAYGROUND_GRAPHS` (`{"Toontown Central": "ttc"}` — only TTC is graphed
+   today) otherwise, then
 2. filters that key against the graphs actually present (injected
    `available_graphs`, or `graph_path`'s graphs.json — `navigate_mission`
    passes `graph_path=args.graph`), and
@@ -253,6 +322,41 @@ shuttle), `reset_graph` is `None` / the swap is a no-op: the bot still parks in
 IDLE with a warning, never a spurious failure. Resume-after-reset itself is
 still future work — the bot parks in IDLE; the swap only makes the *later*
 localization target the playground graph.
+
+## A COORDS_LOST reset re-proves its cause before it clicks (2026-08-08, FM-87)
+
+The Shticker book corner and the F1 coordinate panel go dark together during a
+connection stall, and they come back together too — but **the corner comes back
+first, every time.** It is a masked template match on static chrome; the panel
+needs an F1 press, an OCR pass and five smoother samples. So "the corner serves
+the book again" used to be the tick a `COORDS_LOST` reset committed its
+teleport on, and nothing ever re-examined the evidence for it. A toon
+mid-street was walked home for a stall that had already ended.
+
+Two rules, both scoped to a reset stamped `anomaly:COORDS_LOST` that has
+**clicked nothing yet** (`_book_untouched`):
+
+- `COORDS_RECHECK_S` (3.0 s) — the handler returns BUSY until the loss has held
+  that long. Set against what the panel needs to re-lock (~0.2 s of readable
+  frames), not against the stall, and it is a rounding error next to the 10 s
+  the watchdog already spent. It is what gives the next rule a window to fire
+  in at all.
+- `_cause_has_cleared` — a REAL coordinate read inside that window stands the
+  reset down with `HandlerResult.DEFER`: the tick goes back to DRIVING with its
+  clocks restored and no budget spent.
+
+Three narrowings, each doing work. **That context only**: a readable panel
+disproves a lost lock and nothing else, so a wedge, an off-graph pose or a
+failed mission is still answered with the teleport it always was — widening
+this would be a way of never resetting. **`untouched` only**: past the first
+click the reset owns screen state the runner cannot see. **A real read only**:
+`TickSnapshot.coordinates_ready` is the BRIDGED flag and dead reckoning reports
+ready for its first blind seconds by design, so the check also demands
+`not dead_reckoned` — standing a reset down on an estimate would abandon it on
+no evidence at all.
+
+The battle branch stays ABOVE both, unchanged: a fight is also a coordinate
+loss, and one that has to be fought (FM-30).
 
 ## The location is template-matched first; OCR is the fallback (2026-08-02)
 
@@ -439,9 +543,10 @@ on a map page, the OCR'd location. A calibration aid — offline only.
 - **Book hotkey.** Toontown may open the book with a keypress; this is an
   intentional **unknown** — clicking the corner icon is the safe, verified
   path. If a hotkey is later confirmed, it can replace the `open_book` click.
-- **Post-teleport landing frame.** We confirm the teleport *starts* (black
-  screen); reacquiring the destination playground afterwards is the caller's
-  job (the runner re-enters ACQUIRING / parks in IDLE).
+- ~~**Post-teleport landing frame.**~~ CLOSED 2026-08-07 (FM-82) — see "The
+  landing pass" above. The machine no longer finishes at the blackout: it waits
+  the destination out, re-opens the book over it and reads "You are in:" again.
+  Reacquiring the coordinate lock is still the caller's job.
 - **The estate.** `GO_HOME_FRAC` is now used (the in-playground detour above),
   but no capture shows the estate's own map page. The assumption it rests on is
   that Back to Playground is drawn there and returns the toon to the playground

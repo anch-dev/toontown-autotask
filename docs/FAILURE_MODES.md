@@ -799,6 +799,103 @@ a recording is `coord_detector` in its manifest.
 `tools/ab_coordinate_detector.py` runs all of the above offline (`truth`,
 `replay`, `calibrate`, and `--isolate` to move one knob at a time).
 
+## FM-87: LAG blanks the coordinate panel, the reset it triggers cannot run either, and the teleport is then decided by a race — MITIGATED offline 2026-08-08 (live run pending)
+
+**The report** (user, 2026-08-08, `algans_notes.md`): *"LAG / prolonged lack of
+shticker book leads to a backtoPG reset. (technically its prolonged lack of
+coords that leads to this) instead, hold off, the situation may recover itself.
+if it never recovers for several minutes, the bot ends gracefully."* A previous
+attempt did not fix it.
+
+**The chain, and every link of it is doing its job.** A connection stall takes
+the F1 readout with it. `CoordsLostDetector` fires after 10 s, `COORDS_LOST` is
+the one anomaly still mapped straight to `RESET`, and the reset then finds no
+Shticker book icon in its corner — because the states that stop the game
+serving the toon are the states that hide the icon (FM-43/FM-75). So it DEFERs
+(FM-58), bounces off the missing corner for as long as the stall lasts, and
+commits the teleport the moment the client comes back. The run loses its
+position, its route and about a minute of walking, to fix something that had
+already fixed itself.
+
+Two things are actually wrong there.
+
+**1. The teleport is decided by a RACE, and the wrong runner wins it.** When
+the stall ends, the book icon and the coordinate panel come back within a tick
+or two of each other — and the icon wins every time, because it is a template
+match on static chrome while the panel needs an F1 press, an OCR pass and five
+smoother samples. So "the corner serves the book again" *is* the tick the
+teleport commits on, and nothing ever re-examines the evidence for it. Two
+changes in `BookResetHandler`, both scoped to a reset stamped
+`anomaly:COORDS_LOST` that has **clicked nothing yet**:
+
+* `COORDS_RECHECK_S` (3.0) — it must watch the loss CONTINUE for three seconds
+  before its first click. Chosen against what the panel needs (~0.2 s of
+  readable frames to re-lock the smoother), not against the stall, and it is a
+  rounding error beside the 10 s the watchdog already spent;
+* `_cause_has_cleared` — any REAL coordinate read inside that window stands the
+  reset down through `DEFER`, which hands the tick back to DRIVING with the
+  clocks restored and no budget spent.
+
+Narrow three ways, and each clause is load-bearing. **That context only**: a
+readable panel disproves a lost lock and nothing else — a wedge is just as
+wedged with the coordinates back, and abandoning those causes would be a way of
+never resetting at all. **`untouched` only**: past the first click the reset
+owns screen state the runner cannot see. **A real read only, never the
+dead-reckoning bridge**, which reports ready for its first blind seconds
+precisely so the driving path does not notice a gap — standing a reset down on
+an estimate would abandon it on no evidence at all. This half is unconditional
+and does not care what a stall looks like on screen.
+
+**2. And a deferral has no end.** `DEFER` hands the tick back and the anomaly
+re-fires a second later, for ever: nothing counts the laps, so a stall that
+never clears is a run that never stops and never gets anywhere either.
+`MissionRunner.on_defer` now reports every lap and `recovery/lag_hold.py`
+(`DeferralWatch`, pure) is the clock: `--lag-hold` seconds (180, the same
+`FREEZE_SECONDS` the supervisor uses to restart a frozen client, and it may not
+be shorter than the rescue it is waiting for) parks the run and stands `--auto`
+down. That is the graceful end the report asks for, and the state it measures
+is exactly the one the report names — the coordinates are gone AND the game
+will not serve the book. **It deliberately does not try to name the cause**:
+while the corner refuses the book the reset cannot run whatever the cause is,
+so waiting costs nothing that was not already lost and the only question left
+is when to stop waiting.
+
+### The discriminator that was tried, measured, and thrown away
+
+Do not rebuild this. The obvious way to hold *only* for lag is **"a live client
+keeps DRAWING"**, scored as the mean absolute difference between consecutive
+captured frames at 100x75 grey. Against ordinary driving it looks superb — on
+`recordings/20260806-044210`, frozen in RESET, consecutive frames measure a
+median **0.11** against **15.22** while driving, two orders of magnitude.
+
+It is a mirage, and the reason is the bot itself: **a blind bot RELEASES ITS
+KEYS**, so the toon stands still and the scene goes quiet for a reason that has
+nothing to do with the client. That third population is the one that decides
+it. Pooled over the eleven recordings whose `COORDS_LOST` episodes are known to
+be wedges and clipped cameras — 3 080 consecutive-frame pairs — blind-but-live
+measures a median **0.22** against the frozen client's **0.11**, p10 0.03
+against 0.07. There is no threshold in that.
+
+A working prototype was written, replayed over all 257 recordings, and deleted:
+at the threshold the two-population measurement suggested it opened 71 holds,
+69 of them on recordings with no known freeze, and it would have held — and
+after three minutes parked — **15 of the 45 recorded `COORDS_LOST` episodes
+that the reset chain recovers today**. That is a throughput regression sold as
+a fix. The lesson generalises: measure the population the *bot's own behaviour*
+creates, not just the two you set out to compare.
+
+**What is NOT covered.** *No recording on disk shows the user's own incident.*
+All 45 recorded `COORDS_LOST -> RESET` events — 5 in the two days before the
+report — are PANEL failures with the world plainly still moving: a camera
+clipped inside a wall, a toon wedged in a Toontown Central bin, an oversized F1
+bubble, a party invite over the readout. So both fixes are reasoned from the
+mechanism and from FM-75's three frozen sessions rather than from the incident
+itself, and **neither has been driven live**. The `lag_hold` give-up emits an
+event and pins the ring, so the next occurrence says what it was. A freeze that
+starts while a reset is already PAST its first click is still FM-75's — that
+reset holds rather than defers, by design, and only the supervisor can restart
+a client.
+
 ## FM-75: the CLIENT froze, and the escape from a frozen client is the one thing a frozen client hides — MITIGATED 2026-08-06
 
 **3.98 hours in one sitting.** `recordings/20260805-084029-flight`: **411 073 of
@@ -878,6 +975,14 @@ recovered and none that did — including the 111.5 s RESET, the 189 s BATTLE, t
 `TelemetryTail`, the three fatal recordings each fire at exactly 180 s into the
 freeze and the healthy ones never do. **The ACTION is the only part that is
 unverified live**; it can be provoked by killing the client by hand.
+
+**The in-process half of this is FM-87** (2026-08-08): the rule above needs a
+readable pose, so a stall that takes the coordinate panel with it is invisible
+to it. That case is caught from the PIXELS instead (`recovery/lag_hold.py`) and
+answered by HOLDING the run rather than teleporting it home, parking after the
+same 180 s. Complementary, and neither replaces the other: `20260806-061228`
+froze with its pose reading perfectly (this rule's signal, not FM-87's) and
+`20260806-044210` froze with it blank (FM-87's, not this one's).
 
 **What is NOT covered, deliberately:** a hung *bot*. If the loop stops, telemetry
 stops, no later timestamp ever arrives and the freeze clock cannot advance. That

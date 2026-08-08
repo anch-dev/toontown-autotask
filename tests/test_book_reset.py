@@ -206,9 +206,16 @@ class FakeGame:
         elif near(br.BACK_TO_PLAYGROUND_FRAC) and self.state == "map":
             if self.in_playground:
                 return                        # no button there: nothing happens
+            # The teleport: a loading blackout, then the DESTINATION -- book
+            # closed, and the toon standing in a playground, so the map page
+            # there draws no Back-to-Playground button. This used to be a
+            # terminal black frame, because the machine finished at the moment
+            # the blackout began; it now reads the destination's own map page
+            # to find out where it landed, so the double has to have one.
             self.state = "black"
-            self._black_left = 0
-            self._after_black = None
+            self._black_left = self.load_frames
+            self._after_black = "closed"
+            self.in_playground = True
 
 
 # --------------------------------------------------------------------------
@@ -619,6 +626,93 @@ class TestBookResetHandler(unittest.TestCase):
         return TickSnapshot(now=0.0, state="RESET", leg_index=0,
                             leg_description="leg")
 
+    # -- the cause has cleared before anything was clicked -----------------
+
+    def _coords_lost_handler(self):
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        handler.reset_context_fn = lambda: "anomaly:COORDS_LOST"
+        handler.enter(self._snap())
+        return handler
+
+    def _snap_with(self, now=0.0, **kwargs):
+        return TickSnapshot(now=now, state="RESET", leg_index=0,
+                            leg_description="leg", **kwargs)
+
+    def _past_the_recheck(self, handler):
+        """Tick until the re-check window has elapsed with the lock still lost."""
+        after = br.BookResetHandler.COORDS_RECHECK_S + 0.1
+        handler.step(self._snap_with(now=0.0))
+        return handler.step(self._snap_with(now=after))
+
+    def test_a_returning_panel_stands_a_coords_lost_reset_down(self):
+        """The ending of a connection stall must not cost a teleport.
+
+        A stall blanks the coordinate readout and hides the book icon
+        together; the reset bounces off the missing corner until the client
+        comes back, and then both return on nearly the same tick. Whichever
+        the bot sees first used to win -- and seeing the icon first meant a
+        toon mid-street was walked home for a stall that had already ended.
+        """
+        handler = self._coords_lost_handler()
+        result = handler.step(self._snap_with(coordinates_ready=True))
+        self.assertEqual(result.status, HandlerResult.DEFER)
+        self.assertIn("came back", result.detail)
+
+    def test_the_bridge_is_not_a_returning_panel(self):
+        """Dead reckoning reports ready precisely so driving does not notice.
+
+        Standing a reset down on an ESTIMATE would abandon it on no evidence
+        at all -- the same rule the battle detector and the stall watchdog
+        apply to the bridge.
+        """
+        handler = self._coords_lost_handler()
+        result = handler.step(self._snap_with(coordinates_ready=True,
+                                              dead_reckoned=True))
+        self.assertNotEqual(result.status, HandlerResult.DEFER)
+
+    def test_other_causes_are_not_disproved_by_the_panel(self):
+        """A wedge is just as wedged with the coordinates back."""
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        handler.reset_context_fn = lambda: "escalated:RECOVER STUCK"
+        handler.enter(self._snap())
+        result = handler.step(self._snap_with(coordinates_ready=True))
+        self.assertNotEqual(result.status, HandlerResult.DEFER)
+
+    def test_a_reset_that_has_clicked_something_is_never_abandoned(self):
+        """Past the first click the reset owns screen state the runner cannot see."""
+        handler = self._coords_lost_handler()
+        self._past_the_recheck(handler)          # opens the book
+        self.assertFalse(handler._book_untouched())
+        result = handler.step(self._snap_with(coordinates_ready=True))
+        self.assertNotEqual(result.status, HandlerResult.DEFER)
+
+    def test_a_coords_lost_reset_watches_the_loss_before_it_clicks(self):
+        """The icon comes back before the panel, so the icon must not decide.
+
+        The book corner is a template match on static chrome; the coordinate
+        panel needs an F1 press, an OCR pass and five smoother samples. At the
+        end of a stall the corner is therefore ready first, and clicking on
+        that tick is how a toon mid-street gets walked home for a stall that
+        had already ended.
+        """
+        handler = self._coords_lost_handler()
+        for t in (0.0, 1.0, 2.0, 2.9):
+            result = handler.step(self._snap_with(now=t))
+            self.assertEqual(result.status, HandlerResult.BUSY)
+            self.assertTrue(handler._book_untouched(), f"clicked at t={t}")
+        # ...and the window is a window, not a hold: a loss that persists is
+        # still answered with the teleport it always was.
+        handler.step(self._snap_with(now=3.1))
+        self.assertFalse(handler._book_untouched())
+
+    def test_the_window_is_only_spent_on_a_coords_lost_reset(self):
+        """A wedge escalation must not pay for a race it cannot be in."""
+        handler = self._handler(make_frame(is_open=True, is_map=True))
+        handler.reset_context_fn = lambda: "escalated:RECOVER STUCK"
+        handler.enter(self._snap())
+        handler.step(self._snap_with(now=0.0))
+        self.assertFalse(handler._book_untouched())
+
     def test_conforms_to_state_handler_protocol(self):
         handler = self._handler(make_frame(is_open=True, is_map=True))
         self.assertIsInstance(handler, StateHandler)
@@ -868,16 +962,26 @@ class TestBookResetMachine(unittest.TestCase):
     def test_skips_map_tab_click_when_already_on_map(self):
         # The book opens directly on the map page -> the map-tab click is
         # skipped (page detection), but the reset still proceeds.
+        #
+        # Only the clicks BEFORE the teleport are the subject: the landing pass
+        # re-opens the book on the far side, and the book there opens on
+        # whatever page it likes, so a map-tab click after the button is the
+        # page detection working rather than failing.
         game = FakeGame()
         game.state = "map"          # already open on the map page
         machine = br.BookResetMachine(self._actions(game))
         result = self._drive(machine)
         self.assertTrue(result.teleport_initiated)
-        map_tab_clicks = [
-            (x, y) for x, y in game.clicks
-            if abs(x - br.MAP_TAB_FRAC[0] * 800) < 40
-            and abs(y - br.MAP_TAB_FRAC[1] * 600) < 40]
-        self.assertEqual(map_tab_clicks, [], "map tab should not be clicked")
+        near = lambda frac, click: (abs(click[0] - frac[0] * 800) < 40
+                                    and abs(click[1] - frac[1] * 600) < 40)
+        before = []
+        for click in game.clicks:
+            if near(br.BACK_TO_PLAYGROUND_FRAC, click):
+                break
+            before.append(click)
+        self.assertEqual(
+            [c for c in before if near(br.MAP_TAB_FRAC, c)], [],
+            "map tab should not be clicked when the book opens on it")
 
     def test_in_the_playground_it_goes_home_before_going_back(self):
         # The live bug: in the playground the map page draws no "Back to
@@ -1634,3 +1738,340 @@ class GagPageIsNotTheMapPage(unittest.TestCase):
         )
         self.assertTrue(actions.goto_map_page())
         self.assertTrue(clicks, "MAP tab was never clicked")
+
+
+def _door_recovery_can_identify() -> bool:
+    """Does `DoorRecoveryHandler` have the IDENTIFY phase yet?
+
+    A CAPABILITY probe, not a version check, so the one test below un-skips
+    itself the moment the `entry-check` branch (FM-86) merges. That branch owns
+    `door_recovery.py`; the `lag-hold` branch owns the book reader the test
+    drives INTO it, so the end-to-end can only run where both exist. Skipping
+    silently is how a regression turns into nothing at all (WORKTREE_SPLIT.md's
+    warning about the fm68 captures), so the reason names the branch.
+    """
+    try:
+        import inspect
+
+        from ttbot.recovery.door_recovery import DoorRecoveryHandler
+    except Exception:                            # pragma: no cover - defensive
+        return False
+    return "identify_fn" in inspect.signature(DoorRecoveryHandler).parameters
+
+
+class TestThePlaygroundArbitratesTheStreet(unittest.TestCase):
+    """FM-83: a confidently-read playground was thrown away over its street.
+
+    Both goldens are live frames from `20260807-161643` / `-162210`, the runs
+    where the toon tunnelled into Donald's Dock and nothing in the bot ever
+    found out.
+    """
+
+    DOCK = os.path.join(REF_DIR, "fm83_donalds_dock_barnacle_boulevard.png")
+    CONTROL = os.path.join(REF_DIR, "fm83_ttc_playground_control.png")
+
+    def test_the_live_frame_that_read_as_nothing_now_reads(self) -> None:
+        # Line 2 against all twenty streets picks "Baritone Boulevard" (0.711)
+        # over the true "Barnacle Boulevard" (0.610) -- at HUD size they are
+        # near-anagrams -- and Baritone belongs to Minnie's Melodyland, so the
+        # lines "disagreed" and the whole reading was refused. Line 1 had read
+        # Donald's Dock at 0.762 against a 0.453 runner-up.
+        reading = br.read_location_by_template(br._load_frame(self.DOCK))
+        self.assertIsNotNone(reading, "the map page still reads as nothing")
+        self.assertEqual(reading.playground, "Donald's Dock")
+        self.assertEqual(reading.street, "Barnacle Boulevard")
+
+    def test_the_street_is_matched_against_that_playgrounds_streets_only(self):
+        # The mechanism, stated directly: unrestricted, the wrong answer wins.
+        from ttbot.tasks import task_vocab as vocab
+
+        reader = br._get_line_reader()
+        strips = br._location_line_strips(br._load_frame(self.DOCK))
+        (_open_score, wide), _ = br._best_two(
+            reader, strips[1],
+            list(vocab.ALL_STREETS) + [br.PLAYGROUND_WORD])
+        self.assertEqual(wide, "Baritone Boulevard")
+        (_narrow_score, narrow), _ = br._best_two(
+            reader, strips[1],
+            list(vocab.STREETS["Donald's Dock"]) + [br.PLAYGROUND_WORD])
+        self.assertEqual(narrow, "Barnacle Boulevard")
+
+    def test_the_playground_control_is_unchanged(self) -> None:
+        reading = br.read_location_by_template(br._load_frame(self.CONTROL))
+        self.assertEqual(reading.playground, "Toontown Central")
+        self.assertTrue(reading.in_playground)
+        self.assertIsNone(reading.street)
+
+    def test_every_other_map_page_on_disk_is_unchanged(self) -> None:
+        for path, expected in (
+            (os.path.join(REF_DIR, "map_page_in_playground.png"),
+             "Toontown Central / Playground"),
+            (os.path.join(REF_DIR, "map_page_on_silly_street.png"),
+             "Toontown Central / Silly Street"),
+            (MAP_IMG, "Toontown Central / Punchline Place"),
+        ):
+            with self.subTest(path=os.path.basename(path)):
+                reading = br.read_location_by_template(br._load_frame(path))
+                self.assertIsNotNone(reading)
+                self.assertEqual(reading.where, expected)
+
+    def test_the_estate_still_refuses(self) -> None:
+        # In no vocabulary, and it MUST stay that way: a wrong playground
+        # teleports a later reset the wrong way.
+        self.assertIsNone(br.read_location_by_template(
+            br._load_frame(os.path.join(REF_DIR, "map_page_at_the_estate.png"))))
+
+    @unittest.skipUnless(
+        _door_recovery_can_identify(),
+        "needs DoorRecoveryHandler(identify_fn=...) -- the IDENTIFY phase is "
+        "the `entry-check` branch's (FM-86) and is deliberately not carried "
+        "here; this un-skips itself the moment that branch merges")
+    def test_the_whole_chain_calls_the_live_frame_a_TUNNEL(self) -> None:
+        """The live failure, end to end, on the pixels that produced it.
+
+        `20260807-161643`: the toon tunnelled from Punchline Place to Barnacle
+        Boulevard, the map page above was read as nothing, door recovery fell
+        through to its 180 and escalated into a book reset -- with
+        `current_area` still saying `punchlineplace` for all 369 ticks.
+        Reader -> graph key -> verdict, no stubs in between.
+        """
+        from ttbot.mission.mission_contracts import TickSnapshot
+        from ttbot.recovery.door_recovery import DoorRecoveryHandler
+        from ttbot.tasks import bot_init, task_resolver
+
+        frame = br._load_frame(self.DOCK)
+
+        class Machine:
+            """The read_only book machine, already finished on this frame."""
+            result = br.BookResetResult(
+                True, False, True, None, "read the map page",
+                landing=br.read_location_by_template(frame))
+
+            def advance(self):
+                return br.BookResetMachine.DONE
+
+        handler = DoorRecoveryHandler(
+            identify_fn=Machine,
+            area_key_fn=lambda loc: bot_init.location_graph_key(
+                loc, task_resolver.GRAPHS_JSON, strict=True),
+            hand_over_fn=lambda: True,
+        )
+
+        def snap(now):
+            return TickSnapshot(
+                now=now, state="RECOVER DOOR", leg_index=0,
+                leg_description="punchlineplace -> waypoint",
+                coordinates_ready=True, heading=180.0,
+                area_graph="punchlineplace")
+
+        handler.enter(snap(0.0))
+        handler.step(snap(0.5))                       # WAIT_INTERIOR -> IDENTIFY
+        result = handler.step(snap(0.6))              # the read lands
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(handler.zone_verdict, DoorRecoveryHandler.TUNNEL)
+        self.assertIn("Donald's Dock", result.reset_area)
+        # Ungraphed, so no key -- and that is what the loop's workable-area
+        # gate turns into "teleport out of here, then stand down".
+        self.assertIsNone(result.reset_graph)
+
+
+# --------------------------------------------------------------------------
+# The landing read: where the teleport ACTUALLY went (2026-08-07)
+# --------------------------------------------------------------------------
+
+class TestLandingRead(unittest.TestCase):
+    """The map page on the far side of the teleport, not a prediction.
+
+    Before this the reset finished the moment the blackout began and the
+    destination was inferred from the reading taken BEFORE the click, on the
+    rule "Back to Playground goes to the playground of the zone you are in".
+    True for a graphed street; false for the Go Home detour, which is taken
+    precisely because that rule does not hold (FM-66); and false for a toon
+    that arrived somewhere nobody planned.
+    """
+
+    def _actions(self, game, ocr, **kwargs):
+        return br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click, ocr=ocr,
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, log=lambda *a: None, **kwargs)
+
+    def _drive(self, machine, limit=60):
+        for _ in range(limit):
+            if machine.advance() == br.BookResetMachine.DONE:
+                return machine.result
+        raise AssertionError("machine never finished")
+
+    def test_landing_is_read_on_the_far_side(self):
+        # Origin reads a STREET; the destination's own map page reads the
+        # playground hub. Both are kept, and they mean different things.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Toontown Central", "Punchline Place"],
+            ["You are in: Toontown Central", "Playground"],
+        )
+        result = self._drive(br.BookResetMachine(self._actions(game, ocr)))
+        self.assertTrue(result.teleport_initiated)
+        self.assertEqual(result.location.street, "Punchline Place")
+        self.assertIsNotNone(result.landing)
+        self.assertTrue(result.landing.in_playground)
+        self.assertEqual(result.landing.playground, "Toontown Central")
+
+    def test_the_book_is_shut_again_afterwards(self):
+        # An open book covers the F1 panel and the runner parks on this DONE
+        # expecting to see coordinates: the read is not over until it is shut.
+        game = FakeGame()
+        ocr = ScriptedOcr(["You are in: Toontown Central", "Playground"])
+        self._drive(br.BookResetMachine(self._actions(game, ocr)))
+        self.assertEqual(game.state, "closed")
+
+    def test_an_unreadable_landing_is_not_a_failed_reset(self):
+        # THE TELEPORT ALREADY HAPPENED. A landing that will not read costs the
+        # confirmation and nothing else -- reporting failure here would send the
+        # runner into _fail("reset failed") over an optional extra.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Toontown Central", "Punchline Place"],
+            ["nothing that snaps onto anything"],
+        )
+        result = self._drive(br.BookResetMachine(self._actions(game, ocr)))
+        self.assertTrue(result.success)
+        self.assertTrue(result.teleport_initiated)
+        self.assertIsNone(result.landing)
+        self.assertEqual(result.location.street, "Punchline Place")
+
+    def test_a_destination_that_never_draws_gives_up_and_still_succeeds(self):
+        # The blackout that never clears: bounded by zone_load_timeout, and the
+        # reset is still a reset.
+        clock = [0.0]
+        game = FakeGame()
+        acts = self._actions(
+            game, FakeOcr(["You are in: Toontown Central", "Playground"]),
+            time_fn=lambda: clock[0], zone_load_timeout=5.0)
+        machine = br.BookResetMachine(acts)
+        for _ in range(60):
+            if machine.advance() == br.BookResetMachine.DONE:
+                break
+            if machine._stage == br.BookResetMachine.LAND_LOAD:
+                # Freeze the game mid-blackout and run the clock out.
+                game._black_left = 99
+                clock[0] += 1.0
+        self.assertIsNotNone(machine.result)
+        self.assertTrue(machine.result.teleport_initiated)
+        self.assertIsNone(machine.result.landing)
+
+    def test_verify_landing_off_restores_the_old_finish(self):
+        game = FakeGame()
+        ocr = FakeOcr(["You are in: Toontown Central", "Punchline Place"])
+        result = self._drive(br.BookResetMachine(
+            self._actions(game, ocr), verify_landing=False))
+        self.assertTrue(result.teleport_initiated)
+        self.assertIsNone(result.landing)
+
+    def test_read_only_reads_without_teleporting(self):
+        # The identify errand: which zone is this, without giving up where the
+        # toon is in order to find out.
+        game = FakeGame()
+        ocr = FakeOcr(["You are in: Toontown Central", "Silly Street"])
+        result = self._drive(br.BookResetMachine(
+            self._actions(game, ocr), read_only=True))
+        self.assertTrue(result.success)
+        self.assertFalse(result.teleport_initiated)
+        self.assertEqual(result.landing.street, "Silly Street")
+        self.assertEqual(game.state, "closed")
+        back = [c for c in game.clicks
+                if abs(c[0] - br.BACK_TO_PLAYGROUND_FRAC[0] * 800) < 40
+                and abs(c[1] - br.BACK_TO_PLAYGROUND_FRAC[1] * 600) < 40]
+        self.assertEqual(back, [], "read_only must never click the button")
+
+
+class TestHandlerPrefersTheLanding(unittest.TestCase):
+    """The handler reports where the toon IS, not where it predicted it would be."""
+
+    def _snap(self):
+        return TickSnapshot(now=0.0, state="RESET", leg_index=0,
+                            leg_description="leg")
+
+    def _handler(self, game, ocr, **kwargs):
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click, ocr=ocr,
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        kwargs.setdefault("available_graphs", {"ttc"})
+        return br.BookResetHandler(acts, log=lambda *a: None, **kwargs)
+
+    def test_the_landing_beats_the_pre_teleport_reading(self):
+        # The origin names a playground the bot cannot work from; the landing
+        # names one it can. The area reported is the LANDING.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Donald's Dock", "Barnacle Boulevard"],
+            ["You are in: Toontown Central", "Playground"],
+        )
+        handler = self._handler(game, ocr)
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_graph, "ttc")
+        self.assertIn("Toontown Central", result.reset_area)
+
+    def test_an_unread_landing_falls_back_to_the_prediction(self):
+        # AND the prediction keeps its PLAYGROUND-only rule. The reading names
+        # the street the toon was on; what happened next was a teleport off it,
+        # so resolving it street-first would hand the runner `punchlineplace`
+        # for a toon standing in the playground -- the FM-10 off-graph failure,
+        # reintroduced by a landing read that could not read.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Toontown Central", "Punchline Place"],
+            ["unreadable"],
+        )
+        handler = self._handler(
+            game, ocr,
+            available_graphs={"ttc", "punchlineplace"},
+            graph_key_fn=lambda loc: (
+                "punchlineplace" if loc.street == "Punchline Place" else "ttc"),
+        )
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_graph, "ttc")
+
+    def test_an_observed_landing_is_resolved_street_first(self):
+        # The other half of the same rule: what an OBSERVED reading names is
+        # the frame the toon is standing in, whatever kind of place it is.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Toontown Central", "Punchline Place"],
+            ["You are in: Toontown Central", "Silly Street"],
+        )
+        handler = self._handler(
+            game, ocr,
+            available_graphs={"ttc", "sillystreet"},
+            graph_key_fn=lambda loc: (
+                "sillystreet" if loc.street == "Silly Street" else "ttc"),
+        )
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_graph, "sillystreet")
+
+    def test_an_ungraphed_landing_reports_the_name_and_no_graph(self):
+        # The toon landed somewhere real the bot has no graph for: the NAME is
+        # the honest answer and the key is None, which is what the loop's
+        # workable-area gate keys on.
+        game = FakeGame()
+        ocr = ScriptedOcr(
+            ["You are in: Toontown Central", "Punchline Place"],
+            ["You are in: Donald's Dock", "Playground"],
+        )
+        handler = self._handler(game, ocr)
+        snap = self._snap()
+        handler.enter(snap)
+        result = drive_reset(handler, snap, limit=200)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertIsNone(result.reset_graph)
+        self.assertIn("Donald's Dock", result.reset_area)

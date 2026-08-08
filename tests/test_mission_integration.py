@@ -430,6 +430,42 @@ class DeferredRecoveryTests(unittest.TestCase):
         self.assertNotIn("reset", names)
         self.assertIn("handler_defer", names)
 
+    def test_every_defer_is_reported_so_the_bounce_can_be_bounded(self) -> None:
+        """FM-87: the bounce has no end of its own, so somebody must count it.
+
+        LAG blanks the coordinate panel AND hides the Shticker book icon, so
+        the watchdog escalates into a reset the game will not serve and the two
+        bounce off each other for as long as the stall lasts. The live loop
+        parks the run after `--lag-hold` seconds of it, and this callback is
+        the only thing that tells it a lap happened.
+        """
+        seen: list = []
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+        runner.on_defer = lambda kind, detail: seen.append((kind, detail))
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(seen, [("COORDS_LOST", "no book icon")])
+
+    def test_a_watcher_that_parks_the_run_is_obeyed(self) -> None:
+        """The callback may PARK, so it runs LAST -- after the hand-back has
+        finished writing the state it is parking out of."""
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+        runner.on_defer = lambda kind, detail: runner.park()
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.IDLE)
+
+    def test_a_raising_watcher_cannot_break_the_run(self) -> None:
+        handler = ScriptedHandler([HandlerResult.defer("no book icon")])
+        runner = self._reach_reset(handler)
+
+        def boom(kind, detail):
+            raise RuntimeError("nope")
+
+        runner.on_defer = boom
+        runner.update(obs(2.0, ready=True), snap(2.0, state="RESET", ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+
     def test_a_battle_confirmed_during_the_churn_is_entered(self) -> None:
         # The question the whole design turns on: the blind window ends in the
         # good state the run was waiting to be able to see.  _battle_ticks is

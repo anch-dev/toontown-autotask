@@ -920,6 +920,49 @@ Perception → planning → keys, one tick at a time:
   the hard threshold takes the same *spread* escape the soft one always had, at
   `hard_spread_units` 30, which a homing excursion inside a single leg clears
   and a cog standoff shuffling in 8 units does not);
+  `ttbot/recovery/lag_hold.py` (2026-08-08, FM-87 — **LAG, and the teleport it
+  causes is decided by a RACE**. A stall takes the F1 readout with it,
+  `CoordsLostDetector` fires at 10 s, `COORDS_LOST` is the one anomaly still
+  mapped straight to RESET, and the reset then finds no book icon — the states
+  that stop the game serving the toon are the states that hide it — so it
+  DEFERs and bounces for as long as the stall lasts. Two things are wrong
+  there. **The icon comes back before the panel does**, every time: it is a
+  template match on static chrome and the panel needs an F1 press, an OCR pass
+  and five smoother samples, so "the corner serves the book again" IS the tick
+  the teleport commits on and nothing re-examines the evidence. In
+  `book_reset`, a reset stamped `anomaly:COORDS_LOST` **that has clicked
+  nothing** must now watch the loss continue for `COORDS_RECHECK_S` (3.0)
+  before its first click, and any REAL coordinate read inside that window
+  stands it down (`_cause_has_cleared` -> DEFER). Narrow three ways and each
+  matters: that context only (a readable panel disproves a lost lock and
+  nothing else — a wedge is just as wedged with the coordinates back),
+  `untouched` only (past the first click the reset owns screen state the runner
+  cannot see), and a real read only, never the dead-reckoning bridge, which is
+  a fourth consumer that must see through it. **And a deferral has no end** —
+  nothing counted the laps, so a stall that never clears is a run that never
+  stops and never gets anywhere. `MissionRunner.on_defer` reports every lap and
+  `DeferralWatch` is the clock: `--lag-hold` seconds (180, the same
+  `world_freeze.FREEZE_SECONDS`, and it may not be shorter than the client
+  restart it is waiting for) parks the run and stands `--auto` down. It
+  deliberately does NOT try to name the cause — while the corner refuses the
+  book the reset cannot run whatever the cause is, so waiting costs nothing
+  that was not already lost.
+  **THE OBVIOUS DISCRIMINATOR WAS BUILT, MEASURED AND DELETED; do not rebuild
+  it.** "A live client keeps DRAWING", scored as the mean absolute difference
+  between consecutive frames at 100x75 grey, looks superb against DRIVING —
+  `20260806-044210` frozen in RESET medians **0.11** against **15.22** driving.
+  It is a mirage, because **a blind bot RELEASES ITS KEYS**: the toon stands
+  still and the scene goes quiet for a reason that has nothing to do with the
+  client. Over 3 080 consecutive-frame pairs from the eleven recordings whose
+  `COORDS_LOST` episodes are known wedges, blind-but-live medians **0.22**
+  against the frozen client's **0.11**. Replayed over all 257 recordings the
+  prototype would have held — and after three minutes PARKED — **15 of the 45**
+  recorded `COORDS_LOST` episodes the reset chain recovers today. Measure the
+  population the bot's own behaviour creates, not only the two you set out to
+  compare. **NOT LIVE-RUN, and no recording on disk shows the user's own
+  incident**: all 45 recorded `COORDS_LOST` resets are panel failures with the
+  world plainly still moving, so both fixes are reasoned from the mechanism and
+  from FM-75's three frozen sessions rather than from the incident);
   `ttbot/recovery/unstick_recovery.py` (2026-08-02 — the toon is wedged on street geometry, so
   **jump and drive out of it** before the book teleport gets its turn. STALLED
   used to map straight to RESET, and that is a minute of the run to fix
