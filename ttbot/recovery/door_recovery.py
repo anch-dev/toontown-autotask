@@ -47,15 +47,20 @@ behaviour), and 5 WRONG, every one of them a real mistake** and including all
 three the user reported.  Zero legitimate arrivals are refused, and
 ``python -m tools.eval_entry_check`` reproduces the table.
 
-**ENTERING_TUNNEL IS DELIBERATELY NOT COVERED, and that is measured too.**
-Detectors are polled in DRIVING only, so a black screen the runner sees from
-ENTERING_TUNNEL still advances the leg unasked -- but that state can only be
-entered by ARRIVING at the leg's own target, and over all 132 such crossings in
-``recordings/`` the entrance nearest the toon IS the target on every single one,
-with a margin of exactly 0.00 units for anything else. Polling every detector
-there to cover a case the geometry says cannot happen would change when the
-stall, coords-lost and low-laff watchdogs fire, which is a much larger blast
-radius than the bug. Both live failures came through DRIVING.
+**ENTERING_TUNNEL IS POLLED TOO, and leaving it out was the first thing a live
+run caught.**  The argument for excluding it was good and it was stale: that
+state can only be entered by ARRIVING at the leg's own target, and over all 132
+such crossings in ``recordings/`` the entrance nearest the toon IS the target
+on every single one, with 0.00 units of margin for anything else.  But those
+crossings predate the door-entry sequencer, and live 2026-08-08 a run that
+entered three doors emitted **zero** ``entry_crossing`` rows: with the sequencer
+in the tree every crossing goes ``DRIVING -> ENTERING TUNNEL -> DONE``, so a
+check polled in DRIVING alone ran none of the times it mattered.  The state is
+not passive either -- it holds forward BLIND from a standoff several units out
+on whatever heading the toon had, which is how a neighbour's mat gets crossed
+at.  ``POLL_STATES`` is the opt-in and this is the only detector that uses it,
+so the stall, coords-lost and low-laff watchdogs are unmoved: their questions
+are ones a doorway answers wrongly on purpose.
 
 **THE BOOK IS NOW THE FALLBACK, NOT THE DISCRIMINATOR.**  It remains the only
 thing in the bot that OBSERVES which zone this is -- it cannot be opened

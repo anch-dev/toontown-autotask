@@ -867,12 +867,31 @@ Perception → planning → keys, one tick at a time:
   doormat. `python -m tools.eval_entry_check` scores it over every zone
   crossing in `recordings/` with an identifiable target: **354 → 339 EXPECTED,
   10 UNKNOWN, 5 WRONG, and all five WRONG are real mistakes**, zero legitimate
-  arrivals refused. **ENTERING_TUNNEL is deliberately uncovered** (detectors
-  are polled in DRIVING only): that state is entered only by ARRIVING at the
-  leg's own target, and over all 132 such crossings on disk the nearest
-  entrance IS the target every time with 0.00 units of margin for anything
-  else, so polling every detector there would move the stall / coords-lost /
-  low-laff watchdogs to cover a case the geometry says cannot happen.
+  arrivals refused. **IT IS POLLED IN ENTERING_TUNNEL TOO, and leaving that
+  state out was the first thing the live run caught.** The reasoning had been
+  that the state is entered only by ARRIVING at the leg's own target and that
+  over 132 such recorded crossings the nearest entrance IS the target every
+  time — true, and measured before the door-entry sequencer existed. With the
+  sequencer in the tree every crossing goes DRIVING -> ENTERING TUNNEL -> DONE,
+  so **a run that entered three doors emitted ZERO `entry_crossing` rows**
+  (live 2026-08-08), which is exactly what an EXPECTED-included event stream is
+  for. That state holds forward BLIND from a standoff several units out, which
+  is how a neighbour's mat gets crossed at. A detector opts in with
+  `POLL_STATES` and this is the only one that does, so the stall / coords-lost
+  / low-laff watchdogs are unmoved — their questions are ones a doorway answers
+  wrongly on purpose. In ENTERING_TUNNEL a crossing is EXPECTED **by
+  construction** and the leg flag is not consulted: "a waypoint leg's black
+  screen is always wrong" is the one branch that fires without the geometry
+  agreeing, and a mislabelled snapshot reaching it there would make an anomaly
+  of every legitimate tunnel entry.
+  **LIVE 2026-08-08, four runs, zero false positives**: every door and tunnel
+  crossing judged, `crossed at the door to Seltzer Bottles and Cans, as
+  planned` with the toon inside talking to Sid Seltzer, the same for Cast Iron
+  Kites, `crossed at the tunnel to punchlineplace, as planned`, and
+  `this zone has no extracted entrances` on every interior exit — the
+  abstention working. A WRONG verdict is still unseen live: the bot entered the
+  right door every time, and the two reproductions on disk were chance events
+  that did not recur.
   **A calm exit that walks straight back in is not a recovery**, so two loops
   are closed with it: a confirmed wrong door is priced up in the flow field for
   the rest of the run (`NavigationResources.avoid_entrance` — COST only, never

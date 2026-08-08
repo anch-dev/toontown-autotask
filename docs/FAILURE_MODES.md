@@ -133,18 +133,46 @@ Every judged crossing emits an `entry_crossing` event, EXPECTED ones included,
 because a wrong-door line alone cannot tell "it was right every time" from "it
 was never wired" — and never-wired is the state this bug lived in.
 
-**ENTERING_TUNNEL is deliberately left uncovered.** Detectors are polled in
-DRIVING only, so a black screen seen from ENTERING_TUNNEL still advances the
-leg unasked — but that state is entered only by ARRIVING at the leg's own
-target, and over all **132** such crossings on disk the entrance nearest the
-toon IS the target every single time, with a margin of exactly 0.00 units for
-anything else. Polling every detector there to cover a case the geometry says
-cannot happen would change when the stall, coords-lost and low-laff watchdogs
-fire — a much larger blast radius than the bug. Both live failures came
-through DRIVING.
+**ENTERING_TUNNEL was left uncovered, and the first live run said no.** The
+argument was that detectors are polled in DRIVING only, that the state is
+entered solely by ARRIVING at the leg's own target, and that over all **132**
+such crossings on disk the entrance nearest the toon IS the target every time
+with 0.00 units of margin for anything else — so polling every detector there
+would move the stall / coords-lost / low-laff watchdogs to cover a case the
+geometry said could not happen.
 
-**Still to check live**: an actual wrong tunnel (no recording on disk has one),
-and the blunder-avoidance actually changing the route the second time.
+The measurement was right and stale. Those 132 crossings predate the
+door-entry sequencer, and **live 2026-08-08 a run that entered three doors
+emitted ZERO `entry_crossing` rows**: with the sequencer in the tree every
+crossing goes `DRIVING -> ENTERING TUNNEL -> DONE`, so the check ran exactly
+none of the times it mattered. That is the event doing its job — a wrong-door
+line alone would have shown the same silence as a clean run. And the state is
+not passive: it holds forward BLIND from a standoff several units out on
+whatever heading the toon had, which is precisely how a neighbour's mat gets
+crossed at.
+
+So detectors may now declare `POLL_STATES`, and this is the only one that
+does — the watchdogs are unmoved, because "have I stalled" and "are my
+coordinates lost" are questions a doorway answers wrongly on purpose. In
+ENTERING_TUNNEL a crossing is EXPECTED by construction and the leg flag is not
+consulted: "a waypoint leg's black screen is always wrong" is the one branch
+that fires without the geometry having to agree, and a mislabelled snapshot
+reaching it there would turn every legitimate tunnel entry into an anomaly.
+
+**Live, 2026-08-08** (`entry-check` worktree, four runs). Every crossing is now
+judged and every verdict matched the screen: `crossed at the door to Seltzer
+Bottles and Cans, as planned` with the toon inside talking to **Sid Seltzer**;
+the same for Cast Iron Kites; `crossed at the tunnel to punchlineplace, as
+planned` on a playground tunnel leg; and `this zone has no extracted entrances`
+on every interior exit, which is the abstention working. **Zero false
+positives** across every door and tunnel crossing of those runs.
+
+**Still to check live**: a WRONG verdict. The bot entered the right door on
+every attempt, which is the happy problem — the two reproductions on disk were
+chance events and neither recurred. The wrong paths are covered offline against
+the real recorded poses (`tests/test_wrong_entry_integration.py`), including
+the ENTERING_TUNNEL route. Also unseen live: an actual wrong tunnel (no
+recording on disk has one) and the blunder-avoidance re-shaping a route.
 
 ## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
 
