@@ -34,9 +34,14 @@ import importlib
 import inspect
 import unittest
 
-# The modules whose call sites are only exercised by a live run.
+# The modules whose call sites are only exercised by a live run.  The other
+# two drivers are here because they cost nothing and are checked by nobody:
+# navigate_street and navigate_ttc are run by hand, rarely, and would go stale
+# the same way without anything noticing.
 DRIVERS = (
     "ttbot.mission.navigate_mission",
+    "ttbot.mission.navigate_street",
+    "ttbot.mission.navigate_ttc",
 )
 
 
