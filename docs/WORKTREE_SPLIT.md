@@ -138,14 +138,21 @@ is reset:
 - `ttbot/tasks/task_executor.py` (+49), `ttbot/tasks/bot_init.py` (+65),
   `ttbot/recovery/localization_recovery.py` (+37) and their tests — each of
   these plausibly belongs to two different features.
-- **Five deleted reference captures**:
-  `assets/reference_ui/combat/fm68_playground_roofline_not_a_gag_panel.png`,
-  `.../combat/fm68_street_facade_not_a_gag_panel.png` and three
-  `assets/reference_ui/tasks/ttr-screenshot-*.png`, with three of them
-  reappearing at the top of `assets/reference_ui/`. That looks like an
-  accidental move rather than a feature, and the `fm68_*` pair is cited by
-  name in CLAUDE.md and docs/COMBAT.md. **Default to reverting it** (do not
-  carry the deletions into any branch) unless the agent who did it says why.
+- **Five deleted reference captures, and the two halves go opposite ways.**
+  Measured, not guessed:
+  - The three `assets/reference_ui/tasks/ttr-screenshot-*.png`, deleted there
+    and re-added at the top of `assets/reference_ui/`, are a **fix and must be
+    carried**. On committed `main` those three make
+    `test_indoor_ui.IdentificationTests.test_no_reference_frame_without_a_ui_matches_one`
+    fail three times; moving them out of the directory that test sweeps is
+    what makes the suite green. Whoever owns the indoor UI takes them.
+  - The two `assets/reference_ui/combat/fm68_*_not_a_gag_panel.png` are a
+    **loss and should be restored**. `tests/test_combat.py`'s
+    `SceneryIsNotTheGagPanelTests` guards each with
+    `skipUnless(os.path.exists(...))`, so deleting them did not fail anything
+    — it turned FM-68's two regression tests into silent skips (16 → 18).
+    They are also cited by name in CLAUDE.md and docs/COMBAT.md as that bug's
+    evidence.
 - `algans_notes.md` (+21) — the user's own file. Leave it in main.
 
 ## When you are done
@@ -156,10 +163,27 @@ Per agent:
 .\venv\Scripts\python.exe -m unittest discover -s tests -t . -p "test_*.py"
 ```
 
-2 647 tests, ~39 s. Three failures are inherited and expected — one
+Measured on this split, 2026-08-08:
+
+| tree | tests | failures | skipped |
+| --- | --- | --- | --- |
+| committed `main` (`c2cd9a9`) | 3 021 | **7** in 41 s | 16 |
+| the combined pre-split working tree | 3 193 | **3** in 45 s | 18 |
+
+Three failures are inherited and expected wherever you are — one
 `test_corridor_steering` (imports `corridor_geometry`, which only exists on the
-`corridor-field` branch) and two `test_navigate_street` graph assertions. Any
-other failure means you took too much or too little.
+`corridor-field` branch) and two `test_navigate_street` graph assertions.
+(CLAUDE.md still says "2 647 tests, three failures"; the count is stale, the
+three are not.)
+
+The other **four** are yours to reclaim, and they are the sharpest check that
+nobody dropped anything: three `test_indoor_ui` and one
+`test_auto_pilot.test_an_injected_task_is_the_users_own_plan` fail on committed
+main and pass in the combined tree. If your branch is the one that owns a
+fix, that test must go green on your branch. **Watch the skip count too** — a
+deleted reference capture turns a regression test into a silent skip rather
+than a failure, which is how the two `fm68_*` captures went missing without
+anything going red.
 
 Then say so — branch name, commit SHA, the paths you took, and anything you
 deliberately left behind.
