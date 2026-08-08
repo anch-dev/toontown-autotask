@@ -28,6 +28,96 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-88: every cast pressed the toon's SHOE, and the backend got the blame — FIXED and verified live 2026-08-08
+
+**The symptom was "fishing does not work", and it had been read as an INPUT
+problem for two days.** On 2026-08-06 a fishing task under the default posted
+input backend drove to the pond, cast twelve times and caught nothing; the same
+task under `--input-backend foreground` was believed to fish normally, so
+`task_missions._refuse_unverified_cast` gated fishing behind that flag and
+`posted_input.py` recorded the cast drag as the one thing background input
+cannot do. On 2026-08-08 the foreground control was re-run — bucket 0/20, jar
+pinned at 40, four laps — which is what broke the story open.
+
+**The cast button was not the cast button.** `detect_cast_button` searched
+x 0.35-0.65 / y 0.60-0.87 of the frame for a red, round, solid blob and took
+the largest. The toon in these sessions is dyed salmon, and two things follow
+from that:
+
+* the arm crossing the disc **merges** with it into one 45x33 blob, aspect 1.25
+  and fill 0.47, which the shape gates correctly reject — a component is
+  measured whole, so anything red touching the disc is measured as the disc;
+* the toon's **shoe** at (380, 500) is round (aspect 1.04), solid (fill 0.75),
+  the right size and inside that band, so with the disc rejected it won.
+
+Measured over every dock frame in `recordings/` (`tools/ab_cast_button.py`, 13
+sessions, 1 998 frames): the old reader reports the disc on 1 589 and something
+else on **283**, and every one of the 283 is in the seven sessions that never
+caught a fish. The six that worked are a different toon. Nothing in a run says
+any of this: `ui_present` is True, the session casts on schedule, the console
+prints `fishing: cast (380, 500) -> ...` and only the jar — which the reader
+often abstains on — would have shown that no bean was ever spent.
+
+**The fix is two constants, and each is measured against the sessions that
+worked as well as the ones that did not.** `CAST_SEARCH_FRAC` shrinks to
+0.44-0.56 / 0.66-0.80, because the disc is drawn on the SCREEN and not on the
+avatar: it sits at (399.6, 440.1) on the reference captures, (399.8-400.7,
+439.9-441.0) over 386 recorded frames of one session, and the same point again
+on later sessions with a different toon — the "different toon height" the old
+slack allowed for has never been observed, while the shoe it admitted is 0.10
+of the frame away. `CAST_STRICT_SAT` (180) then tries the disc's own pure red
+first — median saturation 254-255 against 135-140 for that toon's hat, arms and
+shoes — which severs the merge; the loose floor FM-56 needs for the pale
+cast-animation state is the second rung and answers only when the first finds
+nothing. Result: **1 856 on-disc / 1 wrong**, the six healthy sessions
+frame-for-frame identical, and false positives over 2 000 frames of runs that
+never fished falling 5.80% -> 3.95%.
+
+**And the disc is GOLD while the line is in the water**, which is the second
+half and was found by watching the first live run of the fix. FM-56 documented
+a third disc state (pale red, sat 82-114, during the cast animation); this is a
+fourth and it is not red at all — hue **30**, saturation 249-251, a solid gold
+ball in the same 28 px place from the tick the lure lands until a fish bites.
+It is the longest-lived state there is, because a line sits in the water for
+`no_bite_s` (10 s) against a 2.5 s absence grace, so refusing it makes
+`ui_present` False about three seconds after **every** cast. Live, that is
+exactly what happened: the cast went out, the jar went 40 -> 39, and the
+session announced *"the fishing UI closed"* and walked the toon off the dock —
+whereupon the fish it had already hooked surfaced as a catch card over the F1
+panel, blinding the leg it was walking, which failed for want of a coordinate
+lock and took a book reset. `CAST_GOLD_HUE` is a third rung, after both red
+ones and at the strict saturation, because gold is the one hue the bucket and
+jar counters share.
+
+**Verified live, twice, on the DEFAULT posted backend.** First run: the press
+point moved from the shoe to (400, 440), the jar went 40 -> 39, the line went
+out and a Party Clown Fish landed — the cast had been working all along.
+Second run, with the gold rung in: 17 casts, 3 catches, bucket 1/20 -> 4/20,
+walk to the fisherman, Sell All, task acked — a complete lap with the
+foreground held by another window throughout. Recordings
+`20260808-214810-flight` and `20260808-220504-flight`.
+
+**The lesson is the one this file keeps re-learning from the other end.** A
+backend difference measured through a broken reader is not a backend
+difference. The 2026-08-06 comparison was honest in what it did and wrong in
+what it concluded, and the thing that settled it was re-running the control
+rather than reasoning about the mechanism — which had produced a paragraph of
+plausible Panda3D detail about posted `WM_MOUSEMOVE` and a gate on the wrong
+module. The gate is gone (`build_task_mission` no longer asks what the input
+backend is) and `test_fishing_pipeline.TheInputBackendIsNotAFishingGateTests`
+is what keeps it gone.
+
+**Two things this run left open**, neither of them fishing's:
+
+* after the fisherman's sale the F1 panel is plainly legible on screen and the
+  reader delivers **y, z and h but no x** for 15 s, so the walk back to the
+  dock fails for want of a lock and spends a book reset — once per lap. Frames
+  are in `20260808-220504-flight` around t=65295-65305; this is the big-bubble
+  camera FM-85 is about, not something fishing does.
+* the fishing UI closed on its own after 17 casts with jar 25 and bucket 4/20,
+  the session correctly went to sell, and nothing on screen says why the game
+  closed it.
+
 ## FM-86: a black screen was believed on the strength of the LEG, so any door on the way was "the tunnel" — FIXED offline 2026-08-08 (live run pending)
 
 **Reported by the user**, with two recordings, and they turned out to be one

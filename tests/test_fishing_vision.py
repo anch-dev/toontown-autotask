@@ -184,6 +184,85 @@ class CastButtonTests(unittest.TestCase):
                 self.assertIsNone(fv.detect_cast_button(frame))
                 self.assertFalse(fv.read_fishing(frame).ui_present)
 
+    def test_a_red_toon_does_not_become_the_cast_button(self) -> None:
+        """The bug that made three live fishing sessions cast at nothing.
+
+        ``cast_red_toon.png`` is a recorded dock frame (a recorder JPEG, so it
+        is softer than the other captures) of a toon with salmon arms and
+        shoes: the arm crossing the disc merges with it into one blob the shape
+        gates reject, and the SHOE at (380, 500) is round, solid, the right
+        size and -- under the band this capture retired -- inside the search
+        band, so it won.  Every cast then pressed the toon's foot.  Both halves
+        of the fix are asserted here: the disc is FOUND (the strict saturation
+        pass severs the merge) and the shoe is not what is reported.
+        """
+        frame = _load(FISHING / "cast_red_toon.png")
+        found = fv.detect_cast_button(frame)
+        self.assertIsNotNone(found)
+        self.assertLessEqual(abs(found[0] - CAST_CENTER[0]), CAST_TOLERANCE)
+        self.assertLessEqual(abs(found[1] - CAST_CENTER[1]), CAST_TOLERANCE)
+        self.assertTrue(fv.read_fishing(frame).ui_present)
+
+    def test_the_disc_is_GOLD_while_the_line_is_in_the_water(self) -> None:
+        """The fourth disc state, and the one that lasts longest.
+
+        ``cast_line_out.png`` is a live frame from the middle of a real cast:
+        the lure is in the pond, the rod is up, and the disc in its usual place
+        is a solid gold ball.  Refusing it makes ``ui_present`` False about
+        three seconds after EVERY cast, which is under the session's absence
+        grace -- so the bucket ends and the toon walks off the dock with a fish
+        already on the line, blind, because the catch card that follows covers
+        the coordinate panel.  That is what this frame was captured from.
+        """
+        frame = _load(FISHING / "cast_line_out.png")
+        found = fv.detect_cast_button(frame)
+        self.assertIsNotNone(found)
+        self.assertLessEqual(abs(found[0] - CAST_CENTER[0]), CAST_TOLERANCE)
+        self.assertLessEqual(abs(found[1] - CAST_CENTER[1]), CAST_TOLERANCE)
+        self.assertTrue(fv.read_fishing(frame).ui_present)
+
+        # ...and it really is gold, so nothing here can pass on a red disc.
+        hsv = fv._hsv(frame)
+        cx, cy = CAST_CENTER
+        box = hsv[cy - 10:cy + 11, cx - 10:cx + 11].reshape(-1, 3)
+        lit = box[(box[:, 1] >= fv.CAST_STRICT_SAT)]
+        self.assertGreater(len(lit), 200)
+        self.assertGreaterEqual(float(np.median(lit[:, 0])),
+                                fv.CAST_GOLD_HUE[0])
+        self.assertLessEqual(float(np.median(lit[:, 0])), fv.CAST_GOLD_HUE[1])
+
+    def test_the_toons_shoe_is_outside_the_search_band(self) -> None:
+        """The band is the half of the fix a saturation ladder cannot make.
+
+        The disc has been measured at (400, 440) on three sessions with three
+        toons and never anywhere else, so the band exists to tolerate a frame
+        of a different SIZE, not a candidate 60 px down the toon's leg.
+        """
+        x0, y0, x1, y1 = fv._box(np.zeros((600, 800, 3), np.uint8),
+                                 fv.CAST_SEARCH_FRAC)
+        self.assertTrue(x0 < CAST_CENTER[0] < x1 and y0 < CAST_CENTER[1] < y1)
+        self.assertFalse(y0 <= 500 <= y1)          # the shoe
+
+    def test_the_strict_pass_is_a_ladder_and_not_a_new_floor(self) -> None:
+        """FM-56 again: the pale disc must survive the strict-first pass.
+
+        A later tidy-up that collapsed the ladder into one floor at
+        CAST_STRICT_SAT would pass every other test in this class and lose the
+        cast-animation state, which is what ended a bucket mid-dock.
+        """
+        self.assertGreater(fv.CAST_STRICT_SAT, fv.CAST_MIN_SAT)
+        for name in ("cast_pale", "cast_pale2"):
+            with self.subTest(name):
+                frame = _load(FISHING / f"{name}.png")
+                hsv = fv._hsv(frame)
+                cx, cy = CAST_CENTER
+                box = hsv[cy - 10:cy + 11, cx - 10:cx + 11].reshape(-1, 3)
+                red = box[(box[:, 0] <= fv.CAST_HUE_LOW)
+                          | (box[:, 0] >= fv.CAST_HUE_HIGH)]
+                # The pale disc could not be found by the strict pass at all.
+                self.assertLess(float(np.median(red[:, 1])), fv.CAST_STRICT_SAT)
+                self.assertIsNotNone(fv.detect_cast_button(frame))
+
     def test_the_veto_ignores_specks_rather_than_the_disc(self) -> None:
         """Only DIALOGUE-sized panels may veto.
 

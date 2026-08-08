@@ -15,13 +15,29 @@ What each reader is, and what it refuses
 ----------------------------------------
 
 **The Cast button** (:func:`detect_cast_button`) is the fishing UI's presence
-test, and it is POSITIVE: a red, near-circular, near-solid disc in a
-band around the toon's chest.  Measured over the six captures that show it, the
-disc is 26-28 x 27-29 px, area 582-606, bbox fill 0.77-0.83, centred within
-0.8 px of (399.6, 440.1).  The three other saturated-red things on a fishing
-frame are all outside the band or the wrong shape -- the jellybean jar's lid
-(60x21 at (176, 508), fill 0.84 but aspect 2.9), the bucket's handle knob
-(14x18 at (681, 544)) and the exit X (18x19 at (751, 567)).
+test AND the point every cast is pressed at, and it is POSITIVE: a red,
+near-circular, near-solid disc in a band around the toon's chest.  Measured
+over the six captures that show it, the disc is 26-28 x 27-29 px, area 582-606,
+bbox fill 0.77-0.83, centred within 0.8 px of (399.6, 440.1).  The three other
+saturated-red things on a fishing frame are all outside the band or the wrong
+shape -- the jellybean jar's lid (60x21 at (176, 508), fill 0.84 but aspect
+2.9), the bucket's handle knob (14x18 at (681, 544)) and the exit X (18x19 at
+(751, 567)).
+
+**THE TOON IS THE FOURTH RED THING AND IT BROKE FISHING FOR THREE SESSIONS**
+(2026-08-08).  Toons are dyed, and this one's arms, hat and shoes are salmon:
+the arm crossing the disc merges with it into one 45x33 blob (aspect 1.25, fill
+0.47) that the shape gates correctly reject, and the SHOE at (380, 500) is then
+the only survivor -- round, solid, the right size and inside the old band.  So
+`detect_cast_button` reported the foot on 157 of 178 and 94 of 104 recorded
+dock frames, `ui_present` was True the whole time, and every cast was a drag
+from the toon's shoe: 12 casts a lap, four laps, bucket 0/20, jar unmoved.
+Nothing in the run says so, which is what made it survive a live session under
+each input backend and get written up as a *backend* limitation.  The two fixes
+are :data:`CAST_SEARCH_FRAC` (the disc does not move, so stop searching where
+it has never been) and :data:`CAST_STRICT_SAT` (the disc's red is pure and a
+toon's is not, so a first pass at saturation 180 severs the merge).  Both are
+measured against the sessions that broke AND the one that worked.
 
 **The disc has THREE states, not two, and the third one is PALE** (FM-56, live
 2026-08-04).  While the cast animation plays -- rod swung back, lure in the
@@ -161,11 +177,23 @@ REFERENCE_DIR = REFERENCE_UI
 FONT_PATH = FONTS / "impress-bt.ttf"
 
 # --- the Cast button -------------------------------------------------------
-# Search band around the toon's chest, as (x0, y0, x1, y1) fractions.  The
-# disc measures (399.6, 440.1) = (0.4995, 0.7335) on all six captures that
-# show it; the band is wide enough for a different toon height and narrow
-# enough to exclude the jar lid (x 0.22) and the bucket knob (x 0.85).
-CAST_SEARCH_FRAC = (0.35, 0.60, 0.65, 0.87)
+# Search band around the toon's chest, as (x0, y0, x1, y1) fractions.
+#
+# **THE DISC DOES NOT MOVE, AND THE OLD BAND'S SLACK COST THE FEATURE**
+# (2026-08-08).  It measures (399.6, 440.1) = (0.4995, 0.7335) on all six
+# reference captures that show it, (399.8-400.7, 439.9-441.0) over 386 recorded
+# dock frames of one live session, and the same place again over 282 frames of
+# two later sessions with a DIFFERENT toon -- three sources, three toons, one
+# point, because the button is drawn on the screen and not on the avatar.  The
+# old band spanned x 0.35-0.65 / y 0.60-0.87 to allow for "a different toon
+# height", which has never once been observed, and what it actually admitted
+# was the toon's own SHOE at (380, 500) = (0.475, 0.833) -- round (aspect 1.04),
+# solid (fill 0.75) and the right size, so it passed every shape test and won
+# on area for six live sessions' worth of frames while the real disc was
+# rejected (see CAST_STRICT_SAT).  Every cast pressed the toon's foot.
+# 0.44-0.56 / 0.66-0.80 keeps 30 px of margin round the disc's own bbox
+# (x 387-414, y 427-455) and puts the shoe 0.03 outside.
+CAST_SEARCH_FRAC = (0.44, 0.66, 0.56, 0.80)
 CAST_HUE_LOW = 8            # red wraps through 0
 CAST_HUE_HIGH = 172
 # THE DISC HAS A THIRD STATE AND IT IS PALE, NOT ABSENT (FM-56, live
@@ -186,6 +214,41 @@ CAST_HUE_HIGH = 172
 # The GREEN held-mouse state is refused by HUE and is untouched by this.
 CAST_MIN_SAT = 80
 CAST_MIN_VAL = 90
+# **A RED TOON MERGES WITH THE DISC, AND A MERGED DISC IS NO DISC AT ALL**
+# (2026-08-08).  Everything below shapes ONE connected component, so anything
+# red touching the disc is measured as part of it: on a toon with salmon arms
+# the disc and the arm crossing it come back as one 45x33 blob, aspect 1.25 and
+# fill 0.47, outside CAST_ASPECT and under CAST_MIN_FILL -- rejected, leaving
+# the shoe above as the only candidate.  The disc's own red is PURE where a
+# toon's is not: median saturation 254-255 on the disc against 135-140 for that
+# toon's hat, arms and shoes, so a first pass at 180 severs the bridge and
+# recovers the disc alone.  It is a LADDER and not a new floor, because the
+# pale cast-animation state (FM-56) runs sat 82-114 and would fail it: the
+# strict pass is tried first and CAST_MIN_SAT is what answers when it finds
+# nothing.  Measured by `tools/ab_cast_button.py` over every dock frame in
+# `recordings/` -- 13 sessions, two toons, 1 998 frames -- the reported centre
+# goes 1 589 on-disc / 283 WRONG to **1 856 on-disc / 1 WRONG**, with the six
+# sessions that always worked unchanged FRAME FOR FRAME and every recovered
+# frame coming from the seven that never cast.  The extra abstentions
+# (126 -> 141) are the mid-drag green disc, which is the right answer.  False
+# positives over 2 000 frames of runs that never fished fall 5.80% -> 3.95%.
+CAST_STRICT_SAT = 180
+# **AND THE DISC IS GOLD WHILE THE LINE IS OUT** (live 2026-08-08).  FM-56
+# found a third state and called it "pale"; this is a FOURTH, and it is not a
+# faded red at all -- measured over the whole of one live cast, the disc in the
+# same 28x28 place reads hue **30**, saturation 249-251, value 159-164, a solid
+# gold ball, from the tick the lure lands until the fish bites.  It is the
+# longest-lived state there is: a line sits in the water for `no_bite_s`, which
+# is 10 s against a 2.5 s absence grace, so refusing it means `ui_present` goes
+# False about three seconds after EVERY cast.  Live, that is exactly what
+# happened -- the cast went out, the jar went 40 -> 39, the line was in the
+# water, and the session announced "the fishing UI closed" and walked the toon
+# off the dock; the fish it had already hooked surfaced as a catch card over
+# the F1 panel while the toon was walking to the fisherman, which blinded the
+# leg and reset the run.  The gold pass is LAST, after both red rungs, and it
+# demands the strict saturation, so it can only answer a frame on which no red
+# disc was found at all.
+CAST_GOLD_HUE = (24, 36)
 # Area as a fraction of the whole frame: measured 582-606 px of 480 000.
 CAST_AREA_FRAC = (300.0 / (REF_W * REF_H), 1400.0 / (REF_W * REF_H))
 CAST_ASPECT = (0.72, 1.40)  # measured 26/28 .. 28/27 = 0.93 .. 1.04
@@ -609,16 +672,26 @@ class _MoneyAtlas:
 # The Cast button
 # ---------------------------------------------------------------------------
 
-def _red_mask(hsv: np.ndarray) -> np.ndarray:
+def _red_mask(hsv: np.ndarray, sat_min: int = CAST_MIN_SAT, *,
+              gold: bool = False) -> np.ndarray:
+    """The disc's own ink: red (the default) or the gold of a line in the water.
+
+    One function rather than two because everything else about the two states
+    is identical -- same widget, same place, same size, same saturation floor
+    -- and the caller walks them as rungs of one ladder.
+    """
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    return (((hue <= CAST_HUE_LOW) | (hue >= CAST_HUE_HIGH))
-            & (sat >= CAST_MIN_SAT) & (val >= CAST_MIN_VAL)).astype(np.uint8)
+    if gold:
+        hued = (hue >= CAST_GOLD_HUE[0]) & (hue <= CAST_GOLD_HUE[1])
+    else:
+        hued = (hue <= CAST_HUE_LOW) | (hue >= CAST_HUE_HIGH)
+    return (hued & (sat >= sat_min) & (val >= CAST_MIN_VAL)).astype(np.uint8)
 
 
 def detect_cast_button(
     frame: np.ndarray, panels: Optional[Sequence[Tuple[int, int, int, int, int]]] = None
 ) -> Optional[Tuple[int, int]]:
-    """The red Cast disc's centre, or None.
+    """The Cast disc's centre, or None.
 
     A positive match: colour, then shape, then position, then NOT INSIDE A
     DIALOGUE.  Returns None on a mid-drag frame (the disc is green then -- see
@@ -637,6 +710,17 @@ def detect_cast_button(
     inside the dialogue that drew them.  So a red blob inside a dialogue is
     that dialogue's button, not the Cast button.
 
+    **The saturation ladder is what survives a RED TOON** (2026-08-08, see
+    :data:`CAST_STRICT_SAT`).  A component is measured whole, so an arm or a
+    glove touching the disc is measured as part of the disc and the shape gates
+    then reject it.  The strict pass is tried FIRST, where the disc's pure red
+    separates from a toon's, and the loose one answers only when it finds
+    nothing -- which is the pale cast-animation state FM-56 is about, and where
+    no colour separates anything.  The GOLD rung (:data:`CAST_GOLD_HUE`, the
+    line in the water) is last, for the same reason and one more: it is the
+    only rung whose hue is shared with the bucket and jar counters, so it may
+    answer only a frame where no red disc exists.
+
     ``panels`` is :func:`_panels`' output, passed in by :func:`read_fishing`,
     which has already paid for it; omitted, it is computed here.  Only panels
     at least :data:`CAST_PANEL_MIN_AREA_FRAC` of the frame veto, because the
@@ -650,32 +734,35 @@ def detect_cast_button(
         return None
     if panels is None:
         panels = _panels(frame)
-    frame_px = float(frame.shape[0] * frame.shape[1])
-    dialogues = [p for p in panels
-                 if p[2] * p[3] >= CAST_PANEL_MIN_AREA_FRAC * frame_px]
-    region = frame[y0:y1, x0:x1]
-    n, _labels, stats, centroids = cv.connectedComponentsWithStats(
-        _red_mask(_hsv(region)))
     frame_area = float(frame.shape[0] * frame.shape[1])
-    best: Optional[Tuple[float, Tuple[int, int]]] = None
-    for i in range(1, n):
-        x, y, w, h, area = (int(v) for v in stats[i])
-        if not (CAST_AREA_FRAC[0] * frame_area <= area
-                <= CAST_AREA_FRAC[1] * frame_area):
-            continue
-        if h <= 0 or not CAST_ASPECT[0] <= w / h <= CAST_ASPECT[1]:
-            continue
-        fill = area / float(w * h)
-        if fill < CAST_MIN_FILL:
-            continue
-        cx = int(round(centroids[i][0])) + x0
-        cy = int(round(centroids[i][1])) + y0
-        if any(px <= cx <= px + pw and py <= cy <= py + ph
-               for px, py, pw, ph, _ in dialogues):
-            continue
-        if best is None or area > best[0]:
-            best = (float(area), (cx, cy))
-    return None if best is None else best[1]
+    dialogues = [p for p in panels
+                 if p[2] * p[3] >= CAST_PANEL_MIN_AREA_FRAC * frame_area]
+    hsv = _hsv(frame[y0:y1, x0:x1])
+    for sat_min, gold in ((CAST_STRICT_SAT, False), (CAST_MIN_SAT, False),
+                          (CAST_STRICT_SAT, True)):
+        n, _labels, stats, centroids = cv.connectedComponentsWithStats(
+            _red_mask(hsv, sat_min, gold=gold))
+        best: Optional[Tuple[float, Tuple[int, int]]] = None
+        for i in range(1, n):
+            x, y, w, h, area = (int(v) for v in stats[i])
+            if not (CAST_AREA_FRAC[0] * frame_area <= area
+                    <= CAST_AREA_FRAC[1] * frame_area):
+                continue
+            if h <= 0 or not CAST_ASPECT[0] <= w / h <= CAST_ASPECT[1]:
+                continue
+            fill = area / float(w * h)
+            if fill < CAST_MIN_FILL:
+                continue
+            cx = int(round(centroids[i][0])) + x0
+            cy = int(round(centroids[i][1])) + y0
+            if any(px <= cx <= px + pw and py <= cy <= py + ph
+                   for px, py, pw, ph, _ in dialogues):
+                continue
+            if best is None or area > best[0]:
+                best = (float(area), (cx, cy))
+        if best is not None:
+            return best[1]
+    return None
 
 
 # ---------------------------------------------------------------------------

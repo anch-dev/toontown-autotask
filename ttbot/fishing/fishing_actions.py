@@ -303,8 +303,10 @@ class FishingUiSession:
         target = None
         landing = None
         fish = None
+        gain = None
         try:
             from ttbot.fishing import fishing_aim
+            gain = getattr(fishing_aim, "DRAG_GAIN", None)
             centre = (float(press[0]), float(press[1]))
             landing = [int(v) for v in
                        fishing_aim.landing_for_drag(centre, release)]
@@ -325,8 +327,15 @@ class FishingUiSession:
                 "predicted_landing": landing,
                 "target": target,
                 "fish": fish,
-                "gain": getattr(
-                    __import__("fishing_aim"), "DRAG_GAIN", None),
+                # Read above, beside the module it belongs to.  It used to be
+                # `__import__("fishing_aim")` inline, which was true when every
+                # module sat at the repo root and became an ImportError the day
+                # they moved into packages -- and since the whole emit is
+                # wrapped in a swallow, that silently stopped recording EVERY
+                # cast.  The 2026-08-06 fishing sessions have 0 `fishing_cast`
+                # rows for exactly this reason, which is the telemetry the aim
+                # fit is made of.
+                "gain": gain,
             })
         except Exception:                   # pragma: no cover - defensive
             pass
