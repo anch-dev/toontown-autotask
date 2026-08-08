@@ -575,6 +575,201 @@ door positions are the disagreeing older opinion. `WalkableRegion.bounds` is
 kept for it. A leg with no region still draws the graph, captioned as the
 fallback it is; docs/DASHBOARD.md "The map column".
 
+### A door is entered on the door's own axis, not on the field's last bearing (2026-08-08)
+
+The other half of "the bot cannot walk into Toon HQ", and it is **not** in the
+follower — it is in `tunnel_tick`, one state later.
+
+`ENTERING_TUNNEL` is entered on a proximity event (`observation.arrived`) and
+then holds **forward, blind**, on whatever heading the toon happened to carry.
+A door leg's goal is the extracted approach point, 4 units out on the normal,
+and the field follower's `arrival_radius` is 6.0 — so arrival can fire ten
+units short of the doorway, pointing anywhere. Measured over every recording on
+disk (`python -m tools.measure_door_entry`), at the tick the runner declared it
+had arrived at the mouth of Toontown Central's **Toon HQ**: median **5.15 units
+outside the door plane**, aimed a median **63°** off the way in, and **38 of
+199** of those entries produced a zone transition. The rest walked past, hit
+`ENTRANCE_ESCAPE_DISTANCE`, replanned and came back — five bounces per visit,
+and a leg that takes 60–78 seconds where it should take fifteen.
+
+The sequencer that fixes this already existed (`DoorEntry` / `door_entry_command`:
+walk to a standoff, rotate in place until square, then push straight in) and the
+recordings say it works — on the streets, where it runs, Cast Iron Kites
+transitions 21/33 and every other door 1/1 to 5/5. **It was gated off for
+exactly the doors that need it most.** `door_entry_applies` excluded playgrounds
+and interiors, and the reason was never the plaza: it was that
+`navigation.door_standoff` infers a street-side perpendicular from the door
+node's graph edges, and a plaza has no street to be perpendicular to.
+
+That reason evaporates once the door's facing is **read** instead of inferred.
+`door_entry_from_world` builds the sequencer from the extracted `Door` —
+the DNA's own outward normal, and an approach point already chosen against the
+walkable mask — so it works on a playground door, and on a door the hand graph
+never recorded at all. `door_entry_applies` survives as the fallback gate for
+zones with no extracted world (and for `--nav graph`, where `region_for_leg`
+returns None and nothing changes). Interiors are excluded for free: an interior
+payload carries labels, not doors, so the lookup finds nothing.
+
+Two details are load-bearing. **PUSH aims at the extracted origin, not at the
+graph node** — a hand-placed door node sits wherever somebody stood, up to 7.1
+units off in Toontown Central, and PUSH aims straight at what it is handed. And
+**a door with no usable normal abstains** rather than being aimed at, which
+keeps an extraction that could not name a facing on the old hold.
+
+Scored by replaying every recorded `ENTERING TUNNEL` entry pose through
+`advance_simulation` under both entry paths — `measure_door_entry --simulate`.
+"Entered" means reaching 1.5 units past the door plane within 1.75 of centre;
+the 9 poses already in the doorway are dropped, since they would score for both
+arms on the first tick:
+
+| door | was | now |
+| --- | --- | --- |
+| ttc Toon HQ | 41/199 (21%) | **191/199 (96%)** |
+| ttc Gag Shop | 2/39 (5%) | **37/39 (95%)** |
+| loopylane Cast Iron Kites | 21/38 (55%) | **38/38 (100%)** |
+| ttc Toon Hall / School House | 0/5 | **5/5** |
+| the other seven street doors | 19/27 | **19/27** |
+| **all** | 83/308 (27%) | **295/308 (96%)** |
+
+`into a wall` 143 → 10, `walked away` 27 → 0, and corner entries 55 → 3. No door
+is worse. `evaluate_field_nav` is untouched by this part, which it must be — the
+follower is a separate change, below.
+
+##### ALIGN faces down the AXIS, not at the doorway
+
+The first cut of this aimed ALIGN at the door origin, and that is a point, not a
+direction. Arrival at the mouth is a proximity event, so it fires with the toon
+wherever it happens to be — and on the TTC gag shop **every one of the 39
+recorded entries is already level with or past the doorway**, where "turn to
+face that point" is a turn sideways or a turn round to face back out. Aiming at
+a point `DOOR_ALIGN_THROUGH_UNITS` further along the same axis asks for the
+direction instead. Same heading from the standoff, to the degree, so nothing
+about the streets that already worked changes; 84% → **96%** entered and 40
+corner entries → 3, at an identical tick cost (paired median delta +0.0). It is
+a plateau, not a peak: 2.0 and 4.0 score the same and it decays gently above
+6.0, because aiming far enough ahead makes the approach parallel to the lane
+instead of converging into it.
+
+Something that did NOT work, so it does not come back: ending APPROACH early for
+a toon already inside the doorway's lane. It sounds like the fix for the same
+problem and it measured **84% → 66%** — because without the axis aim it just
+skips to an ALIGN that is pointing the wrong way, and the retreat it was meant
+to save was never there in the first place (median 1–3 ticks per entry, max 9,
+and the axis fix cuts even that).
+
+### The stop-to-turn cone: a wide cone is a wide turn (2026-08-08)
+
+`FieldFollower.STOP_TO_TURN_ANGLE`, which is the constant that decides whether
+the toon **arcs** round to the field bearing or **turns onto** it. 60.0 was
+inherited unmeasured and is 5° wider than the graph follower it was said to
+match.
+
+Measure it PAIRED — `tools/sweep_field_follower.py`, which compares only the
+pairs both configs arrive at. This matters more than it sounds: an unpaired
+total is dominated by which drives happened to finish, and read that way the
+sweep looks non-monotonic and noisy, which is what an earlier pass concluded
+and it was wrong. Paired, over all 246 door→tunnel pairs in the four graphed
+zones:
+
+| cone | arrived | median ticks | clearance | drives ending closer to a wall |
+| --- | --- | --- | --- | --- |
+| 35 | 243/246 | −30 | +0.40 | 1 |
+| 45 | 245/246 | −16 | +0.00 | 2 |
+| **50** | **246/246** | **−10** | +0.00 | 4 |
+| 55 | 246/246 | −6 | +0.00 | 6 |
+| 60 | 244/246 | 0 | 0.00 | 0 |
+| 75 | 245/246 | +4 | +0.00 | **21** |
+| 90 | 246/246 | +1 | +0.00 | **21** |
+
+Monotone in both directions, and it settles the question the opposite way from
+the obvious guess: **tightening is what costs less time.** The ticks saved by
+not walking the long way round outweigh the ticks spent standing still, and the
+arc is also what puts a drive out by the shopfronts — widening leaves 21 drives
+nearer a wall and buys nothing. 50.0 rather than the faster 35/45 because
+arrivals are the floor: it is the tightest value that arrives on all 246, which
+shipped did not.
+
+`steering_deadband` (4–12) and `lookahead` (6–12) were swept the same way and
+move neither ticks nor clearance; `lookahead` 10.0 does sit just under a cliff
+(14.0 → 207/246, 18.0 → 195/246), which is worth knowing but is not a reason to
+change it.
+
+#### …but it widens again near the goal, and that is an INTERIOR fix
+
+`STOP_TO_TURN_NEAR_ANGLE` 60.0 inside `STOP_TO_TURN_NEAR_DISTANCE` 12.0.
+Tightening is only free while there is road left to save. Close in, the field
+bearing swings hard for one step of displacement, and a tight cone turns every
+swing into a stop-and-rotate. On streets this is **worth exactly nothing** —
+0, 8, 12 and 16 units of near-radius give byte-identical ticks and clearance —
+and on the smallest goals there are it is the difference between driving and
+not: an interior is a room narrower than a street's arrival radius, and the
+flat 50 stalls `indoor2`'s spawn-to-exit walk outright, 600 ticks against 29.
+Say that plainly rather than dressing it up as a general improvement.
+
+It is a step, not a ramp, because a ramp needs a shape nobody has measured; the
+two ends are measured and the crossover is `cruise_hold_off_distance`'s own
+radius, which makes the same claim about the same ground.
+
+`FieldFollower.stop_to_turn_angle` is therefore **the threshold in force for
+the last `update`**, not a constant. It has to be:
+`street_runtime.apply_heading_bias` reads it off the follower and re-derives the
+forward key from it on the same tick, so reporting the far-field number while
+the toon is two units from its goal would let avoidance hold forward through a
+turn the follower had just refused — two authorities disagreeing about one key,
+which is the shape of both deadlocks recorded in `FieldFollower.update`.
+
+`evaluate_field_nav`, like for like against the flat 60: **361/381 → 364/381**.
+ttc 48/48, sillystreet 88/88, loopylane 62/62 all unchanged; **punchlineplace
+46/48 → 48/48**, thebrrrgh 16/21 → 18/21, donaldsdock 23/32 → 24/32; and two
+losses, donaldsdreamland 15/16 → 14/16 and minniesmelodyland 18/21 → 17/21, both
+in playgrounds nothing can route to yet. Every interior stays 4/4.
+
+#### Cog exposure, as far as offline can take it
+
+There is one honest offline proxy and it is already in the data: the DNA names
+the 20×20 **battle cells** a street fight is held on, and `extract_world` writes
+them to `data/world/<zone>.json`. A follower constant cannot move the route (the
+field is unchanged), so the only way it can change cog exposure is by changing
+how long the toon spends and where — which is what ticks spent standing inside a
+battle cell counts. Over the same 246 paired drives, against the new 50:
+
+| cone | ticks | cog-cell ticks |
+| --- | --- | --- |
+| 35 | −21 | −3.8% |
+| 45 | −6 | +0.2% |
+| **50** | 0 | 0 |
+| 55 | +4 | +2.3% |
+| 60 (was shipped) | +10 | **+4.1%** |
+| 75 | +17 | −4.6% |
+| 90 | +16 | −9.1% |
+
+So **60 → 50 lowers it by 4%**, which is the direction the constraint needed.
+But read the bottom of the table before generalising: 75 and 90 lower it too,
+while being 16–17 ticks slower and leaving 88–89 drives nearer a wall. The proxy
+is not monotone in the cone because two effects fight — a longer drive is more
+total exposure, and *stopping to turn inside a cell* is more exposure in that
+cell — so "tighter is safer" is not a rule this supports. What it supports is
+the one comparison that matters: the value being replaced is worse.
+
+**It is still a proxy.** A battle cell is where a fight is HELD, which is
+correlated with where cogs walk but is not a cog; the simulation has no cogs, no
+avoidance running and no other toons. And `apply_heading_bias` re-derives the
+forward key from this same threshold applied to the avoidance-BIASED error, so a
+tighter cone also makes the toon square up before walking into a chosen gap —
+reasoned to be the safe direction, and ~0.1 s of extra pause at the measured
+91 deg/s, but not measured. The real check is an injected cog hunt scored with
+`tools/ab_nav_report.py`.
+
+#### The arrival radius, which was NOT changed
+
+A door leg takes `FieldFollowerConfig`'s 6.0 against a 4.0 standoff, which is
+what lets arrival fire ten units out. Shrinking it is the wrong lever — it
+trades a blind approach for a leg that struggles to arrive at all, on a goal the
+field bearing is already wobbling around — and the sequencer's APPROACH phase
+closes that gap by walking, which is what it is for.
+
+**None of this has been driven live.**
+
 ### Falling back is per LEG, not per run
 
 `NavigationResources.region_for_leg` returns `None` for interiors and for any
@@ -595,6 +790,21 @@ Offline, no game, and each answers a different question:
     python -m tools.evaluate_field_nav --zone <key>  # can you DRIVE it?
     python -m tools.plot_world --zone <key>          # look at it
     python -m tools.ab_nav_report <run>...           # score two live runs
+    python -m tools.measure_door_entry [--simulate]  # do doors get ENTERED?
+    python -m tools.sweep_field_follower --knob ...  # PAIRED steering sweep
+
+`measure_door_entry` is the one that reads the recordings rather than the model.
+Without `--simulate` it projects every door-leg episode on disk into the door's
+own frame — one vote per episode, the pose CLOSEST to the door origin, episodes
+that never got within 8 units dropped. Both of those rules are there because
+getting them wrong produces confident nonsense: the deepest `along` instead of
+the closest pose sweeps in poses from across the street (`along` is a
+projection, so a toon 200 units up the road on the door's axis outscores one on
+the doormat, and the pooled figures come out at ±230 units), and one vote per
+TICK lets a toon that sat in one spot for 2 000 ticks drown out every clean
+approach. With `--simulate` it drives every recorded `ENTERING TUNNEL` entry
+pose to a verdict through both entry sequencers, which is how "the bot enters at
+the corner" became the table above.
 
 `validate_world` reports both directions, because containment is a necessary
 test and not a sufficient one — a region covering the whole map scores 100%.
