@@ -7,18 +7,38 @@
         "fps and the 'bot' ms band unchanged: the window costs no per-tick work."
     ],
     "_run": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --battle-ui v2 --battle-live",
-    "_phase_b": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --lag-hold 5",
-    "_why_phase_b": "The give-up needs a recovery that cannot start for MINUTES, and a real one of those cannot be provoked -- but the bound is a flag. At --lag-hold 5 the next ordinary deferral episode (the book icon hidden by a door fade or a forming battle, which DEFER_RETRY_S makes one lap a second) trips the same code path: park, 'lag: ... -- parking the run', a lag_hold give-up event, and auto standing down. That is the half that would otherwise ship reasoned-only, and it is the half where an AttributeError in the closure would hide -- exactly the class of bug that AutoPilot.stand_down turned out to be. Two minutes, and it ends with the run parked on purpose.",
+    "_phase_b": "python navigate_mission.py --inject-task scenarios/inject_lag_hold_tour.json --lag-hold 1",
+    "_why_phase_b": "The give-up needs a recovery that cannot start for MINUTES and a real one cannot be provoked -- but the bound is a flag. MEASURED FIRST, because 5 was a guess and a bad one: over all 264 recordings there are 47 deferral bounces and the LONGEST is 4.4s (p50 0.0s -- most are a single lap, which can never accumulate at any threshold). So --lag-hold 5 would almost certainly never have tripped. At 1 the four recorded multi-lap shapes (4.4s/10 laps, 2.4s/6, 1.9s/6, 1.5s/16) all would. Run this SECOND and briefly: it ends with the run parked on purpose.",
     "tasks": [
         {
             "kind": "DEFEAT_COG",
             "cog": "Cogs",
             "count": 6,
-            "progress": [0, 6],
-            "location": {"street": "Punchline Place"},
+            "progress": [
+                0,
+                6
+            ],
+            "location": {
+                "street": "Punchline Place"
+            },
             "slot": 1
         },
-        {"kind": "VISIT", "location": {"building": "Cast Iron Kites", "street": "Loopy Lane"}, "slot": 1},
-        {"kind": "VISIT", "location": {"building": "The Laughin' Place", "street": "Silly Street"}, "slot": 1}
-    ]
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Cast Iron Kites",
+                "street": "Loopy Lane"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "The Laughin' Place",
+                "street": "Silly Street"
+            },
+            "slot": 1
+        }
+    ],
+    "_the_give_up_has_never_been_reachable": "Worth saying plainly: zero of those 47 bounces lasted over 60s, let alone 180. The give-up guards a state no recording on disk contains -- which is consistent with the rest of FM-87 (none of the 49 COORDS_LOST episodes is the reported lag either). It is there because a real connection stall lasts minutes by definition and the bounce had no end at all, not because the corpus demanded it."
 }

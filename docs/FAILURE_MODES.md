@@ -912,6 +912,17 @@ that the reset chain recovers today**. That is a throughput regression sold as
 a fix. The lesson generalises: measure the population the *bot's own behaviour*
 creates, not just the two you set out to compare.
 
+**And the give-up has never been reachable on anything recorded.** Over all 264
+recordings there are 47 deferral bounces and the longest is **4.4 s** (p50
+0.0 s — most are a single lap, which cannot accumulate at any threshold); none
+reaches 60 s, let alone 180. So `--lag-hold` guards a state the corpus does not
+contain, which is the same thing the paragraph below says about `COORDS_LOST`.
+It is there because a real connection stall lasts minutes by definition and the
+bounce previously had *no end at all* — not because the recordings asked for
+it. Anyone exercising it live should shorten the bound rather than wait:
+`--lag-hold 1` trips on the four recorded multi-lap shapes, `--lag-hold 5`
+would not have tripped on any of them.
+
 **What is NOT covered.** *No recording on disk shows the user's own incident.*
 All 45 recorded `COORDS_LOST -> RESET` events — 5 in the two days before the
 report — are PANEL failures with the world plainly still moving: a camera
