@@ -54,6 +54,28 @@ class DeferralWatchTests(unittest.TestCase):
         watch.deferred(0.0, kind="COORDS_LOST")
         self.assertFalse(watch.deferred(1e6, kind="COORDS_LOST").give_up)
 
+    def test_the_give_up_can_actually_be_performed(self):
+        """The rule and the action it triggers, composed.
+
+        The watch is pure, so it cannot tell you whether the thing the loop
+        does WITH a give-up works -- and on committed `main` (632429b)
+        `AutoPilot.stand_down` did not exist while `navigate_mission` called it
+        from two places. An AttributeError at the exact moment the run is
+        trying to end tidily, which no amount of testing the rule in isolation
+        would have caught.
+        """
+        from ttbot.mission.auto_pilot import AutoPilot
+
+        watch = DeferralWatch()
+        watch.deferred(0.0, kind="COORDS_LOST")
+        verdict = watch.deferred(GIVE_UP_SECONDS, kind="COORDS_LOST",
+                                 detail="the book icon is not in its corner")
+        self.assertTrue(verdict.give_up)
+
+        auto = AutoPilot(clock=lambda: 0.0, log=lambda *a, **k: None)
+        auto.stand_down(verdict.describe())          # must not raise
+        self.assertIn("COORDS_LOST", auto.parked or "")
+
     def test_it_does_not_give_up_before_the_supervisor_would_act(self):
         """`world_freeze` restarts the CLIENT at the same threshold.
 

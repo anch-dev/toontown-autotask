@@ -419,6 +419,38 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(idle(auto).action, SURVEY)
 
 
+class StandDownFromOutsideTests(unittest.TestCase):
+    """`stand_down` is called by the LOOP, which knows things this module cannot.
+
+    Not decoration: `navigate_mission._leave_this_zone` has called it since
+    FM-66 and FM-87's give-up is the second caller, so without the method both
+    of those die with an AttributeError at the exact moment they are trying to
+    end a run tidily. Committed `main` at 632429b had the call and not the
+    method, which is why this test exists at all.
+    """
+
+    def test_it_parks_and_says_so(self) -> None:
+        auto, _clock = pilot()
+        auto.stand_down("the game stopped responding")
+        self.assertIn("stopped responding", auto.parked or "")
+
+    def test_a_parked_pilot_does_nothing_further(self) -> None:
+        auto, _clock = pilot()
+        auto.note_options([Option("a")], full=True)
+        auto.stand_down("the game stopped responding")
+        self.assertFalse(idle(auto), "acted after standing down")
+
+    def test_it_is_idempotent_for_one_reason(self) -> None:
+        # The conditions this exists for are true on every tick afterwards, so
+        # one stand-down has to be one event, not one line per tick.
+        lines: list = []
+        auto = AutoPilot(clock=FakeClock(), log=lines.append)
+        for _ in range(5):
+            auto.stand_down("the game stopped responding")
+        self.assertEqual(
+            len([line for line in lines if "standing down" in line]), 1)
+
+
 class OptionShapeTests(unittest.TestCase):
     """The pilot reads options duck-typed; these are the fallbacks."""
 
