@@ -72,17 +72,34 @@ whole page match where the table costs a distance, and it can only ever say
 
     the crossing is the leg's own entrance      -> not an anomaly at all
     the crossing is another DOOR                -> a door: walk in and out
-    the crossing is a TUNNEL                    -> report where the toon IS
+    the crossing is a TUNNEL to a workable zone -> report where the toon IS
+    the crossing is a TUNNEL to anywhere else   -> walk back through it
     nothing can be named                        -> ask the book, as before
 
 Reading the same street back is what licenses the 180-and-walk-out; a
 different one turns a doomed walk-out into ``done(reset_graph=...)`` -- the
 "recovered, but somewhere else" outcome the runner already knows how to act
 on -- and the toon replans from where it actually stands instead of being
-teleported home to find out.  A tunnel into a zone the run cannot work in
-(Goofy Speedway) reports ``reset_graph=None`` with the zone's NAME, which is
-what the loop's ``area_is_workable`` gate turns into the escape and, when
-that is spent, a loud stand-down.
+teleported home to find out.
+
+**A TUNNEL IS TWO-WAY, AND CALLING IT "A JOURNEY, NOT A DOORWAY" COST A RUN.**
+The first version of the rule above sent every TUNNEL verdict to
+``done(reset_graph=...)`` and, for a destination the run cannot work in, to
+``reset_graph=None`` with the zone's NAME -- which the loop's
+``area_is_workable`` gate turns into the FM-66 escape.  **That escape cannot
+leave a neighbourhood**: Back to Playground goes to the playground of the hood
+the toon is IN, so live 2026-08-08 (``recordings/20260808-154249-flight``) a
+Punchline Place hunt that clipped the Donald's Dock tunnel spent ~40 s
+teleporting Barnacle Boulevard -> Donald's Dock Playground, which is just as
+unroutable.  The toon emerges from a tunnel standing at its mouth, facing away,
+and the mouth leads straight back: the 180-and-walk-out this handler has always
+had is the recovery, and it needs no graph, no region and no coordinate frame
+for the far zone -- which matters, because a zone like ``dd_1100`` has none of
+the three.  So an unworkable destination now RETREATS, and today's
+report-the-name is what a failed retreat falls back to (see
+:meth:`DoorRecoveryHandler._stranded`).  A workable one still reports the key
+and replans there: that path is live-tested and walking back out of a tunnel
+the run can drive through would throw away a free zone change.
 
 The read is INJECTED (``identify_fn``), as is the entrance table
 (``entrances_fn``), so this module keeps its light imports and, with nothing
@@ -329,8 +346,8 @@ class DoorRecoveryHandler(BaseStateHandler):
     Phase machine (each phase has a timeout; any timeout escalates to RESET):
 
       WAIT_INTERIOR  wait for the teleport to finish - the black screen clears
-                     and the interior's coordinate panel reads again.  The
-                     first indoor heading read becomes the entry reference.
+                     and the coordinate panel reads a REAL pose again.  The
+                     first heading read there becomes the entry reference.
       TURN_180       rotate in place until the heading is ~180 from the entry
                      heading (tolerance +/-``turn_tolerance_deg``, wrap-aware).
       WALK_OUT       hold forward until a new black screen begins (exiting back
@@ -338,6 +355,11 @@ class DoorRecoveryHandler(BaseStateHandler):
                      a second timeout escalates.
       WAIT_STREET    wait for that transition to finish, then ``done()`` so the
                      runner re-enters ACQUIRING and replans the current leg.
+
+    The same three driving phases serve a wrong TUNNEL into a zone the run
+    cannot work in -- the mouth leads back the way the toon came -- with one
+    difference: a failure there does not escalate into a book reset that cannot
+    help, it falls back to reporting the zone by name (:meth:`_stranded`).
 
     Only the HEADING is used indoors; the interior's local-frame position is
     never consulted, so nothing indoors leaks into the street follower.
@@ -359,8 +381,10 @@ class DoorRecoveryHandler(BaseStateHandler):
         interior_timeout_s: float = 8.0,
         turn_timeout_s: float = 8.0,
         walk_timeout_s: float = 7.0,
+        retreat_walk_timeout_s: float = 5.0,
         street_timeout_s: float = 8.0,
         max_walk_retries: int = 1,
+        max_tunnel_retreats: int = 3,
         identify_timeout_s: float = 30.0,
         identify_fn=None,
         area_key_fn=None,
@@ -372,8 +396,39 @@ class DoorRecoveryHandler(BaseStateHandler):
         self.interior_timeout_s = interior_timeout_s
         self.turn_timeout_s = turn_timeout_s
         self.walk_timeout_s = walk_timeout_s
+        # A TUNNEL RETREAT WALKS OUTDOORS, AND THAT MAKES THE DOOR'S BUDGET
+        # DANGEROUS.  Walking out of a building, 7 s of forward costs nothing:
+        # the toon is in a room and hits a wall.  Walking back into a tunnel
+        # mouth it costs 143 units in whatever direction the blind 180 pointed.
+        #
+        # 5 s (~102 units at the measured 20.5 units/s) is LIVE-MEASURED, and
+        # it started at 2.5 and was too short.  Offline over the 139 tunnel
+        # landings in ``recordings/`` (``python -m tools.eval_tunnel_retreat``)
+        # the mouth is a median 5.9 units away and 11.8 at p90, which is under
+        # a second -- but every one of those is an IN-HOOD tunnel.  The first
+        # live retreat (2026-08-08, Punchline Place -> Barnacle Boulevard,
+        # forced by hand) walked **43 units in 2.6 s** before the screen went
+        # black: a cross-hood mouth is set much further back from where it puts
+        # the toon down.  The walk was straight and monotone the whole way, so
+        # the retreat was working and the clock beat it by 0.1 s -- and what
+        # that cost was not the recovery (the toon crossed anyway, a tick after
+        # the handler had given up on it) but the FALSE ``_stranded`` report
+        # that went out first, which spent an escape teleport on a toon already
+        # on its way home.  Round-trip evidence is the only kind here.
+        self.retreat_walk_timeout_s = retreat_walk_timeout_s
         self.street_timeout_s = street_timeout_s
         self.max_walk_retries = max_walk_retries
+        # How many wrong tunnels this RUN may walk back out of before the
+        # honest answer is the stand-down.  A retreat lands the toon at the
+        # same mouth it was clipped from, on the same leg, so nothing stops it
+        # being clipped again -- and unlike a wrong DOOR there is no
+        # ``avoid_entrance`` pricing behind it (a tunnel mouth is a place other
+        # legs legitimately drive into, so ``_note_blunder`` deliberately skips
+        # one).  This counter is what guarantees the loop terminates; it is
+        # per-RUN and NOT reset by ``enter``, because each episode is a fresh
+        # entry into the state and resetting it there would count to one for
+        # ever.
+        self.max_tunnel_retreats = max_tunnel_retreats
         self.identify_timeout_s = identify_timeout_s
         # ``() -> machine``: a fresh tick-based book reader per episode, with
         # ``advance() -> "BUSY"/"DONE"/"DEFER"`` and a ``.result`` carrying a
@@ -416,6 +471,12 @@ class DoorRecoveryHandler(BaseStateHandler):
         # This episode's geometric verdict, latched by ``enter`` -- see
         # _read_crossing for why it is not read live.
         self._episode_crossing = None
+        # Set while the driving phases are walking back through a TUNNEL
+        # rather than out of a door: ``(entrance, where)``.  It is what turns
+        # every failure below into the report-the-name fallback instead of an
+        # escalation into a book reset that cannot leave the neighbourhood.
+        self._retreat: Optional[tuple[object, str]] = None
+        self._tunnel_retreats = 0
         # What IDENTIFY concluded: None while it is still asking, then DOOR or
         # TUNNEL.  PUBLIC, because the executor's takeover reads it -- nobody
         # may commit to a wrong-door recovery before the book has said whether
@@ -433,6 +494,7 @@ class DoorRecoveryHandler(BaseStateHandler):
         self._walk_attempts = 0
         self._identifier = None
         self.zone_verdict = None
+        self._retreat = None
         self._episode_crossing = self._read_crossing()
 
     # -- helpers -----------------------------------------------------------
@@ -473,12 +535,59 @@ class DoorRecoveryHandler(BaseStateHandler):
     def _step_wait_interior(
         self, snapshot: TickSnapshot, now: float
     ) -> HandlerResult:
-        # Interior is ready once the loading blackout has cleared and the
-        # coordinate panel reads a heading again.
+        # Ready once the coordinate panel reads a heading the SCREEN gave,
+        # on the far side of the crossing.
+        #
+        # **A BRIDGED POSE IS THE OLD PLACE, AND `not black_screen` DOES NOT
+        # MEAN THE CROSSING IS OVER.**  Both halves of that matter and the
+        # second is the one that is easy to miss.  Dead reckoning covers an
+        # unreadable panel by integrating the keys the bot was holding, and a
+        # zone change is exactly the loss it exists to cover -- so for up to
+        # ``--dead-reckoning`` seconds the snapshot carries a ready, plausible
+        # pose belonging to the OTHER SIDE.  Meanwhile the loading fade is not
+        # uniformly dark enough to hold ``black_screen`` for the whole
+        # transition, so this phase can be offered a not-black tick seconds
+        # before the toon is anywhere.  Together they let the reference be
+        # captured from a pose that PREDATES the crossing, mid-turn, on the
+        # street.
+        #
+        # Live 2026-08-08, four recordings, one mechanism.  The reference the
+        # turn is measured from must be the heading the GAME gave the toon when
+        # it placed it at the interior's spawn -- which faces into the room, so
+        # 180 from it faces the door -- and a street heading is not a worse
+        # version of that, it is an unrelated number:
+        #
+        #   20260808-193358 (Rubber Chicken Sandwiches): captured h=107 off a
+        #     bridged street pose, so it aimed at 287; the real indoor read was
+        #     h=253, i.e. the door was at 73.  **214 degrees out.**
+        #   20260808-193242 (an unnamed Punchline door): captured h=281 with the
+        #     position frozen at the street pose (584.0, 52.0) and the bridge
+        #     still running.
+        #   20260808-193544 (Toon HQ): captured h=212 the same way and WORKED --
+        #     the real indoor read came back h=34 against a 32 target, inside
+        #     the 20 degree tolerance by luck.  That coincidence is the whole
+        #     of why the big interiors looked fine while street buildings did
+        #     not; it is not a mechanism.
+        #   20260808-183921 (dd_1100, the tunnel): the bridge said 121.5 in
+        #     Punchline Place where the game had put the toon at 180.0.
+        #
+        # **AND YET THE DEMAND IS MADE ONLY ACROSS A TUNNEL**, because for a
+        # DOOR the thing that consumes the heading is not this handler.  A
+        # confirmed wrong door is taken over by ``task_executor``, which drives
+        # a graphed walk to the NPC and back and never turns on a heading at
+        # all -- and its takeover waits on ``zone_verdict``, which is published
+        # on the far side of this gate.  Demanding a real read there therefore
+        # does not fix the turn, it starves the recovery that replaces the
+        # turn: measured live, `coord-lock 0%` for the whole 14 s and then the
+        # ~40 s Back to Playground, twice.  So a door proceeds on whatever the
+        # panel offers, exactly as it did before any of this, and the wrong
+        # heading it may carry is never used.
+        crossed_zones = self._tunnel_entrance() is not None
         interior_ready = (
             not snapshot.black_screen
             and snapshot.coordinates_ready
             and snapshot.heading is not None
+            and not (crossed_zones and snapshot.dead_reckoned)
         )
         if interior_ready:
             self._entry_heading = snapshot.heading
@@ -496,10 +605,21 @@ class DoorRecoveryHandler(BaseStateHandler):
                 release_keys=True, detail=self._status("entry heading captured")
             )
         if self._elapsed(now) >= self.interior_timeout_s:
+            entrance = self._tunnel_entrance()
+            if entrance is not None:
+                # A tunnel does not need the panel to say where the toon is --
+                # the table already did. Escalating here would spend a book
+                # reset to learn something known, and across a hood boundary
+                # that reset cannot even work.
+                return self._tunnel_outcome(
+                    entrance, snapshot,
+                    "the far zone's panel never read, so the 180 has no "
+                    "reference")
             return HandlerResult.escalate(
                 "door recovery: interior never became readable"
             )
         return HandlerResult.busy(release_keys=True, detail=self._status())
+
 
     def _step_identify(
         self, snapshot: TickSnapshot, now: float
@@ -605,43 +725,138 @@ class DoorRecoveryHandler(BaseStateHandler):
     def _crossing(self):
         return self._episode_crossing
 
+    def _tunnel_entrance(self):
+        """This episode's entrance, but only if the geometry called it a tunnel.
+
+        Asked before the toon has been located as well as after, because "did
+        the coordinate FRAME change" is what decides whether the reckoner's
+        bridged pose may answer for the new zone -- and the table knew that at
+        ``enter``, long before the panel did.
+        """
+        crossing = self._episode_crossing
+        entrance = None if crossing is None else crossing.entrance
+        if entrance is None or not entrance.is_tunnel:
+            return None
+        return entrance
+
+    def _tunnel_key(self, entrance) -> Optional[str]:
+        """The graphs.json key for a tunnel's far side, or None for "cannot"."""
+        dest = entrance.dest_key
+        if not dest or self.dest_area_fn is None:
+            return None
+        try:
+            return self.dest_area_fn(dest)
+        except Exception:                     # pragma: no cover - defensive
+            return None
+
+    @staticmethod
+    def _where(entrance) -> str:
+        return entrance.name or entrance.dest_key or "somewhere unnamed"
+
     def _it_is_a_tunnel(self, entrance, snapshot: TickSnapshot) -> HandlerResult:
         """Settled by geometry: the toon is in another zone entirely.
 
-        There is nothing to walk back out of -- a tunnel is a journey, not a
-        doorway -- so the recovery is to say WHERE the toon is and let the
-        runner replan from there.  Two answers, and the difference is the one
-        the user asked for:
+        Two answers, and which one depends on whether the run can work over
+        there:
 
         * a zone the run can drive (``dest_area_fn`` resolves it to a
           graphs.json key) -> ``reset_graph`` names it, ACQUIRING's
           reconciliation moves the leg pointer onto it or, failing that, the
-          runner returns to the playground and the task replans;
-        * a zone it cannot (Goofy Speedway, another neighbourhood) -> the key
-          is None and only the NAME is reported, which is what the loop's
-          ``area_is_workable`` gate turns into the escape teleport and, once
-          that budget is spent, a loud stand-down.
+          runner returns to the playground and the task replans.  DONE rather
+          than ESCALATE deliberately: the toon is safe and located, and
+          escalating would spend a ~40 s book reset on a question already
+          answered.
+        * a zone it cannot (Goofy Speedway, another neighbourhood) -> **turn
+          round and walk back through the tunnel**.  A tunnel is two-way and
+          the toon comes out of it standing at the mouth, so the driving
+          phases below do it with nothing but a heading -- no graph, no
+          region, no coordinate frame for a zone that has none of them.  What
+          the alternative buys is nothing: reporting the name hands the loop's
+          ``area_is_workable`` gate an escape that CANNOT LEAVE A
+          NEIGHBOURHOOD, so ~40 s later the toon is in Donald's Dock
+          Playground instead of Barnacle Boulevard and is exactly as stuck
+          (FM-86, live 2026-08-08).
 
-        Reported as DONE rather than ESCALATE deliberately: the toon is safe
-        and located, and escalating would spend a ~40 s book reset before
-        anyone had even looked at whether one was needed.
+        The retreat is bounded by ``max_tunnel_retreats`` per run and every way
+        of failing it lands on :meth:`_stranded`, which is that older report --
+        so the stand-down remains the end of the road, it is just no longer the
+        FIRST thing tried.
         """
         self.zone_verdict = self.TUNNEL
-        dest = entrance.dest_key
-        key = None
-        if dest and self.dest_area_fn is not None:
-            try:
-                key = self.dest_area_fn(dest)
-            except Exception:                 # pragma: no cover - defensive
-                key = None
-        where = entrance.name or dest or "somewhere unnamed"
-        known = " -- replanning from there" if key else " -- nowhere the run can drive"
+        key = self._tunnel_key(entrance)
+        where = self._where(entrance)
+        if key:
+            return HandlerResult.done(
+                f"door recovery: that was {entrance.describe()}, not "
+                f"{snapshot.area_graph or 'the way the leg was going'}"
+                " -- replanning from there",
+                reset_graph=key,
+                reset_area=where,
+            )
+        if self._tunnel_retreats >= self.max_tunnel_retreats:
+            return self._stranded(
+                entrance, where,
+                f"walked back through {self._tunnel_retreats} wrong tunnels "
+                "already this run")
+        self._tunnel_retreats += 1
+        self._retreat = (entrance, where)
+        self._goto(self.TURN_180, snapshot.now)
+        return HandlerResult.busy(
+            release_keys=True,
+            detail=self._status(
+                f"{entrance.describe()} leads to {where}, which the run cannot "
+                f"drive -- walking back through it "
+                f"(attempt {self._tunnel_retreats} of "
+                f"{self.max_tunnel_retreats})"),
+        )
+
+    def _stranded(self, entrance, where: str, why: str) -> HandlerResult:
+        """The older answer, now the FALLBACK: name the zone and hand back.
+
+        Reported as DONE with no ``reset_graph`` -- a positively-read place the
+        graphs do not cover -- which is what the loop's ``area_is_workable``
+        gate acts on and, once its budget is spent, what
+        ``auto_pilot.stand_down`` prints.  It is a poor outcome and it is the
+        honest one: the map-page teleport is the only real escape from another
+        neighbourhood and it does not exist yet (CLAUDE.md "next steps" 00).
+        """
+        self.zone_verdict = self.TUNNEL
         return HandlerResult.done(
-            f"door recovery: that was {entrance.describe()}, not "
-            f"{snapshot.area_graph or 'the way the leg was going'}{known}",
-            reset_graph=key,
+            f"door recovery: that was {entrance.describe()} and the toon is "
+            f"still in {where} -- nowhere the run can drive ({why})",
+            reset_graph=None,
             reset_area=where,
         )
+
+    def _retreat_failed(self, why: str) -> HandlerResult:
+        """A driving phase gave up while walking back through a tunnel."""
+        entrance, where = self._retreat
+        self._retreat = None
+        return self._stranded(entrance, where, why)
+
+    def _tunnel_outcome(
+        self, entrance, snapshot: TickSnapshot, why: str
+    ) -> HandlerResult:
+        """Resolve a tunnel WITHOUT the retreat, for a phase that cannot drive.
+
+        The report is the same as :meth:`_it_is_a_tunnel`'s two endings -- the
+        key when the run can drive there, the name when it cannot -- because
+        the table said where the toon is and no coordinate read is needed to
+        repeat it.  What is missing is a heading, which is the one thing the
+        180 cannot do without.
+        """
+        self.zone_verdict = self.TUNNEL
+        key = self._tunnel_key(entrance)
+        where = self._where(entrance)
+        if key:
+            return HandlerResult.done(
+                f"door recovery: that was {entrance.describe()}, not "
+                f"{snapshot.area_graph or 'the way the leg was going'}"
+                f" -- replanning from there ({why})",
+                reset_graph=key,
+                reset_area=where,
+            )
+        return self._stranded(entrance, where, why)
 
     def _it_is_a_door(self, detail: str, now: float) -> HandlerResult:
         """Settled: a building on the street the runner already believed.
@@ -707,6 +922,10 @@ class DoorRecoveryHandler(BaseStateHandler):
             # Heading momentarily lost mid-turn: keep rotating the same way.
             command = _turn_command(self._turn_left, 0.0)
         if self._elapsed(now) >= self.turn_timeout_s:
+            if self._retreat is not None:
+                # Nothing moved, so the toon is certainly still on the far side
+                # of the tunnel -- which is exactly what _stranded reports.
+                return self._retreat_failed("the 180 timed out")
             return HandlerResult.escalate(
                 "door recovery: 180 turn timed out"
             )
@@ -723,14 +942,29 @@ class DoorRecoveryHandler(BaseStateHandler):
             return HandlerResult.busy(
                 release_keys=True, detail=self._status("exiting")
             )
-        if self._elapsed(now) >= self.walk_timeout_s:
-            if self._walk_attempts < self.max_walk_retries:
+        retreating = self._retreat is not None
+        budget = (self.retreat_walk_timeout_s if retreating
+                  else self.walk_timeout_s)
+        if self._elapsed(now) >= budget:
+            # NO RE-AIM WHEN RETREATING, and it is not an oversight. The re-aim
+            # turns to the SAME absolute heading (entry + 180), which a toon
+            # that just walked straight is already on -- so TURN_180 completes
+            # at once and WALK_OUT sets off again in the identical direction.
+            # For a door that is a free second try against a wall; for a tunnel
+            # it is another 51 units further from the mouth.
+            if not retreating and self._walk_attempts < self.max_walk_retries:
                 # Re-aim on the 180 target and try walking out once more.
                 self._walk_attempts += 1
                 self._goto(self.TURN_180, now)
                 return HandlerResult.busy(
                     release_keys=True, detail=self._status("re-aiming")
                 )
+            if retreating:
+                # The mouth never swallowed the toon back. It has not left the
+                # far zone either, so the name is still the right report.
+                return self._retreat_failed(
+                    f"walking back into the tunnel did not cross in "
+                    f"{budget:.1f}s")
             return HandlerResult.escalate(
                 "door recovery: never found the door out"
             )
@@ -746,8 +980,26 @@ class DoorRecoveryHandler(BaseStateHandler):
         if not snapshot.black_screen:
             # Back on the street: hand control to the runner, which re-enters
             # ACQUIRING and replans the current leg.
+            #
+            # No ``reset_graph`` either way, and for a tunnel retreat that is
+            # the point rather than an omission: the runner never advanced the
+            # leg or moved CurrentArea when the anomaly fired, so the zone it
+            # still believes IS the one the toon has just walked back into.
+            # Naming it again would only restamp the area as SOURCE_RESET.
+            if self._retreat is not None:
+                _, where = self._retreat
+                self._retreat = None
+                return HandlerResult.done(
+                    f"door recovery: walked back out of {where}"
+                )
             return HandlerResult.done("door recovery: back on the street")
         if self._elapsed(now) >= self.street_timeout_s:
+            # DELIBERATELY the escalation even mid-retreat, where every other
+            # failure reports the name instead. Past this point the toon is
+            # crossing BACK and the far zone is no longer where it is, so
+            # _stranded would name a place it has left -- and a book reset from
+            # the near side is a working recovery, which is exactly what the
+            # reset cannot be while the toon is still over there.
             return HandlerResult.escalate(
                 "door recovery: street never loaded after walking out"
             )

@@ -1,0 +1,14 @@
+{
+    "_about": "FM-86 second half: a wrong TUNNEL out of the neighbourhood should be walked back through, not answered with a Back to Playground that cannot leave the hood. This card exists to put the toon on a long drive down Punchline Place, past its Donald's Dock tunnel -- the exact tunnel of recordings/20260808-154249-flight. Sundae Funnies Ice Cream's approach is (719.7, 68.0) and the dd_1100 tunnel's is (780.0, 90.0), 62 units apart, so the door leg's last stretch runs right by the mouth. The test is MANUAL: while the bot is DRIVING (not in a battle, not ACQUIRING), the human steers the toon into the Donald's Dock tunnel. Watch for `ANOMALY WRONG_INTERIOR -> RECOVER DOOR: the toon walked into the tunnel to Donald's Dock`, then a 180 and a short walk back through it, then `door recovery: walked back out of Donald's Dock` and the run replanning on punchlineplace. A failed retreat must instead print `nowhere the run can drive` and stand the run down -- which is the OLD behaviour and still correct, just no longer first.",
+    "_run": ".\\venv\\Scripts\\python.exe navigate_mission.py --inject-task scenarios/inject_tunnel_retreat.json --no-battle-live",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Sundae Funnies Ice Cream",
+                "street": "Punchline Place"
+            },
+            "slot": 1
+        }
+    ]
+}

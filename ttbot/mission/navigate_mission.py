@@ -4182,7 +4182,8 @@ def build_parser() -> argparse.ArgumentParser:
             "out. The toon walked into a building nobody chose, so there "
             "is no conversation to wait for and the graphed walk in and "
             "out is the whole recovery. 0 restores the old 180-turn-and-"
-            "hold-forward handler."
+            "hold-forward handler, which needs an indoor heading the "
+            "coordinate reader often does not deliver (see FM-86)."
         ),
     )
     parser.add_argument(
@@ -6974,9 +6975,15 @@ def main() -> None:
         ),
         # A WRONG door is the same shape: a building nobody chose, with no
         # conversation waiting. Driving the graphed walk to the NPC and back
-        # replaces RECOVER_DOOR's blind 180-and-hold-forward, which escalated
-        # into the book reset on 22 of its 25 recorded runs. --no-door-recovery
-        # (or a zero dwell) leaves the old handler in charge.
+        # replaces RECOVER_DOOR's blind 180-and-hold-forward, and the reason it
+        # keeps the default was re-established the hard way on 2026-08-08: the
+        # 180 needs the heading the game gave the toon at the interior's SPAWN,
+        # and indoors the reader often delivers no pose at all (`coord-lock 0%`
+        # for a whole episode, the panel legible on screen but the ROI tracker
+        # offering boxes hard against the top of the frame, which FM-59 refuses
+        # by design). The walk to the NPC needs no heading. --no-door-recovery
+        # (or a zero dwell) leaves the old handler in charge; FM-86 has the
+        # measurements both ways.
         wrong_door_dwell_s=(
             args.wrong_door_dwell if args.door_recovery
             and args.wrong_door_dwell > 0 else None

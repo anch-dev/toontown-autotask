@@ -327,6 +327,80 @@ class DoorRecoveryHandlerTests(unittest.TestCase):
         self.assertFalse(r.command.forward)
         self.assertEqual(h._phase, DoorRecoveryHandler.TURN_180)
 
+    def test_a_reckoned_pose_is_not_a_tunnels_entry_heading(self) -> None:
+        # The bridge integrates the keys the bot was holding on the OTHER side
+        # of the crossing: live 2026-08-08 that was heading 137 in Punchline
+        # Place for a toon actually facing 97 in dd_1100, and the 180 would
+        # have been measured off it.
+        crossing = entry_check.Crossing(entry_check.WRONG, TTC_LIKE[3], "-")
+        h = self._handler(crossing_fn=lambda: crossing,
+                          dest_area_fn=lambda dest: None)
+        r = h.step(snap(coordinates_ready=True, dead_reckoned=True,
+                        heading=137.0, now=0.5))
+        self.assertEqual(r.status, HandlerResult.BUSY)
+        self.assertEqual(h._phase, DoorRecoveryHandler.WAIT_INTERIOR)
+        self.assertIsNone(h._entry_heading)
+        # The panel reads for real a moment later -> that is the reference.
+        h.step(snap(coordinates_ready=True, heading=97.0, now=0.9))
+        self.assertEqual(h._entry_heading, 97.0)
+
+    def test_a_door_proceeds_on_a_bridged_heading(self) -> None:
+        # A DOOR does not wait, and the reason is that the heading is not what
+        # resolves one: `task_executor` takes a confirmed wrong door over and
+        # drives a graphed walk to the NPC, and its takeover waits on
+        # `zone_verdict`, published on the far side of this gate. Demanding a
+        # real read starves that recovery -- live 2026-08-08, `coord-lock 0%`
+        # for the whole phase and then a Back to Playground, twice. FM-86.
+        crossing = entry_check.Crossing(entry_check.WRONG, TTC_LIKE[1], "-")
+        h = self._handler(crossing_fn=lambda: crossing)
+        h.step(snap(coordinates_ready=True, dead_reckoned=True,
+                    heading=2.5, now=0.5))
+        self.assertEqual(h._entry_heading, 2.5)
+        self.assertEqual(h._phase, DoorRecoveryHandler.IDENTIFY)
+        # ...and IDENTIFY publishes the verdict the executor is waiting on,
+        # which is the whole reason a door may not sit in WAIT_INTERIOR.
+        h.step(snap(coordinates_ready=True, dead_reckoned=True,
+                    heading=2.5, now=0.6))
+        self.assertEqual(h.zone_verdict, DoorRecoveryHandler.DOOR)
+
+    def test_an_unnamed_crossing_proceeds_as_well(self) -> None:
+        # No table, no verdict: behave exactly as before any of this existed.
+        h = self._handler()
+        h.step(snap(coordinates_ready=True, dead_reckoned=True,
+                    heading=2.5, now=0.5))
+        self.assertEqual(h._entry_heading, 2.5)
+
+    def test_a_tunnel_whose_panel_never_reads_reports_rather_than_escalates(
+            self) -> None:
+        # A tunnel needs no coordinate read to say where the toon is -- the
+        # table already did -- so escalating here would spend a book reset on
+        # a known answer, across a boundary that reset cannot cross.
+        crossing = entry_check.Crossing(entry_check.WRONG, TTC_LIKE[3], "-")
+        h = self._handler(crossing_fn=lambda: crossing,
+                          dest_area_fn=lambda dest: None,
+                          interior_timeout_s=5.0)
+        r = h.step(snap(black_screen=True, now=6.0))
+        self.assertEqual(r.status, HandlerResult.DONE)
+        self.assertIsNone(r.reset_graph)
+        self.assertEqual(r.reset_area, "Goofy Speedway")
+
+    def test_a_workable_tunnel_whose_panel_never_reads_reports_the_key(
+            self) -> None:
+        crossing = entry_check.Crossing(entry_check.WRONG, TTC_LIKE[2], "-")
+        h = self._handler(crossing_fn=lambda: crossing,
+                          dest_area_fn=lambda dest: dest,
+                          interior_timeout_s=5.0)
+        r = h.step(snap(black_screen=True, now=6.0))
+        self.assertEqual(r.status, HandlerResult.DONE)
+        self.assertEqual(r.reset_graph, "loopylane")
+
+    def test_a_door_whose_interior_never_reads_still_escalates(self) -> None:
+        crossing = entry_check.Crossing(entry_check.WRONG, TTC_LIKE[1], "-")
+        h = self._handler(crossing_fn=lambda: crossing,
+                          interior_timeout_s=5.0)
+        r = h.step(snap(black_screen=True, now=6.0))
+        self.assertEqual(r.status, HandlerResult.ESCALATE)
+
     def test_interior_timeout_escalates(self) -> None:
         h = self._handler(interior_timeout_s=5.0)
         r = h.step(snap(black_screen=True, now=3.0))
@@ -702,24 +776,137 @@ class GeometricVerdictTests(unittest.TestCase):
         self.assertEqual(h.zone_verdict, DoorRecoveryHandler.TUNNEL)
         self.assertEqual(self.ident.calls, 0)
 
-    def test_a_tunnel_to_an_unworkable_zone_reports_only_the_name(self) -> None:
-        # Goofy Speedway: known exactly, drivable not at all. No key means the
-        # loop's workable-area gate answers it -- the escape teleport, then a
-        # loud stand-down.
+    def test_a_tunnel_to_an_unworkable_zone_walks_back_through_it(self) -> None:
+        # Goofy Speedway: known exactly, drivable not at all. Reporting the
+        # name hands the loop an escape that cannot leave the neighbourhood
+        # (FM-86), so the recovery is the 180 the mouth is standing right
+        # behind.
         h = self._handler(self._crossing(TTC_LIKE[3]),
                           dest_area_fn=lambda dest: None)
         result = h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
                              area_graph="ttc"))
+        self.assertEqual(result.status, HandlerResult.BUSY)
+        self.assertEqual(h._phase, DoorRecoveryHandler.TURN_180)
+        self.assertEqual(h.zone_verdict, DoorRecoveryHandler.TUNNEL,
+                         "the executor must not take a tunnel over")
+        self.assertIn("Goofy Speedway", result.detail)
+
+    def test_walking_back_through_a_tunnel_ends_the_episode(self) -> None:
+        h = self._handler(self._crossing(TTC_LIKE[3]),
+                          dest_area_fn=lambda dest: None)
+        h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
+                    area_graph="ttc"))
+        # Turn to 280, walk forward, cross, land.
+        h.step(snap(coordinates_ready=True, heading=280.0, now=1.0))
+        self.assertEqual(h._phase, DoorRecoveryHandler.WALK_OUT)
+        r = h.step(snap(coordinates_ready=True, heading=280.0, now=1.1))
+        self.assertTrue(r.command.forward)
+        h.step(snap(black_screen=True, now=1.5))
+        self.assertEqual(h._phase, DoorRecoveryHandler.WAIT_STREET)
+        result = h.step(snap(coordinates_ready=True, heading=10.0, now=2.0))
         self.assertEqual(result.status, HandlerResult.DONE)
+        # The runner never moved CurrentArea for this anomaly, so the zone it
+        # still believes is the one the toon walked back into: saying nothing
+        # is what leaves it there.
+        self.assertIsNone(result.reset_graph)
+        self.assertIsNone(result.reset_area)
+        self.assertIn("Goofy Speedway", result.detail)
+
+    def test_a_failed_retreat_falls_back_to_reporting_the_name(self) -> None:
+        # The old behaviour is still the end of the road -- it is just no
+        # longer the first thing tried.
+        h = self._handler(self._crossing(TTC_LIKE[3]),
+                          dest_area_fn=lambda dest: None,
+                          turn_timeout_s=4.0)
+        h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
+                    area_graph="ttc"))
+        result = h.step(snap(coordinates_ready=True, heading=100.0, now=6.0,
+                             area_graph="ttc"))
+        self.assertEqual(result.status, HandlerResult.DONE,
+                         "a failed retreat must not escalate into a reset "
+                         "that cannot leave the neighbourhood")
         self.assertIsNone(result.reset_graph)
         self.assertEqual(result.reset_area, "Goofy Speedway")
 
-    def test_a_tunnel_with_no_mapper_reports_only_the_name(self) -> None:
+    def test_a_retreat_that_never_crosses_reports_the_name(self) -> None:
+        # And it does NOT re-aim first: the re-aim targets the same absolute
+        # heading the toon is already walking on, so outdoors it is another
+        # walk-timeout further from the mouth rather than a second try.
+        h = self._handler(self._crossing(TTC_LIKE[3]),
+                          dest_area_fn=lambda dest: None,
+                          retreat_walk_timeout_s=2.5, walk_timeout_s=7.0,
+                          max_walk_retries=1)
+        h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
+                    area_graph="ttc"))
+        h.step(snap(coordinates_ready=True, heading=280.0, now=0.7))
+        self.assertEqual(h._phase, DoorRecoveryHandler.WALK_OUT)
+        r = h.step(snap(coordinates_ready=True, heading=280.0, now=2.0))
+        self.assertEqual(r.status, HandlerResult.BUSY, "still within budget")
+        result = h.step(snap(coordinates_ready=True, heading=280.0, now=3.3))
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_area, "Goofy Speedway")
+        self.assertEqual(h._walk_attempts, 0, "a retreat must not re-aim")
+
+    def test_a_door_keeps_the_longer_walk_and_its_retry(self) -> None:
+        # The retreat's short budget must not shorten the walk out of a
+        # building, which is the case it was measured for.
+        h = self._handler(self._crossing(TTC_LIKE[1]),
+                          retreat_walk_timeout_s=2.5, walk_timeout_s=7.0)
+        h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
+                    area_graph="loopylane"))
+        h.step(snap(coordinates_ready=True, heading=280.0, now=0.7))
+        self.assertEqual(h._phase, DoorRecoveryHandler.WALK_OUT)
+        r = h.step(snap(coordinates_ready=True, heading=280.0, now=4.0))
+        self.assertEqual(r.status, HandlerResult.BUSY)
+        h.step(snap(coordinates_ready=True, heading=280.0, now=8.0))
+        self.assertEqual(h._phase, DoorRecoveryHandler.TURN_180)
+        self.assertEqual(h._walk_attempts, 1)
+
+    def test_a_stuck_black_screen_mid_retreat_still_escalates(self) -> None:
+        # Past the crossing the toon is on its way BACK, so the far zone is no
+        # longer where it is -- and a book reset from the near side works.
+        h = self._handler(self._crossing(TTC_LIKE[3]),
+                          dest_area_fn=lambda dest: None,
+                          street_timeout_s=4.0)
+        h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
+                    area_graph="ttc"))
+        h.step(snap(coordinates_ready=True, heading=280.0, now=0.7))
+        h.step(snap(black_screen=True, now=0.8))
+        self.assertEqual(h._phase, DoorRecoveryHandler.WAIT_STREET)
+        result = h.step(snap(black_screen=True, now=6.0))
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+
+    def test_the_retreat_is_bounded_per_run(self) -> None:
+        # A retreat lands the toon back at the mouth it was clipped from, on
+        # the same leg, so nothing stops it happening again. The bound is what
+        # makes the loop terminate at the stand-down.
+        crossing = self._crossing(TTC_LIKE[3])
+        h = DoorRecoveryHandler(crossing_fn=lambda: crossing,
+                                dest_area_fn=lambda dest: None,
+                                max_tunnel_retreats=2)
+        for episode in range(2):
+            h.enter(snap(now=10.0 * episode))
+            h.step(snap(coordinates_ready=True, heading=100.0,
+                        now=10.0 * episode + 0.5, area_graph="ttc"))
+            result = h.step(snap(coordinates_ready=True, heading=100.0,
+                                 now=10.0 * episode + 0.6, area_graph="ttc"))
+            self.assertEqual(result.status, HandlerResult.BUSY, episode)
+        h.enter(snap(now=30.0))
+        h.step(snap(coordinates_ready=True, heading=100.0, now=30.5,
+                    area_graph="ttc"))
+        result = h.step(snap(coordinates_ready=True, heading=100.0, now=30.6,
+                             area_graph="ttc"))
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertEqual(result.reset_area, "Goofy Speedway")
+
+    def test_a_tunnel_with_no_mapper_walks_back_too(self) -> None:
+        # No dest_area_fn wired is "cannot tell", which is not a licence to
+        # believe the run can drive there.
         h = self._handler(self._crossing(TTC_LIKE[2]))
         result = h.step(snap(coordinates_ready=True, heading=100.0, now=0.6,
                              area_graph="ttc"))
-        self.assertIsNone(result.reset_graph)
-        self.assertEqual(result.reset_area, "loopylane")
+        self.assertEqual(result.status, HandlerResult.BUSY)
+        self.assertEqual(h._phase, DoorRecoveryHandler.TURN_180)
 
     def test_a_verdict_that_named_nothing_falls_back_to_the_book(self) -> None:
         h = self._handler(entry_check.Crossing(entry_check.UNKNOWN, None, "-"))

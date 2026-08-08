@@ -226,18 +226,44 @@ class WrongEntryChainTests(unittest.TestCase):
         self.assertEqual(self.runner.current_area.source,
                          CurrentArea.SOURCE_RESET)
 
-    def test_a_wrong_tunnel_to_an_unknown_zone_reports_no_graph(self) -> None:
+    def _clip_the_speedway_tunnel(self) -> None:
         # Goofy Speedway: ttc has a tunnel to it, nothing routes there, and
-        # FM-66 is what happens when the run does not notice. The area is
-        # named and left ungraphed, which is what the loop's workable-area
-        # gate turns into the escape and then a stand-down.
+        # FM-66 is what happens when the run does not notice.
         tunnel = point("ttc", "loopylane")
         self._drive(0.0, (20.0, 140.0), tunnel)
         self._drive(0.5, (32.1, 153.3), tunnel)
         self._tick(0.6, black=True, target=tunnel)
         self.assertEqual(self.runner.state, MissionRunner.RECOVER_DOOR)
+
+    def test_a_wrong_tunnel_to_an_unknown_zone_is_walked_back_through(self) -> None:
+        # Reporting the name spends the FM-66 escape, and Back to Playground
+        # cannot leave a neighbourhood -- so the recovery is the 180 the
+        # tunnel mouth is standing right behind.
+        self._clip_the_speedway_tunnel()
         self._tick(1.0, position=(1.0, 1.0), ready=True, heading=90.0)
         self._tick(1.1, position=(1.0, 1.0), ready=True, heading=90.0)
+        self.assertEqual(self.handler._phase, DoorRecoveryHandler.TURN_180)
+        self.assertEqual(self.handler.zone_verdict,
+                         DoorRecoveryHandler.TUNNEL)
+        # The area is left exactly where the runner had it: the toon is
+        # walking back into the zone it was already planning in.
+        self.assertEqual(self.runner.current_area.graph_key, "ttc")
+        # Turn, walk, cross, land back on the street.
+        self._tick(1.6, position=(1.0, 1.0), ready=True, heading=270.0)
+        self.assertEqual(self.handler._phase, DoorRecoveryHandler.WALK_OUT)
+        self._tick(2.0, black=True)
+        self._tick(2.5, position=(30.0, 150.0), ready=True, heading=270.0)
+        self.assertEqual(self.runner.state, MissionRunner.ACQUIRING)
+        self.assertEqual(self.runner.current_area.graph_key, "ttc")
+
+    def test_a_retreat_that_cannot_turn_still_reports_no_graph(self) -> None:
+        # The stand-down is still the end of the road: the loop's
+        # workable-area gate needs a NAME with no key to act on.
+        self.handler.turn_timeout_s = 1.0
+        self._clip_the_speedway_tunnel()
+        self._tick(1.0, position=(1.0, 1.0), ready=True, heading=90.0)
+        self._tick(1.1, position=(1.0, 1.0), ready=True, heading=90.0)
+        self._tick(3.0, position=(1.0, 1.0), ready=True, heading=90.0)
         self.assertIsNone(self.runner.current_area.graph_key)
         self.assertEqual(self.runner.current_area.name, "Goofy Speedway")
 

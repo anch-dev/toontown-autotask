@@ -196,23 +196,163 @@ parks the task loudly instead. A key we hold is workable by construction; an
 area with neither name nor key is "I do not know", which is the state a resume
 is FOR, so that path is untouched. The run now reaches the stand-down the
 escape budget was always meant to end at, and stops driving in a hood it has no
-graph for. The real escape from another neighbourhood is the map-page teleport,
-which is still unbuilt (CLAUDE.md "next steps" 00) — until it exists, a wrong
-tunnel out of the hood is a human's problem and the bot should say so.
+graph for.
 
-Also fixed while reading that log: the stand-down named the place `dd`. The
-extracted `label` on a cross-hood tunnel is the two-letter hood code, and that
-string is the whole of what a human is told, so `entry_check.HOOD_NAMES` turns
-it into "Donald's Dock" — for tunnels that LEAVE the hood only, because all
-three of Toontown Central's are `dest_hood: tt` and a hood name there would
-call Loopy Lane, Silly Street and Punchline Place the same thing.
+### A TUNNEL IS TWO-WAY, and "a journey, not a doorway" was the wrong reading
 
-**Still to check live**: a WRONG *door* verdict. The bot entered the right door
-on every attempt, which is the happy problem — the two reproductions on disk
-were chance events and neither recurred. The wrong-door paths are covered
-offline against the real recorded poses
-(`tests/test_wrong_entry_integration.py`), including the ENTERING_TUNNEL route.
-Also unseen: the blunder-avoidance re-shaping a route.
+That stand-down is the right END and it was the wrong FIRST MOVE. Reaching it
+cost ~40 s of book reset that could never work, and the recovery was standing
+right behind the toon the whole time: **the toon comes out of a tunnel at its
+mouth, facing away, and the mouth leads back**. `DoorRecoveryHandler` has had
+the machinery since it was written — `TURN_180 -> WALK_OUT -> WAIT_STREET`,
+heading-only, no graph, no region, no coordinate frame for the far side, which
+is exactly the budget a zone like `dd_1100` affords. FM-86's first version
+routed TUNNEL verdicts away from it on the reasoning that a tunnel is a journey
+rather than a doorway. It is a doorway.
+
+So `_it_is_a_tunnel` now splits on **workability, not on kind**:
+
+* a destination the run can drive → `done(reset_graph=...)`, unchanged and
+  live-tested. Walking back out of a tunnel the bot can work through would
+  throw away a free zone change.
+* anything else (another neighbourhood, Goofy Speedway, `dest_area_fn`
+  unwired) → **retreat**: 180 and walk back through.
+
+Three things make it safe rather than merely cheap:
+
+1. **Across a TUNNEL the entry heading must be a REAL read in the new zone.**
+   `WAIT_INTERIOR` gated on `coordinates_ready`, which is True for the whole
+   time the dead reckoner is bridging the crossing, and the bridge integrates
+   the keys the bot was holding *on the other side*. The same distinction
+   `unstick_recovery`, `StallDetector` and `npc_interaction` already make.
+   **A DOOR is exempt**, and the reason is not that the bridged heading is any
+   better there — it is that a door's recovery does not use it. See
+   **"the heading is on the screen and the reader has not got it"** below,
+   which is what a session of trying to fix the door's turn actually measured.
+2. **Every failure falls back to the old report**, never to an escalation. A
+   turn that times out and a walk-out that never crosses both leave the toon on
+   the far side, which is precisely what `_stranded` reports — name, no key,
+   loop's gate, stand-down. So does a tunnel landing whose panel never reads:
+   the table already said where the toon is, and a book reset cannot cross a
+   hood boundary to find out. The one exception is a `WAIT_STREET` timeout,
+   which still escalates: past the crossing the toon is on its way BACK, so
+   naming the far zone would name a place it has left, and a book reset from
+   the near side is a working recovery.
+3. **The retreat is bounded per run** (`max_tunnel_retreats`, 3). It lands the
+   toon at the same mouth, on the same leg, with nothing to stop it being
+   clipped again — and unlike a wrong DOOR there is no `avoid_entrance` pricing
+   behind it, because `_note_blunder` deliberately skips a tunnel (other legs
+   drive into one on purpose). The counter is what guarantees the loop ends at
+   the stand-down instead of pacing the mouth.
+
+### Live, 2026-08-08 — the user forced the entries by hand
+
+Provoking a wrong entrance from code is nearly impossible now (the bot enters
+the right door every time), so the user walked the toon into them while a
+Punchline Place cog hunt drove. `recordings/20260808-183921-flight`, and every
+number below is off its `telemetry.jsonl`.
+
+**THE RETREAT WORKS.** The toon crossed into Barnacle Boulevard, and:
+
+```
+159.2  bridge, Punchline Place       pos=(764.9, 67.0)  h=121.5  dr=True
+160.1  bridge expires                ready=False           <- tunnel animation
+163.4  REAL read, Barnacle Blvd      pos=(369.7,-35.0)  h=180.0  dr=False
+163.4  turn 180, keys=right          h 180.0 -> 19.9       (1.8 s)
+165.2  walk out, keys=up             y -35.0 -> +4.9       (40.6 units, 2.44 s)
+167.9  black screen                                        <- crossed back
+171.9  REAL read, Punchline Place    pos=(780.6, 90.9)     <- on the tunnel mouth
+```
+
+Rule 1 earned its place on the first tick: the bridged pose said 121.5° in
+Punchline Place where the game had put the toon at 180.0° in dd_1100.
+
+**And it found the walk budget wrong by one tick.** `retreat_walk_timeout_s`
+was 2.5 s, sized on `tools/eval_tunnel_retreat`'s offline median of **5.9
+units** from landing pose to mouth over 139 recorded landings. Every one of
+those is an **in-hood** tunnel — a cross-hood `dest_key` (`dd_1100`) is a game
+zone id no `data/world` file is keyed on, so the harness skips exactly the case
+that matters. The real distance here was **43 units**. The retreat was working,
+straight and monotone, and the clock beat it by 0.1 s; what that cost was not
+the recovery (the toon crossed anyway) but the false `_stranded` that went out
+first, which spent an escape teleport on a toon already on its way home. Now
+**5.0 s** (~102 units), live-measured, still an order short of the door's 143.
+
+**Exempting the door from that gate is not a nicety, it is what keeps the
+door's own recovery alive.** An hour later the toon clipped Phony Baloney and:
+
+```
+204.9  real read, street   pos=(424.7, 45.3)  h=0.0   dr=False
+205.0  bridge only         dr=True                    <- and nothing else, 3 s
+208.0  bridge expires      ready=False                <- the interior never read
+213.0  RESET                                          <- 8 s timeout -> escalate
+```
+
+Back to Playground, from a recovery that had worked all session — and it took
+the NPC visit with it, because `TaskExecutor`'s wrong-door takeover waits on
+`zone_verdict`, which is published on the far side of `WAIT_INTERIOR`. With the
+door exempt, the same door reads:
+
+```
+executor: wrong door -- taking the visit over from the 180-and-walk recovery
+executor: spawned 0.0 units from indoor0 -- walking to the NPC
+executor: at the NPC - talk to them, I'll walk out after
+executor: out of the wrong building -- resuming the task
+```
+
+**A dead reckoner is not wrong here, it is answering a different question** —
+where the toon would be if it were still in the place it has just left. Across
+a tunnel that answer is used and must be refused. Through a door it is carried
+and never read.
+
+### The heading is on the screen and the reader has not got it
+
+Worth writing down because a whole session went into the alternative. The user
+reported the 180 "fails in street buildings", and four recordings say why:
+
+| recording | door | captured | aimed at | the real indoor read |
+|---|---|---|---|---|
+| `20260808-193358` | Rubber Chicken Sandwiches | h=107, bridged, **mid-turn on the street** | 287 | h=253 → the door was at **73** |
+| `20260808-193242` | an unnamed Punchline door | h=281, position frozen at the street pose | 101 | — |
+| `20260808-193544` | Toon HQ | h=212, same way | 32 | h=34 — **inside the 20° tolerance by luck** |
+
+**214° out** on the first, and the third is why the big interiors looked fine
+while street buildings did not: the street heading and the interior spawn
+heading happened to coincide. Two facts combine — the bridge replays the OLD
+zone, and **the loading fade is not uniformly dark enough to hold
+`black_screen` for the whole transition**, so `WAIT_INTERIOR` is offered a
+not-black tick seconds before the toon is anywhere.
+
+So the gate was made unconditional, and **that is where it stopped being a
+heading problem.** Run 3, the Pet Shop:
+
+```
+[door recovery: wait interior]  pos=(-115.9, 68.7) h=327.8   <- the street pose
+   ... 14 s, no real read, ever ...
+coords: panel ROI moved (411, 78, 537, 175) -> (418, 0, 726, 231)
+perf: ... coord-lock 0% (reckon 0%)
+[RESETTING - RETURN TO PLAYGROUND]
+```
+
+The panel is legible on screen throughout — the user could see it — and the
+READER delivered nothing: `coord-lock 0%`, with `panel_locator` offering boxes
+hard against the top of the frame, which FM-59 refuses by design because a row
+lost off the top is DELETED rather than abstained. **A number a human can read
+is not a number the bot has.** So the strict gate does not buy an accurate turn
+indoors, it buys a 14 s wait and then the same Back to Playground.
+
+A blind REVERSE was built for that — the doormat is behind the toon by
+construction, so walking backwards needs no heading at all (`HandlerResult.back`
+→ `KeyController.set_back`, the chain `jump` already uses, kept out of
+`motion` because dead reckoning has no model for reversing). Run 4 escalated on
+it too: `door recovery: reversing did not find the way out`. **All of it is
+reverted**, code and plumbing, on the user's call — the wrong-door VISIT stays
+the default, because the walk to the NPC is on graphed routes and needs no
+indoor heading, which is the one thing this door cannot supply.
+
+What survives is the tunnel half, where the gate is used and works, and this
+paragraph. If anyone returns to the 180 indoors, the blocker is not the turn:
+it is that `panel_locator` loses the bubble in an interior. Fix that first.
 
 ## FM-85: the reader is calibrated for ONE camera, and the panel is a billboard — FIXED offline 2026-08-08 (live run pending)
 

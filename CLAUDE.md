@@ -996,30 +996,84 @@ Perception → planning → keys, one tick at a time:
   every time" from "it was never wired", and never-wired is the state this bug
   lived in.
   **A DOOR AND A TUNNEL ARE THE SAME BLACK SCREEN**, and this module used to
-  assume every one of them was a door — so a tunnel walked into by accident got
-  "turn round and walk out" asked to undo a JOURNEY rather than a doorway, and
-  when it could not, the escalation spent a whole book reset on a toon whose
-  only real problem was that nobody knew where it was. **The GEOMETRY is now
-  the discriminator and the book is the fallback**: an entrance knows whether
-  it is a doorway or a tunnel and, if a tunnel, where it goes — so a wrong
-  tunnel resolves in one tick to "you are in Punchline Place now"
-  (`reset_graph`, and the run replans there) or, for a destination
-  `area_is_workable` refuses, to the zone's NAME with no key, which is what the
-  loop's gate turns into the FM-66 escape and then a loud stand-down.
-  **BUT BACK TO PLAYGROUND CANNOT LEAVE A NEIGHBOURHOOD**, so for a tunnel out
-  of the hood that escape is futile by construction — live 2026-08-08
-  (`recordings/20260808-154249-flight`) a Punchline Place hunt took the
-  Donald's Dock tunnel, the teleport moved Barnacle Boulevard → Donald's Dock
-  Playground (still unroutable), and `TaskExecutor._after_reset` then resumed
-  the Punchline Place hunt THERE — its `load_mission` cancelling, on that same
-  tick, the second escape the loop had just asked for. **Resuming is the thing
-  to refuse, not the teleport**: `_landed_somewhere_unworkable` reads
-  `CurrentArea` and parks the task loudly on a NAME with no key (a positively
-  read place the graphs do not cover), while an area with neither name nor key
-  stays "I do not know", which is the state a resume is FOR. Detection was
-  never the hard half of that incident — the console said the right thing
-  throughout. The real escape from another hood is the map-page teleport
-  (§00), still unbuilt. A cross-hood tunnel is NAMED now too
+  assume every one of them was a door. **The GEOMETRY is now the discriminator
+  and the book is the fallback**: an entrance knows whether it is a doorway or
+  a tunnel and, if a tunnel, where it goes — so a wrong tunnel resolves in one
+  tick to "you are in Punchline Place now" (`reset_graph`, and the run replans
+  there) whenever `area_is_workable` accepts the destination.
+  **WHEN IT DOES NOT, THE TOON TURNS ROUND AND WALKS BACK THROUGH THE TUNNEL**
+  (2026-08-08, the second half of FM-86). Reporting the zone's NAME with no key
+  hands the loop's gate the FM-66 escape, and **BACK TO PLAYGROUND CANNOT LEAVE
+  A NEIGHBOURHOOD** — live 2026-08-08 (`recordings/20260808-154249-flight`) a
+  Punchline Place hunt took the Donald's Dock tunnel, the teleport moved
+  Barnacle Boulevard → Donald's Dock Playground (still unroutable), and
+  `TaskExecutor._after_reset` then resumed the Punchline Place hunt THERE — its
+  `load_mission` cancelling, on that same tick, the second escape the loop had
+  just asked for. Detection was never the hard half of that incident; the
+  console said the right thing throughout. **Resuming is refused**
+  (`_landed_somewhere_unworkable` reads `CurrentArea` and parks the task loudly
+  on a NAME with no key, a positively read place the graphs do not cover, while
+  an area with neither name nor key stays "I do not know", which is the state a
+  resume is FOR) — and the ~40 s that reaches it is now the LAST move rather
+  than the first, because a tunnel is TWO-WAY and the toon emerges at its mouth
+  facing away. `TURN_180 → WALK_OUT → WAIT_STREET` needs a heading and nothing
+  else — no graph, no region, no coordinate frame for the far side, which is
+  exactly what a zone like `dd_1100` has none of. **LIVE 2026-08-08, the user
+  walking the toon into the tunnel by hand** (`recordings/20260808-183921-flight`):
+  a real read at `(369.7, -35.0) h=180.0` in Barnacle Boulevard, a 1.8 s turn
+  to 19.9°, a 2.44 s walk of 40.6 units, black screen, and a real read at
+  `(780.6, 90.9)` — the Punchline Place mouth. Three rules. **ACROSS A TUNNEL the entry heading
+  must be a REAL read in the NEW zone**: `WAIT_INTERIOR` gated on
+  `coordinates_ready`, which is true for the whole time the reckoner bridges
+  the crossing on keys held on the OTHER side — measured on this episode,
+  heading 121.5° in Punchline Place against the true 180.0° in dd_1100 — so it
+  also asks `not dead_reckoned`, a fifth consumer that must see through the
+  bridge. **A DOOR IS EXEMPT, and a whole session went into finding out why it
+  has to be.** Without the gate a door captures a heading from BEFORE the
+  crossing — the bridge replays the old zone, and `not black_screen` is not the
+  end of the transition because the loading fade is not uniformly dark enough
+  to hold the flag — so Rubber Chicken Sandwiches aimed at 287 where the door
+  was at 73, **214° out**, while Toon HQ did the same thing and WORKED because
+  its street and spawn headings coincided inside the 20° tolerance. WITH the
+  gate, the door does not get an accurate turn either: **the panel is legible
+  on screen and the reader delivers nothing** (`coord-lock 0%` for a whole
+  14 s episode, `panel_locator` offering boxes hard against the top of the
+  frame, which FM-59 refuses by design), so the phase times out and escalates
+  into the Back to Playground it exists to avoid — taking the executor's
+  wrong-door VISIT with it, since that waits on `zone_verdict`, published on
+  the far side of the gate. A blind REVERSE was built for that and escalated
+  too; it is reverted, plumbing and all. **The wrong-door VISIT stays the
+  default** (`--wrong-door-dwell` 2.0): the walk to the NPC is on graphed
+  routes and needs no indoor heading, which is the one thing a door cannot
+  supply. Anyone returning to the 180 indoors should fix `panel_locator`'s
+  interior tracking FIRST — the turn was never the blocker. docs/FAILURE_MODES.md
+  FM-86 "the heading is on the screen and the reader has not got it" has the
+  four recordings.
+  **Every failure falls back to the old
+  report**, never an escalation — including a tunnel landing whose panel never
+  reads, where the table already knows the answer a reset would go looking for;
+  the one exception is a `WAIT_STREET` timeout, where the toon is already on
+  its way back and a reset from the near side works. And the retreat is
+  **bounded per run** (`max_tunnel_retreats` 3): it lands the toon at the same
+  mouth on the same leg, and `_note_blunder` deliberately does not price a
+  tunnel up (other legs drive into one on purpose), so the counter is what ends
+  the loop at the stand-down. **`retreat_walk_timeout_s` (5.0 s) is LIVE-
+  measured and the offline number was a trap**: `tools/eval_tunnel_retreat`
+  scores 139 recorded tunnel landings at a median 5.9 units from mouth to
+  landing pose, but a cross-hood `dest_key` is a game zone id no `data/world`
+  file is keyed on, so the harness skips exactly the case that matters — the
+  real walk was **43 units**, and a 2.5 s budget sized on the median missed the
+  crossing by one tick and emitted a false stand-down for a toon already on its
+  way home. **VERIFIED on a second run**, both entrances forced by hand
+  (`recordings/20260808-184913-flight`): the door became
+  `executor: wrong door -- taking the visit over` → NPC → out → hunt resumed,
+  and the tunnel `handler_outcome DoorRecoveryHandler DONE "door recovery:
+  walked back out of Donald's Dock" reset_graph: false` **9.4 s** after the
+  crossing, against the ~40 s teleport into the wrong hood. Still unseen live:
+  a retreat that FAILS, so `_stranded` and the retreat bound are tested offline
+  only.
+  The real escape from ANOTHER hood is still the map-page teleport
+  (§00), unbuilt. A cross-hood tunnel is NAMED now too
   (`entry_check.HOOD_NAMES`): the extracted label is the two-letter hood code,
   so the stand-down used to report the toon stuck in "dd"; in-hood tunnels keep
   their label, because all three of TTC's are `dest_hood: tt`.
