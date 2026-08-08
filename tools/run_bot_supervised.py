@@ -71,6 +71,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ttbot.live_lock import guard                 # noqa: E402
 from ttbot.recovery.world_freeze import (         # noqa: E402
     FREEZE_SECONDS,
     WorldFreezeWatch,
@@ -839,6 +840,12 @@ def main(argv=None) -> int:
 
     def log(message: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+    # One agent drives the client at a time (docs/LIVE_TESTING.md), and this
+    # script is the loudest thing in the repo: it KILLS the client and drives
+    # the launcher back in.  Checked before ensure_playable for that reason --
+    # a relaunch under somebody else's run ends their session, not just ours.
+    guard("run_bot_supervised.py " + " ".join(passthrough), log=log)
 
     bot = Bot(passthrough, Path(args.log_dir), log=log)
     # Start from a KNOWN screen. A bot launched at a sleepy-kick modal spends
