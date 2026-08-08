@@ -62,7 +62,7 @@ TTC_LIKE = [
     entry_check.Entrance(entry_check.TUNNEL, "->loopylane", (0.0, 80.0),
                          name="loopylane", dest_key="loopylane"),
     entry_check.Entrance(entry_check.TUNNEL, "->gs_8000", (80.0, 80.0),
-                         name="goofyspeedway", dest_key="gs_8000"),
+                         name="Goofy Speedway", dest_key="gs_8000"),
 ]
 
 
@@ -712,7 +712,7 @@ class GeometricVerdictTests(unittest.TestCase):
                              area_graph="ttc"))
         self.assertEqual(result.status, HandlerResult.DONE)
         self.assertIsNone(result.reset_graph)
-        self.assertEqual(result.reset_area, "goofyspeedway")
+        self.assertEqual(result.reset_area, "Goofy Speedway")
 
     def test_a_tunnel_with_no_mapper_reports_only_the_name(self) -> None:
         h = self._handler(self._crossing(TTC_LIKE[2]))

@@ -1549,6 +1549,51 @@ class FailurePathTests(unittest.TestCase):
         self.assertEqual(len(ex._loaded), 2, "did not re-load a fresh mission")
         self.assertEqual(len(provider), 1, "acked a task that is not done")
 
+    def _area(self, graph, name):
+        return type("_Area", (), {"graph_key": graph, "name": name})()
+
+    def _reset_into(self, area):
+        runner = FakeRunner()
+        task = object()
+        runner.current_task = task
+        runner.state = "ACQUIRING"
+        provider = StaticTaskProvider([task])
+        ex = _make(runner, provider, resolve_map={task: _cog_dest(count=8)})
+        ex.pre_update((0.0, 0.0))
+        ex.post_update(FakeDirective("DRIVING"), _SNAP, (0.0, 0.0))
+        runner.current_area = area
+        self._reset_cycle(ex)
+        return ex
+
+    def test_a_reset_that_landed_in_another_hood_stands_the_task_down(self) -> None:
+        # THE BOOK CANNOT LEAVE A NEIGHBOURHOOD: Back to Playground goes to the
+        # playground of the hood the toon is IN. Live 2026-08-08
+        # (recordings/20260808-154249-flight) a Punchline Place cog hunt took
+        # the Donald's Dock tunnel; the escape teleported Barnacle Boulevard ->
+        # Donald's Dock Playground, and the resume then drove the Punchline
+        # Place hunt there -- its load_mission cancelling the second escape the
+        # loop had asked for on the same tick.
+        ex = self._reset_into(self._area(None, "Donald's Dock / Playground"))
+        self.assertFalse(ex.active)
+        self.assertIn("Donald's Dock", ex.failure_reason)
+        self.assertIn("cannot route", ex.failure_reason)
+        self.assertEqual(ex.resets, 0, "spent a reset on a place it refused")
+
+    def test_a_reset_into_a_graphed_area_resumes_as_before(self) -> None:
+        ex = self._reset_into(self._area("ttc", "Toontown Central"))
+        self.assertTrue(ex.active)
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(ex.resets, 1)
+
+    def test_an_area_it_cannot_name_is_not_evidence_of_anything(self) -> None:
+        # No name and no key is "I do not know", which is the state a resume is
+        # FOR -- a reset that could not read its landing must keep retrying
+        # exactly as it did before this gate existed.
+        ex = self._reset_into(self._area(None, None))
+        self.assertTrue(ex.active)
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(ex.resets, 1)
+
     def test_repeated_resets_eventually_fail_the_task(self) -> None:
         runner = FakeRunner()
         task = object()

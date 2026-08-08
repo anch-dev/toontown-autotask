@@ -239,7 +239,7 @@ class WrongEntryChainTests(unittest.TestCase):
         self._tick(1.0, position=(1.0, 1.0), ready=True, heading=90.0)
         self._tick(1.1, position=(1.0, 1.0), ready=True, heading=90.0)
         self.assertIsNone(self.runner.current_area.graph_key)
-        self.assertEqual(self.runner.current_area.name, "goofyspeedway")
+        self.assertEqual(self.runner.current_area.name, "Goofy Speedway")
 
 
 class NoWorldTests(unittest.TestCase):

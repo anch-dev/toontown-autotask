@@ -83,6 +83,24 @@ MARGIN = 6.0
 #: or the panel had been unreadable for seconds) and the crossing is UNKNOWN.
 MAX_GAP = 20.0
 
+#: What the DNA's two-letter hood codes are called in English.  A closed
+#: vocabulary -- there are six neighbourhoods and the Speedway, and the codes
+#: are the game's own (``dest_hood`` on every extracted tunnel) -- and it earns
+#: its place because a tunnel's own ``label`` is not a name a human can read:
+#: Punchline Place's Donald's Dock tunnel is labelled ``dd``, and that word is
+#: what a run that gave up there printed as the place it was stuck in.  A code
+#: not in here keeps the label, which is what happened before this existed.
+HOOD_NAMES = {
+    "tt": "Toontown Central",
+    "dd": "Donald's Dock",
+    "dg": "Daisy Gardens",
+    "mm": "Minnie's Melodyland",
+    "br": "The Brrrgh",
+    "dl": "Donald's Dreamland",
+    "gs": "Goofy Speedway",
+    "gz": "Chip 'n Dale's Acorn Acres",
+}
+
 
 @dataclass(frozen=True)
 class Entrance:
@@ -112,7 +130,10 @@ class Entrance:
     def describe(self) -> str:
         what = self.name or self.identity
         if self.is_tunnel:
-            return f"the tunnel to {self.dest_key or what}"
+            # The NAME first and the key only as a fallback: for a tunnel out
+            # of the neighbourhood the name is "Donald's Dock" where the key
+            # is ``dd_1100``, and this string is read by humans.
+            return f"the tunnel to {what or self.dest_key}"
         return f"the door to {what}" if self.name else "an unnamed door"
 
 
@@ -268,18 +289,33 @@ def doors_and_tunnels(world: dict) -> list[Entrance]:
                 name=name,
             )
         )
+    home_hood = (world.get("hood") or "").lower()
     for tunnel in world.get("tunnels") or ():
         approach = tunnel.get("approach")
         if not approach or len(approach) < 2:
             continue
         dest = tunnel.get("dest_key")
+        dest_hood = (tunnel.get("dest_hood") or "").lower()
         label = tunnel.get("label") or tunnel.get("name")
         rows.append(
             Entrance(
                 kind=TUNNEL,
                 identity=f"->{(dest or label or '?').lower()}",
                 point=(float(approach[0]), float(approach[1])),
-                name=label,
+                # A tunnel that LEAVES the neighbourhood is named after where
+                # it goes, because that string is what the stand-down prints:
+                # Punchline Place's Donald's Dock tunnel is labelled ``dd``,
+                # so a run that gave up there reported being stuck in "dd"
+                # (live 2026-08-08, recordings/20260808-154249-flight) -- the
+                # one line a human gets told. A tunnel that stays INSIDE the
+                # hood keeps its label, which already names the street and is
+                # the better answer: all three of Toontown Central's are
+                # ``dest_hood: tt``, so a hood name there would call Loopy
+                # Lane, Silly Street and Punchline Place the same thing.
+                name=(
+                    HOOD_NAMES.get(dest_hood, label)
+                    if dest_hood and dest_hood != home_hood else label
+                ),
                 dest_key=dest,
             )
         )

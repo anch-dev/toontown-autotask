@@ -1005,8 +1005,26 @@ Perception → planning → keys, one tick at a time:
   tunnel resolves in one tick to "you are in Punchline Place now"
   (`reset_graph`, and the run replans there) or, for a destination
   `area_is_workable` refuses, to the zone's NAME with no key, which is what the
-  loop's gate turns into the FM-66 escape and then a loud stand-down. The book
-  is still asked whenever the geometry names nothing, and it is the only thing
+  loop's gate turns into the FM-66 escape and then a loud stand-down.
+  **BUT BACK TO PLAYGROUND CANNOT LEAVE A NEIGHBOURHOOD**, so for a tunnel out
+  of the hood that escape is futile by construction — live 2026-08-08
+  (`recordings/20260808-154249-flight`) a Punchline Place hunt took the
+  Donald's Dock tunnel, the teleport moved Barnacle Boulevard → Donald's Dock
+  Playground (still unroutable), and `TaskExecutor._after_reset` then resumed
+  the Punchline Place hunt THERE — its `load_mission` cancelling, on that same
+  tick, the second escape the loop had just asked for. **Resuming is the thing
+  to refuse, not the teleport**: `_landed_somewhere_unworkable` reads
+  `CurrentArea` and parks the task loudly on a NAME with no key (a positively
+  read place the graphs do not cover), while an area with neither name nor key
+  stays "I do not know", which is the state a resume is FOR. Detection was
+  never the hard half of that incident — the console said the right thing
+  throughout. The real escape from another hood is the map-page teleport
+  (§00), still unbuilt. A cross-hood tunnel is NAMED now too
+  (`entry_check.HOOD_NAMES`): the extracted label is the two-letter hood code,
+  so the stand-down used to report the toon stuck in "dd"; in-hood tunnels keep
+  their label, because all three of TTC's are `dest_hood: tt`.
+  The book is still asked whenever the geometry names nothing, and it is the
+  only thing
   in the bot that observes which zone this is: it cannot be
   opened mid-tunnel (a tunnel is an animation, not a place) but it opens fine on
   either side, and inside a building it names the STREET the building is on. So

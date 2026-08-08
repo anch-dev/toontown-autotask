@@ -2505,6 +2505,22 @@ class TaskExecutor:
             return
         self._pending = ("load", plan)
 
+    def _landed_somewhere_unworkable(self) -> Optional[str]:
+        """The place the toon is in, if the run cannot route there.  Else None.
+
+        Asked of ``CurrentArea`` rather than of a graph, because the question
+        is *where does the toon say it is* and the answer that matters is the
+        one with a NAME and no key: a positively-read place the graphs do not
+        cover.  A key we have is workable by construction (the resolver would
+        not have planned there otherwise), and an area with neither name nor
+        key is "I do not know", which is the state a resume is FOR -- silence
+        there keeps every existing retry exactly as it was.
+        """
+        area = getattr(self.runner, "current_area", None)
+        if area is None or getattr(area, "graph_key", None):
+            return None
+        return getattr(area, "name", None) or None
+
     def _after_reset(self, position: Any) -> None:
         """A reset put the toon back in the playground -- retry, don't give up.
 
@@ -2529,6 +2545,29 @@ class TaskExecutor:
                 "complete, acking"
             )
             self._complete_task(position)
+            return
+        where = self._landed_somewhere_unworkable()
+        if where is not None:
+            # THE BOOK CANNOT LEAVE A NEIGHBOURHOOD. "Back to Playground" goes
+            # to the playground of the hood the toon is IN, so once a wrong
+            # tunnel has dropped it in another one the teleport lands it in
+            # that hood's playground and the run still cannot route a step.
+            # Live 2026-08-08 (recordings/20260808-154249-flight): a Punchline
+            # Place cog hunt took the Donald's Dock tunnel, the escape
+            # teleported Barnacle Boulevard -> Donald's Dock Playground, and
+            # THIS METHOD then resumed the Punchline Place hunt there -- its
+            # `load_mission` cancelling the second escape the loop had just
+            # asked for on the same tick, so the run drove on in a hood it has
+            # no graph for instead of standing down.
+            #
+            # Resuming is the thing to refuse. Parking prints the line the
+            # supervisor's stand-down watchdog matches, and the honest end of a
+            # run that has left the neighbourhood is a human or the map-page
+            # teleport nobody has built yet (CLAUDE.md, "next steps" 00).
+            self._park_failed(
+                f"the reset landed in {where}, which the run cannot route in "
+                "-- Back to Playground cannot leave a neighbourhood"
+            )
             return
         self._refill_reset_budget()
         self.resets += 1

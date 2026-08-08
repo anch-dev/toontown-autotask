@@ -167,12 +167,53 @@ planned` on a playground tunnel leg; and `this zone has no extracted entrances`
 on every interior exit, which is the abstention working. **Zero false
 positives** across every door and tunnel crossing of those runs.
 
-**Still to check live**: a WRONG verdict. The bot entered the right door on
-every attempt, which is the happy problem — the two reproductions on disk were
-chance events and neither recurred. The wrong paths are covered offline against
-the real recorded poses (`tests/test_wrong_entry_integration.py`), including
-the ENTERING_TUNNEL route. Also unseen live: an actual wrong tunnel (no
-recording on disk has one) and the blunder-avoidance re-shaping a route.
+**THE WRONG TUNNEL CAME LIVE, AND THE DETECTION WAS THE EASY HALF** —
+`recordings/20260808-154249-flight`, the user's report. Driving `punchlineplace
+-> waypoint beside ttc`, the toon walked into the **Donald's Dock** tunnel. The
+console said exactly the right things:
+
+```
+ANOMALY WRONG_INTERIOR -> RECOVER DOOR: the toon walked into the tunnel to dd_1100
+handler_outcome  DoorRecoveryHandler DONE  "that was the tunnel to dd_1100, not
+                 punchlineplace -- nowhere the run can drive"   reset_graph: false
+```
+
+...and then the run did the wrong thing anyway. `area_is_workable` refused the
+area, `_leave_this_zone` teleported, and **Back to Playground cannot leave a
+neighbourhood**: it goes to the playground of the hood the toon is IN, so
+Barnacle Boulevard became Donald's Dock Playground — still unroutable. The
+executor's `_after_reset` then resumed the Punchline Place cog hunt *there*,
+and its `load_mission` cancelled the second escape the loop had requested on
+that same tick. Net effect: `DRIVING`, `graph_name=punchlineplace`, toon in
+Donald's Dock, area key None. `_reconcile_leg_with_area` cannot see it either —
+its first guard is `if area_key is None: return False`, which conflates "I do
+not know" with "somewhere named that has no graph".
+
+**Resuming is the thing to refuse, not the teleport.**
+`TaskExecutor._landed_somewhere_unworkable` reads `CurrentArea`: a NAME with no
+key is a positively-read place the graphs do not cover, and a resume there
+parks the task loudly instead. A key we hold is workable by construction; an
+area with neither name nor key is "I do not know", which is the state a resume
+is FOR, so that path is untouched. The run now reaches the stand-down the
+escape budget was always meant to end at, and stops driving in a hood it has no
+graph for. The real escape from another neighbourhood is the map-page teleport,
+which is still unbuilt (CLAUDE.md "next steps" 00) — until it exists, a wrong
+tunnel out of the hood is a human's problem and the bot should say so.
+
+Also fixed while reading that log: the stand-down named the place `dd`. The
+extracted `label` on a cross-hood tunnel is the two-letter hood code, and that
+string is the whole of what a human is told, so `entry_check.HOOD_NAMES` turns
+it into "Donald's Dock" — for tunnels that LEAVE the hood only, because all
+three of Toontown Central's are `dest_hood: tt` and a hood name there would
+call Loopy Lane, Silly Street and Punchline Place the same thing.
+
+**Still to check live**: a WRONG *door* verdict. The bot entered the right door
+on every attempt, which is the happy problem — the two reproductions on disk
+were chance events and neither recurred. The wrong-door paths are covered
+offline against the real recorded poses
+(`tests/test_wrong_entry_integration.py`), including the ENTERING_TUNNEL route.
+Also unseen: the blunder-avoidance re-shaping a route.
+
 ## FM-85: the reader is calibrated for ONE camera, and the panel is a billboard — FIXED offline 2026-08-08 (live run pending)
 
 **Found offline**, from `recordings/20260808-000732-flight` — the first
