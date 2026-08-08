@@ -45,18 +45,74 @@ DRIVERS = (
 )
 
 
-def _resolve(module, func_node):
+def _import_map(tree) -> dict:
+    """Local name -> (module, attribute) for EVERY import in the file.
+
+    Not only the module-level ones.  ``navigate_mission`` has 87 imports and
+    **50 of them are inside functions** -- the wave-2 registration seam pulls
+    every recovery handler in inside ``main()``, deliberately, so that
+    importing the module does not drag in the world.  A resolver that reads
+    only the module namespace is therefore blind to exactly the call sites
+    this file exists to check: `DoorRecoveryHandler(identify_fn=...)` slipped
+    through the first version of it for precisely that reason.
+    """
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level or not node.module:
+                continue                        # relative import; not ours
+            for alias in node.names:
+                if alias.name != "*":
+                    names[alias.asname or alias.name] = (node.module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                names[alias.asname or root] = (alias.name if alias.asname else root, None)
+    return names
+
+
+def _from_import_map(imports, name):
+    """Resolve a name through the file's imports, ttbot only.
+
+    Restricted to our own package on purpose: the point is caller/callee drift
+    inside this repo, and importing third-party modules to check a signature
+    would run their import side effects -- `import dxcam` calls
+    SetProcessDpiAwareness, and the torch-before-paddle order is load-bearing.
+    """
+    entry = imports.get(name)
+    if entry is None:
+        return None
+    modname, attr = entry
+    if not modname.startswith("ttbot"):
+        return None
+    try:
+        module = importlib.import_module(modname)
+    except Exception:                            # noqa: BLE001 - unimportable is "skip"
+        return None
+    if attr is None:
+        return module
+    return getattr(module, attr, None)
+
+
+def _resolve(module, func_node, imports=None):
     """The callable a call site names, or None if it is not resolvable here."""
+    imports = imports or {}
     try:
         if isinstance(func_node, ast.Name):
-            return getattr(module, func_node.id), func_node.id
+            obj = getattr(module, func_node.id, None)
+            if obj is None:
+                obj = _from_import_map(imports, func_node.id)
+            return (obj, func_node.id) if obj is not None else None
         if isinstance(func_node, ast.Attribute) and isinstance(func_node.value, ast.Name):
-            base = getattr(module, func_node.value.id)
+            base = getattr(module, func_node.value.id, None)
+            if base is None:
+                base = _from_import_map(imports, func_node.value.id)
             # Only a module or a class is a namespace we can trust statically;
             # an instance attribute may be rebound to anything at run time.
-            if inspect.ismodule(base) or inspect.isclass(base):
-                return (getattr(base, func_node.attr),
-                        f"{func_node.value.id}.{func_node.attr}")
+            if base is not None and (inspect.ismodule(base) or inspect.isclass(base)):
+                obj = getattr(base, func_node.attr, None)
+                if obj is not None:
+                    return obj, f"{func_node.value.id}.{func_node.attr}"
     except AttributeError:
         return None
     return None
@@ -65,11 +121,12 @@ def _resolve(module, func_node):
 def unexpected_keywords(modname: str) -> list[str]:
     module = importlib.import_module(modname)
     tree = ast.parse(inspect.getsource(module))
+    imports = _import_map(tree)
     problems = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not node.keywords:
             continue
-        resolved = _resolve(module, node.func)
+        resolved = _resolve(module, node.func, imports)
         if resolved is None:
             continue
         obj, label = resolved
