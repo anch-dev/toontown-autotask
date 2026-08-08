@@ -48,6 +48,7 @@ from ttbot.perception.coordinate_detector import (
     detector_for_profile,
     find_panel_candidates,
 )
+from ttbot.perception.panel_locator import PanelLocator
 from ttbot.perception.dead_reckoning import DeadReckoner
 from ttbot.navigation.door_avoidance import DoorGuardState, apply_door_guard
 from ttbot.navigation.gap_planner import SteeringContext
@@ -595,6 +596,38 @@ class CoordinateReader:
     over, so the reader is its own classifier and no new calibration is
     introduced.  The search runs at most once per ``RELOCATE_EVERY_S`` and only
     while the fast path is failing, so a healthy run never pays for it.
+
+    **THAT RESCUE ADOPTS ANOTHER FIXED RECTANGLE, WHICH IS THE HALF IT GETS
+    WRONG.**  The bubble does not move to a new home and stay there; it moves
+    with the camera, every tick.  So an adopted box is a measurement of where
+    the panel WAS, and the search has to run again the moment the camera
+    turns -- ten misses and a one-second rate limit later.  Measured over
+    ``recordings/20260808-000732-flight`` (the first ``--no-tab`` tour, camera
+    close, bubble two to three times its calibrated size): 14 relocations and
+    still **52.5%** of ticks with under three rows parsed, in blind runs up to
+    625 ticks.
+
+    ``locator`` replaces that with TRACKING -- :class:`PanelLocator` re-measures
+    the paper around where it was on the previous tick, which is cheap, and
+    the full scan only runs when tracking has lost it.  Three properties are
+    load-bearing and each is somebody's old bug:
+
+    * **The calibrated ROI is still tried, and tried second.**  It costs one
+      crop, it is where the bubble renders whenever the camera is ordinary,
+      and keeping it means a run that never leaves that camera behaves
+      exactly as it always has.
+    * **A LOCATED box must be keyed by the panel's own marks**
+      (``keys_must_be_marked``).  A crop of the whole bubble is not a crop of
+      four rows: it can start below x (an occluder, the frame's own top edge)
+      and rows are keyed top-down, so a plausible complete pose comes out
+      several hundred units from the truth -- FM-77's shape, reached through
+      the locator.  Measured over the four ``--no-tab`` recordings, demanding
+      the marks costs ONE frame in 1 460 and buys that whole class.
+    * **Tracking is dropped, never stretched.**  A refit that comes back
+      pressed against its own search window, or that reads nothing, hands the
+      tick to the calibrated ROI and then to a scan; it does not follow
+      whatever white thing is nearest, which is how a locator ends up steering
+      by a cloud.
     """
 
     # Ticks of "the window cannot see a lockable panel" before the fixed ROI is
@@ -616,6 +649,7 @@ class CoordinateReader:
         relocate: bool = True,
         clock=time.monotonic,
         profile: str = DEFAULT_COORD_PROFILE,
+        locator: PanelLocator | None = None,
     ) -> None:
         self.filter = FilterApplier("coord-detector").filters[0]
         # The run's reader is installed here UNCONDITIONALLY, in one place, so
@@ -644,6 +678,15 @@ class CoordinateReader:
         self.roi = self.default_roi
         self.relocate = relocate
         self.clock = clock
+        # Tracking needs a reader that can key rows off the panel's own
+        # parentheses; without `verify_row_keys` a located box has no way to
+        # prove it starts at x, so the locator is refused rather than run
+        # unguarded.  `--coord-detector shipped` therefore keeps the old
+        # rescue exactly as it was.
+        if locator is not None and not self.filter.detector.verify_row_keys:
+            locator = None
+        self.locator = locator
+        self._tracked: tuple[int, int, int, int] | None = None
         self._misses = 0
         self._last_search = float("-inf")
         # Reporting only: how many times the ROI has been moved, and where to.
@@ -677,6 +720,9 @@ class CoordinateReader:
             previous, self.roi = self.roi, self.default_roi
             if self.on_relocate is not None:
                 self.on_relocate(previous, self.default_roi)
+        # The tracked box is the same measurement one layer down and goes for
+        # the same reason: the camera the bubble was measured under is gone.
+        self._tracked = None
         self._misses = 0
         # A world change is also the one moment a search is worth paying for
         # immediately, so it does not inherit the last one's rate limit.
@@ -691,6 +737,11 @@ class CoordinateReader:
                 COORDINATE_FRAME_SIZE,
                 interpolation=cv.INTER_AREA,
             )
+        if self.locator is not None:
+            tracked = self._read_tracked(coordinate_frame)
+            if tracked is not None:
+                self._misses = 0
+                return coordinate_frame, tracked
         result = self.filter.detector.detect(coordinate_frame, self.roi)
         # A row REJECTED is the window's friend; a row NOT THERE is not.
         #
@@ -721,6 +772,35 @@ class CoordinateReader:
             result = relocated
         return coordinate_frame, result
 
+    def _read_located(
+        self, frame: np.ndarray, box: tuple[int, int, int, int]
+    ) -> DetectionResult:
+        """Read a box the LOCATOR chose, which is not the same promise.
+
+        The calibrated window is a rectangle round the four numeric rows; a
+        located box is the whole sheet of paper, ``Zone:``/``Ver:``/
+        ``District:`` and any overlay sitting on it included, and it may be a
+        crop of the bubble rather than all of it.  So the rows have to be
+        keyed by the panel's own ``(`` and ``)`` instead of by position --
+        see :meth:`CoordinateDetector.detect`.
+        """
+        return self.filter.detector.detect(frame, box, keys_must_be_marked=True)
+
+    def _read_tracked(self, frame: np.ndarray) -> DetectionResult | None:
+        """The cheap per-tick path: re-measure the bubble where it was.
+
+        ``None`` means "I have nothing better than the ordinary window",
+        which is also what the very first tick of a run returns.
+        """
+        candidate = self.locator.track(frame, self._tracked)
+        if candidate is None:
+            return None
+        result = self._read_located(frame, candidate.box)
+        if self._rows(result) < self.ADOPT_MIN_ROWS:
+            return None
+        self._tracked = candidate.box
+        return result
+
     def _maybe_relocate(self, frame: np.ndarray) -> DetectionResult | None:
         """Look elsewhere for the panel.  None = kept the current ROI."""
         if self._misses < self.RELOCATE_AFTER:
@@ -729,6 +809,8 @@ class CoordinateReader:
         if now - self._last_search < self.RELOCATE_EVERY_S:
             return None
         self._last_search = now
+        if self.locator is not None:
+            return self._scan(frame)
         candidates = [
             box
             for box in ([self.default_roi] + find_panel_candidates(frame))
@@ -750,6 +832,36 @@ class CoordinateReader:
         self.relocations += 1
         if self.on_relocate is not None:
             self.on_relocate(previous, box)
+        return attempt
+
+    def _scan(self, frame: np.ndarray) -> DetectionResult | None:
+        """Full-frame search, and the only place the track is re-seeded.
+
+        The ROI itself is deliberately NOT moved here.  A tracked box lives
+        for one tick and is re-measured on the next, so adopting it as
+        ``self.roi`` would leave a stale rectangle behind for every path that
+        does not track -- which is the fault this whole change is about.  What
+        the scan produces is a SEED, and a scan that finds nothing clears it,
+        so a bubble that has gone (a loading screen, a battle camera) is not
+        followed by whatever white thing was nearest it.
+        """
+        best: tuple[int, tuple[int, int, int, int], DetectionResult] | None = None
+        for candidate in self.locator.scan(frame):
+            attempt = self._read_located(frame, candidate.box)
+            rows = self._rows(attempt)
+            if rows < self.ADOPT_MIN_ROWS:
+                continue
+            if best is None or rows > best[0]:
+                best = (rows, candidate.box, attempt)
+        if best is None:
+            self._tracked = None
+            return None
+        _, box, attempt = best
+        previous, self._tracked = self._tracked, box
+        self._misses = 0
+        self.relocations += 1
+        if self.on_relocate is not None:
+            self.on_relocate(previous or self.roi, box)
         return attempt
 
 
@@ -997,6 +1109,7 @@ class Perception:
         foreground_only: bool = True,
         relocate_panel: bool = True,
         coord_profile: str = DEFAULT_COORD_PROFILE,
+        track_panel: bool = True,
     ) -> None:
         self.capture = capture
         self.f1_refresh = f1_refresh
@@ -1020,7 +1133,9 @@ class Perception:
         )
         self.f1_settle = 0.0 if f1_settle == "auto" else float(f1_settle)
         self.reader = CoordinateReader(
-            relocate=relocate_panel, profile=coord_profile
+            relocate=relocate_panel,
+            profile=coord_profile,
+            locator=PanelLocator() if track_panel and relocate_panel else None,
         )
         self.reader.on_relocate = _note_panel_relocated
         self.smoother = CoordinateSmoother()

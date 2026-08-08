@@ -42,8 +42,11 @@ def read(name: str, roi, detector):
 class ProfileTests(unittest.TestCase):
     """The switch itself, and the two things that must NOT move with it."""
 
-    def test_v2_is_the_default_profile(self) -> None:
-        self.assertEqual(DEFAULT_COORD_PROFILE, "v2")
+    def test_v3_is_the_default_profile(self) -> None:
+        # v3 because the LOCATOR is: a tracked bubble is whatever size the
+        # camera drew it, and v2's tolerances are all measured in the
+        # calibrated window's 14 px of ink.
+        self.assertEqual(DEFAULT_COORD_PROFILE, "v3")
 
     def test_shipped_still_reproduces_the_old_reader_exactly(self) -> None:
         detector = detector_for_profile("shipped")
@@ -86,7 +89,13 @@ class ProfileTests(unittest.TestCase):
             CoordinateDetector(matcher="greyish")
 
     def test_profiles_are_the_cli_choices(self) -> None:
-        self.assertEqual(sorted(COORD_DETECTOR_PROFILES), ["shipped", "v2"])
+        self.assertEqual(sorted(COORD_DETECTOR_PROFILES), ["shipped", "v2", "v3"])
+
+    def test_only_v3_measures_the_panel_in_its_own_pixels(self) -> None:
+        self.assertFalse(detector_for_profile("shipped").scaled_geometry)
+        self.assertFalse(detector_for_profile("v2").scaled_geometry)
+        self.assertTrue(detector_for_profile("v3").scaled_geometry)
+        self.assertFalse(CoordinateDetector().scaled_geometry)
 
 
 class ReaderInstallsItsProfileTests(unittest.TestCase):
@@ -288,19 +297,49 @@ class RowKeyVerificationTests(unittest.TestCase):
         self.assertEqual(result.coordinates.get("y"), 0.025)
         self.assertEqual(result.coordinates.get("z"), 90.0)
 
-    def test_v2_refuses_a_shift_of_one(self) -> None:
+    def test_a_shift_of_one_is_re_keyed_rather_than_refused(self) -> None:
+        """2026-08-08: the marks now SAY which row is which, so use that.
+
+        This used to assert an empty reading -- the whole panel thrown away
+        because its first row was missing.  That was the safe half of the
+        answer and only the half: the marks that prove the keys are shifted
+        also prove BY HOW MUCH, and every row below x is legible and
+        correctly named.  On the live episode this fixture comes from, that
+        is three good rows on each of 56 consecutive ticks instead of none.
+        """
         result = read("fm79_row_shift_by_one.png", CALIBRATED_ROI, self.v2)
-        self.assertEqual(result.coordinates, {})
-        # Refused, not blind: the structure is still reported, so the ROI is
-        # held exactly as it is for a row FM-42 rejects on its sign.
+        self.assertNotIn("x", result.coordinates, "x is off the top of the ROI")
+        self.assertEqual(
+            result.coordinates, {"y": 71.765, "z": 0.025, "h": 90.0}
+        )
         self.assertGreaterEqual(len(result.baselines), 3)
 
-    def test_v2_refuses_a_shift_of_two(self) -> None:
-        # Here the z row lands in x's slot, so index 0 itself CLOSES.
+    def test_a_shift_of_two_is_re_keyed_too(self) -> None:
+        # Here the z row lands in x's slot, so index 0 itself CLOSES -- and
+        # `)` at index 0 says x is two rows above the ROI, not that the
+        # reading is worthless.
         result = read("fm79_row_shift_by_two.png", CALIBRATED_ROI, self.shipped)
         self.assertEqual(result.coordinates.get("x"), 4.025)
         result = read("fm79_row_shift_by_two.png", CALIBRATED_ROI, self.v2)
-        self.assertEqual(result.coordinates, {})
+        self.assertNotIn("x", result.coordinates)
+        self.assertNotIn("y", result.coordinates)
+        self.assertEqual(result.coordinates.get("z"), 4.025)
+
+    def test_contradictory_marks_still_refuse_the_whole_reading(self) -> None:
+        """The refusal survives for the case it was written for.
+
+        Re-keying is only sound while the marks agree; `)` two rows under `(`
+        is the panel, and anything else is a paren-shaped something that is
+        not a paren.  There the values go and the baselines stay, which is
+        what holds the ROI still instead of starting a search.
+        """
+        self.assertEqual(CoordinateDetector._x_row_index([1], [2]), (None, False))
+        self.assertEqual(CoordinateDetector._x_row_index([0, 3], []), (None, False))
+        self.assertEqual(CoordinateDetector._x_row_index([], [1, 2]), (None, False))
+        # ...and the agreeing cases, including x above the top of the crop.
+        self.assertEqual(CoordinateDetector._x_row_index([1], [3]), (1, True))
+        self.assertEqual(CoordinateDetector._x_row_index([], [0]), (-2, True))
+        self.assertEqual(CoordinateDetector._x_row_index([], []), (0, False))
 
     def test_the_bubbles_own_outline_is_not_a_lost_row(self) -> None:
         result = read(

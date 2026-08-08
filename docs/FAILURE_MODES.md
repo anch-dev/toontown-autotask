@@ -28,6 +28,82 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-85: the reader is calibrated for ONE camera, and the panel is a billboard — FIXED offline 2026-08-08 (live run pending)
+
+**Found offline**, from `recordings/20260808-000732-flight` — the first
+`--no-tab` visit tour, and the user's report was simply that the coordinate ROI
+moves drastically in it. It does, and the numbers underneath are worse than the
+report: **52.5% of that run's 5 770 ticks parsed fewer than three rows**, in
+blind streaks up to **625 ticks**, on a run whose panel is legible in nearly
+every frame the ring recorder kept.
+
+Two separate faults, and they compound.
+
+**1. The window is a rectangle and the panel is not where it is.** `filters.json`
+holds one 126x97 box measured on one camera angle. FM-51's rescue searches when
+that box has failed ten times in a row, at most once a second, and then adopts
+*another fixed box* — which the next camera movement invalidates. That run
+relocated 14 times and was blind anyway. `find_panel_candidates` also refuses,
+by design, any blob touching the top of the frame (FM-59: rows are keyed
+top-down, so a row lost off the top is DELETED and every key moves up one), and
+with the camera close that is a large fraction of the frames: on
+`rec_286358218.jpg` a panel reading `(2.200 / -3.180 / 0.000) H: 359.000` is
+plainly legible and is not offered to the reader at all.
+
+**2. Once found, the reader cannot read it.** Every pixel tolerance in
+`coordinate_detector` was measured at the calibrated window's 13-16 px of ink,
+and a bubble the camera has come close to is drawn at 20-34. The decimal anchor
+is the sharpest: `w <= 5 and h <= 5` for a dot that rasterises **6 x 5**, so the
+row does not register — and an unregistered row is not abstained, it is DELETED.
+On `rec_284352843.jpg` a panel reading `(-247.795 / 49.381 / -0.500) H: 40.130`
+comes back as **`x = -247.795, y = 40.130`**: x right, y the HEADING, a
+complete plausible pose that nothing downstream can refuse. That is FM-77
+exactly, reached through scale instead of through aspect.
+
+**Fixed** by `ttbot/perception/panel_locator.py` (track the paper every tick,
+scan only when the track is lost, offer clipped boxes) plus `Geometry`
+(`--coord-detector v3`: every tolerance in units of the panel's own ink height)
+plus keying the rows off the panel's `(` and `)` instead of merely checking
+them. docs/COORDINATE_DETECTOR.md has the design and the tables; the measurement
+is `python -m tools.ab_panel_roi replay`, over 164 recordings and 8 114 frames:
+
+| frames delivering x AND y AND h | calibrated ROI only | + today's search, **rate limit removed** | tracked |
+|---|---:|---:|---:|
+| all 164 recordings, 8 114 frames | 3 029 | 3 849 | **4 183** |
+| the eight `--no-tab` recordings, 2 448 frames | 758 | 871 | **1 219** |
+
+Three things are worth carrying forward from how this was fixed.
+
+**The dangerous direction is the one that reads MORE.** Handing the reader the
+whole bubble is handing it a crop that may start below `x`, and keyed by
+position that publishes a wrong pose rather than no pose — on
+`rec_286223593.jpg` the frame's top edge cuts x and y off a huge bubble and the
+survivors key top-down to `x = 0.845, z = 62.878`, about 500 units out. So a
+LOCATED box is published only if the panel's own marks said which row is which
+(`detect(..., keys_must_be_marked=True)`). Measured, that costs **one frame in
+1 460** across the `--no-tab` recordings.
+
+**The marks should KEY, not merely veto.** FM-79 measured that all 8 recorded
+frames whose first row CLOSES with `)` were genuinely shifted panels, and then
+threw their values away. They are not worthless: `)` at index 0 says x is two
+rows above the crop. On the live FM-79 episode that is three correct rows on
+each of 56 ticks instead of none. The refusal survives for marks that cannot
+all be true at once.
+
+**The correctness check has to know about doors.** The obvious offline check —
+consecutive readings that move further than the toon could walk — is dominated
+by artefacts: the recorder drops frames, so a pair can be eight seconds apart,
+and a pair either side of a door is two coordinate frames. Using the reckoner's
+own rule (`8 units + 3 x 20.5 x elapsed`), excluding zone changes, and ignoring
+pairs more than 2.5 s apart (the recording's own zone label lags the toon
+through a door), the jump counts are 5 / 7 / 6 for the three methods — and
+inspecting all of them, **not one of tracking's extra jumps is a located box**:
+every one is a door crossing or the single sign-flip misread on the calibrated
+window that all three methods make.
+
+**Not yet run live.** `--no-panel-tracking` restores the search, and
+`--coord-detector v2` the reader every recording on disk was made with.
+
 ## FM-84: Toon HQ's counter — the toon is PLACED beside the officer, it does not walk there — RESOLVED as not-a-region-bug, shipped 2026-08-07 (live test pending)
 
 **Found offline**, migrating the interiors to model-based navigation

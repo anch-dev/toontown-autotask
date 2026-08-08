@@ -84,9 +84,19 @@ PAD = 2
 HEIGHT_TOLERANCE = 1
 
 # Font sizes swept when building the bank.  The HUD draws the panel at 13-16 px
-# of ink at the calibrated ROI and up to the high 20s when the camera is close;
-# this covers both with room either side.
-FONT_SIZE_RANGE = range(8, 46)
+# of ink at the calibrated ROI and up to the high 20s when the camera is close.
+#
+# The top end is not slack: a bubble found by `panel_locator` rather than
+# cropped by the calibrated window is whatever size the camera made it, and on
+# ``recordings/20260808-000732-flight/rec_286220437.jpg`` the digits measure
+# **34 px** -- which size 45, the old ceiling, renders at exactly, so half the
+# glyphs on that frame had no candidate within the +-1 tolerance and came back
+# unrecognised with the panel filling a third of the screen.  Ink height runs
+# about 0.75 of the font size, so 8..72 covers 6..54 px of ink, past anything
+# the game has been seen to draw.  Renderings are `lru_cache`d per (character,
+# size) and only the heights a frame actually shows are ever built, so the
+# wider sweep costs nothing a run notices.
+FONT_SIZE_RANGE = range(8, 73)
 
 # Floors for this matcher, on the correlation scale.  Both were swept against
 # BOTH measures at once -- `eval/coordinate_ground_truth.json` (53 hand-read

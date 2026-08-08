@@ -1000,22 +1000,23 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         self.assertEqual(reader.relocations, 0)
         self.assertEqual(reader.roi, reader.default_roi)
 
-    def test_rows_lost_off_the_top_are_refused_not_re_keyed(self) -> None:
+    def test_rows_lost_off_the_top_are_re_keyed_not_shifted(self) -> None:
         """FM-79: a window holding only the panel's LOWER rows reads a shift.
 
         Erasing x and y leaves z and h, and keys are assigned top-down, so the
         old reader published `x = 4.025` (z's value) and `y = 66.0` (h's) --
         a complete, plausible, wrong pose that nothing downstream can refuse.
-        The default reader now checks the panel's own labels: the row that
-        CLOSES with `)` is z and must sit at index 2, and here it is at 0.
+        The default reader reads the panel's own labels instead: the row that
+        CLOSES with `)` is z, here at index 0, so the rows are named z and h
+        and no x is published at all.
         """
         reader = self.reader()
         partial = self.normal.copy()
         partial[78:120, 411:537] = (70, 130, 190)   # erase the x and y rows
         result = self.pump(reader, partial, 30)
-        self.assertEqual(result.coordinates, {})
-        # Refused, not blind: the structure is still reported, so this behaves
-        # like any other refused row and does not by itself move the window.
+        self.assertNotIn("x", result.coordinates)
+        self.assertNotIn("y", result.coordinates)
+        self.assertEqual(result.coordinates.get("z"), 4.025)
         self.assertEqual(len(result.baselines), 2)
 
         # ...and the shipped reader is still the shipped reader.
@@ -1099,6 +1100,120 @@ class CoordinateReaderRelocationTests(unittest.TestCase):
         reader.reset_roi()
         self.assertEqual(moved, [])
         self.assertEqual(reader.roi, reader.default_roi)
+
+
+class CoordinateReaderTrackingTests(unittest.TestCase):
+    """The locator wired into the live reader (2026-08-08).
+
+    Everything above is the RESCUE: ten misses buy a search, the search adopts
+    a rectangle, and the rectangle is stale as soon as the camera turns.  With
+    a :class:`PanelLocator` the bubble is instead re-measured every tick, so
+    what these tests are about is the seams -- which path a tick takes, what
+    the calibrated window still costs, and what happens when the panel goes.
+    """
+
+    def setUp(self) -> None:
+        from tests.test_coordinate_detector import coordinate_panel, displaced_panel
+
+        self.displaced = displaced_panel()
+        self.displaced_again = displaced_panel(origin=(430, 176))
+        self.normal = coordinate_panel(in_frame=True)[0]
+        self.blank = np.full((600, 800, 3), (70, 130, 190), np.uint8)
+        self.now = 0.0
+
+    def reader(self, **kwargs):
+        from ttbot.mission.street_runtime import CoordinateReader
+        from ttbot.perception.panel_locator import PanelLocator
+
+        kwargs.setdefault("locator", PanelLocator())
+        return CoordinateReader(clock=lambda: self.now, **kwargs)
+
+    def tick(self, reader, frame):
+        self.now += 1.0
+        return reader.read(frame)[1]
+
+    def test_it_is_opt_in_so_other_callers_are_untouched(self) -> None:
+        """A bare reader is the shipped one, on purpose.
+
+        `combat_controller` builds a `CoordinateReader()` to ask whether the
+        F1 panel is on screen at all, and FM-37/FM-45 calibrated that debounce
+        against the CALIBRATED window's numbers.  Quietly answering a
+        different question from a flag it cannot see is how a fix becomes two
+        bugs -- the same rule `CoordinateDetector()` already follows.
+        """
+        from ttbot.mission.street_runtime import CoordinateReader
+
+        self.assertIsNone(CoordinateReader().locator)
+        self.assertIsNotNone(self.reader().locator)
+
+    def test_a_displaced_panel_reads_on_the_tick_after_the_search(self) -> None:
+        reader = self.reader()
+        first = self.tick(reader, self.displaced)
+        self.assertEqual(first.coordinates, {}, "nothing found yet")
+        for _ in range(reader.RELOCATE_AFTER):
+            result = self.tick(reader, self.displaced)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertIsNotNone(reader._tracked)
+
+    def test_the_panel_moving_again_costs_no_second_search(self) -> None:
+        """The whole point: a moved bubble is TRACKED, not re-searched.
+
+        The rescue needs ten more misses and another second for this; here it
+        is the next tick, and `relocations` proves no scan ran.
+        """
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        searches = reader.relocations
+        result = self.tick(reader, self.displaced_again)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertEqual(reader.relocations, searches)
+        self.assertEqual(reader._misses, 0)
+
+    def test_the_calibrated_window_still_costs_nothing_when_it_works(self) -> None:
+        reader = self.reader()
+        for _ in range(10):
+            result = self.tick(reader, self.normal)
+        self.assertEqual(result.coordinates.get("x"), 87.7)
+        self.assertEqual(reader.relocations, 0)
+        self.assertEqual(reader.roi, reader.default_roi)
+        self.assertIsNone(reader._tracked, "nothing to track: the ROI had it")
+
+    def test_the_roi_itself_is_never_moved_by_tracking(self) -> None:
+        """A tracked box lives one tick; leaving one behind is the old bug."""
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        self.assertEqual(reader.roi, reader.default_roi)
+
+    def test_a_panel_that_goes_away_drops_the_track(self) -> None:
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        self.assertIsNotNone(reader._tracked)
+        for _ in range(reader.RELOCATE_AFTER + 2):
+            result = self.tick(reader, self.blank)
+        self.assertEqual(result.coordinates, {})
+        self.assertIsNone(reader._tracked)
+
+    def test_a_world_change_drops_the_track_too(self) -> None:
+        reader = self.reader()
+        for _ in range(reader.RELOCATE_AFTER + 1):
+            self.tick(reader, self.displaced)
+        self.assertIsNotNone(reader._tracked)
+        reader.reset_roi()
+        self.assertIsNone(reader._tracked)
+
+    def test_a_reader_that_cannot_key_rows_refuses_the_locator(self) -> None:
+        """`shipped` has no `verify_row_keys`, so a located box is unsafe.
+
+        The locator offers boxes the calibrated window never did -- the whole
+        bubble, and bubbles the frame edge has cut -- and what makes those
+        safe is keying the rows off the panel's own parentheses.  Without that
+        rule the right answer is not to track at all.
+        """
+        self.assertIsNone(self.reader(profile="shipped").locator)
+        self.assertIsNotNone(self.reader(profile="v3").locator)
 
 
 class CoordinateLossTimerTests(unittest.TestCase):

@@ -3731,14 +3731,26 @@ def build_parser() -> argparse.ArgumentParser:
         "nothing has parsed for a while (FM-51; default: search)",
     )
     parser.add_argument(
+        "--no-panel-tracking",
+        action="store_true",
+        help="do not TRACK the F1 bubble from tick to tick; fall back to the "
+        "calibrated ROI plus the once-a-second rescue search "
+        "(ttbot/perception/panel_locator.py). Needs a reader that keys rows "
+        "off the panel's parentheses, so it is off anyway under "
+        "--coord-detector shipped",
+    )
+    parser.add_argument(
         "--coord-detector",
         choices=sorted(COORD_DETECTOR_PROFILES),
         default=DEFAULT_COORD_PROFILE,
         help="which F1-panel reader to run. 'shipped' is the binary glyph "
-        "matcher every recording on disk was made with; 'v2' is the grey, "
-        "paper-aware, sub-pixel-aligned one plus the tolerant decimal anchor "
-        "(ttbot/perception/glyph_matcher.py). Offline A/B: "
-        "python -m tools.ab_coordinate_detector truth",
+        "matcher; 'v2' is the grey, paper-aware, sub-pixel-aligned one plus "
+        "the tolerant decimal anchor (ttbot/perception/glyph_matcher.py); "
+        "'v3' adds Geometry -- every pixel tolerance measured in the panel's "
+        "OWN ink height instead of the calibrated window's 14 px, which is "
+        "what a tracked bubble needs. Offline A/B: "
+        "python -m tools.ab_coordinate_detector truth, and "
+        "python -m tools.ab_panel_roi replay for where it looks",
     )
     parser.add_argument(
         "--dead-reckoning",
@@ -4717,6 +4729,7 @@ def main() -> None:
         f1_settle=args.f1_settle,
         relocate_panel=not args.no_coord_relocate,
         coord_profile=args.coord_detector,
+        track_panel=not args.no_panel_tracking,
         dead_reckoning=(
             None
             if args.dead_reckoning <= 0
