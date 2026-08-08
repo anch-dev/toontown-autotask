@@ -31,27 +31,73 @@ your own worktree.
 The main checkout is also the only one that still has the raw pre-split state,
 which is what makes it worth protecting even though the tag exists.
 
-## Your worktree
+## Make your own worktree, and name it yourself
 
-| Agent's work | Worktree | Branch |
-| --- | --- | --- |
-| entry / wrong-door identification (FM-86) | `../toontown-worktrees/entry-check` | `entry-check` |
-| panel tracking + coord reader (FM-85) | `../toontown-worktrees/panel-tracking` | `panel-tracking` |
-| lag hold + book-reset landing (FM-87) | `../toontown-worktrees/lag-hold` | `lag-hold` |
-| `--inject-task` / auto-pilot | `../toontown-worktrees/task-injection` | `task-injection` |
+You know what you were building; nobody else does. So pick the name — an
+earlier pass at this guessed four names off the file clusters and they were
+guesses, which is exactly the sort of thing that goes on being wrong for a
+week.
 
-All four branch from `main` at `b275efd`, which is `f2648c3` **plus the live
-lock** (`ttbot/live_lock.py`, the guarded shims, docs/LIVE_TESTING.md). The
-lock touches no file any agent edited, so it cannot conflict with the patch
-you are about to apply.
+```
+cd "C:\Users\algan work\Documents\toontown-autotask"
+git worktree add ../toontown-worktrees/<name> -b <name>
+```
 
-Each worktree has a `venv` and a `recordings` junction into the main checkout,
-so `.\venv\Scripts\python.exe` works and every `ab_*` harness still sees all
-258 recordings. `python -m ttbot...` from your worktree root runs **your**
-code — cwd comes first on `sys.path` — against the shared interpreter.
+Name it after the **feature**, not after yourself: `entry-check`, not
+`agent-3`. Kebab-case, and the directory and the branch get the same word,
+because the live lock's holder line is the **directory name** and that is what
+the other three read when they want to know who is driving. Check
+`git branch -a` first — this repo already has sixteen branches and
+`coord-detector-v2`, `interiors-model-nav`, `background-capture` and
+`main-old` are among them.
 
-**The names are a guess**, read off which new files cluster with which. If
-yours is wrong: `git branch -m <new>` and `git worktree move <old> <new>`.
+`git worktree add` from the main checkout branches from `main` at `f750049`,
+which is `f2648c3` **plus the live lock** (`ttbot/live_lock.py`, the guarded
+shims, docs/LIVE_TESTING.md, docs/WORKTREE_SPLIT.md). The lock touches no file
+any agent edited, so it cannot conflict with the patch you are about to apply.
+
+Then two junctions, and they are not optional:
+
+```
+cmd /c mklink /J "..\toontown-worktrees\<name>\venv" "C:\Users\algan work\Documents\toontown-autotask\venv"
+cmd /c mklink /J "..\toontown-worktrees\<name>\recordings" "C:\Users\algan work\Documents\toontown-autotask\recordings"
+```
+
+`venv/` is gitignored, so a fresh worktree has **no interpreter at all** and
+the documented `.\venv\Scripts\python.exe` simply fails. `recordings/` is
+`REPO_ROOT / "recordings"` (`ttbot/paths.py`), so without the junction your
+worktree starts with an empty corpus and every `ab_*`/`evaluate_*` harness
+silently measures nothing instead of measuring 258 recordings. Confirm both
+before you start:
+
+```
+.\venv\Scripts\python.exe -c "import ttbot.paths as p; print(p.REPO_ROOT, len(list(p.RECORDINGS.iterdir())))"
+```
+
+`REPO_ROOT` must be **your** worktree and the count must be 258 — that pair is
+the whole arrangement: your code, the shared interpreter, the shared corpus.
+
+> **Never `git worktree remove` or `Remove-Item -Recurse` while those
+> junctions exist.** The delete can follow the link and take the real `venv`
+> and all 258 recordings with it. `cmd /c rmdir "<path>\venv"` first — that
+> removes the link and not the target — then remove the worktree.
+
+### Which of this work is yours
+
+The new files cluster four ways. A hint for recognising your own, **not** an
+assignment, and if your work is a fifth thing then make a fifth worktree:
+
+- `ttbot/mission/entry_check.py`, `tests/test_entry_check.py`,
+  `tests/test_wrong_entry_integration.py`, `tools/eval_entry_check.py`,
+  `tools/measure_door_entry.py`, with `door_recovery.py` (+476) and its tests
+  — FM-86, entry and wrong-door identification.
+- `ttbot/perception/panel_locator.py`, `tests/test_panel_locator.py`,
+  `tools/ab_panel_roi.py`, with `coordinate_detector.py` (+525) and
+  `glyph_matcher.py` — FM-85, panel tracking and the reader that came with it.
+- `ttbot/recovery/lag_hold.py`, `tests/test_lag_hold.py`, with
+  `book_reset.py` (+448) and its tests — FM-87.
+- `scenarios/*.json` with `scripted_tasks.py` and `auto_pilot.py` —
+  `--inject-task`.
 
 ## Claim before you cut
 
@@ -64,16 +110,23 @@ what you are taking:
 git rev-parse --path-format=absolute --git-common-dir
 ```
 
-Write one file there, named after your worktree, listing the paths you own:
+Write one file there, named after your worktree — first line the name you
+chose and one line saying what the work is, then the paths you own, one per
+line:
 
 ```
 <common-dir>/agent-claims/<your-worktree>.txt
 ```
 
 One file per agent, so there is nothing to merge, and `cat .git/agent-claims/*`
-shows the whole board. **Read the others' claims before you write yours**, and
-if a path is already claimed, do not take it silently — the shared files below
-are meant to be split, not raced for.
+shows the whole board. Since the names are self-chosen now, this file is also
+the **only register of who is called what**, so write it as soon as you have
+picked — before you extract anything, and before someone else picks the same
+word.
+
+**Read the others' claims before you write yours.** If a path is already
+claimed, do not take it silently — the shared files below are meant to be
+split, not raced for.
 
 ## Extracting a file that is only yours
 

@@ -187,7 +187,10 @@ about "the change", and a restart — which is how INIT happens — picks up
 whoever saved last. The lock records the worktree, branch and commit it was
 taken from, so the journal says what was actually driven.
 
-Setup, per worktree (`docs/WORKTREE_SPLIT.md` has the migration):
+Each agent makes and **names its own** (`docs/WORKTREE_SPLIT.md` has the
+migration). Name it after the feature, not after yourself, and give the branch
+and the directory the same word — the lock's holder line is the directory
+name, and that is what everyone else reads to find out who is driving.
 
 ```
 git worktree add ../toontown-worktrees/<name> -b <name>
@@ -201,7 +204,13 @@ costs nothing and `python -m` still resolves `ttbot` from the worktree's own
 cwd, so you run **your** code against the shared interpreter. `recordings/` is
 `REPO_ROOT / "recordings"` (`ttbot/paths.py`), so without the junction your
 worktree starts with an empty corpus and the 258 recordings every `ab_*`
-harness measures against stay in the main checkout.
+harness measures against stay in the main checkout — which the harness will
+not tell you, it will just measure nothing.
+
+**Take the junctions out before you ever remove a worktree**
+(`cmd /c rmdir "<path>\venv"`, which removes the link and not its target). A
+recursive delete that follows a junction takes the real `venv` and the whole
+recordings corpus with it.
 
 ## The user's own hold
 
