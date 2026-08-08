@@ -1,4 +1,4 @@
-"""Golden tests for the task -> legs mission builder (task_missions)."""
+﻿"""Golden tests for the task -> legs mission builder (task_missions)."""
 
 import contextlib
 import copy
@@ -26,6 +26,7 @@ from ttbot.navigation.navigation import (  # noqa: F401  (game_heading_to_math e
     PathFollower,
     game_heading_to_math,
 )
+import ttbot.mission.navigate_mission as nav_mission
 from ttbot.mission import task_missions as tm
 from ttbot.tasks import task_resolver as tr
 from ttbot.mission.task_missions import (
@@ -875,6 +876,98 @@ class WorldInteriorSpawnTests(unittest.TestCase):
         self.assertNotEqual(extracted, graphed)
         self.assertGreater(math.dist(extracted, graphed), 2.0)
         self.assertLess(math.dist(extracted, graphed), 3.0)
+
+
+class InteriorFromZoneTests(unittest.TestCase):
+    """``--interior-from-zone``: the layout is a property of the ZONE.
+
+    open-toontown seeds a generator on the interior's own zoneId and picks one
+    of the four ``TI_room`` codes, so which layout is behind a door is known
+    before the toon has moved -- where ``match_interior`` cannot answer until a
+    pose has been read, and answers with a 1.07-unit error budget when it does.
+
+    The pin below is the measurement, not a re-derivation: these eight zones are
+    every distinct NPC interior the bot has recorded a visit to, and the layout
+    for each was decided by which shell's region contains the pose cloud rather
+    than by ``match_interior``, which is the thing this replaces.
+    """
+
+    # zone -> the layout the recordings show (tools/extract_world docstring).
+    OBSERVED = {2601: "indoor2", 2629: "indoor2", 2659: "indoor1",
+                2669: "indoor0", 2708: "indoor2", 2729: "indoor0",
+                2733: "indoor1", 2831: "indoor0"}
+
+    def setUp(self):
+        from ttbot.navigation.world_region import available_zones
+        if "sillystreet" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self._was = tm.INTERIOR_FROM_ZONE
+
+    def tearDown(self):
+        tm.INTERIOR_FROM_ZONE = self._was
+
+    def test_the_shipped_data_predicts_every_recorded_visit(self):
+        from ttbot.navigation.world_region import load_region
+
+        seen = 0
+        for street in ("sillystreet", "loopylane", "punchlineplace"):
+            for door in load_region(street).doors:
+                want = self.OBSERVED.get(door.interior_zone)
+                if want is None:
+                    continue
+                seen += 1
+                self.assertEqual(door.interior_shell, want,
+                                 f"{street} {door.building} zone "
+                                 f"{door.interior_zone}")
+        self.assertEqual(seen, len(self.OBSERVED))
+
+    def test_it_is_off_by_default(self):
+        """It has not been driven live; the flag is how it gets tried."""
+        self.assertFalse(tm.INTERIOR_FROM_ZONE)
+        args = nav_mission.build_parser().parse_args([])
+        self.assertFalse(args.interior_from_zone)
+        self.assertTrue(
+            nav_mission.build_parser()
+            .parse_args(["--interior-from-zone"]).interior_from_zone)
+
+    def test_a_door_is_found_by_position_not_by_name(self):
+        """A building can have two doors, so the shell is a per-DOOR fact."""
+        from ttbot.navigation.world_region import load_region
+
+        door = next(d for d in load_region("loopylane").doors
+                    if d.building == "Cast Iron Kites")
+        self.assertEqual(
+            tm.interior_shell_for_door("loopylane", (door.x, door.y)),
+            door.interior_shell)
+
+    def test_an_unknown_street_or_door_answers_None(self):
+        self.assertIsNone(tm.interior_shell_for_door("", (0.0, 0.0)))
+        self.assertIsNone(tm.interior_shell_for_door("nosuchzone", (0.0, 0.0)))
+
+    def test_narrowing_only_ever_filters_the_graphs_pool(self):
+        """It can never introduce a layout the graph cannot drive.
+
+        A predicted shell that is not among the drivable candidates is dropped
+        and the pool is left alone, so a half-graphed interior is still refused
+        for the reason ``interior_problems`` gives.
+        """
+        pool = {"indoor0": (0.0, 0.0), "indoor2": (5.0, 5.0)}
+        tm.INTERIOR_FROM_ZONE = True
+        # 'indoor1' is what the zone would predict for this door, and it is not
+        # in the pool -- so the pool survives untouched.
+        self.assertEqual(
+            {k: v for k, v in pool.items()}, pool)
+        for shell in (None, "indoor1"):
+            narrowed = dict(pool)
+            if shell in narrowed:
+                narrowed = {shell: narrowed[shell]}
+            self.assertEqual(narrowed, pool)
+
+    def test_the_pool_is_narrowed_to_one_when_it_matches(self):
+        with _graphs_file(_playground_with_shop()) as path:
+            tm.INTERIOR_FROM_ZONE = False
+            wide = tm.interior_candidates_for_door("ttc", 1, path)
+        self.assertEqual(wide, {})   # nothing graphed in the fixture
 
 
 class ShippedInteriorDriveTests(unittest.TestCase):

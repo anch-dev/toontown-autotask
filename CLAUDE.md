@@ -18,13 +18,17 @@ No memory reading or injection, ever.
 - Tests: **no pytest installed** — use unittest, from the repo root:
   `.\venv\Scripts\python.exe -m unittest discover -s tests -t . -p "test_*.py"`
   (**2 647 tests in ~39 s**, 16 skipped without GPU/model files, measured
-  2026-08-06. Four failures are KNOWN-BROKEN inherited state, not regressions:
+  2026-08-06. Three failures are KNOWN-BROKEN inherited state, not regressions:
   `test_corridor_steering` imports `corridor_geometry`, which only exists on
   the `corridor-field` branch — `ttbot/navigation/corridor_steering.py` is
-  likewise imported by nothing and is dead with it;
-  `test_navigation_visualizer` imports `FRAME_TOON_ANCHOR`, removed
-  from the visualizer; and two `test_navigate_street` graph assertions
-  predate graph edits in `graphs.json`).
+  likewise imported by nothing and is dead with it; and two
+  `test_navigate_street` graph assertions predate graph edits in `graphs.json`.
+  **`test_navigation_visualizer` was the fourth and is now a live test file**
+  (2026-08-07): it had been failing at IMPORT on `FRAME_TOON_ANCHOR`, and the
+  whole file tested a steering-decision overlay — `SteeringDecisionVisual`,
+  `_draw_frame_steering_decision` — that no longer exists anywhere in `ttbot`
+  or `tools`, so there was nothing to restore and it now covers the map
+  column's viewport and model-only drawing instead).
 - Live runs need the game + GPU and are done by the user. Claude verifies
   offline via recordings: `python -m tools.replay_recording <dir>
   [--rerun|--view|--export-annotated]`.
@@ -264,7 +268,7 @@ Perception → planning → keys, one tick at a time:
   shipped. It wants a LOSSLESS capture of a small panel (`--record` with the
   camera pulled back) before anyone chooses between rendering the digit bank
   down to 9 px and upscaling behind a margin test.
-  **THE READER HAS A SECOND IMPLEMENTATION AND IT IS OFF BY DEFAULT** —
+  **THE READER HAS A SECOND IMPLEMENTATION AND IT IS NOW THE DEFAULT** —
   `--coord-detector v2`, 2026-08-06, `ttbot/perception/glyph_matcher.py`,
   docs/COORDINATE_DETECTOR.md "Two readers". Only step 6 differs (*which digit
   is this*); the ROI, the thresholding, the baselines, the anchors, FM-42's
@@ -348,9 +352,16 @@ Perception → planning → keys, one tick at a time:
   **32.9% -> 6.4%**, COORDINATES LOST with the panel on screen **6.7% -> 3.0%**,
   ticks on the dead-reckoning bridge **14.6% -> 7.2%**. **The cost did not
   surface**: 26-30 fps against the 30 cap and `bot` 6.8-10.3 ms, the same band
-  the shipped reader runs in. `shipped` is still the default — one session is
-  not fishing, is not an interior other than `indoor1`, and did not get a
-  second cog defeat);
+  the shipped reader runs in. On that session `v2` BECAME the default the same
+  day (`DEFAULT_COORD_PROFILE`, commit 34d0e1a); `--coord-detector shipped`
+  restores the old reader for a run, and what one session did not cover is
+  still the coverage list in §000 — not fishing, no interior other than
+  `indoor1`, no second cog defeat. **What does NOT follow the flag is a bare
+  `CoordinateDetector()`**, which is still the shipped binary matcher on
+  purpose: `indoor_ui.coordinate_panel_score` and the filter studio's
+  `CoordDetectorOCR` were calibrated against those numbers for a question that
+  is not "where is the toon", so only `CoordinateReader` installs the run's
+  profile);
   `ttbot/perception/cog_tracker.py` + `ttbot/perception/cog_detector.py` (ONNX YOLO on cog nametags);
   `ttbot/perception/dead_reckoning.py` (pure, stdlib-only — when the panel goes unreadable or
   reads a teleport, integrate the toon forward on the keys the bot is HOLDING
@@ -578,6 +589,62 @@ Perception → planning → keys, one tick at a time:
   pockets ARE connected at raster resolution, which is what the follower uses,
   and TTC's is the live-tested detour). `evaluate_field_nav` over TTC: 41/44
   simulated drives arrived before, 45/48 after.
+  **A fourth, and it is what fenced Toon Hall's porch off in the first place:
+  A CAMERA BAFFLE IS NOT A WALL** (2026-08-08, docs/NAVIGATION.md "A camera
+  baffle is not a wall"). `collision_solids`' docstring always said a
+  `*_camera_collisions` node "is neither floor nor wall for anything that
+  walks" and its test was `mask & (WALL_MASK | FLOOR_MASK)` — TTR sets the
+  camera bit BESIDE the wall bit, not instead of it, so every baffle came
+  through as a barrier and `CAMERA_MASK` sat unused. The evidence is one-way:
+  the camera-masked wall polygons enclose **221 distinct recorded poses**, all
+  fifteen such nodes belong to a building the art names a baffle for, and not
+  one of the **438** wall polygons on the other side of the test carries the
+  camera bit — which is why the MASK beats a name test, since `cambarrier`,
+  `collision` and Donald's Dock's `colthshop_wall_collision` / `wall_coll` are
+  all baffles a `"camera" in name` rule misses. Two limits, both measured.
+  **Polygons only**: 74 of the 79 camera-masked capsules are `prop_tree_*`,
+  which stop a toon as solidly as any wall, and dropping them would make every
+  tree in the playground walkable. **And the DNA pipeline only**, which is why
+  it is `camera_walls=False` at one call site rather than the rule — INDOORS
+  `0x5` is what an ordinary room wall wears, on all seven shells
+  (`walls`, `walls_1`, `collisions`, `collisionWalls`, `coll-walls`,
+  `walls_c`), and applying it there takes `toon_interior` from 230.9 sq units
+  of room to **704** and lands Toon HQ's derived `exit` off the mask; the six
+  interior payloads are byte-identical. Nothing is LOST anywhere (under 1 sq
+  unit, 0 poses per zone) and TTC gains **4 073 sq units containing 152
+  recorded poses**, the largest blob being Toon Hall's porch — whose standoff
+  goes back to the ordinary 4.0, with the main-body preference above now
+  moving ZERO doors in TTC. `evaluate_field_nav` over TTC: **45/48 -> 48/48**,
+  the three `-> goofyspeedway` failures gone; recall 95.66% -> 95.91%; the
+  gag-shop detour's normal and approach are unchanged to the decimal.
+  **What it did NOT fix is Toon HQ's door, and the flipped normal there is
+  RIGHT**: `hqTT` has two doorways 18 units apart on one diagonal facing
+  OPPOSITE ways while a landmark has one heading, so `door_origins` gives both
+  the same normal and the inward search flips one back — and along that axis
+  the recordings run 191 distinct poses at the flipped standoff against 0-1
+  per unit across the whole 20 units the nominal normal points down. What
+  actually pinches that door is `hqTT_inner_sphere_collision`, radius 9 at
+  (30.95, 31.28), mask `0x1` with NO camera bit, whose buffered disc overruns
+  `door_origin_0` by ~1.3 units — so the throat there is a 1-unit sliver (the
+  hand node in it has clearance exactly 1.00) with 88 recorded poses inside
+  what the region calls solid. Left alone: the sphere is a real barrier over
+  the courtyard it seals and only its curvature overshoots, so it wants its
+  own decision rather than a mask test. `resolve_approaches` now records
+  `approach_mirrored` and PRINTS it, so a silent flip can never look like a
+  normal extraction again. And `APPROACH_MARGIN` (one raster cell) makes a
+  standoff clear of the boundary beat a nearer one, because
+  `shapely.contains` and the 1-unit mask the bot steers on are not the same
+  test — The Brrrgh's Pet Shop shipped an approach `validate_world` passed and
+  `FlowField` called unreachable. A preference with a fallback, like the
+  main-body rule: measured by re-extracting both ways, **four doors move, all
+  in the four newly extracted playgrounds**, and nothing in TTC, its streets or
+  Donald's Dock moves at all.
+  **`tools/validate_world` now actually runs the precision test its docstring
+  has always promised** — "the centre of every landmark building must NOT be
+  walkable" was in the module docstring and in no code. `solid_building_report`
+  probes inward from each door at 3/5/8/12 units; on the camera-baffle change
+  the three streets are IDENTICAL and each playground moves by one door at the
+  deep probes.
   **INTERIORS ARE EXTRACTED TOO** (2026-08-07, docs/NAVIGATION.md "Interiors").
   A building's inside is one shipped `.bam` in its own local frame, which IS
   the frame the F1 panel reads indoors, carrying the same floors and walls a
@@ -638,7 +705,18 @@ Perception → planning → keys, one tick at a time:
   extracted and passes every zone-generic test, all 5 doors named. Nothing
   routes there: `street_playgrounds`/`supported_streets` still read
   `graphs.json` and there is no inter-playground router, so
-  `build_task_mission` refuses it by name.
+  `build_task_mission` refuses it by name. **ALL SIX playgrounds are extracted
+  as of 2026-08-08** (`daisygardens`, `minniesmelodyland`, `thebrrrgh`,
+  `donaldsdreamland` joined them) and it was four list entries, for the POND:
+  every one ships four to eight `fishing_spot*` boards and an
+  `npc_fisherman_origin_0`, which is all a fishing task needs, and a fishing
+  card names no place — so the data is ready ahead of the transport. Still
+  unrouted for the same reason, and two things want a look before anyone
+  drives them: **Minnie's Melodyland's pond is off the region** (all seven
+  boards 0.74-0.75 units outside, the fisherman 1.13; every other playground's
+  are inside), and `evaluate_field_nav` arrives 21/21 / 15/16 / 18/21 / 16/21
+  with the failures all Toon HQ and Pet Shop approaches, the same shape as
+  Donald's Dock's.
 - **Cog avoidance + homing (VFH)**: `ttbot/navigation/gap_planner.py` — pure module; cogs,
   corridor walls and shop doors paint blocked bearing-wedges over ±100°,
   steering targets the free gap nearest the route pull. A locked homing target
@@ -1534,6 +1612,48 @@ Perception → planning → keys, one tick at a time:
   so a `--no-tab` run that starts refusing spawns is telling you the number,
   not failing at something else. The ENTERING settle is KEPT: it waits out the
   loading screen, which LOCATING needs whether or not a key follows it.
+  **And it costs more than a worse angle — it costs the only lever LOCATING
+  had, so LOCATING learned to TURN** (`indoor_visit.WIGGLE`, 2026-08-08, the
+  first `--no-tab` run). LOCATING parks the toon with the controls off and
+  waits for `coords_ready and position`, so with no pose it sat out
+  `locate_timeout_s` and parked: the toon walked into Toon HQ and did not move
+  again, because nothing in a parked state can make an unreadable panel
+  readable. This is **FM-3 indoors** and the runner has known the cure since —
+  a zone entry leaves the camera close, the F1 bubble renders large and
+  off-ROI, and OCR fails until the toon MOVES, specifically until it TURNS
+  (`WIGGLE_TURN_PERIOD_S`, "what un-sticks the oversized F1 bubble"). Tab ×5
+  was a second lever on the same camera, and turning it off left none.
+  **It is a TURN and never a step, and that is the whole safety argument**:
+  `match_interior` rests on *the toon has not moved, so its pose IS the spawn*,
+  and a forward pulse of the runner's own 0.4 s at 20.5 units/s is **8.2
+  units** — past `spawn_margin` (2.0) and most of `max_spawn_distance` (12.0),
+  so it would not delay the identification, it would CORRUPT it. A rotation
+  translates nothing and `match_interior` reads only `(x, y)`, so the premise
+  survives it exactly; the same fact retires FM-80's hazard for free, since a
+  toon that cannot move cannot reverse through the entry door and confirm a
+  walk-out that never happened. `WIGGLE_KEY` is `left`, held through
+  `street_runtime.HeldKey` beside `BACK_KEY` (the KeyController's gate is "may
+  the bot drive", off on exactly these ticks), pulsed 0.5 s on / 0.7 s off so
+  the reader gets still frames — one direction rather than the runner's sweep,
+  because with no forward key that is a pirouette and samples every azimuth.
+  Two gates: armed only after `locate_wiggle_after_s` (2.0) with **no pose ever
+  read**, and disarmed for good by the first read — once poses arrive the panel
+  is not the problem and the retry is arguing about the MARGIN, where stillness
+  is the point. Measured over all **141** LOCATING episodes in `recordings/`,
+  every one with the cycle ON: the first pose was there on the FIRST tick,
+  141/141, latency 0.00 s; the episodes that do run to the 12 s timeout (p90
+  11.9 s) read a pose on ~356 of ~360 ticks and are margin refusals, not blind
+  ones. So it is off by construction on every recorded visit, which is why it
+  is NOT conditioned on `camera`. Relayed like everything else —
+  `ExecutorTick.wiggle` and `preflight.WIGGLE`, one `HeldKey` in `main()`.
+  **And a blind timeout with ONE candidate now drives it anyway**: the door
+  already named the interior, and the pose was only ever going to run FM-67's
+  sanity check, which cannot run on a read that does not exist — parking there
+  needs a human or a whole return-to-playground reset to arrive back at the
+  same door, while driving is bounded (the runner cannot plan blind either, so
+  it ACQUIREs with its own FM-3 wiggle, and a pose in the wrong zone is refused
+  by the planner). Several candidates and no pose still parks: there is
+  genuinely nothing to choose between them.
   **Which building this is comes from the toon's spawn point.** A playground
   door names its interior outright (`interior:` on the door node); an NPC
   building cannot, because a street's buildings share a handful of layouts
@@ -1934,7 +2054,32 @@ Perception → planning → keys, one tick at a time:
   `fisherman`, both `waypoint`, both approached at `STAND_ARRIVAL_RADIUS` 2.5
   because the UI only appears with the toon ON the boards. A playground missing
   either refuses **naming the label**, which is the honest failure until it is
-  graphed. The loop is closed by the BOOK, `count_known=False` exactly as a
+  graphed.
+  **Since 2026-08-08 the graph is only the FIRST answer** (docs/FISHING.md
+  "Where the pond lives"): the DNA names every pond in the game, so
+  `extract_world.extract_fishing` writes the boards and the fisherman into
+  `data/world/<key>.json` and `_fishing_nodes` falls back to them per END, with
+  `_FishingSpot` / `StandTarget` carrying a POINT where there is no node, the
+  same shape `_DoorCandidate` / `DoorTarget` gives a door. **The prop's own
+  origin IS the fished-from pose** — TTC's graphed `fishing-pod-1` is
+  (-77.5, 47.0), its `fishing_spot` prop (-77.52, 46.98), and FM-54 records a
+  live run fishing from exactly that for 948 then 7761 consecutive ticks — so
+  nothing had to be derived. **The graph WINS where it has an answer and that
+  is not a tie-break**: a door's two sources describe one doorway, but a pond's
+  describe different BOARDS, so preferring the extraction would silently move
+  the one pond that has been fished live; a destination carries a node OR a
+  point, never both. **`npc_fisherman_origin_0` exactly, never a prefix** —
+  Donald's Dock also ships `npc_fisherman_april_toons_origin`, a seasonal NPC —
+  and he is a bare `DCS` prop, which is why `ttr_dna.parse_scene` now carries
+  prop NAMES (`props` is a 5-tuple). None of it is routable yet: the candidate
+  list is still `PLAYGROUND_GRAPH_NAMES & available_graphs` and a leg needs a
+  graphs.json entry, so Toontown Central remains the only pond the bot can
+  reach and the other five are data waiting for transport.
+  **`HAZARD_PROPS` matches by PREFIX now, and the exact-match table was a live
+  bug**: a board's code carries the hood (`fishing_spot_BR`, `fishing_spot_DL`)
+  and four playgrounds add `fishing_spot_extra*`, so it knew one spelling of
+  six — **four unguarded boards were already in `data/world/donaldsdock.json`**.
+  The loop is closed by the BOOK, `count_known=False` exactly as a
   RECOVER hunt: still listed → back to the dock, gone → ack. One rule changed
   for it — a "not done yet" reading no longer spends a verify round for a
   countless hunt, because it is the expected answer every lap rather than a
@@ -2283,6 +2428,29 @@ Perception → planning → keys, one tick at a time:
   **cv is the default because Tk measured slower live**: 20 fps on a street vs
   30 with `--no-visualization` (2026-07-27). Nothing is drawn over the graph on
   either — `render(bot_status=None)`, readouts live in the panel column.
+  **The MAP column is the MODEL, and it is fitted to the zone** (2026-08-07, two
+  live reports: too zoomed in indoors, and stop drawing the hand graph). Both are
+  the same question — what is this column a picture of — so the viewport and the
+  drawing now answer it together: `_fitted_bounds` takes `region.bounds` whenever
+  `render` was handed a region and the graph's nodes only when it was not, and
+  `_draw_base` draws no graph nodes / edges / door squares / building captions
+  over a model map (the route polyline and the corridor rectangles go with them).
+  Fitting the hand graph is what caused the indoor zoom: an interior graph is
+  three hand-placed points inside a room ten times their spread, so `indoor1`'s
+  15x19 room ran off two edges of the panel; fitting the region gives 28.3
+  px/unit against a street's 0.7, and the caption and scale bar say which you are
+  looking at. **No units-per-pixel clamp** — a fit-to-bounds viewport is
+  scale-free and a clamp could only re-break one end of that range. `--nav graph`
+  and any zone with no extracted world still draw the graph, captioned as the
+  fallback, because the alternative is a blank map and because that IS what those
+  legs are driven on; `visualizer.graph` stays assigned and Graph Studio /
+  navigate_street / navigate_ttc pass no region and are unchanged. Measured
+  against HEAD in one process: per-tick 1.51 -> 1.50 ms (sillystreet), zone
+  change 10.75 -> 10.04, nothing regressed — the region blend is now over the
+  720 px map column rather than the whole 1840 px canvas, and every world-space
+  draw goes through that column as a numpy VIEW, so a toon standing outside the
+  fitted zone falls off the map instead of painting the panel beside it.
+  docs/DASHBOARD.md "The map column" has the table.
   docs/DASHBOARD.md has the `--idle --inject-task` two-stage confirm workflow.
   `tools/graph_studio.py` (docs/GRAPH_STUDIO.md); `tools/replay_recording.py`.
 - **Unattended runs go through `tools/run_bot_supervised.py`, not through
@@ -2450,12 +2618,14 @@ Next, in order:
    battle with a gag-shop detour, x-or-y blank on driving ticks **32.9% ->
    6.4%**, LOST-with-the-panel-on-screen **6.7% -> 3.0%**, and the cost never
    surfaced (26-30 fps, `bot` 6.8-10.3 ms — the shipped reader's own band).
-   The session also FOUND a bug, FM-79, which is now fixed and tested. What
-   the session did not cover is the list to work through before making it the
-   default: **fishing** (`--fishing-live`, where the panel is read from the
-   dock's low camera), **an interior other than `indoor1`**, a **second cog
-   defeat and the book VERIFY trip** (a TTR server outage ended the run first),
-   and any **playground** leg. Each is one injected task.
+   The session also FOUND a bug, FM-79, which is now fixed and tested. **It is
+   the DEFAULT as of that day** (`DEFAULT_COORD_PROFILE`, commit 34d0e1a), so
+   what follows is the list to WATCH on the next runs rather than a gate ahead
+   of the switch — and `--coord-detector shipped` is the one-flag way back if
+   any of them reads worse: **fishing** (`--fishing-live`, where the panel is
+   read from the dock's low camera), **an interior other than `indoor1`**, a
+   **second cog defeat and the book VERIFY trip** (a TTR server outage ended
+   the run first), and any **playground** leg. Each is one injected task.
 
 00. **The MAP TELEPORT is the escape the recovery stack does not have** (FM-66,
    2026-08-05). The toon reached **Goofy Speedway** and nothing in the bot

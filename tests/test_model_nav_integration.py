@@ -237,6 +237,77 @@ class DoorTargetTests(unittest.TestCase):
                          [t.building for t in state.threats])
 
 
+class StandTargetTests(unittest.TestCase):
+    """A fishing dock the hand graph never labelled, driven off the DNA.
+
+    :class:`DoorTargetTests` one door over, and the seams are the same ones:
+    the field plans to a point, everything that reaches for
+    ``graph.nodes[...]`` on the way does not.  What is different is the hazard
+    layer -- a dock is the one destination in the game that is also something
+    the router cuts out of the walkable mask.
+    """
+
+    def setUp(self):
+        if "ttc" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self.graph = load_graph(GRAPHS_JSON, "ttc")
+        self.region = load_region("ttc")
+        self.board = next(h for h in self.region.hazards if h.kind == "fishing")
+        self.target = nav_mission.StandTarget(
+            name="the fishing dock", node=None, point=self.board.center)
+
+    def _nav(self, mode="model", planners=None):
+        return nav_mission.NavigationResources(
+            graphs={"ttc": self.graph}, planners=planners or {},
+            targets=[self.target.resolve(self.graph)], mode=mode)
+
+    def test_a_graphed_dock_still_resolves_to_its_NODE(self):
+        """Toontown Central's pond is graphed and must not move."""
+        node = next(n for n, d in self.graph.nodes(data=True)
+                    if (d.get("label") or "").startswith("fishing"))
+        target = nav_mission.StandTarget(name="the fishing dock", node=node)
+        self.assertEqual(target.resolve(self.graph), node)
+
+    def test_it_resolves_to_itself_when_the_graph_has_no_such_node(self):
+        self.assertIs(self.target.resolve(self.graph), self.target)
+
+    def test_the_field_seeds_on_the_extracted_board(self):
+        nav = self._nav()
+        leg = SimpleNamespace(graph_name="ttc", arrival_radius=1.25)
+        self.assertEqual(nav_mission._target_point(nav, leg, 0, self.region),
+                         self.board.center)
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = (0.0, 0.0), 270.0
+        nav_mission.plan_leg(nav, leg, 0, drive, _controller(), log=lambda m: None)
+        self.assertIsInstance(drive.follower, FieldFollower)
+        self.assertIsNone(drive.plan_failure)
+
+    def test_the_leg_going_TO_a_dock_keeps_it_out_of_the_keepout(self):
+        """A dock is a hazard AND a target, and the whitelist is by POSITION.
+
+        Cutting it would delete the destination from the mask the field plans
+        on -- which is the same trick ``door_avoidance``'s ``target_door``
+        plays, one layer down.
+        """
+        nav = self._nav()
+        leg = SimpleNamespace(graph_name="ttc", arrival_radius=1.25)
+        hazards = nav_mission._hazard_points_for(
+            nav, leg, self.board.center, self.region)
+        self.assertNotIn((self.board.x, self.board.y, self.board.r), hazards)
+        self.assertTrue(hazards, "the other hazards should still be cut")
+
+    def test_graph_mode_refuses_it_by_name_instead_of_crashing(self):
+        nav = self._nav("graph", {"ttc": GraphPlanner(self.graph)})
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = (0.0, 0.0), 270.0
+        nav_mission.plan_leg(nav, SimpleNamespace(graph_name="ttc",
+                                                  arrival_radius=1.25),
+                             0, drive, _controller(), log=lambda m: None)
+        self.assertIsNotNone(drive.plan_failure)
+        self.assertIn("the fishing dock", drive.plan_failure.message)
+        self.assertIn("extracted world", drive.plan_failure.message)
+
+
 class SteeringSeamTests(unittest.TestCase):
     """What GapPlanner is handed, in each mode."""
 

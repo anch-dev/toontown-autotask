@@ -17,6 +17,7 @@ from ttbot.indoor.indoor_visit import (
     ESCALATE,
     LEAVE,
     WAIT,
+    WIGGLE,
     IndoorVisit,
     NpcInteractionWatcher,
     match_interior,
@@ -252,6 +253,50 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual(drive.actions.count(CAMERA_OUT), 1)
 
 
+class NoTabTests(unittest.TestCase):
+    """``camera=False`` (the run's ``--no-tab``): neither end presses Tab.
+
+    The camera cycle is 5 in and 3 out, so the only way to get it wrong is to
+    walk half of it -- which is what a flag honoured at one end and not the
+    other would do.  These tests pin BOTH ends and the debt in between.
+    """
+
+    def test_the_visit_never_asks_for_the_camera(self) -> None:
+        drive = _visit(camera=False)
+        self.assertEqual(drive.enter(), WAIT)
+        self.assertEqual(drive.locate((0.3, -1.6)), APPROACH)
+        self.assertEqual(drive.visit.interior, "gagshop")
+        drive.tick(9.0, mission_done=True)
+        self.assertEqual(drive.talk(), LEAVE)
+        self.assertEqual(drive.walk_out(), DONE)
+        self.assertEqual(drive.actions, [APPROACH, LEAVE, DONE, DONE])
+        self.assertNotIn(CAMERA_IN, drive.actions)
+        self.assertNotIn(CAMERA_OUT, drive.actions)
+
+    def test_nothing_pressed_is_nothing_owed(self) -> None:
+        """The reset teardown reads ``camera_owed`` to pay the 3 back."""
+        drive = _visit(camera=False)
+        self.assertFalse(drive.visit.camera_owed)
+        drive.enter()
+        self.assertFalse(drive.visit.camera_owed)   # a real visit owes 3 here
+        drive.locate((0.3, -1.6))
+        self.assertFalse(drive.visit.camera_owed)
+
+    def test_the_loading_screen_is_still_waited_out(self) -> None:
+        """The settle is not about the keys -- LOCATING trusts the first pose
+        it reads, and a pose read mid-load is not one."""
+        drive = _visit(camera=False, candidates=LAYOUTS)
+        drive.tick(0.0, ready=False, black=True)
+        drive.tick(1.0, position=LAYOUTS["indoor2"])
+        self.assertIsNone(drive.visit.interior)
+        self.assertEqual(drive.actions, [])
+
+    def test_the_dashboard_does_not_claim_a_camera_change(self) -> None:
+        drive = _visit(camera=False)
+        drive.enter()
+        self.assertEqual(drive.visit.phase, indoor_visit.LOCATING)
+
+
 class InteriorChoiceTests(unittest.TestCase):
     """An NPC building is identified from the first pose after the camera."""
 
@@ -340,14 +385,21 @@ class InteriorChoiceTests(unittest.TestCase):
         self.assertEqual(drive.actions, [CAMERA_IN, CAMERA_OUT, DONE])
 
     def test_a_panel_that_never_reads_gives_up_and_parks(self) -> None:
+        """With several candidates there is nothing to guess at, so it parks.
+
+        It turns on the way (see :class:`LocatingWiggleTests`) -- the park is
+        what happens when even that does not bring the panel back.
+        """
         drive = _visit(LAYOUTS, locate_timeout_s=8.0)
         drive.enter()
         drive.tick(3.0)
         for now in (4.0, 8.0, 10.0):
-            self.assertEqual(drive.tick(now, ready=False), WAIT)
+            self.assertIn(drive.tick(now, ready=False), (WAIT, WIGGLE))
         self.assertEqual(drive.tick(12.0, ready=False), WAIT)
         self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+        self.assertIsNone(drive.visit.interior)
         self.assertIn("never came back", drive.visit.reason)
+        self.assertIn("even after turning", drive.visit.reason)
 
     def test_a_parked_visit_never_reports_a_conversation(self) -> None:
         """With no interior there is no walk-out to trigger, so the panel
@@ -358,6 +410,151 @@ class InteriorChoiceTests(unittest.TestCase):
         for now, ready in ((12.0, False), (13.0, False), (14.0, False),
                            (16.0, True), (18.0, True), (20.0, True)):
             self.assertEqual(drive.tick(now, ready=ready), WAIT)
+
+
+class LocatingWiggleTests(unittest.TestCase):
+    """A blind panel in LOCATING is answered by TURNING, not by waiting.
+
+    Live 2026-08-08, ``--no-tab``: the toon walked into Toon HQ and never moved
+    again.  LOCATING parks with the controls off and waits for a pose, and with
+    the Tab presses gone there was nothing left that could make the panel
+    readable -- so it waited out ``locate_timeout_s`` and parked.
+
+    The turn is a rotation and never a step, which is what keeps
+    :func:`match_interior`'s premise (*the pose IS the spawn*) intact and what
+    makes it impossible for this to reverse the toon through the entry door.
+    These tests pin both halves.
+    """
+
+    def _blind(self, candidates=LAYOUTS, **kwargs):
+        """Enter, then tick with the panel dead; returns the driver."""
+        drive = _visit(candidates, camera=False, **kwargs)
+        drive.enter()
+        drive.tick(3.0, ready=False)          # -> LOCATING at t=3.0
+        return drive
+
+    def _blind_actions(self, drive, until=14.0, step=0.1, t0=3.1):
+        now = t0
+        seen = []
+        while now <= until:
+            seen.append(drive.tick(now, ready=False))
+            now += step
+        return seen
+
+    def test_a_dead_panel_makes_the_toon_turn_on_the_spot(self) -> None:
+        drive = self._blind()
+        # Nothing at all for the first `locate_wiggle_after_s`: the measured
+        # latency to the first pose is 0.00s on 141 of 141 recorded episodes,
+        # so two seconds of silence is the evidence, not a budget.
+        # LOCATING starts at t=2.5 here (camera=False walks straight through
+        # the CAMERA phase), so the turn is armed at 4.5.
+        for now in (3.1, 4.0, 4.4):
+            self.assertEqual(drive.tick(now, ready=False), WAIT)
+        self.assertFalse(drive.visit.locate_wiggled)
+        seen = self._blind_actions(drive, until=10.0, t0=5.05)
+        self.assertIn(WIGGLE, seen)
+        # ...and it PULSES. A key held flat out would spin the toon through
+        # every azimuth with never a still frame for the reader to work on.
+        self.assertIn(WAIT, seen)
+        self.assertTrue(drive.visit.locate_wiggled)
+
+    def test_the_turn_never_moves_the_toon_so_the_spawn_still_places_it(self):
+        """The crux. A forward pulse of the runner's own 0.4s at 20.5 units/s
+        is 8.2 units, which is past ``spawn_margin`` and most of
+        ``max_spawn_distance``: it would not delay the identification, it would
+        corrupt it. A rotation moves nothing, so the pose that finally arrives
+        is still the spawn and still names the right layout."""
+        drive = self._blind()
+        self._blind_actions(drive, until=9.0, t0=3.1)
+        self.assertTrue(drive.visit.locate_wiggled)
+        self.assertEqual(
+            drive.tick(9.1, position=LAYOUTS["indoor2"]), APPROACH
+        )
+        self.assertEqual(drive.visit.interior, "indoor2")
+
+    def test_the_first_pose_disarms_it_for_good(self) -> None:
+        """Once poses arrive the panel is not what is wrong."""
+        drive = self._blind()
+        drive.tick(3.5, position=LAYOUTS["indoor1"])   # -> APPROACH
+        self.assertEqual(drive.visit.reads, 1)
+        self.assertNotIn(WIGGLE, drive.actions)
+
+    def test_it_never_fires_while_the_margin_is_being_retried(self) -> None:
+        """An ambiguous pose is a question about CONFIDENCE, not the camera --
+        and LOCATING's retry is the one loop whose whole premise is that the
+        toon is standing still. This is the 12s timeout the recordings
+        actually show (p90 11.9s, a pose on ~356 of ~360 ticks)."""
+        drive = _visit(LAYOUTS, locate_timeout_s=8.0)
+        drive.enter()
+        nearly = (LAYOUTS["indoor1"][0] - 0.4, LAYOUTS["indoor1"][1] + 1.5)
+        drive.locate(nearly)
+        now = 4.0
+        while now <= 10.9:
+            self.assertEqual(drive.tick(now, position=nearly), WAIT)
+            now += 0.1
+        self.assertNotIn(WIGGLE, drive.actions)
+        self.assertFalse(drive.visit.locate_wiggled)
+        self.assertEqual(drive.tick(11.0, position=nearly), APPROACH)
+
+    def test_turning_it_off_is_the_old_behaviour_exactly(self) -> None:
+        drive = self._blind(locate_wiggle_after_s=None, locate_timeout_s=8.0)
+        for action in self._blind_actions(drive, until=10.9):
+            self.assertEqual(action, WAIT)
+        self.assertFalse(drive.visit.locate_wiggled)
+        self.assertEqual(drive.tick(11.0, ready=False), WAIT)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+        self.assertIn("never came back", drive.visit.reason)
+        # ...and with the turn switched off the reason must not claim one.
+        self.assertNotIn("turning", drive.visit.reason)
+
+    def test_the_dashboard_says_why_the_toon_is_spinning(self) -> None:
+        """A bot turning circles on a doormat with no explanation reads as a
+        bug -- and this machine's give-up routes are silent by design."""
+        drive = self._blind()
+        self.assertNotIn("turning", drive.visit.describe())
+        self._blind_actions(drive, until=8.0, t0=5.05)
+        self.assertIn("turning", drive.visit.describe())
+
+    def test_a_named_door_is_driven_even_if_the_panel_never_returns(self):
+        """One candidate is a door that already answered the question.
+
+        The pose was only ever going to run FM-67's sanity check, which cannot
+        run on a read that does not exist -- so parking there needs a human,
+        or costs a whole return-to-playground reset to arrive back at this same
+        door.
+        """
+        drive = self._blind(SHOP, locate_timeout_s=8.0)
+        seen = self._blind_actions(drive, until=10.9)
+        self.assertIn(WIGGLE, seen)          # tried the cheap answer first...
+        self.assertIn(APPROACH, seen)        # ...then drove it anyway
+        self.assertEqual(drive.visit.interior, "gagshop")
+        self.assertIn("never came back", drive.visit.reason)
+        self.assertIn("check me", drive.visit.reason)
+
+    def test_several_candidates_and_no_pose_still_parks(self) -> None:
+        """Nothing to choose between them, so guessing is a different room."""
+        drive = self._blind(LAYOUTS, locate_timeout_s=8.0)
+        self._blind_actions(drive, until=10.9)
+        self.assertEqual(drive.tick(11.0, ready=False), WAIT)
+        self.assertEqual(drive.visit.phase, indoor_visit.AT_NPC)
+        self.assertIsNone(drive.visit.interior)
+
+    def test_a_tabbed_visit_gets_it_too(self) -> None:
+        """Not conditioned on ``camera``: the camera cycle only makes a blind
+        panel less likely, and a tabbed visit that goes blind anyway is one a
+        turn can only help."""
+        drive = _visit(LAYOUTS, camera=True)
+        self.assertEqual(drive.enter(), CAMERA_IN)
+        drive.tick(3.0, ready=False)
+        self.assertIn(WIGGLE, self._blind_actions(drive, until=9.0, t0=5.05))
+
+    def test_the_walk_out_still_beats_it(self) -> None:
+        """The user's own exit ends the visit from any phase, turn or no."""
+        drive = self._blind()
+        self._blind_actions(drive, until=8.0, t0=5.05)
+        self.assertEqual(drive.tick(9.0, ready=False, black=True), WAIT)
+        drive.tick(10.0, ready=False)
+        self.assertEqual(drive.tick(11.5), DONE)   # camera=False owes no taps
 
 
 class GiveUpEscalationTests(unittest.TestCase):

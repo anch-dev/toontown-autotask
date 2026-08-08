@@ -108,6 +108,12 @@ class Door:
     sign: str = ""
     interior_zone: int | None = None
     npcs: tuple[str, ...] = ()
+    # Which interior LAYOUT is behind this door (``indoor0``/``indoor1``/
+    # ``indoor2``), derived offline from the interior zone --
+    # ``tools/extract_world.interior_shell_for_zone``.  This is the answer
+    # ``indoor_visit.match_interior`` otherwise spends the toon's first indoor
+    # pose working out, and it is available before the toon has moved.
+    interior_shell: str | None = None
 
     @property
     def position(self) -> Point:
@@ -164,6 +170,11 @@ class WalkableRegion:
         self.labels = dict(labels or {})
 
         x0, y0, x1, y1 = bounds
+        # Kept (it used to be consumed and dropped) because "how big is this
+        # zone" is a question with consumers outside the raster: the dashboard
+        # fits its map column to it, and a 20-unit room and a 700-unit street
+        # cannot share one viewport rule.
+        self.bounds = (float(x0), float(y0), float(x1), float(y1))
         self.origin = (x0 - PAD_CELLS * self.cell, y0 - PAD_CELLS * self.cell)
         width = int(math.ceil((x1 - x0) / self.cell)) + 2 * PAD_CELLS
         height = int(math.ceil((y1 - y0) / self.cell)) + 2 * PAD_CELLS
@@ -211,7 +222,8 @@ class WalkableRegion:
                       building_type=d.get("building_type", ""),
                       sign=d.get("sign", ""),
                       interior_zone=d.get("interior_zone"),
-                      npcs=tuple(d.get("npcs", ())))
+                      npcs=tuple(d.get("npcs", ())),
+                      interior_shell=d.get("interior_shell"))
                  for d in data.get("doors", ())]
         tunnels = [Tunnel(label=t.get("label"), dest_hood=t.get("dest_hood", ""),
                           dest_zone=t.get("dest_zone", -1), x=t["x"], y=t["y"],

@@ -80,11 +80,10 @@ again, flipping the default is a one-line change.
   **The first column shows which navigator is driving** (2026-08-06). On a
   model-planned leg the corridor shading is replaced by the zone's real walkable
   region, with the doors and tunnels marked and the field's traced line through
-  it, captioned `MODEL NAV - walkable region`; the region layer is cached on the
-  region OBJECT (identity), since it never changes within a zone, so only the
-  traced line is redrawn per tick. A graph-planned leg — an interior, a tunnel
-  mouth, an unextracted zone, or all of `--nav graph` — looks exactly as it
-  always did. docs/NAVIGATION.md.
+  it; the region layer is cached on the region OBJECT (identity), since it never
+  changes within a zone, so only the traced line is redrawn per tick.
+  docs/NAVIGATION.md. **And on such a leg the hand graph is not drawn at all**
+  (2026-08-07) — see "The map column" below.
 - **Control panel** (right, `PANEL_WIDTH` = 360 px) — INIT, the task list, the
   readout rows, the message line and START/STOP. On the `cv` backend this is a
   drawn column `np.empty`-allocated once and written in place; the render is
@@ -378,6 +377,81 @@ A run that drops below the floor mid-drive shows `HEALING - WAITING FOR LAFF`
 in the state row and stands still until the number comes back; it resumes the
 leg on its own, no button.
 
+## The map column: the model, fitted to the zone
+
+**2026-08-07, on two live reports: "the dashboard shows the model wayy too
+zoomed in indoors" and "I don't want to see the old hand graph style any more."**
+Both are one question — *what is this column a picture OF* — and the answer is
+now the same for the viewport and for the drawing: **the model, where there is
+one.**
+
+**The viewport fits WHAT IS DRAWN.** It used to fit the hand graph's NODES,
+which was right only while the hand graph was the picture. Indoors it is wrong
+twice over: an interior graph is three hand-placed points (doormat, NPC, spawn)
+whose bounding box is a fraction of the room the model actually draws, so
+`indoor1`'s 15 x 19 room was fitted to a ~5 x 12 node spread and ran off the
+right and bottom edges of the panel. So `_fitted_bounds` returns
+`region.bounds` whenever a region was handed to `render`, and the graph's nodes
+only when none was. The zone is then **centred** in the column (the fitted box
+is widened out to the panel's aspect, so `Viewport` keeps its four fields and
+Graph Studio's `transform`/`inverse` are untouched), with `VIEW_PAD_FRACTION`
+4% of slack — a door-crossing frame indoors reads up to 8 units outside the
+room, and the toon dot is the one thing on this map that must never be
+off-panel.
+
+There is deliberately **no minimum or maximum world-units-per-pixel**. A
+fit-to-bounds viewport is scale-free by construction: whatever the zone
+measures, the whole of it lands in the column — 0.7 px/unit for Punchline
+Place's 792 x 326 units, 28.3 for `indoor1`. A clamp could only re-break one
+end of that range (a floor re-clips a street, a ceiling shrinks a room into a
+corner), and everything drawn on top — the toon dot, its heading arrow, the
+label text — is sized in PIXELS already. What replaces a clamp is saying the
+number out loud: the caption reads `MODEL NAV - indoor1 (interior) 15 x 19
+units 28.3 px/unit` and there is a scale bar bottom-left.
+
+**The hand graph is not drawn over the model.** `graphs.json` nodes, edges,
+door squares, tunnel triangles, avoid crosses and building captions are a
+second, older opinion about the same street: they disagree with the extracted
+world by up to 7 units where both know a door (CLAUDE.md, door names), Silly
+Street's 43 building captions cover the region the map exists to show, and no
+part of it is what the leg is being driven on. Corridor rectangles and junction
+squares go with them — a model leg has no `Route`, so `_draw_route_areas` was
+already unreachable there, and the graph route polyline is now suppressed
+explicitly as well.
+
+`visualizer.graph` **stays**, and `apply_mission` / `sync_dashboard_graph` keep
+assigning it: it is still the fallback map, still what Graph Studio edits, and
+still what the editor hit-tests. Only the drawing stopped.
+
+**What a leg with no model shows.** Not a blank map — the hand graph, exactly as
+it always looked, captioned `HAND GRAPH (graphs.json) - no model region for this
+leg`. That covers all three cases where the graph IS the thing being driven or
+edited: `--nav graph`, a zone `tools/extract_world` has never covered (the
+per-leg fallback, e.g. a tunnel mouth), and Graph Studio / `navigate_street` /
+`navigate_ttc`, which pass no region at all and are therefore unchanged.
+
+**Cost.** The map column is drawn from a layer cached on the region object's
+identity, and the switch between the two maps rides the same edge: `_use_region`
+compares identity, and on a change re-fits the viewport, rebuilds the base and
+drops the layer — once per zone, never on an ordinary tick. Measured against
+HEAD in one process over 40 renders each (`build/bench_render.py`), median
+milliseconds per `render()`:
+
+| zone | per tick, before | after | zone change, before | after |
+|---|---|---|---|---|
+| sillystreet | 1.51 | 1.50 | 10.75 | 10.04 |
+| ttc | 1.55 | 1.42 | 8.98 | 8.25 |
+| indoor1 | 1.08 | 1.08 | 3.76 | 3.76 |
+| toonhq | 1.11 | 1.13 | 3.74 | 3.74 |
+
+Nothing regressed, and the region blend is now over the map column instead of
+the whole 1840 px canvas, which is where the zone-change saving comes from.
+
+**Everything world-space is drawn through a VIEW of the column**
+(`_map_column`, an `image[:, :graph_width]` slice — cv2 clips to it and writes
+through). A toon can legitimately stand outside the fitted zone, and its dot
+would otherwise be painted across the coordinate-detector panel beside the map.
+
 ## Graph follows CurrentArea (not the active leg)
 
 The left graph column tracks **where the toon IS** — the runner's ground-truth
@@ -429,6 +503,12 @@ Add `--inject-task <file.json>` to have JSON tasks join the list,
 first START shop first whatever the bag says. Add `--dashboard-backend tk` to run
 the same workflow on the Tk shell (slower live — see "Two shells").
 
+**`--restock-gags` is applied HERE, by the START gate** (`preflight.evaluate`
+via `request_start`), which is why a run that never presses START — with
+`--task-mission`, or with no dashboard at all — cannot honour it. Those two
+now say so on the first line of the run rather than driving straight past the
+shop.
+
 ## `--auto` — the same workflow with nobody at the buttons
 
 ```
@@ -443,10 +523,22 @@ one, forever. It is `ttbot/mission/auto_pilot.py` deciding and the four closures
 you would have read still appears on the panel.
 
 Three flags turn it off, because each is a way of saying you have other plans
-for the run: `--idle` (you want the buttons), `--inject-task` (you brought your
-own task), `--mission <name>` (you want that street loop driven). `--auto`
-forces it on anyway, `--no-auto` forces it off. It needs the dashboard, so
-`--auto --no-visualization` is refused rather than silently never surveying.
+for the run: `--idle` (you want the buttons), `--mission <name>` (you want that
+street loop driven), `--task-mission` (the executor starts the injected task
+itself, so there is no hand-off to make). `--auto` forces it on anyway,
+`--no-auto` forces it off. It needs the dashboard, so `--auto
+--no-visualization` is refused rather than silently never surveying.
+
+**`--inject-task` is not an opt-out and used to be** (2026-08-07). Turning auto
+off never turned the PLACEHOLDER MISSION off, and the injected provider is
+polled in `IDLE` only, so `--inject-task <file>` on its own drove
+`loopylane-danger-loop` from tick zero and never once asked for the card —
+the flag did nothing at all unless `--auto` was spelled out beside it. Auto
+already picks an injected card ahead of the book's
+(`auto_pilot.is_injected`), machinery that could only ever run when both flags
+were given. So an injected run now parks in `IDLE` and drives its own card,
+and the two-stage confirm above is `--idle --inject-task` (or `--no-auto`),
+which is what the workflow section documents anyway.
 
 What each step of a lap actually is:
 

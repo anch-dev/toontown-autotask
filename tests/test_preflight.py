@@ -440,6 +440,28 @@ class RestockTripTests(unittest.TestCase):
                          preflight.APPROACH)
         self.assertEqual(drive.trip.indoor.npc_retries, 1)
 
+    def test_a_shop_with_no_coordinates_turns_on_the_spot(self):
+        """The trip relays :data:`indoor_visit.WIGGLE` like every other action.
+
+        A gag shop is a zone entry like any other, so `--no-tab` leaves it with
+        exactly the same problem a task visit has: LOCATING parked with the
+        controls off and an F1 panel that will not read.  The turn moves the
+        toon nowhere, so the counter's own spawn match is untouched.
+        """
+        drive = _Trip(camera=False)
+        drive.enter()                      # -> LOCATING at t=2.5
+        for now in (3.0, 4.0, 4.4):
+            self.assertEqual(drive.tick(now, ready=False), preflight.CONTINUE)
+        seen = [drive.tick(4.5 + 0.1 * n, ready=False) for n in range(40)]
+        self.assertIn(preflight.WIGGLE, seen)
+        self.assertIn(preflight.CONTINUE, seen)      # pulsed, not held flat
+        self.assertTrue(drive.trip.indoor.locate_wiggled)
+        self.assertIn("turning", drive.trip.describe_inside())
+        # The pose that eventually arrives is still the doormat.
+        self.assertEqual(drive.tick(9.0, position=(0.3, -1.58)),
+                         preflight.APPROACH)
+        self.assertEqual(drive.trip.interior, "gagshop")
+
     def test_the_watchers_keep_running_while_the_bot_drives(self):
         """Out here the runner is ACQUIRING/DRIVING, not DONE.
 

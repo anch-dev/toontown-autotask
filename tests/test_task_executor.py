@@ -2089,6 +2089,32 @@ class IndoorRecoveryTests(IndoorVisitTests):
         ex.pre_update((0.0, 0.0))
         return runner, provider, ex, visit
 
+    def test_a_blind_panel_indoors_is_relayed_as_a_TURN(self):
+        """`--no-tab` live 2026-08-08: the toon walked into Toon HQ and stood
+        there. LOCATING parks with the controls off, so the only thing that can
+        make an unreadable F1 panel readable is the toon turning -- and the key
+        goes out through `street_runtime.HeldKey`, beside the reverse and for
+        the same reason the camera tap does: `controls_enabled` is off here."""
+        runner, _, ex, _ = self._recoverable_visit()
+        self._enter(ex)                       # -> the camera tap, at t=2.5
+        # LOCATING starts on the next tick, so the turn is armed at t=5.0.
+        for now in (3.0, 4.0, 4.9):
+            self.assertFalse(self._tick(ex, now, ready=False).wiggle)
+        seen = [self._tick(ex, 5.0 + 0.1 * n, ready=False).wiggle
+                for n in range(35)]
+        self.assertIn(True, seen)             # turning...
+        self.assertIn(False, seen)            # ...and pulsing, not spinning
+        turning = self._tick(ex, 8.7, ready=False)
+        self.assertTrue(turning.wiggle)
+        self.assertTrue(turning.handled)
+        self.assertFalse(turning.controls_enabled)   # not driving
+        self.assertFalse(turning.back_up)            # and not reversing
+        self.assertEqual(len(runner.reset_requests), 0)
+        # The pose that finally arrives is still the spawn -- a turn moves the
+        # toon nowhere -- so the visit places the interior and drives on.
+        self._tick(ex, 9.5, position=(-4.5, -16.7))
+        self.assertEqual(ex._indoor.phase, indoor_visit.APPROACHING)
+
     def test_a_silent_npc_is_bumped_before_the_reset(self):
         """The cheap answer first: reverse out of the NPC and walk back in.
 
@@ -2381,3 +2407,124 @@ class WrongDoorVisitTests(IndoorVisitTests):
         machine = ex._indoor
         self._tick(ex, 1.0, state="RECOVER DOOR", ready=False, black=True)
         self.assertIs(ex._indoor, machine)
+
+    def test_it_waits_for_the_book_to_say_this_is_a_door(self):
+        # A BLACK SCREEN IS A DOOR AND A TUNNEL ALIKE, and a tunnel leads to
+        # another zone -- no building to visit, no doormat to walk back out of.
+        # The door recovery reads the map page to tell them apart, so the
+        # takeover waits for its verdict instead of firing on the entry edge.
+        verdict = {"ready": False}
+        _, _, ex, _, _ = self._wrong_door(
+            wrong_door_ready=lambda: verdict["ready"])
+        self.assertEqual(ex.phase, ex.RUN, "took over before the book ruled")
+        self.assertIsNone(ex._indoor)
+        verdict["ready"] = True
+        self._tick(ex, 1.0, state="RECOVER DOOR", ready=False, black=True)
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self.assertTrue(ex._wrong_door_visit)
+
+    def test_a_tunnel_is_never_taken_over(self):
+        # The verdict never turns True, so the visit never starts: the door
+        # handler resolves that episode itself by telling the runner where the
+        # toon actually is.
+        _, _, ex, _, _ = self._wrong_door(wrong_door_ready=lambda: False)
+        for i, t in enumerate((1.0, 2.0, 5.0, 30.0)):
+            self._tick(ex, t, state="RECOVER DOOR", ready=False, black=True)
+        self.assertEqual(ex.phase, ex.RUN)
+        self.assertIsNone(ex._indoor)
+
+    def test_a_later_episode_gets_its_own_takeover(self):
+        # The old entry edge was `_prev_state != RECOVER_DOOR`; the latch that
+        # replaced it has to clear when the state leaves, or the second wrong
+        # door of a run would never be taken over.
+        _, _, ex, _, _ = self._wrong_door()
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self.assertTrue(ex._wrong_door_taken)
+        self._tick(ex, 30.0, state="DRIVING")
+        self.assertFalse(ex._wrong_door_taken)
+
+    def test_an_unwired_verdict_is_permissive(self):
+        # No verdict channel means no reason to wait -- the behaviour before
+        # the book was asked at all.
+        _, _, ex, _, _ = self._wrong_door(wrong_door_ready=None)
+        self.assertEqual(ex.phase, ex.INSIDE)
+
+
+class VisitEnteredTheWrongDoorTests(IndoorVisitTests):
+    """A VISIT that crossed at a door the task did not name.
+
+    Its door leg is DRIVE-THROUGH, so `WrongInteriorDetector` exempts the black
+    screen by construction -- the intended entry and a neighbour's door look
+    identical to it, and identical again indoors, where the shared layout puts
+    the toon on the same spawn. The only place they differ is which door the
+    toon was standing at when it crossed.
+    """
+
+    # The extracted APPROACH point of the door the task named, which is what a
+    # real resolve carries alongside (or instead of) the graph node -- Toon HQ
+    # has both, the Toontown Library only this.
+    DOOR_POINT = (60.69, -29.18)
+
+    def _visit_through_a_door(self, door_check, position=(1.0, 1.0)):
+        dest = _hq_dest()
+        dest.door_point = self.DOOR_POINT
+        runner, provider, ex, task = self._visit(dest=dest,
+                                                 door_check=door_check)
+        # Driving the street leg with the pose readable, then the door leg
+        # reaches DONE on the blackout's first frame -- coordinates lost.
+        self._tick(ex, 0.0, state="DRIVING", position=position)
+        self._tick(ex, 0.5, state="DONE", ready=False, black=True)
+        return runner, provider, ex, task
+
+    def test_a_visit_at_the_wrong_door_is_a_mistake_not_a_visit(self):
+        _, _, ex, _ = self._visit_through_a_door(
+            lambda pos, target: "the toon crossed at 'd7', not 'd3'")
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self.assertTrue(ex._wrong_door_visit,
+                        "a neighbour's door was taken for the task's building")
+
+    def test_a_visit_at_the_right_door_is_untouched(self):
+        _, _, ex, _ = self._visit_through_a_door(lambda pos, target: None)
+        self.assertEqual(ex.phase, ex.INSIDE)
+        self.assertFalse(ex._wrong_door_visit)
+
+    def test_the_pose_asked_about_is_the_one_before_the_blackout(self):
+        # The blackout loses the coordinates, so by the time the mission
+        # reports DONE the last outdoor pose is the only honest answer to
+        # "which door was that".
+        seen = []
+        self._visit_through_a_door(
+            lambda pos, target: seen.append(pos) or None,
+            position=(123.0, 45.0))
+        self.assertEqual(seen, [(123.0, 45.0)])
+
+    def test_every_kind_of_not_knowing_lets_the_visit_proceed(self):
+        def boom(pos, target):
+            raise RuntimeError("no graph")
+
+        for label, check in (("unwired", None), ("raises", boom),
+                             ("empty reason", lambda p, t: "")):
+            with self.subTest(label):
+                _, _, ex, _ = self._visit_through_a_door(check)
+                self.assertFalse(ex._wrong_door_visit)
+
+    def test_with_no_pose_before_the_blackout_the_visit_proceeds(self):
+        # Nothing to ask about: refusing here would turn every visit whose
+        # street pose was lost into a walk in and straight back out.
+        dest = _hq_dest()
+        dest.door_point = self.DOOR_POINT
+        runner, provider, ex, task = self._visit(
+            dest=dest, door_check=lambda pos, target: "would have accused")
+        self._tick(ex, 0.5, state="DONE", ready=False, black=True)
+        self.assertFalse(ex._wrong_door_visit)
+
+    def test_a_door_the_extracted_world_never_recorded_is_not_judged(self):
+        # No approach point means no entry in the table this is asked
+        # against, so there is nothing to compare -- and silence, not a
+        # refusal, is the answer to not knowing.
+        runner, provider, ex, task = self._visit(
+            door_check=lambda pos, target: "would have accused")
+        self.assertIsNone(ex.plan.door_point)
+        self._tick(ex, 0.0, state="DRIVING", position=(1.0, 1.0))
+        self._tick(ex, 0.5, state="DONE", ready=False, black=True)
+        self.assertFalse(ex._wrong_door_visit)

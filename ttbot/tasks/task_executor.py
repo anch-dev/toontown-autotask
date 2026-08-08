@@ -250,6 +250,14 @@ class ExecutorTick:
     :class:`street_runtime.HeldKey` rather than the KeyController for exactly
     the reason the camera tap does.
 
+    ``wiggle`` is its sibling and asks for the TURN key on the same terms --
+    LOCATING has never read a pose, so the toon rotates on the spot to shake
+    the F1 bubble back into the OCR's ROI (:data:`indoor_visit.WIGGLE`).  A
+    separate flag rather than a direction on ``back_up`` because the two are
+    different keys with different bounds, and because a turn moves the toon
+    nowhere, which is the only reason it is allowed to run during LOCATING at
+    all.
+
     ``ui_point2`` and ``ui_label`` are additive, for the one action that is not
     a click: a cast is a DRAG, so it needs a release point as well as a press
     point (:data:`fishing_session.CAST`).  Two nullable fields rather than a
@@ -268,6 +276,7 @@ class ExecutorTick:
     ui_point2: Optional[tuple[int, int]] = None
     ui_label: str = ""
     back_up: bool = False
+    wiggle: bool = False
 
 
 def _xy(position: Any) -> Optional[tuple]:
@@ -352,9 +361,12 @@ class TaskExecutor:
         read_ui: Optional[Callable[[Optional[str]], Any]] = None,
         indoor_give_up_s: Optional[float] = indoor_visit.DEFAULT_GIVE_UP_S,
         indoor_npc_retries: int = indoor_visit.DEFAULT_MAX_NPC_RETRIES,
+        indoor_camera: bool = True,
         scripted_visit_dwell_s: Optional[float] = None,
         wrong_door_dwell_s: Optional[float] = None,
         wrong_door_interiors: Optional[Callable[[str], Any]] = None,
+        wrong_door_ready: Optional[Callable[[], bool]] = None,
+        door_check: Optional[Callable[[Any, Any], Optional[str]]] = None,
         read_fishing: Optional[Callable[[], Any]] = None,
         max_fishing_rounds: int = 12,
         log: Callable[..., None] = print,
@@ -407,6 +419,13 @@ class TaskExecutor:
         # another toon, and a bump costs seconds where the escalation costs a
         # reset and the walk back. 0 restores the old park-and-wait.
         self.indoor_npc_retries = indoor_npc_retries
+        # Does a building visit press Tab at all (the run's ``--no-tab``)?
+        # Handed to `indoor_visit.IndoorVisit`, which turns off both ends of
+        # the cycle together -- including `camera_owed`, so the reset teardown
+        # below (`_camera_owed` / `_camera_restore_tap`) has nothing to pay
+        # back either. False loses the indoor angle the F1 panel reads best
+        # from, which is LOCATING's evidence.
+        self.indoor_camera = indoor_camera
         # Set (to a dwell in seconds) only for INJECTED tasks: see
         # ``indoor_visit.IndoorVisit.auto_leave_s``.  A scripted VISIT has no
         # NPC dialogue to wait for -- the game never gave the toon this task --
@@ -429,6 +448,21 @@ class TaskExecutor:
         # every unnamed drivable interior, which is what `match_interior`
         # is built to choose between.
         self.wrong_door_interiors = wrong_door_interiors
+        # ``() -> bool``: has the door recovery confirmed this really is a DOOR
+        # (as opposed to a tunnel into another zone)?  None = no verdict
+        # available = permissive, which is the behaviour before the book was
+        # asked at all.
+        self.wrong_door_ready = wrong_door_ready
+        # ``(position, target_door_node) -> reason | None``: did the toon cross
+        # at a DIFFERENT door?  (``task_missions.wrong_door_reason``, wired with
+        # the current street's door table.)  Injected because this module is
+        # deliberately graph-free; None disables the check entirely.
+        self.door_check = door_check
+        self._last_outdoor_position = None
+        # Has this RECOVER_DOOR episode already been taken over?  Replaces the
+        # old ``_prev_state`` entry edge: the takeover now waits for a verdict,
+        # so it can no longer be tied to the tick the state changed on.
+        self._wrong_door_taken = False
         # Is the running `_indoor` machine a wrong-door walk-out rather
         # than the task's own visit? Its DONE must RESUME the leg, never
         # ack the task: the toon has not been where the task wanted it.
@@ -503,6 +537,10 @@ class TaskExecutor:
         # its action on every tick of the reverse, and the log line belongs on
         # the rising edge.
         self._npc_backing_off = False
+        # ...and the same for the LOCATING turn (indoor_visit.WIGGLE), which
+        # pulses on and off, so an un-edged log line would print several times
+        # a second for as long as the panel stays blind.
+        self._locating_wiggling = False
         # The indoor camera debt. A visit switches to the indoor camera
         # (Tab x5) and pays it back (Tab x3, completing the 8-cycle) on the
         # door crossing out -- but a RESET teleports the toon out without ever
@@ -824,6 +862,13 @@ class TaskExecutor:
     ) -> ExecutorTick:
         if position is not None:
             self._last_position = position
+            if not getattr(snapshot, "black_screen", False):
+                # WHERE THE TOON WAS WHEN IT CROSSED THE THRESHOLD. Kept apart
+                # from `_last_position` because a door blackout loses the
+                # coordinates, so by the time the mission reports DONE the only
+                # honest answer to "which door was that" is the last pose read
+                # while the street was still on screen.
+                self._last_outdoor_position = position
         now = getattr(snapshot, "now", None)
         if now is not None:
             self._now = now
@@ -847,6 +892,12 @@ class TaskExecutor:
             tick = self._step_verify(directive, snapshot, position)
         else:
             tick = self._step_run(directive, snapshot, position)
+        if state != _RECOVER_DOOR:
+            # The wrong-door takeover is once per EPISODE, and this is where
+            # the episode ends. It cannot live beside the takeover itself:
+            # once that fires the executor is in INSIDE, whose branch above
+            # returns long before _step_run is reached again.
+            self._wrong_door_taken = False
         self._prev_state = state
         return tick
 
@@ -1024,11 +1075,24 @@ class TaskExecutor:
         # the toon blundered to (-5.6, 17.1) and indoor0's npc node is at
         # (-0.2, 16.6). It had the right idea and no target.
         #
-        # Edge-triggered, and only with a dwell configured -- without one
-        # the RECOVER_DOOR handler keeps the tick and behaves as before.
-        if (state == _RECOVER_DOOR and self._prev_state != _RECOVER_DOOR
+        # Once per RECOVER_DOOR episode, and only with a dwell configured --
+        # without one the RECOVER_DOOR handler keeps the tick and behaves as
+        # before.
+        #
+        # NOT on the entry edge any more, because A BLACK SCREEN IS A DOOR AND
+        # A TUNNEL ALIKE and a tunnel leads to another zone entirely, where
+        # there is no building to visit and no doormat to walk back out of.
+        # ``wrong_door_ready`` is the door-recovery handler's verdict, read off
+        # the Shticker book's map page: it holds this off for the second or two
+        # that takes, and answers False for ever on a tunnel, where the handler
+        # resolves the episode itself by telling the runner where the toon
+        # actually is. Unwired, it is permissive and this is the old edge.
+        if (state == _RECOVER_DOOR
+                and not self._wrong_door_taken
                 and self.wrong_door_dwell_s is not None
-                and self._indoor is None):
+                and self._indoor is None
+                and self._wrong_door_is_a_door()):
+            self._wrong_door_taken = True
             self.log("executor: wrong door -- taking the visit over from "
                      "the 180-and-walk recovery")
             return self._begin_inside(directive, snapshot, position,
@@ -1086,6 +1150,23 @@ class TaskExecutor:
             if self.plan is not None and self.plan.kind == "VISIT":
                 # Through the door: the toon is inside and the rest of the visit
                 # (the NPC) is the user's. Wait for them to walk back out.
+                #
+                # ...unless it was the WRONG door, which is the one thing that
+                # cannot be found out from in here. A street's buildings share a
+                # handful of interior layouts, so a neighbouring door drops the
+                # toon on the same spawn in the same graph and
+                # `indoor_visit.match_interior` names it happily -- it is
+                # answering "which LAYOUT", and no answer to that names a
+                # building. The visit then walks to an NPC that is not the one
+                # the card asked for, and acks. So the question is asked
+                # OUTSIDE, where it is ordinary street geometry, on the last
+                # pose read before the blackout.
+                mistake = self._crossed_at_the_wrong_door()
+                if mistake is not None:
+                    self.log(f"executor: this is not the building the task "
+                             f"named -- {mistake}")
+                    return self._begin_inside(directive, snapshot, position,
+                                              wrong_door=True)
                 return self._begin_inside(directive, snapshot, position)
             if self.plan is not None and self.plan.kind == "FISH":
                 # Standing on the dock. The fishing UI comes up by itself and
@@ -1435,6 +1516,43 @@ class TaskExecutor:
     # Inside the building: the user's half of a visit
     # ------------------------------------------------------------------
 
+    def _crossed_at_the_wrong_door(self) -> Optional[str]:
+        """Did this visit enter a door the task did not name?  Why, or None.
+
+        Silence for every kind of not-knowing -- no checker wired, no pose
+        before the blackout, no door node on the plan, or the checker raising.
+        A false positive here turns a real visit into a walk in and straight
+        back out, which costs the task; a false negative costs one wasted
+        round trip and the book still refuses to tick the card.
+        """
+        if self.door_check is None or self.plan is None:
+            return None
+        # The extracted APPROACH point, never the graph node: the table this
+        # is asked against is the extracted world, and the two sources
+        # disagree by up to 7.1 units where they both know a door.
+        target = getattr(self.plan, "door_point", None)
+        if target is None or self._last_outdoor_position is None:
+            return None
+        try:
+            return self.door_check(self._last_outdoor_position, target) or None
+        except Exception:                 # pragma: no cover - defensive
+            return None
+
+    def _wrong_door_is_a_door(self) -> bool:
+        """May the wrong-door visit start -- is this a building at all?
+
+        Permissive when nothing is wired (no verdict channel means no reason to
+        wait), and a raise counts as permission for the same reason: this
+        decides whether a RECOVERY runs, and failing to run one is worse than
+        running the wrong one.
+        """
+        if self.wrong_door_ready is None:
+            return True
+        try:
+            return bool(self.wrong_door_ready())
+        except Exception:                 # pragma: no cover - defensive
+            return True
+
     def _begin_inside(
         self, directive: Any, snapshot: Optional[TickSnapshot], position: Any,
         *, wrong_door: bool = False,
@@ -1482,7 +1600,13 @@ class TaskExecutor:
             auto_leave_s=(self.wrong_door_dwell_s if wrong_door
                           else self.scripted_visit_dwell_s),
             max_npc_retries=self.indoor_npc_retries,
+            camera=self.indoor_camera,
         )
+        # Fresh visit, fresh console edges: both of these gate a one-per-episode
+        # line and live on the executor rather than on the machine, so a second
+        # visit would otherwise inherit the first one's silence.
+        self._locating_wiggling = False
+        self._npc_backing_off = False
         self.phase_text = self._indoor.describe()
         # Name the candidate table on the way in. Which layout the toon walked
         # into is decided from ONE number against this list, so when the answer
@@ -1725,6 +1849,20 @@ class TaskExecutor:
             )
             return ExecutorTick(handled=True, release_keys=True)
 
+        if action == indoor_visit.WIGGLE:
+            # LOCATING has never read a pose. Turn on the spot -- the toon does
+            # not move, so the spawn the match depends on is untouched -- until
+            # the F1 bubble comes back into the ROI. One line per episode, on
+            # the rising edge of the LATCH rather than of the pulse: the action
+            # cycles on/off about once a second.
+            if not self._locating_wiggling:
+                self._locating_wiggling = True
+                self.log(
+                    "executor: no coordinates indoors -- turning on the spot "
+                    "to shake the F1 panel loose"
+                )
+            return self._parked_inside(wiggle=True)
+
         if action == indoor_visit.BACK_OFF:
             # The NPC answered the bump with nothing -- it is serving another
             # toon. Reverse out of it; the machine raises APPROACH when the
@@ -1837,12 +1975,13 @@ class TaskExecutor:
         ui_point2: Optional[tuple[int, int]] = None,
         ui_label: str = "",
         back_up: bool = False,
+        wiggle: bool = False,
     ) -> ExecutorTick:
         """Stand still indoors: keys released, controls off, optional tap."""
         return ExecutorTick(
             handled=True, release_keys=True, controls_enabled=False, tap=tap,
             ui_action=ui_action, ui_point=ui_point, ui_point2=ui_point2,
-            ui_label=ui_label, back_up=back_up,
+            ui_label=ui_label, back_up=back_up, wiggle=wiggle,
         )
 
     # The same tick, somewhere that is not indoors: parked on a fishing dock or
@@ -2110,6 +2249,7 @@ class TaskExecutor:
             task_missions.build_fisherman_mission(
                 getattr(plan, "playground_graph", None),
                 getattr(plan, "fisherman_node", None),
+                getattr(plan, "fisherman_point", None),
             ),
             self._abandon_sell,
             "walk to the fisherman",
@@ -2257,6 +2397,7 @@ class TaskExecutor:
             task_missions.build_dock_mission(
                 getattr(plan, "playground_graph", None),
                 getattr(plan, "dock_node", None),
+                getattr(plan, "dock_point", None),
             ),
             self._park_no_dock,
             "walk back to the dock",

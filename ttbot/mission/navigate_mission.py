@@ -465,6 +465,50 @@ class DoorTarget:
 
 
 @dataclass(frozen=True)
+class StandTarget:
+    """A spot to STAND on that the extracted world knows, graph node optional.
+
+    :class:`DoorTarget`'s sibling, and it exists for the same reason one step
+    sideways: a fishing dock and the fisherman who buys the bucket are places
+    the DNA names in every playground, while ``graphs.json`` labels them in
+    exactly one -- so a pond outside Toontown Central had a stand point and no
+    way to be aimed at.
+
+    ``node`` is kept WHENEVER the graph has one and :meth:`resolve` returns it
+    in preference to the point, so Toontown Central's live-tested
+    ``fishing-pod-1`` is driven byte-for-byte as it was: same target id, same
+    route, same arrival.  Only a pond the graph never recorded resolves to this
+    object itself, which ``_target_point`` reads the coordinates off and
+    ``--nav graph`` refuses by name rather than failing obscurely.
+
+    Frozen, so it is hashable and can BE the resolved target id.
+    """
+
+    name: str = ""
+    node: int | None = None
+    point: tuple[float, float] | None = None
+
+    def resolve(self, graph: nx.Graph):
+        if self.node is not None and self.node in graph.nodes:
+            return self.node
+        if self.point is None:
+            raise ValueError(
+                f"{self.name or 'this spot'} is not a node in this graph and "
+                f"the extracted world has no point for it")
+        return self
+
+    def describe(self) -> str:
+        return self.name or "a spot"
+
+
+# Targets that can BE their own resolved id, carrying a world point instead of
+# a graph node.  Every place that has to ask "did this leg resolve to something
+# the graph planner cannot route to" asks it of this tuple, so adding a third
+# kind is one entry rather than a search for `isinstance(..., DoorTarget)`.
+POINT_TARGETS = (DoorTarget, StandTarget)
+
+
+@dataclass(frozen=True)
 class HomeTarget:
     """Cog-homing spec carried by a leg (armed while the leg is active).
 
@@ -514,7 +558,8 @@ class Leg:
     """
 
     graph_name: str
-    target: LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget | DoorTarget
+    target: (LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget
+             | DoorTarget | StandTarget)
     drive_through: bool = False
     avoidance: bool = True
     home_target: HomeTarget | None = None
@@ -769,7 +814,14 @@ def _target_point(nav, leg, leg_index, region=None):
     if isinstance(door, DoorTarget) and door.point is not None:
         return door.point
     target = nav.target_for(leg_index)
-    if isinstance(target, DoorTarget):
+    if isinstance(target, POINT_TARGETS):
+        # A target that RESOLVED TO ITSELF has no graph node to read a position
+        # off, so its own point is the only answer.  Note the asymmetry with
+        # the ``DoorTarget`` branch above, which prefers the extracted approach
+        # even when a node exists: a door's two sources describe the SAME
+        # doorway and the extracted one is chosen against the walkable mask,
+        # while a pond's two sources are different BOARDS -- so a graphed dock
+        # keeps its node's position and is driven exactly as it was.
         return target.point
     graph = nav.graphs.get(leg.graph_name)
     if graph is None or target not in graph.nodes:
@@ -914,17 +966,18 @@ def plan_leg(nav, leg, leg_index, drive, controller, log=print) -> None:
         log("model nav: falling back to the graph planner for this leg")
 
     target = nav.target_for(leg_index)
-    if isinstance(target, DoorTarget):
-        # A door only the extracted world knows.  There is no node to route to
-        # and inventing one would be worse than saying so: GraphPlanner would
-        # raise a "target is not in this graph" that reads like a corrupt
-        # mission rather than like the actual situation.
+    if isinstance(target, POINT_TARGETS):
+        # A destination only the extracted world knows -- a door the hand graph
+        # never recorded, or a fishing dock in a playground nobody has graphed.
+        # There is no node to route to and inventing one would be worse than
+        # saying so: GraphPlanner would raise a "target is not in this graph"
+        # that reads like a corrupt mission rather than like the situation.
         controller.stop()
         drive.route = None
         drive.plan_failure = PlanFailure(
-            message=(f"'{target.building}' is a door only the extracted world "
-                     f"knows; the graph planner cannot route to it "
-                     f"(drop --nav graph, or graph the door)"),
+            message=(f"'{target.describe()}' is known only to the extracted "
+                     f"world; the graph planner cannot route to it "
+                     f"(drop --nav graph, or graph it)"),
             graph=leg.graph_name, leg_index=leg_index, position=drive.position)
         log(f"Plan refused: {drive.plan_failure.describe()}")
         return
@@ -1277,8 +1330,8 @@ def tunnel_tick(nav, directive, drive, controller) -> str | None:
         return None
     graph = nav.graph_for(directive.leg)
     target = nav.target_for(directive.leg_index)
-    if isinstance(target, DoorTarget):
-        # A door only the extracted world knows.  Its approach point is what to
+    if isinstance(target, POINT_TARGETS):
+        # A destination only the extracted world knows.  Its point is what to
         # hold into, and it takes the PLAIN hold: the squared-entry sequencer
         # derives its standoff from the graph node's street-side perpendicular,
         # which there is no node to compute.  No loss today -- every ungraphed
@@ -3751,6 +3804,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--interior-from-zone",
+        action="store_true",
+        help=(
+            "Take WHICH interior layout is behind a door from the game's own "
+            "data instead of matching the toon's first indoor pose against the "
+            "recorded spawns. The layout is a pure function of the interior's "
+            "zone number -- open-toontown seeds a generator on it and picks "
+            "one of the four TI_room codes -- so it is known before the toon "
+            "has moved. Derived offline into data/world/*.json and MEASURED "
+            "against the recordings: 8 of 8 distinct interior zones. OFF by "
+            "default because it has not been driven live. It narrows the "
+            "candidate pool to one; it can never introduce a layout the graph "
+            "cannot drive, and a door the extraction does not know keeps the "
+            "old behaviour."
+        ),
+    )
+    parser.add_argument(
         "--nav",
         choices=("graph", "model"),
         default="model",
@@ -4264,6 +4334,18 @@ def main() -> None:
         print("--no-tab: the indoor camera is left alone at both ends of every "
               "building visit; LOCATING identifies the interior off the "
               "default angle, which reads the F1 panel less well")
+    if getattr(args, "interior_from_zone", False):
+        # A module-level install, not a parameter threaded through
+        # build_task_mission: which source names a door's interior is a
+        # property of the RUN, and a run that narrowed the pool for a task
+        # visit but not for a gag-shop trip would be two different bots.
+        # Imported here, like every other use in this module: task_missions
+        # imports navigate_mission, so a top-level import is a cycle.
+        from ttbot.mission import task_missions as _task_missions
+        _task_missions.INTERIOR_FROM_ZONE = True
+        print("--interior-from-zone: the layout behind a door comes from the "
+              "game's own zone-seeded pick (data/world/*.json), so "
+              "match_interior has one candidate and nothing to choose between")
     if args.inject_task is not None:
         # READ THE FILE BEFORE ANYTHING IS BUILT, for the same reason every leg
         # target is resolved before a key is pressed: a bad path is otherwise
@@ -4621,6 +4703,12 @@ def main() -> None:
     # happens while parked with the controls deliberately off. Same seam, and
     # the same reasoning, as the indoor camera's `tap_key`.
     back_key = HeldKey(indoor_visit.BACK_KEY)
+    # ...and the second one, for the same seam and the same reason: LOCATING has
+    # read no pose, so the toon turns on the spot to shake the F1 bubble back
+    # into the ROI (indoor_visit.WIGGLE). A separate HeldKey rather than one
+    # that changes key, because the two hold different keys and only one of
+    # them may ever be down.
+    turn_key = HeldKey(indoor_visit.WIGGLE_KEY)
     # Built BEFORE Perception because the dead-reckoning bridge integrates the
     # keys the controller is holding; there is nothing else to reckon from.
     perception = Perception(
@@ -4778,6 +4866,9 @@ def main() -> None:
     # Is the shop trip reversing out of a shopkeeper that said nothing? Console
     # state only -- the action repeats every tick, the line belongs on the edge.
     shop_backing_off = False
+    # ...and the same for the shop trip's LOCATING turn, which pulses on and off
+    # about once a second, so the line has to be edged off a latch.
+    shop_wiggling = False
     # The mid-run restock trigger found the shop unroutable (or the mission
     # would not build): don't retry every tick. Re-armed whenever a battle
     # folds fresh stock in -- the only way the bag's state advances.
@@ -6843,6 +6934,14 @@ def main() -> None:
                 )
                 if action != preflight_mod.BACK_OFF:
                     shop_backing_off = False
+                if not getattr(restock_trip.indoor, "locate_wiggled", False):
+                    # Re-arm the console edge off the MACHINE's own latch rather
+                    # than off "this tick was not a WIGGLE": the turn PULSES, so
+                    # the action alternates about once a second and an
+                    # action-keyed reset would print the line on every pulse.
+                    # A fresh visit builds a fresh machine, which is what makes
+                    # the latch a per-episode reset.
+                    shop_wiggling = False
                 if action == preflight_mod.ABORT:
                     # The drive to the shop died (unroutable, wedged). Park
                     # instead of breaking the loop: without this the process
@@ -6898,6 +6997,25 @@ def main() -> None:
                     # The reverse spans ~45 ticks, where every other `continue`
                     # in this block spans one -- so the dashboard has to be
                     # pumped by hand or it looks hung for the whole of it.
+                    if window is not None:
+                        window.pump()
+                    continue
+                elif action == preflight_mod.WIGGLE:
+                    # The shop's LOCATING has never read a pose. Turn on the
+                    # spot until the F1 bubble comes back; the toon does not
+                    # move, so the spawn the counter's interior is matched from
+                    # is untouched. Ends the tick like BACK_OFF's does, or the
+                    # `turn_key.set(False)` further down would release the key
+                    # under it every other tick.
+                    if not shop_wiggling:
+                        shop_wiggling = True
+                        print("gag shop: no coordinates inside - turning on "
+                              "the spot to shake the F1 panel loose")
+                        if window is not None:
+                            window.set_message(
+                                restock_trip.describe_inside(), DASH_WARN
+                            )
+                    turn_key.set(True, now=now, dry_run=args.dry_run)
                     if window is not None:
                         window.pump()
                     continue
@@ -7185,6 +7303,11 @@ def main() -> None:
                 # tick this fires. Asked every tick of the reverse, so the key
                 # is released simply by the machine no longer asking.
                 back_key.set(ex_tick.back_up, now=now, dry_run=args.dry_run)
+                # Turning on the spot to find the coordinate panel indoors. Same
+                # seam and the same release rule as the reverse above; the two
+                # are never asked for on the same tick (one is LOCATING, the
+                # other AT_NPC), and holding both would walk the toon in a arc.
+                turn_key.set(ex_tick.wiggle, now=now, dry_run=args.dry_run)
                 if ex_tick.command is not None:
                     controller.apply(ex_tick.command)
                 elif ex_tick.hold_forward:
@@ -7209,10 +7332,14 @@ def main() -> None:
                 render_tick(task_phase or directive.status, leg, task_phase)
                 continue
 
-            # Nobody is reversing on a tick the executor did not claim (both
-            # relays that ask for it claim theirs), so this is where the key
-            # goes back up if a `continue` ever skipped the release above.
+            # Nobody is reversing or turning on the spot on a tick the executor
+            # did not claim (both relays that ask for either claim theirs), so
+            # this is where the keys go back up if a `continue` ever skipped the
+            # release above -- and it is what ends the OFF half of the LOCATING
+            # turn's duty cycle for the shop trip, whose WIGGLE branch is the
+            # only path that `continue`s past it.
             back_key.set(False, now=now, dry_run=args.dry_run)
+            turn_key.set(False, now=now, dry_run=args.dry_run)
 
             # Homing: arm/disarm cog homing off the active leg's home_target
             # (task cog-hunt legs carry one; every other leg carries None).
@@ -7268,9 +7395,11 @@ def main() -> None:
         pin_moment(f"crashed: {crash}", post_s=0.0)
     finally:
         controller.stop()
-        # The controller does not own this one, and a movement key left down is
-        # a toon that walks away from wherever the run stopped.
+        # The controller does not own these two, and a movement key left down is
+        # a toon that walks away from -- or spins on the spot at -- wherever the
+        # run stopped.
         back_key.release(dry_run=args.dry_run)
+        turn_key.release(dry_run=args.dry_run)
         capture.stop_stream()
         if recorder is not None:
             recorder.close()

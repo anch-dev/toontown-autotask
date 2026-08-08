@@ -123,6 +123,106 @@ something can stand in.** Each of those clauses was measured into place.
   reaches the main body, their pockets ARE connected at raster resolution (which
   is what the follower uses), and TTC's is the live-tested detour.
 
+### A camera baffle is not a wall (2026-08-08)
+
+`collision_solids` classifies by collide mask, and its docstring always said a
+`*_camera_collisions` node "is neither floor nor wall for anything that walks"
+— but the test was `mask & (WALL_MASK | FLOOR_MASK)`, and TTR sets the camera
+bit **beside** the wall bit rather than instead of it, so every baffle came
+through as a barrier. `build_region` now passes `camera_walls=False`.
+
+The evidence, and it is all in one direction:
+
+* the camera-masked wall polygons across the five zones enclose **221 distinct
+  recorded poses** — ground the toon demonstrably stood on;
+* all fifteen such nodes belong to a building the art names a baffle for
+  (`hqTT_cambarrier`, `camera_collision`, `cambarrier`, `collision`,
+  `school_house_camera_collide`, `building_camera_collide`,
+  `bank2_camera_collide`, `camera_collisions*`, plus Donald's Dock's
+  identically-shaped `colthshop_wall_collision` / `wall_coll`);
+* not one of the **438** wall polygons on the other side of the test carries the
+  camera bit.
+
+The **mask** is preferred to a name test precisely because of that last pair of
+names and `cambarrier`: `"camera" in name` misses all three.
+
+Two limits, both measured rather than reasoned.
+
+* **Polygons only.** Camera-masked capsules and spheres are a different
+  population — 74 of the 79 are `prop_tree_*`, which stop the toon as solidly as
+  any wall (a trunk stops the camera too, which is all the shared bit means).
+  They hold 34 recorded poses against the polygons' 221 over half the area.
+  Dropping them would make every tree in Toontown Central walkable.
+* **The DNA pipeline only**, which is why it is a flag. Indoors, `0x5` is what an
+  ordinary room wall wears: every one of the seven shells has it on the node
+  tracing its perimeter (`walls`, `walls_1`, `collisions`, `collisionWalls`,
+  `coll-walls`, `walls_c`). Applying the rule there deletes the room —
+  `toon_interior` 230.9 → **704** sq units (the whole floor slab), Toon HQ
+  3 136 → 4 124 with its derived `exit` landing off the mask. `extract_interior`
+  keeps every wall-masked solid and the six interior payloads are byte-identical.
+
+What it bought, region growth against recorded poses (nothing was **lost** —
+under 1 sq unit and 0 poses in every zone):
+
+| zone | gained | recorded poses in the gain |
+| --- | --- | --- |
+| ttc | 4 073 sq units | **152** |
+| donaldsdock | 3 286 | — (no recordings) |
+| punchlineplace | 473 | 7 |
+| loopylane | 471 | 0 |
+| sillystreet | 453 | 1 |
+
+TTC's largest blob is 1 587 sq units at (110.9, −8.8) — **Toon Hall's porch**,
+the door that resolved and could not be driven. Its standoff goes back to the
+ordinary 4.0 and the main-body preference now moves **zero** doors in Toontown
+Central. `evaluate_field_nav` on ttc: **45/48 → 48/48**, the three
+`→ goofyspeedway` failures gone. Recall 95.66% → 95.91% (effective 97.79% →
+97.95%); the streets are flat to two decimals. The live-tested gag-shop detour
+is unchanged to the decimal — same normal `(-0.26, -0.97)`, same approach
+`(-83.86, -95.47)` — and is no longer in a pocket.
+
+#### What it did NOT fix, which was the other half of the report
+
+Toon HQ being "entered at the corner of the door, not the centre" is **not** the
+baffles, and the flipped normal on `door_origin_0` is **not** a bug.
+
+`hqTT` has two doorways 18 units apart on the same diagonal **facing opposite
+ways**, while a DNA landmark has one heading — so `door_origins` hands both
+doors the same outward normal and `resolve_approaches`' inward search flips one
+back. Along that axis, distinct recorded Toontown Central poses run **191** at
+the flipped standoff, 234 two units out and 88 one unit out, against **0 or 1
+per unit** across the whole 20 units the nominal normal points down. The flip is
+the right answer; the two doors carrying opposite stored normals is correct.
+(The obvious per-door discriminator is a trap: `door_origin_0`'s own node
+heading is 180°, which predicts the flip exactly — and so does the TTC **gag
+shop**'s single `door_origin`, whose *unflipped* approach is the live-tested one.
+Two data points, contradictory.)
+
+What genuinely pinches that door is `hqTT_inner_sphere_collision`: radius 9 at
+(30.95, 31.28), mask `0x1`, **no camera bit**, whose disc buffered by
+`TOON_RADIUS` reaches ~1.3 units past `door_origin_0`. So the walkable throat in
+front of the HQ door is a ~1-unit sliver — the hand-graphed node in it has
+clearance exactly **1.00** — and 88 recorded poses sit inside what the region
+calls solid. The sphere is a real barrier over most of its extent (no recorded
+pose has ever been in the courtyard it seals) and only its curvature overshoots
+the doorway. **Left alone**: it wants its own decision, not a mask test.
+
+`resolve_approaches` now records `approach_mirrored` per door and prints a NOTE,
+so a silent flip can never again look like a normal extraction. Every zone flips
+exactly one door and it is Toon HQ's `door_origin_0` each time.
+
+#### `APPROACH_MARGIN` — `shapely.contains` is not the mask the bot steers on
+
+`WalkableRegion` rasterises at `DEFAULT_CELL` 1.0 and asks the **cell**, so a
+point a hundredth of a unit inside a polygon edge is contained in the extractor
+and blocked in the bot. The Brrrgh's Pet Shop shipped exactly that: an approach
+`validate_world` passed and `FlowField` called unreachable. Standoffs now prefer
+one clear of the boundary by a cell — a **preference with a fallback**, like the
+main-body rule, because a door whose only standoff hugs an edge is still a door.
+Measured by re-extracting with and without: **four doors move, all in the four
+newly extracted playgrounds**, each by one standoff. Nothing in Toontown
+Central, its three streets, or Donald's Dock moves at all.
+
 ### Hazards are named, never inferred from geometry
 
 `HAZARD_PROPS` — the fishing spot (17 of them) and the party gate. Walking onto
@@ -133,6 +233,16 @@ told.
 
 They are **not** identified by height: the dock is a raised platform and the
 gate sits at 2.6. z identifies neither.
+
+**And the code is matched by PREFIX, since 2026-08-08.** A dock board's code
+carries the hood: Toontown Central, Donald's Dock, Daisy Gardens and Minnie's
+Melodyland ship `fishing_spot`, The Brrrgh `fishing_spot_BR`, Donald's
+Dreamland `fishing_spot_DL` — and four of the six playgrounds add three or four
+`fishing_spot_extra*` boards on top. The exact-match table knew one spelling of
+six, so every `_extra` board and both hood-suffixed sets were unguarded,
+including **four already sitting in `data/world/donaldsdock.json`**. The counts
+now: ttc/sillystreet/loopylane/punchlineplace/daisygardens 4 each,
+minniesmelodyland/thebrrrgh/donaldsdreamland 7, donaldsdock 8.
 
 They are applied at **both** layers, deliberately (`navigate_mission._hazard_cost_for`,
 `NavigationResources.masked_region`):
@@ -287,14 +397,30 @@ docs/DOOR_NAMES_HANDOFF.md.
 `key`, `zone`, `kind`, `hood`, `source`, `bounds`, `area`, `walkable` (the
 polygons), `low_ground` (measured, and read by nothing — above), `doors`,
 `tunnels`, `hazards`, `obstacles`,
-`battle_cells`. A door carries `building` / `sign` / `interior_zone` / `npcs` /
-`approach` / `approach_walkable` / `approach_on_main_body`; a tunnel carries a
+`battle_cells`, `fishing`. A door carries `building` / `sign` / `interior_zone` /
+`npcs` / `approach` / `approach_walkable` / `approach_on_main_body` /
+`approach_mirrored`; a tunnel carries a
 derived `dest_key` (`linktunnel_tt_2226` → `loopylane`) beside the hand graph's
 inconsistent `label`, so a zone with **no graph at all** is routable.
+`fishing` is `{docks: [{code, x, y, walkable}], fisherman: {node, x, y, heading,
+walkable}}` — the same boards the `hazards` list guards, under the other
+question (see docs/FISHING.md "Where the pond lives").
 
 Extracted today: `ttc`, `sillystreet`, `loopylane`, `punchlineplace`,
-`donaldsdock`. A new zone is a `ZONES` entry and a re-run — see
+`donaldsdock`, and — since 2026-08-08, for their ponds — `daisygardens`,
+`minniesmelodyland`, `thebrrrgh`, `donaldsdreamland`. **Nothing routes to those
+four**: `street_playgrounds`/`supported_streets` read graphs.json and there is
+no inter-playground router. A new zone is a `ZONES` entry and a re-run — see
 docs/CROSS_TOONTOWN.md §5, and do not treat it as free.
+
+Two things in the four new playgrounds want a look before anyone drives them.
+**Minnie's Melodyland's pond is off the region**: all seven boards sit
+0.74–0.75 units outside it and the fisherman 1.13, so a fishing leg there would
+refuse today (every other playground's boards and fisherman are inside).
+And `evaluate_field_nav` arrives 21/21 in Daisy Gardens, 15/16 in Donald's
+Dreamland, 18/21 in Minnie's Melodyland and 16/21 in The Brrrgh — the failures
+are Toon HQ and Pet Shop approaches, i.e. the same shape as Donald's Dock's,
+which has been in this list since 2026-08-06 and is likewise unrouted.
 
 An INTERIOR writes the same keys, with `doors`/`tunnels`/`hazards`/`low_ground`
 empty and three more: `labels` (the `exit` / `npc` / `expected-spawn` points),
@@ -373,6 +499,13 @@ The dashboard is the one consumer that had to learn the difference, and only in
 order to DRAW it: `GraphVisualizer` shades the walkable region and the field's
 traced line in place of corridor rectangles, cached on the region object's
 identity since it never changes within a zone (docs/DASHBOARD.md).
+
+Since 2026-08-07 the region is also what the map column is FITTED to, and the
+hand graph is not drawn on top of it — a 20-unit room and a 700-unit street
+cannot share a viewport rule keyed on hand-placed nodes, and `graphs.json`'s
+door positions are the disagreeing older opinion. `WalkableRegion.bounds` is
+kept for it. A leg with no region still draws the graph, captioned as the
+fallback it is; docs/DASHBOARD.md "The map column".
 
 ### Falling back is per LEG, not per run
 

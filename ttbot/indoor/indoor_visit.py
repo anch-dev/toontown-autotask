@@ -21,9 +21,10 @@ The sequence, and every step of it exists for a reason:
                also why a refusal is RETRIED rather than obeyed: the toon is
                standing still, so asking again next tick is free, and this is
                the worst moment in the run to trust one frame (the pose has
-               just come back from a zone change and a camera change).  The
-               timeout is what gives up, and it gives up softly: see
-               :meth:`IndoorVisit._step_locating`.
+               just come back from a zone change and a camera change).  A panel
+               that never reads at all is a different problem and gets
+               :data:`WIGGLE`.  The timeout is what gives up, and it gives up
+               softly: see :meth:`IndoorVisit._step_locating`.
   APPROACHING  the caller has loaded the walk-to-the-NPC mission and the runner
                is driving it.
   AT_NPC       parked in front of the NPC with the controls off, working the
@@ -106,6 +107,63 @@ so :data:`CAMERA_OUT` never fires -- which is what :attr:`IndoorVisit.camera_owe
 is for: read it before dropping the machine, and pay the
 :data:`CAMERA_OUT_PRESSES` back once the teleport has landed.
 
+**Or it presses nothing at all** (``camera=False``, the run's ``--no-tab``).
+The camera cycle is client state the bot borrows and has to give back, and
+every failure mode of it is a half-walked 8-cycle: a run that sends five and
+dies owes three, a press dropped into a load screen leaves the angle one step
+out, and the exit's restore then lands somewhere else again.  So the flag is
+read ONCE, in the constructor, and turns off both ends together -- no
+:data:`CAMERA_IN`, no :data:`CAMERA_OUT`, and :attr:`camera_owed` False for
+the whole visit so the reset teardown has no debt to carry either.  What is
+LOST is the reason the presses exist: the default indoor angle reads the F1
+panel badly, so LOCATING has a worse pose to identify the interior from.
+
+**A panel that never reads at all is answered by TURNING, not by waiting**
+(:data:`WIGGLE`, 2026-08-08, reported live on the first ``--no-tab`` run).
+LOCATING parks the toon with the controls off and waits for a pose, and with
+no pose it waited out the whole ``locate_timeout_s`` and then parked -- the
+toon walked into Toon HQ and did not move again, because nothing in a parked
+state can make an unreadable panel readable.  Every press the camera cycle
+existed to send was gone and nothing had replaced it.
+
+This is FM-3 indoors and the runner has known the cure since: after a zone
+entry the camera sits close to the toon, the F1 bubble renders large and
+off-ROI, and OCR fails *until the toon moves* -- specifically until it TURNS,
+which is why ``navigate_mission``'s coordinate-loss wiggle layers a left/right
+sweep over its forward pulse ("what un-sticks the oversized F1 bubble",
+WIGGLE_TURN_PERIOD_S).  An interior IS a zone entry; ``Tab`` x5 was simply a
+second lever on the same camera, and turning off the lever left the machine
+with nothing.
+
+**It is a TURN and never a step, and that is the whole safety argument.**
+:func:`match_interior` rests on a premise the rest of the run has nowhere else
+to get -- *the toon has not moved, so its pose IS the spawn* -- and a forward
+pulse of the runner's own ``WIGGLE_ON_S`` (0.4 s) at the measured 20.5 units/s
+is **8.2 units**, which blows through ``spawn_margin`` (2.0) and most of
+``max_spawn_distance`` (12.0): it would not delay the identification, it would
+CORRUPT it.  A rotation translates nothing, and ``match_interior`` reads only
+``(x, y)`` and never the heading, so the premise survives it exactly.  The
+same fact retires the :data:`BACK_OFF` hazard for free: a toon that cannot
+move cannot reverse through the entry door, so there is no walk-out for
+:class:`building_exit.BuildingExitWatcher` to confirm and no task to ack by
+accident.  If a turn ever did displace the toon, the failure lands on
+``max_spawn_distance`` -- a refusal, i.e. today's park -- rather than on a
+nearer wrong candidate.
+
+Two gates keep it from ever running when it is not wanted.  It is armed only
+by ``locate_wiggle_after_s`` of LOCATING with **no pose ever read**
+(``reads == 0``), and disarmed permanently by the first read: once poses are
+arriving the panel is not the problem and the retry above is arguing about the
+*margin*, where turning buys nothing and stillness is the point.  Measured
+over all 141 LOCATING episodes in ``recordings/`` -- every one of them with
+the camera cycle ON -- the first pose was available on the very FIRST LOCATING
+tick, 141 of 141, latency 0.00 s; the episodes that do run to the 12 s timeout
+(p90 11.9 s) read a pose on ~356 of their ~360 ticks and are margin
+refusals, not blind ones.  So this is off by construction on every visit that
+has ever been recorded, which is why it is not conditioned on ``camera``:
+the failure is "no pose indoors", the camera cycle only makes it less likely,
+and a tabbed visit that goes blind anyway is one a turn can only help.
+
 Pure and clock-injected like :mod:`building_exit`, which it owns one of: feed
 it a tick and apply the action it returns.  Stdlib only -- the spawn table is
 handed in already loaded (``graph_io.interior_candidates``) rather than read
@@ -143,6 +201,12 @@ DONE = "DONE"                # confirmed back outside; the visit is over
 # released simply by it no longer being asked for -- and it is always followed
 # by an ordinary `APPROACH`.
 BACK_OFF = "BACK_OFF"
+# Hold the TURN key for this tick: LOCATING has never read a pose, so rotate
+# in place to shake the F1 bubble back into the OCR's ROI.  Repeats like
+# `BACK_OFF` -- the caller's key is released simply by it no longer being
+# asked for -- and, unlike `BACK_OFF`, it moves the toon nowhere: see the
+# module docstring for why that is the whole safety argument.
+WIGGLE = "WIGGLE"
 # The visit is HOPELESS -- parked with no way forward -- and has been for
 # `give_up_s`: ask the caller for its recovery (the book's return to the
 # playground).  Raised at most once, and only when the caller opted in
@@ -169,6 +233,14 @@ CAMERA_OUT_PRESSES = 3
 # same reason: the caller presses it, but there is one vocabulary for what this
 # machine asks for and this module is where it is spelled.
 BACK_KEY = "down"
+# The key a :data:`WIGGLE` holds.  A rotation key, never `up`: the whole point
+# is to move the CAMERA without moving the TOON, because LOCATING's premise is
+# that the pose it eventually reads is still the spawn.  One direction rather
+# than the runner's left/right sweep, because with no forward key a single
+# direction is a pirouette -- it samples every camera azimuth instead of
+# rocking across the same narrow arc -- and it needs one held key, so the
+# callers need one `street_runtime.HeldKey` and no vocabulary for a sign.
+WIGGLE_KEY = "left"
 
 DEFAULT_OPEN_HOLD_S = 1.5
 DEFAULT_CLOSE_HOLD_S = 1.0
@@ -181,6 +253,23 @@ DEFAULT_CAMERA_SETTLE_S = 1.0
 # interior. Generous: this is the first read after a zone change and a camera
 # change, and failing it costs the user the whole indoor drive.
 DEFAULT_LOCATE_TIMEOUT_S = 12.0
+# How long LOCATING may go with NO pose at all before it starts turning
+# (:data:`WIGGLE`).  Over all 141 recorded LOCATING episodes the first pose was
+# there on the first tick (latency 0.00 s, 141/141), so 2 s is not a budget so
+# much as proof that the panel is genuinely not reading -- and since the wiggle
+# is disarmed for good by the first read, the delay costs a healthy visit
+# nothing at all.
+DEFAULT_LOCATE_WIGGLE_AFTER_S = 2.0
+# The duty cycle of that turn, in the shape of
+# `mission_contracts.wiggle_pulse`.  It is re-spelled here rather than imported
+# because that module pulls `navigation.ControlCommand` (networkx/numpy) and
+# this one is stdlib-only on purpose -- one `%` is a cheaper price than the
+# dependency.  At the measured 91 deg/s a 0.5 s pulse is ~45 degrees, so the
+# ten pulses that fit before `locate_timeout_s` sweep the camera more than the
+# whole way round; the OFF phase exists so the reader gets still frames to work
+# on between them rather than a permanently moving bubble.
+LOCATE_WIGGLE_ON_S = 0.5
+LOCATE_WIGGLE_OFF_S = 0.7
 # How long a HOPELESS park may stand before :data:`ESCALATE` is raised, when
 # the caller opts in.  Hopeless means one of: the interior could not be
 # identified / routed at all, the exit route failed after a finished
@@ -393,6 +482,7 @@ class IndoorVisit:
         close_hold_s: float = DEFAULT_CLOSE_HOLD_S,
         camera_settle_s: float = DEFAULT_CAMERA_SETTLE_S,
         locate_timeout_s: float = DEFAULT_LOCATE_TIMEOUT_S,
+        locate_wiggle_after_s: Optional[float] = DEFAULT_LOCATE_WIGGLE_AFTER_S,
         max_spawn_distance: float = DEFAULT_MAX_SPAWN_DISTANCE,
         spawn_margin: float = DEFAULT_SPAWN_MARGIN,
         expect_ui: Optional[str] = None,
@@ -404,11 +494,25 @@ class IndoorVisit:
         back_off_s: float = DEFAULT_BACK_OFF_S,
         back_off_units: float = DEFAULT_BACK_OFF_UNITS,
         doormat_keepout: float = DEFAULT_DOORMAT_KEEPOUT,
+        camera: bool = True,
     ) -> None:
         self.candidates = dict(candidates or {})
         self.outside_graph = outside_graph
+        # Does this visit touch the camera at all (`--no-tab`)?  False means
+        # the Tab cycle is never entered: no :data:`CAMERA_IN` on the way in,
+        # no :data:`CAMERA_OUT` on the way out, and -- the half that is easy to
+        # forget -- :attr:`camera_owed` is False for the whole visit, so a
+        # caller that tears the machine down for a reset has no debt to pay
+        # either.  A press never sent is never owed back; the ONE thing that
+        # must not happen is a half-walked 8-cycle, which is what a flag read
+        # at only one of the two ends would produce.
+        self.camera = camera
         self.camera_settle_s = camera_settle_s
         self.locate_timeout_s = locate_timeout_s
+        # None turns :data:`WIGGLE` off entirely -- LOCATING then waits with the
+        # controls off exactly as it did before 2026-08-08, which is the knob to
+        # reach for if a turn is ever suspected of moving the toon.
+        self.locate_wiggle_after_s = locate_wiggle_after_s
         self.max_spawn_distance = max_spawn_distance
         self.spawn_margin = spawn_margin
         # None keeps every give-up a park-for-the-user, today's behaviour and
@@ -449,6 +553,10 @@ class IndoorVisit:
         # are fixed in completely different places.
         self.reads = 0
         self._last_position: Optional[tuple[float, float]] = None
+        # Has LOCATING had to turn to find the panel at all this visit?  A
+        # LATCH, not the duty cycle's current level: `describe()` is the only
+        # consumer and a line that blinked at ~0.8 Hz would say nothing.
+        self.locate_wiggled = False
         # What the NPC is expected to put up, from the task that sent the toon
         # here.  Handed to the caller's `indoor_ui.identify` as a detector
         # ordering hint and nothing more -- see :attr:`expect_ui`.
@@ -468,7 +576,9 @@ class IndoorVisit:
         self.exit_watcher.arm()
         self._clear_since: Optional[float] = None
         self._locating_since: Optional[float] = None
-        self._camera_restored = False
+        # Nothing to restore when nothing was pressed, so a `camera=False`
+        # visit starts its life already square with the client.
+        self._camera_restored = not camera
         # The exit route died AFTER a finished conversation (abandon_exit).
         # Public because the caller's recovery reads it: a visit in this state
         # is COMPLETE bar the walk-out, so a book teleport that carries the
@@ -520,6 +630,9 @@ class IndoorVisit:
         cancel: the camera cycle is client state, not zone state, so the toon
         lands in the playground still :data:`CAMERA_OUT_PRESSES` short of the
         default angle.
+
+        Always False with ``camera=False`` (``--no-tab``): a press never sent
+        is never owed back.
         """
         return self.phase != ENTERING and not self._camera_restored
 
@@ -547,6 +660,11 @@ class IndoorVisit:
         if self.phase == CAMERA:
             return "inside - fixing the camera"
         if self.phase == LOCATING:
+            if self.locate_wiggled:
+                # Say WHY the toon is spinning on the doormat. It is the one
+                # motion in this machine the user has no other explanation for,
+                # and "the bot is turning in circles" reads as a bug.
+                return ("inside - turning to shake the coordinate panel loose")
             return "inside - working out which building this is"
         if self.phase == APPROACHING:
             if self.npc_retries:
@@ -671,7 +789,12 @@ class IndoorVisit:
                                  position)
 
     def _step_entering(self, now: float, black_screen: bool) -> str:
-        """Wait out the loading screen, then ask for the camera change."""
+        """Wait out the loading screen, then ask for the camera change.
+
+        The settle is kept even with the camera off (``--no-tab``): it is a
+        wait for the loading screen to be really gone, and LOCATING's whole
+        job is to trust the first pose it reads.
+        """
         if black_screen:
             self._clear_since = None
             return WAIT
@@ -680,6 +803,11 @@ class IndoorVisit:
         if now - self._clear_since < self.camera_settle_s:
             return WAIT
         self.phase = CAMERA
+        if not self.camera:
+            # Straight through: there is no press to wait for, so the CAMERA
+            # phase has nothing to do and the dashboard should not claim the
+            # bot is fixing an angle it never touched.
+            return self._step_camera(now)
         return CAMERA_IN
 
     def _step_camera(self, now: float) -> str:
@@ -722,11 +850,27 @@ class IndoorVisit:
         It does NOT stand down on the distance cap.  "Nothing within
         ``max_distance``" means this layout is not graphed at all, and the
         nearest of a set that does not contain the answer is not a low
-        confidence guess, it is a different room.  That one still parks, as
-        does a panel that never read at all -- and the reason kept for each is
-        different, because "I could not tell indoor0 from indoor1 at
-        (1.5, -1.0)" and "the panel never came back" are fixed in entirely
-        different places.
+        confidence guess, it is a different room.  That one still parks -- and
+        the reason kept for each is different, because "I could not tell
+        indoor0 from indoor1 at (1.5, -1.0)" and "the panel never came back"
+        are fixed in entirely different places.
+
+        **A panel that never read is neither of those and gets its own two
+        answers**: :data:`WIGGLE` while the clock runs (turn in place until the
+        F1 bubble comes back -- see the module docstring), and, at the timeout,
+        a pool of exactly ONE candidate is adopted anyway.  That last is the
+        margin stand-down's own reasoning applied to a door that already
+        answered the question: with one candidate there is nothing to identify,
+        and the pose was only ever going to serve FM-67's sanity check ("the
+        toon is not in this building at all"), which is a check against a read
+        that does not exist.  Parking there needs a human, or -- for the task
+        executor -- costs a whole return-to-playground reset to arrive back at
+        the same door.  Driving costs nothing that is not already bounded: the
+        runner cannot plan without a pose either, so it ACQUIRES with its own
+        FM-3 wiggle, and a pose that comes back in the wrong zone is refused by
+        the planner and lands in the ordinary localization recovery.  Several
+        candidates and no pose is still a park, because there is genuinely
+        nothing to choose between them.
         """
         if coords_ready and position is not None:
             self._last_position = position
@@ -754,13 +898,28 @@ class IndoorVisit:
             self._locating_since is None
             or now - self._locating_since < self.locate_timeout_s
         ):
-            return WAIT
+            return self._locate_wiggle(now)
         if self._last_position is None:
             # Never got a pose to judge at all -- a different problem, and the
             # reason has to say so or it sends the user to check graph data
             # that was never consulted.
+            turned = (" even after turning to find it"
+                      if self.locate_wiggled else "")
+            if len(self.candidates) == 1:
+                # The door already named the interior; only the FM-67 sanity
+                # check wanted the pose, and there is no pose to run it on.
+                # Drive it and say so loudly -- the same trade the margin
+                # stand-down below makes, and for the same reason.
+                self.interior = next(iter(self.candidates))
+                self.reason = (
+                    f"the coordinate panel never came back{turned}, but the "
+                    f"door leads to {self.interior} - driving it anyway, "
+                    "check me"
+                )
+                self.phase = APPROACHING
+                return APPROACH
             self.phase = AT_NPC
-            self.reason = "the coordinate panel never came back"
+            self.reason = f"the coordinate panel never came back{turned}"
             return WAIT
         # Re-ask with the confidence test switched off: nearest wins, and the
         # distance cap still refuses an ungraphed layout outright.
@@ -780,6 +939,42 @@ class IndoorVisit:
         )
         self.phase = APPROACHING
         return APPROACH
+
+    def _locate_wiggle(self, now: float) -> str:
+        """Turn on the spot while LOCATING waits, or :data:`WAIT`.
+
+        The one thing a parked toon can do about an unreadable F1 panel.  Two
+        gates and a duty cycle, and the gates are where the safety lives:
+
+        * ``reads`` -- armed only while NO pose has ever been read, and
+          disarmed for good by the first one.  Once poses are arriving the
+          panel is not what is wrong: :meth:`_step_locating` is retrying a
+          *margin*, which is a question about confidence and not about the
+          camera, and turning through it would be motion in the one phase whose
+          whole premise is that the toon has not moved.
+        * ``locate_wiggle_after_s`` -- None turns the feature off, and the
+          delay is what separates "the panel is slow" from "the panel is not
+          coming".  Recorded latency to the first pose is 0.00 s on 141 of 141
+          episodes, so 2 s is thirty-odd ticks of proof.
+
+        The pulse is :func:`mission_contracts.wiggle_pulse`'s shape re-spelled
+        (that module is not stdlib and this one is).  It is a level function of
+        the clock, so nothing here has to be un-wound if the phase ends
+        mid-pulse: the caller's held key goes up the moment WIGGLE stops being
+        asked for, exactly as :data:`BACK_OFF`'s does.
+        """
+        if self.reads or self.locate_wiggle_after_s is None:
+            return WAIT
+        if self._locating_since is None:
+            return WAIT
+        elapsed = now - self._locating_since - self.locate_wiggle_after_s
+        if elapsed < 0:
+            return WAIT
+        period = LOCATE_WIGGLE_ON_S + LOCATE_WIGGLE_OFF_S
+        if period <= 0 or (elapsed % period) >= LOCATE_WIGGLE_ON_S:
+            return WAIT
+        self.locate_wiggled = True
+        return WIGGLE
 
     def _step_at_npc(
         self, now: float, coords_ready: bool, black_screen: bool,
@@ -1019,7 +1214,9 @@ class IndoorVisit:
         Split across two ticks so the caller gets both edges cleanly, and the
         camera is restored on EVERY route out of the building -- the bot's own
         walk, the user's, and the give-up paths -- because the bot pressed Tab
-        on the way in and owes the presses back either way.
+        on the way in and owes the presses back either way.  With ``camera=False``
+        it pressed nothing, ``_camera_restored`` was True from the start, and
+        the exit is the single DONE tick.
         """
         if not self._camera_restored:
             self._camera_restored = True

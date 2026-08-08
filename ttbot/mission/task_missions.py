@@ -1,4 +1,4 @@
-"""Turn a resolved task destination into runnable MissionRunner legs.
+﻿"""Turn a resolved task destination into runnable MissionRunner legs.
 
 :func:`build_task_mission` is the seam between wave-1 task resolution
 (:mod:`task_resolver` -> :class:`~task_resolver.ResolvedDestination`) and the
@@ -89,7 +89,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from math import dist as _point_distance
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 from ttbot.navigation.graph_io import (
     INTERIOR_EXIT_LABEL,
@@ -106,7 +106,7 @@ from ttbot.mission.navigate_mission import (
     LabelTarget,
     Leg,
     Mission,
-    NodeTarget,
+    StandTarget,
 )
 from ttbot.tasks import task_resolver as tr
 GRAPHS_JSON = tr.GRAPHS_JSON
@@ -400,8 +400,56 @@ def world_interior_spawns(
     return out
 
 
+# Does this run believe the extracted world about WHICH layout is behind a
+# door (``--interior-from-zone``)?  A module-level install rather than a
+# parameter threaded through ``build_task_mission``, for the same reason
+# ``input.backends`` holds its choice: it is a property of the RUN, and a run
+# that narrowed the pool for a task visit but not for a gag-shop trip would be
+# two different bots.  Off by default -- see :func:`interior_shell_for_door`.
+INTERIOR_FROM_ZONE = False
+
+
+def interior_shell_for_door(
+    street: str, door_point: Any = None, building: str | None = None
+) -> Optional[str]:
+    """Which layout the extracted world says is behind this door, or None.
+
+    Derived offline from the interior's own zone number
+    (``tools/extract_world.interior_shell_for_zone``), so it is known before
+    the toon has moved -- where ``match_interior`` cannot answer until a pose
+    has been read, and answers with a 1.07-unit error budget when it does.
+
+    The door is found by POSITION when one is given, never by name alone: a
+    building can have two doors and this is a per-DOOR fact.
+    """
+    if not street:
+        return None
+    try:
+        from ttbot.navigation.world_region import load_region
+    except ImportError:
+        return None
+    region = load_region(street)
+    if region is None:
+        return None
+    door = None
+    if door_point:
+        point = (float(door_point[0]), float(door_point[1]))
+        candidates = [d for d in region.doors if d.interior_shell]
+        if candidates:
+            door = min(candidates,
+                       key=lambda d: (d.x - point[0]) ** 2 + (d.y - point[1]) ** 2)
+    elif building:
+        door = region.door_by_building(building)
+    return getattr(door, "interior_shell", None)
+
+
 def interior_candidates_for_door(
-    street: str, door_node: Any, graphs_path: Path | str = GRAPHS_JSON
+    street: str,
+    door_node: Any,
+    graphs_path: Path | str = GRAPHS_JSON,
+    *,
+    door_point: Any = None,
+    building: str | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Which interiors this door could lead to: ``{graph key: spawn point}``.
 
@@ -410,12 +458,27 @@ def interior_candidates_for_door(
     answer for the spawn itself (:func:`world_interior_spawns`).  Empty means
     "no indoor navigation for this door" and the visit parks for the user,
     exactly as it did before interiors were graphed.
+
+    **With ``INTERIOR_FROM_ZONE`` the pool is NARROWED to one**, which is the
+    whole point: ``match_interior`` then has nothing to choose between and
+    behaves exactly as it does for a door that names its interior.  The
+    narrowing is deliberately a FILTER of the pool the graph offered rather
+    than a replacement for it -- a predicted shell that is not among the
+    drivable candidates is dropped and the pool is left alone, so a
+    half-graphed interior is still refused for the reason
+    ``interior_problems`` gives and this can never introduce a key nothing can
+    drive.
     """
     if door_node is None:
         return {}
-    return world_interior_spawns(
+    pool = world_interior_spawns(
         interior_candidates(Path(graphs_path), street, door_node)
     )
+    if INTERIOR_FROM_ZONE and len(pool) > 1:
+        shell = interior_shell_for_door(street, door_point, building)
+        if shell in pool:
+            return {shell: pool[shell]}
+    return pool
 
 
 def interior_problems_for(entry: dict[str, Any]) -> list[str]:
@@ -509,8 +572,9 @@ def _no_door(dest: "tr.ResolvedDestination", what: str) -> None:
             f"{what} resolved without a door node or an extracted approach point")
 
 
-def _stand_leg(playground: str, node: Any, what: str) -> Leg:
-    """Walk to a node in a playground and STOP on it.
+def _stand_leg(playground: str, node: Any, what: str,
+               point: tuple[float, float] | None = None) -> Leg:
+    """Walk to a spot in a playground and STOP on it.
 
     Not drive-through: a dock and a fisherman are places to stand, not doors to
     cross, so the leg ends by arriving and the mission goes DONE with the toon
@@ -518,17 +582,22 @@ def _stand_leg(playground: str, node: Any, what: str) -> Leg:
     live here and toon nametags false-positive the detector -- and the tight
     arrival radius because both targets only work at contact range
     (:data:`STAND_ARRIVAL_RADIUS`).
+
+    ``point`` is the extracted world's answer, for a pond the hand graph never
+    labelled.  :class:`StandTarget` prefers the NODE whenever there is one, so
+    a graphed dock is driven byte-for-byte as it was.
     """
     return Leg(
         playground,
-        NodeTarget(node, what),
+        StandTarget(name=what, node=node, point=point),
         drive_through=False,
         avoidance=False,
         arrival_radius=STAND_ARRIVAL_RADIUS,
     )
 
 
-def build_dock_mission(playground: str, dock_node: Any) -> Mission:
+def build_dock_mission(playground: str, dock_node: Any,
+                       dock_point: tuple[float, float] | None = None) -> Mission:
     """Walk (back) to the fishing dock.
 
     Built on its own as well as being the tail of the task's first mission,
@@ -538,22 +607,28 @@ def build_dock_mission(playground: str, dock_node: Any) -> Mission:
     half loads :func:`build_approach_mission` each time it needs it.
     """
     return Mission(
-        name=f"fishing-dock-{dock_node}",
-        legs=(_stand_leg(playground, dock_node, "the fishing dock"),),
+        name=f"fishing-dock-{dock_node if dock_node is not None else dock_point}",
+        legs=(_stand_leg(playground, dock_node, "the fishing dock",
+                         point=dock_point),),
         cycle_from=None,
     )
 
 
-def build_fisherman_mission(playground: str, fisherman_node: Any) -> Mission:
+def build_fisherman_mission(
+    playground: str, fisherman_node: Any,
+    fisherman_point: tuple[float, float] | None = None,
+) -> Mission:
     """Walk from the dock to the fisherman, to sell the bucket.
 
     Separate from the dock mission for :func:`build_exit_mission`'s reason: the
     toon has to STAY on the dock for as long as it takes to fill a bucket, and
     a leg cannot wait -- it would walk straight from the boards to the NPC.
     """
+    spot = fisherman_node if fisherman_node is not None else fisherman_point
     return Mission(
-        name=f"fishing-fisherman-{fisherman_node}",
-        legs=(_stand_leg(playground, fisherman_node, "the fisherman"),),
+        name=f"fishing-fisherman-{spot}",
+        legs=(_stand_leg(playground, fisherman_node, "the fisherman",
+                         point=fisherman_point),),
         cycle_from=None,
     )
 
@@ -610,6 +685,11 @@ class TaskMissionPlan:
     playground_graph: str | None = None
     dock_node: Any = None
     fisherman_node: Any = None
+    # The same two as world coordinates, for a pond only the extracted world
+    # knows -- every playground but Toontown Central. Exclusive with the nodes
+    # above; see `task_resolver._fishing_nodes` for why they are not additive.
+    dock_point: tuple[float, float] | None = None
+    fisherman_point: tuple[float, float] | None = None
     # Which interiors this door could lead to, ``{graph key: spawn point}``.
     # NOT a decision: a street's buildings share a handful of layouts, so which
     # one the toon walked into is settled indoors, from its first pose
@@ -764,7 +844,8 @@ def build_task_mission(
                         if dest.door_point else None),
             building=dest.building,
             interiors=interior_candidates_for_door(
-                street, dest.door_node, graphs_path
+                street, dest.door_node, graphs_path,
+                door_point=dest.door_point, building=dest.building,
             ),
         )
 
@@ -772,18 +853,22 @@ def build_task_mission(
     # needs no tunnel leg -- only the walk back IN when the toon is out on a
     # street, which the book teleport does in one click (_return_leg).
     if dest.target_kind == tr.DOCK:
-        if dest.dock_node is None or dest.fisherman_node is None:
+        dock = dest.dock_node if dest.dock_node is not None else dest.dock_point
+        man = (dest.fisherman_node if dest.fisherman_node is not None
+               else dest.fisherman_point)
+        if dock is None or man is None:
             raise UnsupportedTaskError(
-                "fishing task resolved without a dock and a fisherman node"
+                "fishing task resolved without a dock and a fisherman"
             )
         approach: tuple[Leg, ...] = ()
         if current_graph is not None and current_graph != street:
             if _playground_of(current_graph, graphs_path) == street:
                 approach = (_return_leg(current_graph, street),)
         mission = Mission(
-            name=f"task-fish-{dest.dock_node}",
+            name=f"task-fish-{dock}",
             legs=approach + (
-                _stand_leg(street, dest.dock_node, "the fishing dock"),
+                _stand_leg(street, dest.dock_node, "the fishing dock",
+                           point=dest.dock_point),
             ),
             cycle_from=None,
         )
@@ -794,6 +879,8 @@ def build_task_mission(
             playground_graph=street,
             dock_node=dest.dock_node,
             fisherman_node=dest.fisherman_node,
+            dock_point=dest.dock_point,
+            fisherman_point=dest.fisherman_point,
             # A fishing card prints "N of M", but the M is items and the bot
             # cannot count them: what drops is random and the bucket holds
             # fish, not task items. So the tally is not evidence and only the
@@ -829,7 +916,8 @@ def build_task_mission(
                         if dest.door_point else None),
             building=dest.building,
             interiors=interior_candidates_for_door(
-                street, dest.door_node, graphs_path
+                street, dest.door_node, graphs_path,
+                door_point=dest.door_point, building=dest.building,
             ),
         )
 

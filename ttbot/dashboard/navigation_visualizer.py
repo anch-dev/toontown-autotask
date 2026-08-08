@@ -911,6 +911,67 @@ def draw_battle_panel(
             text_y += 20
 
 
+# ---------------------------------------------------------------------------
+# The map column's viewport.
+#
+# The rule is "the viewport fits WHAT IS DRAWN", and it has to be, because the
+# two things that can be drawn are three orders of magnitude apart: a street is
+# hundreds of units across and an extracted interior is 20-90 (docs/NAVIGATION.md
+# "Interiors").  Fitting the hand graph's NODES -- which is all this ever did --
+# is right only while the hand graph is what the map shows.  Indoors it is
+# wrong twice over: an interior graph is three hand-placed points (doormat, NPC,
+# spawn) whose bounding box is a fraction of the room, so the room the model
+# actually drew ran off every edge of the panel.  That is the "wayy too zoomed
+# in indoors" report.
+#
+# So: a region present -> fit ``region.bounds``; no region -> fit the graph, as
+# before.  There is deliberately NO minimum or maximum world-units-per-pixel.
+# A fit-to-bounds viewport is scale-free by construction: whatever the zone
+# measures, the whole of it lands in the column.  A units-per-pixel clamp could
+# only re-break one end of that range -- a floor re-clips a street, a ceiling
+# shrinks a room into a corner for no reason -- and every glyph the map draws on
+# top (the toon dot, its heading arrow, the label text) is sized in PIXELS
+# already, so nothing needs a world-space scale to stay readable.
+# ---------------------------------------------------------------------------
+
+# Slack around a fitted region, as a fraction of its longer span. A pose can sit
+# just OUTSIDE the region and still be real -- a door-crossing frame indoors
+# reads up to 8 units out (docs/NAVIGATION.md "Measured") -- and the toon dot is
+# the one thing on this map that must never be off-panel.
+VIEW_PAD_FRACTION = 0.04
+VIEW_PAD_MINIMUM = 1.5  # world units, for a room small enough that 4% is nothing
+
+# Map captions sit just UNDER the 38 px status bar render() paints across the
+# top of the canvas. The old "MODEL NAV" caption was at y=22, i.e. behind it,
+# and had never been visible in a live render.
+MAP_CAPTION_Y = 56
+
+
+def region_bounds(region) -> tuple[float, float, float, float]:
+    """``(min_x, min_y, max_x, max_y)`` of a walkable region, duck-typed.
+
+    ``WalkableRegion.bounds`` is the answer whenever there is one. The polygon
+    fallback is for the stand-ins the render tests build (and for any region
+    shape a future extraction invents): the visualizer must never be the reason
+    a dashboard dies, and a map fitted to the polygons it is about to draw is
+    the same picture anyway.
+    """
+    bounds = getattr(region, "bounds", None)
+    if bounds is not None and len(tuple(bounds)) == 4:
+        x0, y0, x1, y1 = (float(v) for v in bounds)
+        if x1 > x0 and y1 > y0:
+            return (x0, y0, x1, y1)
+    xs: list[float] = []
+    ys: list[float] = []
+    for poly in getattr(region, "polygons", ()) or ():
+        for x, y in poly["exterior"]:
+            xs.append(float(x))
+            ys.append(float(y))
+    if not xs:
+        return (0.0, 0.0, 1.0, 1.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
 @dataclass(frozen=True)
 class Viewport:
     minimum_x: float
@@ -953,6 +1014,11 @@ class GraphVisualizer:
         # the coordinate crop and it shrinks to make room. 0 disables it.
         self.cog_log_width = max(0, cog_log_width)
         self.margin = margin
+        # The region the map is currently drawn FOR (model nav), or None (the
+        # hand graph).  It decides the viewport AND what the base layer draws,
+        # so it is picked up from ``render``'s own argument -- there is no
+        # second channel for a caller to forget to keep in step.
+        self._region = None
         self._recalculate_viewport()
         self._base = self._draw_base()
         # Cached "base + route corridors" layer. The corridor shading is a
@@ -964,19 +1030,65 @@ class GraphVisualizer:
         self._route_layer: np.ndarray | None = None
         self._route_layer_key: tuple[object, int | None] = (None, None)
 
-    def _recalculate_viewport(self) -> None:
+    def _fitted_bounds(self) -> tuple[float, float, float, float]:
+        """(min_x, min_y, max_x, max_y) the map column must show.
+
+        The extracted region when there is one, else the hand graph's nodes.
+        """
+        if self._region is not None:
+            x0, y0, x1, y1 = region_bounds(self._region)
+            pad = max(VIEW_PAD_MINIMUM,
+                      VIEW_PAD_FRACTION * max(x1 - x0, y1 - y0))
+            return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
         positions = [tuple(data["pos"]) for _, data in self.graph.nodes(data=True)]
         if not positions:
             positions = [(0.0, 0.0), (1.0, 1.0)]
         xs = [point[0] for point in positions]
         ys = [point[1] for point in positions]
-        span_x = max(max(xs) - min(xs), 1.0)
-        span_y = max(max(ys) - min(ys), 1.0)
-        scale = min(
-            (self.graph_width - 2 * self.margin) / span_x,
-            (self.height - 2 * self.margin) / span_y,
-        )
-        self.viewport = Viewport(min(xs), max(ys), scale, self.margin)
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def _recalculate_viewport(self) -> None:
+        min_x, min_y, max_x, max_y = self._fitted_bounds()
+        span_x = max(max_x - min_x, 1.0)
+        span_y = max(max_y - min_y, 1.0)
+        available_x = self.graph_width - 2 * self.margin
+        available_y = self.height - 2 * self.margin
+        scale = min(available_x / span_x, available_y / span_y)
+        # CENTRED in the column, by widening the fitted box out to the panel's
+        # own aspect rather than by carrying an offset -- so ``Viewport`` keeps
+        # its four fields and the editor's ``transform``/``inverse`` are
+        # untouched.  Punchline Place is 792 x 326 units: anchored top-left it
+        # hangs off the top of a 610 px-tall panel with half the column empty.
+        min_x -= (available_x / scale - span_x) / 2.0
+        max_y += (available_y / scale - span_y) / 2.0
+        self.viewport = Viewport(min_x, max_y, scale, self.margin)
+
+    def _map_column(self, image: np.ndarray) -> np.ndarray:
+        """A VIEW of the map column, so map drawing clips at its right edge.
+
+        Everything world-space is drawn through this.  A numpy slice is a real
+        cv2 output surface (it has a row step and contiguous pixels), and cv2
+        clips to it -- which is what keeps a toon standing outside the fitted
+        zone from painting a dot across the coordinate-detector panel instead of
+        simply falling off the map.
+        """
+        return image[:, : self.graph_width]
+
+    def _use_region(self, region) -> None:
+        """Point the map at ``region`` (model nav) or back at the hand graph.
+
+        Identity, not equality: a region is loaded once per zone and handed to
+        every render of that zone, so this is a no-op on all but the first tick
+        after a zone change -- exactly like the region shading cache below,
+        which it invalidates on the same edge.
+        """
+        if region is self._region:
+            return
+        self._region = region
+        self._recalculate_viewport()
+        self._base = self._draw_base()
+        self._route_layer = None
+        self._route_layer_key = (None, None)
 
     def refresh(self, *, recalculate_viewport: bool = False) -> None:
         """Redraw cached graph geometry after an editor mutation."""
@@ -990,6 +1102,30 @@ class GraphVisualizer:
 
     def _draw_base(self) -> np.ndarray:
         image = np.full((self.height, self.width, 3), (30, 32, 38), np.uint8)
+        if self._region is not None:
+            # MODEL NAV: the map is the extracted world and nothing else.  The
+            # hand graph's nodes, edges, junction squares and building labels
+            # are deliberately NOT drawn over it -- they are a second, older
+            # opinion about the same street, they disagree with the model by up
+            # to 7 units where both know a door (CLAUDE.md, door names), and on
+            # Silly Street their 43 building captions cover the region the map
+            # exists to show.  ``self.graph`` is still assigned and still used
+            # (the editor, node lookup, the graph-mode fallback below); it is
+            # only the DRAWING that stops.
+            return image
+        return self._draw_hand_graph(image)
+
+    def _draw_hand_graph(self, image: np.ndarray) -> np.ndarray:
+        """graphs.json as nodes + edges: the map for a zone with no model.
+
+        Reached in exactly three situations, and each of them is one where this
+        IS what is being driven or edited: ``--nav graph``, a leg whose zone
+        ``tools/extract_world`` has never covered (the per-leg fallback), and
+        Graph Studio / navigate_street / navigate_ttc, whose whole subject is
+        this graph.  Captioned, so a fallback leg is never mistaken for the
+        model -- the alternative to drawing it is a blank map.
+        """
+        column = self._map_column(image)
         for left, right in self.graph.edges:
             cv.line(
                 image,
@@ -1015,7 +1151,7 @@ class GraphVisualizer:
 
             if node_type == "door":
                 cv.rectangle(
-                    image,
+                    column,
                     (point[0] - 5, point[1] - 5),
                     (point[0] + 5, point[1] + 5),
                     colour,
@@ -1030,14 +1166,14 @@ class GraphVisualizer:
                         [point[0] + 6, point[1] + 5],
                     ]
                 )
-                cv.fillPoly(image, [corners], colour, cv.LINE_AA)
+                cv.fillPoly(column, [corners], colour, cv.LINE_AA)
             else:
                 cv.circle(
-                    image, point, 5 if label else 3, colour, -1, cv.LINE_AA
+                    column, point, 5 if label else 3, colour, -1, cv.LINE_AA
                 )
             if avoid:
                 cv.line(
-                    image,
+                    column,
                     (point[0] - 7, point[1] - 7),
                     (point[0] + 7, point[1] + 7),
                     (70, 70, 235),
@@ -1045,7 +1181,7 @@ class GraphVisualizer:
                     cv.LINE_AA,
                 )
                 cv.line(
-                    image,
+                    column,
                     (point[0] - 7, point[1] + 7),
                     (point[0] + 7, point[1] - 7),
                     (70, 70, 235),
@@ -1056,7 +1192,7 @@ class GraphVisualizer:
             text = label or data.get("building")
             if text:
                 cv.putText(
-                    image,
+                    column,
                     str(text),
                     (point[0] + 7, point[1] - 7),
                     cv.FONT_HERSHEY_SIMPLEX,
@@ -1065,7 +1201,30 @@ class GraphVisualizer:
                     1,
                     cv.LINE_AA,
                 )
+        cv.putText(image, "HAND GRAPH (graphs.json) - no model region for this leg",
+                   (self.margin, MAP_CAPTION_Y), cv.FONT_HERSHEY_SIMPLEX, 0.5,
+                   (150, 158, 170), 1, cv.LINE_AA)
+        self._draw_scale_bar(image)
         return image
+
+    # "Nice" scale-bar lengths in world units. The map now spans three orders
+    # of magnitude (a 15-unit room to a 700-unit street), so a bar is the only
+    # thing on the panel that says which one you are looking at.
+    _SCALE_STEPS = (1, 2, 5, 10, 20, 50, 100, 200, 500)
+
+    def _draw_scale_bar(self, image: np.ndarray) -> None:
+        scale = self.viewport.scale
+        units = next(
+            (step for step in self._SCALE_STEPS if step * scale >= 70.0),
+            self._SCALE_STEPS[-1],
+        )
+        length = max(8, round(units * scale))
+        x0, y0 = self.margin, self.height - 46
+        cv.line(image, (x0, y0), (x0 + length, y0), (150, 158, 170), 2)
+        for x in (x0, x0 + length):
+            cv.line(image, (x, y0 - 4), (x, y0 + 4), (150, 158, 170), 2)
+        cv.putText(image, f"{units} units", (x0, y0 - 8),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.4, (150, 158, 170), 1, cv.LINE_AA)
 
     def _shaded_base(
         self, route: Route | None, command: ControlCommand | None,
@@ -1080,6 +1239,12 @@ class GraphVisualizer:
         So it is drawn once into a cached layer and copied thereafter, which is
         the same cost as the ``_base.copy()`` a render needed anyway.
         """
+        # Which map this is -- model or hand graph -- is decided HERE, off the
+        # region the caller passed, because that is the same object the leg is
+        # actually being driven on.  It sets the viewport and the base layer
+        # together; a zone change is one rebuild, on the same edge the shading
+        # cache already turns over.
+        self._use_region(region)
         if region is not None:
             # Model nav: the walkable region replaces the corridor shading.
             # Cached on the region OBJECT (identity), which is loaded once per
@@ -1095,7 +1260,8 @@ class GraphVisualizer:
             if field_route and len(field_route) >= 2:
                 pts = np.array([self.viewport.transform(tuple(p))
                                 for p in field_route], dtype=np.int32)
-                cv.polylines(image, [pts], False, (90, 230, 255), 2, cv.LINE_AA)
+                cv.polylines(self._map_column(image), [pts], False,
+                             (90, 230, 255), 2, cv.LINE_AA)
             return image
         if route is None:
             return self._base.copy()
@@ -1122,7 +1288,8 @@ class GraphVisualizer:
         the toon may use any of the blue.  Drawn once and cached like the
         route layer, since the region never changes within a zone.
         """
-        overlay = image.copy()
+        column = self._map_column(image)
+        overlay = column.copy()
         for poly in getattr(region, "polygons", ()):
             exterior = np.array([self.viewport.transform(tuple(p))
                                  for p in poly["exterior"]], dtype=np.int32)
@@ -1133,31 +1300,69 @@ class GraphVisualizer:
                                for p in hole], dtype=np.int32)
                 if len(px) >= 3:
                     cv.fillPoly(overlay, [px], (30, 30, 30), cv.LINE_AA)
-        cv.addWeighted(overlay, 0.55, image, 0.45, 0.0, dst=image)
+        # The blend is over the MAP COLUMN only. It is the most expensive thing
+        # in the layer and 60% of the canvas is panels that can never carry a
+        # walkable polygon; ``dst=`` cannot take the non-contiguous view, so the
+        # blended block is written back into it.
+        column[:] = cv.addWeighted(overlay, 0.55, column, 0.45, 0.0)
 
         for poly in getattr(region, "polygons", ()):
             exterior = np.array([self.viewport.transform(tuple(p))
                                  for p in poly["exterior"]], dtype=np.int32)
             if len(exterior) >= 3:
-                cv.polylines(image, [exterior], True, (235, 170, 90), 2, cv.LINE_AA)
+                cv.polylines(column, [exterior], True, (235, 170, 90), 2, cv.LINE_AA)
 
         for door in getattr(region, "doors", ()):
-            cv.circle(image, self.viewport.transform(door.approach), 3,
+            cv.circle(column, self.viewport.transform(door.approach), 3,
                       (60, 165, 235), -1, cv.LINE_AA)
         for tunnel in getattr(region, "tunnels", ()):
-            cv.drawMarker(image, self.viewport.transform(tunnel.approach),
+            cv.drawMarker(column, self.viewport.transform(tunnel.approach),
                           (200, 200, 60), cv.MARKER_SQUARE, 9, 2, cv.LINE_AA)
+        self._draw_region_labels(column, region)
 
         if field_route and len(field_route) >= 2:
             pts = np.array([self.viewport.transform(tuple(p))
                             for p in field_route], dtype=np.int32)
-            cv.polylines(image, [pts], False, (90, 230, 255), 2, cv.LINE_AA)
+            cv.polylines(column, [pts], False, (90, 230, 255), 2, cv.LINE_AA)
 
-        # Say which navigator drew this.  Without it the two modes are only
-        # distinguishable by a shading colour, and a leg that quietly fell
-        # back to the graph planner looks identical to one that never tried.
-        cv.putText(image, "MODEL NAV - walkable region", (self.margin, 22),
-                   cv.FONT_HERSHEY_SIMPLEX, 0.5, (235, 170, 90), 1, cv.LINE_AA)
+        # Say which navigator drew this, and at what zoom.  Without the first
+        # the two modes are only distinguishable by a shading colour, and a leg
+        # that quietly fell back to the graph planner looks identical to one
+        # that never tried; without the second there is no way to tell a room
+        # from a street, now that both are fitted to the same panel.
+        x0, y0, x1, y1 = region_bounds(region)
+        key = getattr(region, "key", "?")
+        kind = getattr(region, "kind", "") or "zone"
+        cv.putText(image,
+                   f"MODEL NAV - {key} ({kind})  {x1 - x0:.0f} x {y1 - y0:.0f} units"
+                   f"  {self.viewport.scale:.1f} px/unit",
+                   (self.margin, MAP_CAPTION_Y), cv.FONT_HERSHEY_SIMPLEX, 0.5,
+                   (235, 170, 90), 1, cv.LINE_AA)
+        self._draw_scale_bar(image)
+
+    # An interior's steering targets are NAMED points, not doors -- ``exit`` /
+    # ``npc`` / ``expected-spawn``, derived from the shipped model's own origins
+    # (docs/NAVIGATION.md "The three labelled points").  They are the whole
+    # content of an indoor map besides the walls, so they are drawn AND
+    # captioned; a street's ``labels`` is empty and this is a no-op there.
+    _LABEL_COLOURS = {
+        "npc": (176, 0, 176),
+        "exit": (0, 112, 224),
+        "expected-spawn": (208, 112, 0),
+    }
+
+    def _draw_region_labels(self, column: np.ndarray, region) -> None:
+        for name, point in sorted(getattr(region, "labels", {}).items()):
+            colour = self._LABEL_COLOURS.get(name, (200, 200, 200))
+            centre = self.viewport.transform(tuple(point))
+            cv.circle(column, centre, 6, colour, -1, cv.LINE_AA)
+            cv.circle(column, centre, 6, (240, 242, 246), 1, cv.LINE_AA)
+            # Outlined, because the label sits on the shaded region and a thin
+            # glyph on that blue is barely there.
+            for text_colour, weight in ((_BLACK, 3), ((240, 242, 246), 1)):
+                cv.putText(column, str(name), (centre[0] + 9, centre[1] - 8),
+                           cv.FONT_HERSHEY_SIMPLEX, 0.45, text_colour, weight,
+                           cv.LINE_AA)
 
     def _draw_route_areas(
         self,
@@ -1667,27 +1872,36 @@ class GraphVisualizer:
         battle_dry_run: bool = False,
     ) -> np.ndarray:
         image = self._shaded_base(route, command, region, field_route)
-        if route is not None:
+        # Everything world-space goes through the clipped column view: the toon
+        # can legitimately stand outside the fitted zone (a door-crossing frame,
+        # an off-region pose) and a dot drawn at that pixel would otherwise land
+        # in the coordinate-detector panel.
+        column = self._map_column(image)
+        # A model-nav leg draws the FIELD's line, never the graph planner's
+        # polyline -- see _draw_base.  ``drive.route`` is None on such a leg
+        # anyway; this is the belt to that braces, so no hand-graph route can
+        # appear on top of a model map.
+        if route is not None and region is None:
             transformed = [self.viewport.transform(point) for point in route.points]
             for index, (start, end) in enumerate(zip(transformed, transformed[1:])):
                 active = command is not None and index == command.segment_index
                 cv.line(
-                    image,
+                    column,
                     start,
                     end,
                     (20, 220, 255) if active else (40, 190, 80),
                     5 if active else 3,
                     cv.LINE_AA,
                 )
-            cv.circle(image, transformed[0], 7, (255, 190, 30), -1, cv.LINE_AA)
-            cv.circle(image, transformed[-1], 9, (40, 40, 245), 2, cv.LINE_AA)
+            cv.circle(column, transformed[0], 7, (255, 190, 30), -1, cv.LINE_AA)
+            cv.circle(column, transformed[-1], 9, (40, 40, 245), 2, cv.LINE_AA)
 
         if command is not None:
             lookahead = self.viewport.transform(command.lookahead_point)
-            cv.circle(image, lookahead, 7, (0, 165, 255), 2, cv.LINE_AA)
+            cv.circle(column, lookahead, 7, (0, 165, 255), 2, cv.LINE_AA)
             if position is not None:
                 cv.line(
-                    image,
+                    column,
                     self.viewport.transform(position),
                     lookahead,
                     (0, 120, 180),
@@ -1697,7 +1911,7 @@ class GraphVisualizer:
 
         if position is not None:
             center = self.viewport.transform(position)
-            cv.circle(image, center, 7, (255, 110, 50), -1, cv.LINE_AA)
+            cv.circle(column, center, 7, (255, 110, 50), -1, cv.LINE_AA)
             if game_heading is not None:
                 angle = radians(game_heading_to_math(game_heading))
                 tip = (
@@ -1705,7 +1919,7 @@ class GraphVisualizer:
                     round(center[1] - 24 * sin(angle)),
                 )
                 cv.arrowedLine(
-                    image,
+                    column,
                     center,
                     tip,
                     (255, 210, 80),

@@ -429,6 +429,9 @@ class RestockTrip:
         if visit.phase == indoor_visit.CAMERA:
             return "in the shop - fixing the camera"
         if visit.phase == indoor_visit.LOCATING:
+            if visit.locate_wiggled:
+                return ("in the shop - turning to shake the coordinate "
+                        "panel loose")
             return "in the shop - finding the counter"
         if visit.approaching:
             return "walking to the counter"
@@ -610,6 +613,13 @@ CAMERA_OUT = indoor_visit.CAMERA_OUT
 # toons are in the room, so an occupied one is not a task-visit problem and
 # the trip gets the same retry every other visit does (indoor_visit.BACK_OFF).
 BACK_OFF = indoor_visit.BACK_OFF
+# ...and its sibling, which repeats the same way: hold the TURN key, because
+# LOCATING has never read a pose and a toon parked on the shop's doormat has
+# no other way to make the F1 panel readable (indoor_visit.WIGGLE). A gag-shop
+# trip needs it for exactly the reason a task visit does -- the shop is a zone
+# entry like any other, and with `--no-tab` there are no camera presses left to
+# fix the angle for it.
+WIGGLE = indoor_visit.WIGGLE
 # ...and the NPC's own screen, relayed the same way for the same reason: the
 # loop owns the mouse. Unlike the four above these may repeat -- a shopkeeper
 # gets one BUY_GAGS per appearance of the counter, but a talkative NPC gets an

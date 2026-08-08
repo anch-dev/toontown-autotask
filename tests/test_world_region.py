@@ -194,6 +194,71 @@ class ShippedZoneTests(unittest.TestCase):
             self.assertIsNotNone(door, building)
             self.assertTrue(region.contains(door.approach), building)
 
+    def test_toon_hq_is_approached_from_the_side_the_toon_walks_up(self):
+        """FM: the camera baffles, and the door this was blamed on.
+
+        ``hqTT`` has two doorways 18 units apart on the same diagonal FACING
+        OPPOSITE WAYS, while a DNA landmark has one heading -- so
+        ``door_origins`` hands both doors the same outward normal and
+        ``resolve_approaches`` has to flip one of them back.  Along that axis
+        the recordings put 191 distinct poses at the flipped standoff and 0 or
+        1 per unit across the whole 20 units the nominal normal points down, so
+        the flip is the right answer and the two doors having OPPOSITE stored
+        normals is correct rather than the bug it looks like.
+
+        Asserted as a separation, not as coordinates: the two approaches must
+        end up on opposite sides of the building, both walkable.
+        """
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        hq = sorted((d for d in region.doors if d.building == "Toon HQ"),
+                    key=lambda d: d.x)
+        self.assertEqual(len(hq), 2)
+        inner, outer = hq
+        self.assertLess(inner.nx * outer.nx + inner.ny * outer.ny, 0.0,
+                        "the two Toon HQ doors should face opposite ways")
+        for door in hq:
+            self.assertTrue(region.contains(door.approach), door.approach)
+        # The inner door's approach is on the playground side of it, which is
+        # where the walk comes from; the door mass is the other way.
+        self.assertLess(inner.approach[0], inner.x)
+        self.assertGreater(outer.approach[0], outer.x)
+
+    def test_the_gag_shop_detour_is_untouched(self):
+        """The live-tested control: the one shop trip the bot has driven.
+
+        Its approach and its normal are pinned because everything about the
+        region moved on 2026-08-08 (the camera baffles) and this door is how
+        you tell a fix from a reshuffle.
+        """
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        shop = region.door_by_building("Gag Shop")
+        self.assertIsNotNone(shop)
+        self.assertEqual((round(shop.nx, 4), round(shop.ny, 4)),
+                         (-0.2588, -0.9659))
+        self.assertEqual(tuple(shop.approach), (-83.86, -95.47))
+
+    def test_toon_halls_porch_is_walkable(self):
+        """The camera baffle that cost a whole door.
+
+        ``camera_collisions``/``camera_collisions_1`` fenced the porch off into
+        a 77 sq unit pocket nothing could reach, so the visit resolved and the
+        field could not be seeded -- and the main-body preference papered over
+        it by pushing the standoff out to 10 units.  With the baffle gone the
+        door origin itself is walkable and the ordinary 4-unit standoff works.
+        """
+        region = load_region("ttc")
+        if region is None:
+            self.skipTest("ttc not extracted")
+        hall = region.door_by_building("Toon Hall")
+        self.assertIsNotNone(hall)
+        self.assertTrue(region.contains(hall.position),
+                        "the door origin is still fenced off")
+        self.assertGreater(region.clearance(hall.approach), 2.0)
+
     def test_an_unnamed_door_has_nobody_behind_it(self):
         """The whole reason no wiki lookup was needed.
 
@@ -238,6 +303,46 @@ class HazardPropTests(unittest.TestCase):
         """No graph node has ever mentioned these."""
         region = load_region("sillystreet")
         self.assertEqual(sum(1 for h in region.hazards if h.kind == "fishing"), 4)
+
+    def test_every_dock_code_variant_is_guarded(self):
+        """A board's code carries the HOOD, and four of six add ``_extra``.
+
+        The exact-match table knew ``fishing_spot`` and nothing else, so The
+        Brrrgh's ``fishing_spot_BR``, Donald's Dreamland's ``fishing_spot_DL``
+        and every ``fishing_spot_extra*`` in the game were unguarded -- four of
+        them already sitting in a zone this repo had extracted. Walking onto
+        any of them raises the fishing UI over the F1 panel.
+        """
+        expected = {"donaldsdock": 8, "minniesmelodyland": 7,
+                    "thebrrrgh": 7, "donaldsdreamland": 7}
+        for key, count in expected.items():
+            region = load_region(key)
+            if region is None:
+                self.skipTest(f"{key} not extracted")
+            self.assertEqual(
+                sum(1 for h in region.hazards if h.kind == "fishing"), count,
+                f"{key} lost a dock variant")
+
+    def test_a_dock_is_a_hazard_AND_a_target(self):
+        """Every board a fishing task could drive to is also guarded.
+
+        The two questions are answered off the same props, so they cannot
+        disagree -- and a leg that TARGETS a board whitelists its own hazard
+        (``navigate_mission._hazard_points_for``), which is what keeps the
+        keepout from cutting the destination out of the mask.
+        """
+        import json
+        from ttbot.navigation.world_region import WORLD_DIR
+        for key in outdoor_zones():
+            region = load_region(key)
+            data = json.loads((WORLD_DIR / f"{key}.json").read_text(
+                encoding="utf-8"))
+            for board in (data.get("fishing") or {}).get("docks") or ():
+                point = (board["x"], board["y"])
+                self.assertTrue(
+                    any(h.kind == "fishing"
+                        and (h.x, h.y) == point for h in region.hazards),
+                    f"{key}: dock {point} is a target and not a hazard")
 
     def test_a_keepout_makes_a_hazard_unwalkable(self):
         region = load_region("ttc")
