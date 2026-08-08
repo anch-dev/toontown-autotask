@@ -31,6 +31,7 @@ from ttbot.mission.navigate_mission import (
     NavigationResources,
     apply_directive_keys,
     door_entry_command,
+    door_entry_from_world,
     drive_tick,
     plan_leg,
     tunnel_tick,
@@ -672,9 +673,12 @@ class DoorEntryTests(unittest.TestCase):
         drive.invalidate_route()
         self.assertIsNone(drive.door_entry)
 
-    def test_a_playground_door_keeps_the_arcing_entry(self) -> None:
-        # Toon HQ / gag shop off the playground plaza: the old
-        # steer-while-walking hold, no sequencer, no status suffix.
+    def test_a_playground_door_gets_no_GRAPH_DERIVED_standoff(self) -> None:
+        # ``door_standoff`` reads a street-side perpendicular off the door
+        # node's edges, and a plaza has no street to be perpendicular to.  So
+        # with nothing but the graph this stays the old steer-while-walking
+        # hold -- the extracted world is what changes the answer, and the test
+        # below is where that happens.
         graph = a_graph()
         graph.add_node(
             "hq", pos=self.DOOR, label="Toon HQ", type="door",
@@ -684,6 +688,7 @@ class DoorEntryTests(unittest.TestCase):
             graphs={"ttc": graph},
             planners={"ttc": GraphPlanner(graph)},
             targets=["hq"],
+            mode="graph",
         )
         leg = Leg("ttc", LabelTarget("hq"))
         drive = DrivingState(position=(10.0, 0.0), heading=270.0)
@@ -697,6 +702,122 @@ class DoorEntryTests(unittest.TestCase):
         self.assertIsNone(status)
         self.assertIsNone(drive.door_entry)
         self.assertTrue(controller.commands[0].forward)
+
+    def test_an_extracted_door_squares_up_on_its_OWN_normal(self) -> None:
+        # The live "the bot cannot walk into Toon HQ".  ``door_standoff`` has
+        # no street to work from in a playground, but the extraction read the
+        # doorway's outward normal off the DNA -- so the sequencer runs after
+        # all, on that axis, and the toon stops being driven forward blind on
+        # whatever heading the arrival radius caught it with.
+        graph = a_graph()
+        graph.add_node("hq", pos=(24.35, 23.41), label=None, type="door",
+                       building="Toon HQ", interior="toonhq")
+        nav = NavigationResources(
+            graphs={"ttc": graph},
+            planners={"ttc": GraphPlanner(graph)},
+            targets=["hq"],
+        )
+        leg = Leg("ttc", LabelTarget("hq"))
+        # Squarely on the extracted approach, facing 90 degrees off the way in.
+        drive = DrivingState(position=(21.81, 22.03), heading=270.0)
+        controller = FakeController()
+        status = tunnel_tick(
+            nav,
+            a_directive(MissionRunner.ENTERING_TUNNEL, leg),
+            drive,
+            controller,
+        )
+        self.assertEqual(status, "FACING DOOR")
+        self.assertIsNotNone(drive.door_entry)
+        self.assertEqual(drive.door_entry.phase, "ALIGN")
+        # The standoff is the extracted approach, not the graph node.
+        self.assertAlmostEqual(drive.door_entry.standoff[0], 21.81, places=2)
+        self.assertAlmostEqual(drive.door_entry.standoff[1], 22.03, places=2)
+        self.assertFalse(controller.commands[0].forward)
+        self.assertTrue(controller.commands[0].left or controller.commands[0].right)
+
+    def test_the_push_aims_at_the_DOORWAY_not_at_the_graph_node(self) -> None:
+        # A hand-placed door node sits wherever the toon stood when somebody
+        # recorded it -- up to 7.1 units off in Toontown Central -- and PUSH
+        # aims straight at whatever it is handed.
+        graph = a_graph()
+        graph.add_node("hq", pos=(24.35, 23.41), label=None, type="door",
+                       building="Toon HQ", interior="toonhq")
+        nav = NavigationResources(
+            graphs={"ttc": graph},
+            planners={"ttc": GraphPlanner(graph)},
+            targets=["hq"],
+        )
+        leg = Leg("ttc", LabelTarget("hq"))
+        drive = DrivingState(
+            position=(21.81, 22.03), heading=270.0,
+            door_entry=DoorEntry(standoff=(21.81, 22.03), phase="PUSH"),
+        )
+        controller = FakeController()
+        tunnel_tick(
+            nav, a_directive(MissionRunner.ENTERING_TUNNEL, leg), drive, controller,
+        )
+        aim = controller.commands[0].lookahead_point
+        self.assertAlmostEqual(aim[0], 24.64, places=2)
+        self.assertAlmostEqual(aim[1], 24.86, places=2)
+
+    def test_a_tunnel_leg_never_asks_the_extracted_world_for_a_door(self) -> None:
+        # Most of what reaches tunnel_tick is a tunnel.  It names no building,
+        # so the region is never even loaded and the plain hold stands.
+        nav = resources()
+        drive = DrivingState(position=(0.0, 0.0), heading=270.0)
+        status = tunnel_tick(
+            nav, a_directive(MissionRunner.ENTERING_TUNNEL, a_leg()),
+            drive, FakeController(),
+        )
+        self.assertIsNone(status)
+        self.assertIsNone(drive.door_entry)
+        self.assertEqual(nav.regions, {})
+
+    def test_a_door_with_no_extracted_normal_keeps_the_old_hold(self) -> None:
+        # An extraction that could not name a facing must not be aimed at:
+        # ``door_entry_from_world`` abstains and the caller falls back.
+        class _Faceless:
+            nx = ny = 0.0
+            approach = (1.0, 2.0)
+            position = (3.0, 4.0)
+
+        self.assertIsNone(door_entry_from_world(_Faceless()))
+        self.assertIsNone(door_entry_from_world(None))
+
+    def test_ALIGN_faces_down_the_axis_not_at_the_doorway(self) -> None:
+        # Arrival at the mouth is a proximity event, so it can leave the toon
+        # LEVEL with the doorway -- and turning to face the doorway itself is
+        # then a turn sideways, or, past it, a turn round to face back out.
+        # Corridor +X, door (20, 10), standoff (20, 4): the way in is +Y.
+        # Standing two units right of the doorway and level with it, already
+        # facing +Y. Aiming at the doorway is a 90-degree correction -- square
+        # across the way in. Aiming down the axis is a small one, in the right
+        # direction. Measured over 308 recorded entries: 40 corner entries
+        # become 3.
+        import ttbot.mission.navigate_mission as module
+        here, facing = (22.0, 10.0), 0.0
+        was = module.DOOR_ALIGN_THROUGH_UNITS
+        try:
+            module.DOOR_ALIGN_THROUGH_UNITS = 0.0
+            at_the_doorway = door_entry_command(
+                DoorEntry(standoff=self.STANDOFF, phase="ALIGN"),
+                here, facing, self.DOOR)[0]
+            module.DOOR_ALIGN_THROUGH_UNITS = was
+            down_the_axis = door_entry_command(
+                DoorEntry(standoff=self.STANDOFF, phase="ALIGN"),
+                here, facing, self.DOOR)[0]
+        finally:
+            module.DOOR_ALIGN_THROUGH_UNITS = was
+        self.assertAlmostEqual(abs(at_the_doorway.heading_error), 90.0, delta=1.0)
+        self.assertLess(abs(down_the_axis.heading_error), 45.0)
+
+    def test_on_the_axis_the_two_aims_are_the_same_heading(self) -> None:
+        # The ordinary case is untouched to the degree, which is what makes
+        # the change safe for the streets that already worked.
+        entry = DoorEntry(standoff=self.STANDOFF, phase="ALIGN")
+        command, _status = door_entry_command(entry, (20.0, 4.0), 270.0, self.DOOR)
+        self.assertAlmostEqual(command.heading_error, 90.0, places=6)
 
     def test_an_interior_door_keeps_the_arcing_entry(self) -> None:
         # The walk back out of a building: the graph is an interior (it

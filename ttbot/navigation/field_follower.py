@@ -34,10 +34,48 @@ from ttbot.navigation.navigation import (
 
 Point = tuple[float, float]
 
-# Matches PathFollower's defaults so an A/B swaps the planner and nothing else.
+# Close to PathFollower's defaults so an A/B swaps the planner and little else.
 ARRIVAL_RADIUS = 6.0
 STEERING_DEADBAND = 8.0
-STOP_TO_TURN_ANGLE = 60.0
+# |error| above which forward is vetoed and the toon rotates in place.
+#
+# **A WIDE CONE IS A WIDE TURN.** Holding forward while up to `n` degrees off
+# means arcing round to the bearing instead of turning onto it, and the arc is
+# both longer and further from the road's centre -- the field's cost is already
+# clearance-shaped, so its preferred line runs down the middle and a follower
+# that arcs spends the arc out by the shopfronts.
+#
+# 60.0 was inherited unmeasured. Swept PAIRED over all 246 door-to-tunnel pairs
+# in the four graphed zones (`tools/sweep_field_follower.py`, which compares
+# only the pairs both configs arrive at -- an unpaired total is dominated by
+# which drives happened to finish, and reads non-monotonic because of it):
+#
+#   cone   arrived    median ticks   clearance   pairs ending closer to a wall
+#   35     243/246    -30            +0.40       1
+#   45     245/246    -16            +0.00       2
+#   50     246/246    -10            +0.00       4
+#   55     246/246     -6            +0.00       6
+#   60     244/246      0             0.00       0     <- was shipped
+#   75     245/246     +4            +0.00       21
+#   90     246/246     +1            +0.00       21
+#
+# Monotone in both directions and it settles the question the other way round
+# from the obvious guess: TIGHTENING is what costs less time, because the ticks
+# saved by not walking the long way round outweigh the ticks spent standing
+# still. Widening buys nothing and puts 21 drives nearer a wall.
+#
+# 50.0 rather than the faster 35/45 because arrivals are the floor: it is the
+# tightest value that arrives on ALL 246, which shipped did not (Punchline
+# Place 46/48 -> 48/48). Faster on 194 of 244 shared pairs, median -10 ticks,
+# p10 -46; the minimum clearance over every drive is unchanged.
+#
+# NOT verified live, and the one thing simulation cannot see is cogs.
+# `street_runtime.apply_heading_bias` re-derives the forward key from THIS
+# threshold applied to the avoidance-biased error, so a tighter cone also makes
+# the toon square up before walking into a chosen gap. That should be the safe
+# direction and it is ~0.1 s of extra pause at the measured 91 deg/s, but the
+# live check is an injected cog hunt scored with `tools/ab_nav_report.py`.
+STOP_TO_TURN_ANGLE = 50.0
 # The bearing lookahead.  Deliberately the same order as GapPlanner's
 # ``corridor_probe_distance``: the field and the histogram should be reasoning
 # about the same patch of ground, or the route pull points somewhere the wall
@@ -52,6 +90,17 @@ ESCAPE_CONE = 100.0
 CRUISE_PROBE_DISTANCE = 12.0
 CRUISE_WALL_MARGIN = 2.5
 CRUISE_HOLD_OFF_DISTANCE = 12.0
+# ...but the cone WIDENS again inside this radius of the goal, back to
+# something that barely ever stops.  Tightening is only free while there is
+# road left to save: close in, the field bearing swings hard for a step of
+# displacement, and a tight cone turns every one of those swings into a full
+# stop-and-rotate.  Measured on the smallest goals there are -- an interior is
+# a room narrower than a street's own arrival radius -- the flat 50 stalls
+# `indoor2`'s spawn-to-exit walk outright, at 600 ticks against 29.
+# `CRUISE_HOLD_OFF_DISTANCE`'s own radius, because it is the same claim: near
+# the goal, do not chase the bearing.
+STOP_TO_TURN_NEAR_DISTANCE = 12.0
+STOP_TO_TURN_NEAR_ANGLE = 60.0
 
 
 @dataclass
@@ -59,6 +108,8 @@ class FieldFollowerConfig:
     arrival_radius: float = ARRIVAL_RADIUS
     steering_deadband: float = STEERING_DEADBAND
     stop_to_turn_angle: float = STOP_TO_TURN_ANGLE
+    stop_to_turn_near_angle: float = STOP_TO_TURN_NEAR_ANGLE
+    stop_to_turn_near_distance: float = STOP_TO_TURN_NEAR_DISTANCE
     lookahead: float = LOOKAHEAD
     facing_probe_distance: float = FACING_PROBE_DISTANCE
     escape_cone: float = ESCAPE_CONE
@@ -83,6 +134,9 @@ class FieldFollower:
         self.segment_index = 0
         # Last route distance the field could actually answer.  See update().
         self._last_remaining: float | None = None
+        # The stop-to-turn threshold THIS tick, which now depends on how far
+        # the goal is.  See the property below for why it is remembered.
+        self._stop_to_turn = self.config.stop_to_turn_angle
 
     # ``street_runtime.apply_heading_bias`` re-derives the keys after merging
     # the avoidance bias and reads these two off the FOLLOWER, not off any
@@ -96,7 +150,30 @@ class FieldFollower:
 
     @property
     def stop_to_turn_angle(self) -> float:
-        return self.config.stop_to_turn_angle
+        """The threshold in force for the LAST ``update``, not a constant.
+
+        It has to be the tick's own value rather than the config's, because
+        ``apply_heading_bias`` runs immediately after ``update`` on the same
+        tick and re-derives the forward key from it: reading the far-field
+        number while the toon is two units from its goal would let avoidance
+        hold forward through a turn the follower had just refused, and the two
+        authorities disagreeing about one key is what deadlocked this seam
+        twice before (see ``update``).
+        """
+        return self._stop_to_turn
+
+    def _stop_to_turn_for(self, target_distance: float) -> float:
+        """Wide close in, tight out on the road.  A step, not a ramp.
+
+        A ramp would need a shape nobody has measured; the two ends are
+        measured and the crossover is ``cruise_hold_off_distance``'s own,
+        which makes the same claim about the same radius.
+        """
+        cfg = self.config
+        if (cfg.stop_to_turn_near_distance <= 0.0
+                or target_distance >= cfg.stop_to_turn_near_distance):
+            return cfg.stop_to_turn_angle
+        return max(cfg.stop_to_turn_angle, cfg.stop_to_turn_near_angle)
 
     @property
     def arrival_radius(self) -> float:
@@ -123,9 +200,10 @@ class FieldFollower:
 
         current_angle = game_heading_to_math(game_heading)
         error = signed_angle_error(bearing, current_angle)
+        self._stop_to_turn = self._stop_to_turn_for(target_distance)
         left = error > self.config.steering_deadband
         right = error < -self.config.steering_deadband
-        forward = abs(error) <= self.config.stop_to_turn_angle
+        forward = abs(error) <= self._stop_to_turn
 
         if (left or right) and forward and self._cruise_gate_passes(
             position, current_angle, target_distance

@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 import time
 from dataclasses import dataclass, field, replace
-from math import atan2, degrees, dist as _point_dist
+from math import atan2, degrees, dist as _point_dist, hypot
 from pathlib import Path
 
 from ttbot.paths import GRAPHS_JSON
@@ -1152,6 +1152,19 @@ DOOR_ALIGN_DEGREES = 10.0
 # of arcing (PathFollower.stop_to_turn_angle's default, applied here because
 # drive_toward_command never vetoes forward on its own).
 DOOR_PIVOT_DEGREES = 55.0
+# Half-width of the lane on the standoff->door axis inside which APPROACH is
+# already finished. Bounded below by the toon's own half-width (TOON_RADIUS
+# 1.2) and above by the carved throat (extract_world.DOOR_THROAT_RADIUS 2.0):
+# wider and a toon beside the doorway would aim at it diagonally.
+# How far PAST the doorway ALIGN aims, along the standoff->door axis. One
+# standoff length, so the toon lines up down the whole entry lane rather than
+# converging on the doormat. Measured over 308 recorded entries: 84% -> 96%
+# entered with corner entries 40 -> 3, the wall count unchanged and the tick
+# cost identical (paired median delta +0.0). It is a plateau, not a peak --
+# 2.0 and 4.0 score the same and it decays gently above 6.0, because aiming
+# far enough ahead makes the approach parallel to the lane instead of
+# converging into it.
+DOOR_ALIGN_THROUGH_UNITS = 4.0
 
 # Playground graph keys, for door_entry_applies. Source of truth is
 # book_reset.PLAYGROUND_GRAPHS (display name -> key); kept local exactly as
@@ -1211,16 +1224,23 @@ def _playground_of_graph(graph_key: str | None, graphs_path) -> str | None:
 
 
 def door_entry_applies(graph_name: str, graph) -> bool:
-    """Only a STREET door, approached from outside, gets the squared-up entry.
+    """May a door be squared up on a standoff DERIVED FROM THE GRAPH?
 
-    A playground door (Toon HQ, the gag shop) opens off a plaza the toon
-    already approaches head-on, and an interior's doors are driven inside a
-    room whose geometry the street-side standoff derivation knows nothing
-    about -- both keep the old steer-while-walking hold. A playground is
+    ``navigation.door_standoff`` reads a street-side perpendicular off the
+    door node's own edges, and that derivation is only trustworthy on a
+    street.  A playground door (Toon HQ, the gag shop) opens off a plaza whose
+    graph has no street to be perpendicular to, and an interior's doors are
+    driven inside a room the derivation knows nothing about.  A playground is
     known by its graph key; an interior by the ``exit`` label its driving
     contract requires (graph_io.interior_problems), so a half-graphed
     interior -- which can never load an exit mission anyway -- never
     reaches this question.
+
+    This is the fallback gate, not the main one.  When the EXTRACTED world
+    knows the door, its own outward normal is read rather than inferred and
+    :func:`door_entry_from_world` squares up on that instead -- on a
+    playground door too, because the reason for excluding one was never the
+    plaza, it was the derivation.
     """
     if graph_name in PLAYGROUND_GRAPH_KEYS:
         return False
@@ -1228,6 +1248,77 @@ def door_entry_applies(graph_name: str, graph) -> bool:
         data.get("label") != INTERIOR_EXIT_LABEL
         for _, data in graph.nodes(data=True)
     )
+
+
+def _door_for_leg(nav, leg, leg_index):
+    """The EXTRACTED door this leg is driving to, or None.
+
+    The same disambiguation ``_target_point`` performs, and for the same
+    reason its docstring gives: **a building can have two doors**, so the name
+    is never asked on its own.  A leg carrying a :class:`DoorTarget` already
+    knows which one it meant; every other leg has its graph node's position to
+    disambiguate with.
+
+    ``near`` takes the DoorTarget's own point when it has one and falls back to
+    the graph node's position, never to None: a bare name answers with whichever
+    door is first in the file, and for Toon HQ that is the one 19 units away.
+
+    The building NAME is settled before the region is asked for, so a tunnel
+    leg -- which is most of what reaches ``tunnel_tick`` -- never pays for
+    rasterising a zone in order to be told it has no door.
+    """
+    resolved = nav.target_for(leg_index)
+    graph = nav.graphs.get(leg.graph_name)
+    node = graph.nodes[resolved] if graph is not None and resolved in graph.nodes else {}
+    pos = node.get("pos")
+    near = (float(pos[0]), float(pos[1])) if pos else None
+    building = node.get("building")
+    for target in (getattr(leg, "target", None), resolved):
+        if isinstance(target, DoorTarget) and target.building:
+            building = target.building
+            near = target.point or near
+            break
+    if not building:
+        return None
+    region = nav.region_for_leg(leg)
+    if region is None:
+        return None
+    return region.door_by_building(building, near=near)
+
+
+def door_entry_from_world(door) -> "DoorEntry | None":
+    """Square up on the door's OWN axis, read off the DNA.
+
+    A :class:`world_region.Door` carries the outward normal the model was
+    built with and an approach point chosen against the walkable mask, which
+    is strictly better evidence than a perpendicular inferred from wherever
+    somebody stood when they graphed the door -- and it exists for doors the
+    hand graph never recorded at all.
+
+    Why this matters and not only tidily: ``ENTERING_TUNNEL`` drives FORWARD
+    BLIND on whatever heading the toon happened to hold when the arrival
+    radius fired, and arrival is a proximity event on a standoff point 4 units
+    out from the door.  Measured over every recording on disk
+    (``tools/measure_door_entry.py``), at the tick the runner declared it had
+    arrived at the mouth of Toontown Central's Toon HQ the toon was a median
+    **5.15 units outside the door plane** and aimed a median **63 degrees**
+    off the way in -- and **38 of 199** of those entries produced a zone
+    transition.  On the streets, where the graph-derived sequencer does run,
+    Cast Iron Kites transitions 21/33 and every other door 1/1 to 5/5.  The
+    sequencer is what separates them.
+
+    Returns None when the door has no usable normal, which keeps a
+    ``nx``/``ny`` of (0, 0) -- an extraction that could not name a facing --
+    on the old steer-while-walking hold rather than aiming at the origin.
+    """
+    if door is None:
+        return None
+    if not (abs(door.nx) > 1e-6 or abs(door.ny) > 1e-6):
+        return None
+    approach = getattr(door, "approach", None)
+    if approach is None:
+        return None
+    return DoorEntry((float(approach[0]), float(approach[1])))
 
 
 @dataclass
@@ -1265,6 +1356,24 @@ def _turn_toward(position: Point, heading: float, target: Point) -> ControlComma
     )
 
 
+def _align_aim_point(standoff: Point, door: Point) -> Point:
+    """What ALIGN turns to face: a point on the axis, ``through`` PAST the door.
+
+    Not the doorway itself.  Aiming at the doorway is aiming at a POINT, so a
+    toon standing off to one side -- or, after a proximity arrival, already
+    level with or past it -- turns to converge on the doormat diagonally, or
+    in the worst case turns round to face back at it.  Aiming down the axis
+    instead asks for the DIRECTION, which is what "square up on the door"
+    always meant.  Measured: 40 corner entries out of 308 become 3.
+    """
+    ax, ay = door[0] - standoff[0], door[1] - standoff[1]
+    span = hypot(ax, ay)
+    if span < 1e-6 or DOOR_ALIGN_THROUGH_UNITS <= 0.0:
+        return door
+    return (door[0] + DOOR_ALIGN_THROUGH_UNITS * ax / span,
+            door[1] + DOOR_ALIGN_THROUGH_UNITS * ay / span)
+
+
 def door_entry_command(
     entry: DoorEntry, position: Point, heading: float, door_position: Point
 ) -> tuple[ControlCommand, str]:
@@ -1276,6 +1385,11 @@ def door_entry_command(
     with no steering at all until the blackout ends the state. Mutates
     ``entry.phase``; falls through phase boundaries so the tick that
     completes one phase already acts on the next.
+
+    ALIGN faces DOWN THE AXIS (:func:`_align_aim_point`) rather than at the
+    doorway, because arrival at the mouth is a proximity event and can leave
+    the toon level with the doorway or past it -- where "turn to face that
+    point" is a turn sideways or backwards.
     """
     if entry.standoff is None:
         return drive_toward_command(position, heading, door_position), "DIRECT"
@@ -1288,7 +1402,10 @@ def door_entry_command(
                 command = replace(command, forward=False)
             return command, "TO STANDOFF"
     if entry.phase == "ALIGN":
-        command = _turn_toward(position, heading, door_position)
+        command = _turn_toward(
+            position, heading,
+            _align_aim_point(entry.standoff, door_position),
+        )
         if abs(command.heading_error) > DOOR_ALIGN_DEGREES:
             return command, "FACING DOOR"
         entry.phase = "PUSH"
@@ -1313,13 +1430,20 @@ def tunnel_tick(nav, directive, drive, controller) -> str | None:
     """Hold into the entrance until the loading screen goes black.
 
     A tunnel is entered the old way: steer-while-walking at the mouth. A
-    STREET door (``door_entry_applies`` -- playground and interior doors
-    keep the old hold) is entered squarely -- walk to a standoff point ~6
-    units out on the door's street-side perpendicular, rotate in place until
-    facing the door, then hold forward only (``door_entry_command``) --
-    because door triggers reject the grazing approach the arc produces.
-    Sequencer state lives on ``drive.door_entry``, which
-    ``invalidate_route`` resets with the rest of the leg's steering.
+    DOOR is entered squarely -- walk to a standoff point out on the door's
+    own axis, rotate in place until facing the door, then hold forward only
+    (``door_entry_command``) -- because door triggers reject the grazing
+    approach the arc produces. Sequencer state lives on ``drive.door_entry``,
+    which ``invalidate_route`` resets with the rest of the leg's steering.
+
+    The axis comes from the EXTRACTED WORLD first (``door_entry_from_world``:
+    the DNA's own outward normal and a standoff chosen against the walkable
+    mask), and only failing that from the graph's street-side perpendicular
+    behind ``door_entry_applies``.  That ordering is the fix for the live
+    "the bot cannot walk into Toon HQ": a playground door had no derivable
+    perpendicular, so it took the plain hold and drove blind on whatever
+    heading arrival caught it with -- a median 63 degrees off the way in, and
+    38 zone transitions out of 199 tries.
 
     On coordinate loss the last known pose keeps the keys held, which is the
     whole reason ``drive.position``/``heading`` survive a brief loss.
@@ -1331,18 +1455,28 @@ def tunnel_tick(nav, directive, drive, controller) -> str | None:
     graph = nav.graph_for(directive.leg)
     target = nav.target_for(directive.leg_index)
     if isinstance(target, POINT_TARGETS):
-        # A destination only the extracted world knows.  Its point is what to
-        # hold into, and it takes the PLAIN hold: the squared-entry sequencer
-        # derives its standoff from the graph node's street-side perpendicular,
-        # which there is no node to compute.  No loss today -- every ungraphed
-        # door is a playground one, and ``door_entry_applies`` excludes those
-        # anyway.
+        # A destination only the extracted world knows.  There is no graph
+        # node here, so the graph-derived standoff cannot be computed -- but
+        # the extracted door below carries its own, which is the whole reason
+        # this branch is no longer a dead end.
         node, target_position = {}, target.point
     else:
         node = graph.nodes[target]
         target_position = tuple(node["pos"])
     status = None
-    if node.get("type", "waypoint") == "door" and door_entry_applies(
+    world_door = _door_for_leg(nav, directive.leg, directive.leg_index)
+    entry = door_entry_from_world(world_door)
+    if entry is not None:
+        # The door's own origin, not the graph node's position: the node sits
+        # wherever the toon stood when somebody recorded it (up to 7.1 units
+        # off in Toontown Central), and PUSH aims straight at what it is given.
+        target_position = world_door.position
+        if drive.door_entry is None:
+            drive.door_entry = entry
+        drive.command, status = door_entry_command(
+            drive.door_entry, drive.position, drive.heading, target_position
+        )
+    elif node.get("type", "waypoint") == "door" and door_entry_applies(
         directive.leg.graph_name, graph
     ):
         if drive.door_entry is None:
