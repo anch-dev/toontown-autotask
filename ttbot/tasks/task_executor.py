@@ -2509,17 +2509,39 @@ class TaskExecutor:
         """The place the toon is in, if the run cannot route there.  Else None.
 
         Asked of ``CurrentArea`` rather than of a graph, because the question
-        is *where does the toon say it is* and the answer that matters is the
-        one with a NAME and no key: a positively-read place the graphs do not
-        cover.  A key we have is workable by construction (the resolver would
-        not have planned there otherwise), and an area with neither name nor
-        key is "I do not know", which is the state a resume is FOR -- silence
-        there keeps every existing retry exactly as it was.
+        is *where does the toon say it is*.  An area with neither name nor key
+        is "I do not know", which is the state a resume is FOR -- silence there
+        keeps every existing retry exactly as it was.
+
+        **A KEY IS NO LONGER TAKEN AS PROOF.**  This used to reason that a key
+        we have is workable by construction, since the resolver would not have
+        planned there otherwise -- true of the six graphed zones and false of a
+        Cog HQ courtyard, which has a key, a region and no outbound tunnel in
+        the game at all.  The single answer to "can the run continue from here"
+        is :func:`task_missions.area_is_workable`, and asking it here is what
+        stops this method and the loop's START gate disagreeing about the same
+        toon: live 2026-08-09 (``recordings/20260809-114724-flight``) they
+        disagreed about Donald's Dock, which has no ``graphs.json`` entry and a
+        perfectly good ``data/world/donaldsdock.json``, and the run parked in a
+        playground it had just driven for 350 s.
+
+        The import is local for this module's usual reason -- it is on the
+        task-planning path -- and a raise is treated as "I do not know", which
+        is the pre-existing behaviour for a key.
         """
         area = getattr(self.runner, "current_area", None)
-        if area is None or getattr(area, "graph_key", None):
+        if area is None:
             return None
-        return getattr(area, "name", None) or None
+        key = getattr(area, "graph_key", None)
+        name = getattr(area, "name", None) or None
+        if not key:
+            return name
+        try:
+            from ttbot.mission.task_missions import area_is_workable
+            workable = area_is_workable(key)
+        except Exception:                        # pragma: no cover - defensive
+            return None
+        return None if workable else (name or key)
 
     def _after_reset(self, position: Any) -> None:
         """A reset put the toon back in the playground -- retry, don't give up.

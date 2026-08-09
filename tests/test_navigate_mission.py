@@ -53,6 +53,7 @@ def observation(
     black: bool = False,
     battle: bool = False,
     panel_blocked: bool = False,
+    margin: float | None = None,
 ) -> Observation:
     return Observation(
         now=now,
@@ -62,6 +63,11 @@ def observation(
         black_screen=black,
         battle=battle,
         panel_blocked=panel_blocked,
+        # None by default on purpose: it is what the live loop reports for
+        # every zone with no extracted world and every tick with no pose, and
+        # it must mean "behave as before the boundary gate existed" -- so every
+        # other test in this file goes on measuring the old behaviour.
+        boundary_margin=margin,
     )
 
 
@@ -867,6 +873,196 @@ class SprintRecoveryTests(unittest.TestCase):
         runner = self.driving_runner()
         runner.update(observation(1.0))
         self.assertFalse(runner.update(observation(2.5, battle=True)).wiggle_forward)
+
+
+class WiggleBoundaryTests(unittest.TestCase):
+    """Being blind next to a 12-unit drop is not the moment to hold forward.
+
+    Live 2026-08-09, ``recordings/20260809-120901-flight``: a reset landed the
+    toon on Donald's Dock's quay at (-63.0, -79.0) -- inside the region,
+    ``boundary_margin`` **6.0** -- the panel did not read, the blind recovery
+    opened with its sprint double-tap at +176.9 s, and 0.8 s later the toon was
+    at (-53.3, -68.0), which the region calls not walkable.  It fell to z
+    -12.308 and spent 29 s on the harbour floor.
+
+    The sweep is what FM-3 credits with un-sticking the oversized F1 bubble, so
+    the fix is to keep the sweep and spend the STEP only where there is room --
+    which is only possible because the two are no longer one flag.
+    """
+
+    def blind_runner(self, **kwargs) -> MissionRunner:
+        runner = MissionRunner(loopylane_loop(), **kwargs)
+        runner.update(observation(0.0, ready=True))
+        self.assertEqual(runner.state, MissionRunner.DRIVING)
+        runner.update(observation(1.0))          # the loss starts here
+        return runner
+
+    # -- 1. the step and the sweep are separable --------------------------
+
+    def test_room_ahead_pulses_exactly_as_before(self) -> None:
+        runner = self.blind_runner(sprint_window=0.0)
+        tick = runner.update(observation(2.6, margin=25.0))
+        self.assertTrue(tick.wiggle_forward)
+        self.assertIn("WIGGLING FORWARD", tick.status)
+        self.assertNotEqual(tick.wiggle_turn, 0)
+
+    def test_no_room_turns_without_stepping(self) -> None:
+        runner = self.blind_runner(sprint_window=0.0)
+        tick = runner.update(observation(2.6, margin=6.0))   # the quay
+        self.assertFalse(tick.wiggle_forward)
+        self.assertNotEqual(tick.wiggle_turn, 0)
+        # Same sweep it would have taken with the step, so the gesture is the
+        # old one minus the translation rather than a different manoeuvre.
+        self.assertEqual(tick.wiggle_turn, runner._wiggle_turn(observation(2.6)))
+        self.assertIn("TURN ONLY", tick.status)
+
+    def test_the_turn_still_suppresses_the_key_release(self) -> None:
+        # A turn-only tick is exactly as blind as a pulse; without this the
+        # loop's coordinate-loss stop() would cancel the sweep on the tick it
+        # goes out, i.e. the recovery would be off rather than turn-only.
+        runner = self.blind_runner(sprint_window=0.0)
+        self.assertTrue(
+            runner.update(observation(2.6, margin=0.0)).suppress_coordinate_loss
+        )
+
+    def test_the_duty_cycle_survives_the_refusal(self) -> None:
+        # Turn on the ticks that would have stepped and be still on the rest:
+        # the reader needs the still frames between sweeps.
+        runner = self.blind_runner(sprint_window=0.0)
+        self.assertNotEqual(
+            runner.update(observation(2.6, margin=0.0)).wiggle_turn, 0)
+        self.assertEqual(
+            runner.update(observation(3.2, margin=0.0)).wiggle_turn, 0)
+        self.assertNotEqual(
+            runner.update(observation(3.8, margin=0.0)).wiggle_turn, 0)
+
+    # -- 2. the threshold ---------------------------------------------------
+
+    def test_the_threshold_is_one_forward_pulse(self) -> None:
+        # WIGGLE_ON_S 0.4 s at the measured 20.5 units/s. The quay pose read
+        # 6.0, so anything at or under that would have missed the incident.
+        from ttbot.mission.navigate_mission import (
+            WIGGLE_FORWARD_MIN_MARGIN, WIGGLE_ON_S,
+        )
+        self.assertAlmostEqual(WIGGLE_FORWARD_MIN_MARGIN, WIGGLE_ON_S * 20.5,
+                               places=1)
+        self.assertGreater(WIGGLE_FORWARD_MIN_MARGIN, 6.0)
+
+    def test_the_margin_is_compared_at_the_threshold(self) -> None:
+        runner = self.blind_runner(sprint_window=0.0)
+        margin = runner.wiggle_forward_min_margin
+        self.assertFalse(
+            runner.update(observation(2.6, margin=margin - 0.01)).wiggle_forward)
+        runner = self.blind_runner(sprint_window=0.0)
+        self.assertTrue(
+            runner.update(observation(2.6, margin=margin)).wiggle_forward)
+
+    # -- 3. not knowing is not a refusal ------------------------------------
+
+    def test_no_region_and_no_pose_step_exactly_as_today(self) -> None:
+        # The common case, not a corner: 6 071 of the 40 416 forward-pulsing
+        # ticks in recordings/ are held with no pose at all, and twenty-odd
+        # zones have no extracted world. None must be the old behaviour or the
+        # recovery is gone wherever the model is not.
+        runner = self.blind_runner(sprint_window=0.0)
+        self.assertTrue(runner.update(observation(2.6)).wiggle_forward)
+
+    def test_zero_restores_the_old_always_step_behaviour(self) -> None:
+        # --wiggle-step-margin 0: a margin of 0 (the toon's last pose is off
+        # the region entirely) still steps, which is what every run before
+        # today did everywhere.
+        runner = self.blind_runner(sprint_window=0.0,
+                                   wiggle_forward_min_margin=0.0)
+        self.assertTrue(runner.update(observation(2.6, margin=0.0)).wiggle_forward)
+
+    def test_the_flag_reaches_the_runner(self) -> None:
+        parser = build_parser()
+        from ttbot.mission.navigate_mission import WIGGLE_FORWARD_MIN_MARGIN
+        self.assertEqual(parser.parse_args([]).wiggle_step_margin,
+                         WIGGLE_FORWARD_MIN_MARGIN)
+        self.assertEqual(
+            parser.parse_args(["--wiggle-step-margin", "0"]).wiggle_step_margin,
+            0.0,
+        )
+
+    # -- 4. the sprint is gated too ----------------------------------------
+
+    def test_the_sprint_is_suppressed_by_the_same_gate(self) -> None:
+        # The sprint is the FASTER gesture and it is what actually carried the
+        # toon off the quay -- gating only the pulse would have fixed nothing.
+        # t=2.8 is 0.3 s into the recovery, i.e. inside the double-tap's HOLD
+        # (tap 0.08, gap 0.12, hold 0.6) -- 2.6 falls in the gap, where there
+        # is no key to suppress and the test would pass for the wrong reason.
+        runner = self.blind_runner()               # sprint window ON
+        tick = runner.update(observation(2.8, margin=1.0))
+        self.assertFalse(tick.wiggle_forward)
+        self.assertNotIn("SPRINT", tick.status)
+        self.assertNotEqual(tick.wiggle_turn, 0)
+
+    def test_the_sprint_sweeps_where_a_sprint_would_not(self) -> None:
+        # A turn between the taps is not a double-tap, so a STEPPING sprint
+        # carries no sweep -- but a refused one is no longer a sprint, and a
+        # tick with neither key is not a recovery at all.
+        runner = self.blind_runner()
+        stepping = runner.update(observation(2.8, margin=99.0))
+        self.assertTrue(stepping.wiggle_forward)
+        self.assertIn("SPRINT", stepping.status)
+        self.assertEqual(stepping.wiggle_turn, 0)
+        runner = self.blind_runner()
+        refused = runner.update(observation(2.8, margin=1.0))
+        self.assertFalse(refused.wiggle_forward)
+        self.assertNotEqual(refused.wiggle_turn, 0)
+
+    # -- 5. a handler's pulse is its own -----------------------------------
+
+    def test_a_handler_pulse_is_not_gated(self) -> None:
+        # unstick_recovery holds forward INTO the obstacle that stopped the
+        # toon on purpose, and it is bounded by its own per-episode budget.
+        runner = self.blind_runner(sprint_window=0.0)
+        runner._handler_wiggle_forward = True
+        runner._handler_wiggle_turn = 1
+        tick = runner._directive(observation(2.6, margin=0.0),
+                                 release_keys=False)
+        self.assertTrue(tick.wiggle_forward)
+
+
+class WiggleBoundaryMarginTests(unittest.TestCase):
+    """What the live loop hands the runner, measured against the real region."""
+
+    def test_the_quay_landing_reads_six_units_of_room(self) -> None:
+        from ttbot.navigation.world_region import load_region
+        region = load_region("donaldsdock")
+        # The reset landing, and the pose 8.6 units on that the toon fell from.
+        self.assertTrue(region.contains((-63.0, -79.0)))
+        self.assertAlmostEqual(region.boundary_margin((-63.0, -79.0)), 6.0,
+                               places=3)
+        self.assertFalse(region.contains((-53.306, -67.957)))
+
+    def test_every_way_of_not_knowing_answers_None(self) -> None:
+        from ttbot.mission.navigate_mission import wiggle_boundary_margin
+
+        class _Leg:
+            graph_name = "donaldsdock"
+
+        class _Nav:
+            def __init__(self, region):
+                self.region = region
+
+            def region_for_leg(self, leg):
+                return self.region
+
+        class _Raises(_Nav):
+            def region_for_leg(self, leg):
+                raise RuntimeError("no world on disk")
+
+        self.assertIsNone(wiggle_boundary_margin(_Nav(None), _Leg(), (0.0, 0.0)))
+        self.assertIsNone(wiggle_boundary_margin(_Raises(None), _Leg(), (0.0, 0.0)))
+        self.assertIsNone(wiggle_boundary_margin(None, _Leg(), (0.0, 0.0)))
+        from ttbot.navigation.world_region import load_region
+        nav = _Nav(load_region("donaldsdock"))
+        self.assertIsNone(wiggle_boundary_margin(nav, _Leg(), None))
+        self.assertAlmostEqual(
+            wiggle_boundary_margin(nav, _Leg(), (-63.0, -79.0)), 6.0, places=3)
 
 
 class CoordinateReaderRelocationTests(unittest.TestCase):

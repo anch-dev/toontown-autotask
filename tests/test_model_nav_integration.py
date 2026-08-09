@@ -308,6 +308,99 @@ class StandTargetTests(unittest.TestCase):
         self.assertIn("extracted world", drive.plan_failure.message)
 
 
+class InteriorLabelTargetTests(unittest.TestCase):
+    """An interior with a region and no hand graph: the Pet Shop.
+
+    :class:`StandTargetTests` indoors.  ``data/world/petshop.json`` names
+    ``npc``, ``exit`` and ``expected-spawn``, ``graphs.json`` has no
+    ``petshop`` entry, and both indoor missions steer at those labels -- so
+    until the label learned to carry a point, the room the extraction knows
+    exactly could not be routed at all and a live visit stood still inside it.
+
+    The graphed rooms are the other half of every test here: they must resolve
+    to the same node id they always did, or a change meant for one ungraphed
+    interior has quietly moved five driven ones.
+    """
+
+    GRAPHED = ("indoor0", "indoor1", "indoor2", "gagshop", "toonhq")
+
+    def setUp(self):
+        if "petshop" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self.region = load_region("petshop")
+        self.npc = self.region.point_by_label("npc")
+        self.target = nav_mission.InteriorLabelTarget("npc", self.npc)
+
+    def _nav(self, mode="model", planners=None, graphs=None):
+        return nav_mission.NavigationResources(
+            graphs=graphs if graphs is not None else {},
+            planners=planners or {},
+            targets=[self.target.resolve(
+                (graphs or {}).get("petshop") or nav_mission._EMPTY_GRAPH)],
+            mode=mode)
+
+    def test_a_graphed_interior_still_resolves_to_its_NODE(self):
+        from ttbot.mission import task_missions
+
+        for key in self.GRAPHED:
+            graph = load_graph(GRAPHS_JSON, key)
+            for label in ("npc", "exit"):
+                node = next(n for n, d in graph.nodes(data=True)
+                            if d.get("label") == label)
+                target = task_missions._interior_target(key, label)
+                self.assertEqual(target.resolve(graph), node,
+                                 f"{key} {label} moved off its graph node")
+
+    def test_it_resolves_to_itself_when_the_graph_has_no_such_node(self):
+        self.assertIs(self.target.resolve(nav_mission._EMPTY_GRAPH), self.target)
+
+    def test_no_node_and_no_point_still_raises_the_graphs_own_error(self):
+        """A mis-labelled interior must fail exactly as it did before."""
+        with self.assertRaises(ValueError):
+            nav_mission.InteriorLabelTarget("npc").resolve(
+                nav_mission._EMPTY_GRAPH)
+
+    def test_the_field_seeds_on_the_extracted_npc_point(self):
+        nav = self._nav()
+        leg = SimpleNamespace(graph_name="petshop", arrival_radius=2.5)
+        self.assertEqual(nav_mission._target_point(nav, leg, 0, self.region),
+                         self.npc)
+        drive = nav_mission.DrivingState()
+        drive.position = self.region.point_by_label("expected-spawn")
+        drive.heading = 0.0
+        nav_mission.plan_leg(nav, leg, 0, drive, _controller(),
+                             log=lambda m: None)
+        self.assertIsInstance(drive.follower, FieldFollower)
+        self.assertIsNone(drive.plan_failure)
+
+    def test_the_walk_back_out_plans_too(self):
+        """The exit leg is the half a visit cannot end without."""
+        exit_point = self.region.point_by_label("exit")
+        target = nav_mission.InteriorLabelTarget("exit", exit_point)
+        nav = nav_mission.NavigationResources(
+            graphs={}, planners={},
+            targets=[target.resolve(nav_mission._EMPTY_GRAPH)])
+        drive = nav_mission.DrivingState()
+        drive.position = self.region.point_by_label("npc")
+        drive.heading = 0.0
+        nav_mission.plan_leg(nav, SimpleNamespace(graph_name="petshop",
+                                                  arrival_radius=None),
+                             0, drive, _controller(), log=lambda m: None)
+        self.assertIsInstance(drive.follower, FieldFollower)
+        self.assertIsNone(drive.plan_failure)
+
+    def test_graph_mode_refuses_it_by_name_instead_of_crashing(self):
+        nav = self._nav("graph")
+        drive = nav_mission.DrivingState()
+        drive.position, drive.heading = self.npc, 0.0
+        nav_mission.plan_leg(nav, SimpleNamespace(graph_name="petshop",
+                                                  arrival_radius=2.5),
+                             0, drive, _controller(), log=lambda m: None)
+        self.assertIsNotNone(drive.plan_failure)
+        self.assertIn("npc", drive.plan_failure.message)
+        self.assertIn("extracted world", drive.plan_failure.message)
+
+
 class SteeringSeamTests(unittest.TestCase):
     """What GapPlanner is handed, in each mode."""
 

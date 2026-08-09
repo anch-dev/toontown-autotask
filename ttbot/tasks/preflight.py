@@ -204,10 +204,16 @@ class GagShopPlan:
     """Where the gag shop is, so the runner can drive to its door.
 
     ``interiors`` is ``{interior graph key: spawn point}`` for that door
-    (``graph_io.interior_candidates``) -- one entry for a shop whose inside is
-    graphed, empty for one that is not.  Non-empty, the detour drives the toon
-    to the counter and back out again; empty, it parks on the doormat and the
-    indoor half stays the user's, as it always was.
+    (``task_missions.interior_candidates_for_door``) -- one entry for a shop
+    whose inside is graphed OR extracted, empty for one that is neither.
+    Non-empty, the detour drives the toon to the counter and back out again;
+    empty, it parks on the doormat and the indoor half stays the user's, as it
+    always was.
+
+    ``door_point`` is the extracted approach for a playground ``graphs.json``
+    has no entry for, where there is no ``door_node`` to name.  Additive and
+    exclusive in practice rather than in principle: a graphed playground fills
+    the node and leaves this None, so nothing about Toontown Central moves.
     """
 
     available: bool
@@ -215,6 +221,7 @@ class GagShopPlan:
     door_node: Any = None
     building: Optional[str] = None
     interiors: dict = field(default_factory=dict)
+    door_point: Optional[tuple] = None
     reason: str = ""
 
 
@@ -224,52 +231,112 @@ def plan_gag_shop(
     *,
     building: str = GAG_SHOP_BUILDING,
 ) -> GagShopPlan:
-    """Find the gag shop door in the current playground graph.
+    """Find the gag shop door in the current playground.
 
     Returns ``available=False`` with a reason when the playground is unknown or
-    the door has not been graphed yet -- the caller surfaces that on the
-    dashboard rather than driving somewhere wrong.
+    neither source knows the door -- the caller surfaces that on the dashboard
+    rather than driving somewhere wrong.
+
+    **TWO SOURCES, GRAPH FIRST**, the same order and for the same reason as
+    ``task_missions.street_playgrounds``: a hand graph's node is what the leg
+    target resolves against, so where one exists it decides and nothing about
+    Toontown Central moves.  The extracted world answers for the rest, and
+    "the rest" is FIVE OF THE SIX SHOPS IN THE GAME -- Donald's Dock, Daisy
+    Gardens, Minnie's Melodyland, The Brrrgh and Donald's Dreamland all ship a
+    ``Gag Shop`` door in ``data/world/<key>.json`` and no ``graphs.json``
+    entry, so ``load_graph`` raised ``Unknown graph`` and the detour reported
+    "could not load graph" in every hood but one.  A toon that runs out of
+    gags anywhere else could not be restocked at all.
     """
     if not playground_graph:
-        return GagShopPlan(False, reason="current playground is unknown or ungraphed")
+        return GagShopPlan(False, reason="current playground is unknown")
+    from pathlib import Path
+
+    node = None
+    graph_says = ""
     try:
-        from pathlib import Path
+        from ttbot.navigation.graph_io import find_building, load_graph
 
-        from ttbot.navigation.graph_io import find_building, interior_candidates, load_graph
-
-        graph = load_graph(Path(graph_path), playground_graph)
-        node = find_building(graph, building)
+        node = find_building(load_graph(Path(graph_path), playground_graph),
+                             building)
+        if node is None:
+            graph_says = f"no {building!r} door in graph {playground_graph!r}"
     except Exception as exc:
-        return GagShopPlan(False, reason=f"could not load graph: {exc!r}")
+        # An ungraphed playground raises here, and that is the ORDINARY answer
+        # for five hoods -- not a failure to report on its own. The extracted
+        # door is asked next; the message is kept only for the case where that
+        # is silent too, so a genuinely broken graphs.json still says so.
+        graph_says = f"could not load graph: {exc!r}"
+    door_point = None
     if node is None:
-        return GagShopPlan(
-            False,
-            graph_key=playground_graph,
-            reason=(
-                f"no {building!r} door in graph {playground_graph!r} - "
-                "graph it in Graph Studio to enable restock trips"
-            ),
-        )
+        door_point = _world_door_point(playground_graph, building)
+        if door_point is None:
+            return GagShopPlan(
+                False,
+                graph_key=playground_graph,
+                reason=(
+                    f"{graph_says} and the extracted world has no "
+                    f"{building!r} door in {playground_graph!r} either"
+                ),
+            )
     # The extracted world's spawn where there is one, exactly as a task VISIT
-    # gets it (``task_missions.world_interior_spawns``).  The gag shop is the
-    # case that needs it most: its graph never recorded an ``expected-spawn``,
-    # so the fallback is the ``exit`` doormat 2.4 units away -- and that spawn
-    # is what bounds FM-80's reverse (``doormat_keepout``), i.e. how far the
-    # toon may back out of a silent shopkeeper before it would reverse through
-    # the door and ack a trip it never made.
-    interiors = interior_candidates(Path(graph_path), playground_graph, node)
+    # gets it (``task_missions.interior_candidates_for_door``).  The gag shop is
+    # the case that needs it most: its graph never recorded an
+    # ``expected-spawn``, so the graph fallback is the ``exit`` doormat 2.4
+    # units away -- and that spawn is what bounds FM-80's reverse
+    # (``doormat_keepout``), i.e. how far the toon may back out of a silent
+    # shopkeeper before it would reverse through the door and ack a trip it
+    # never made.
+    #
+    # Routed through ``task_missions`` and not ``graph_io.interior_candidates``
+    # so an ungraphed playground's shop gets the same extracted-shell fallback
+    # a task VISIT already gets: with no ``door_node`` the graph pool is empty
+    # by construction, and the door's own ``interior_shell`` is the only thing
+    # that can name the room. Donald's Dock resolves ``{'gagshop': (1.19,
+    # 0.84)}`` that way -- the same shell and the same spawn Toontown Central's
+    # graphed door produces.
+    interiors: dict = {}
     try:
-        from ttbot.mission.task_missions import world_interior_spawns
-        interiors = world_interior_spawns(interiors)
-    except ImportError:
-        pass
+        from ttbot.mission.task_missions import interior_candidates_for_door
+        interiors = interior_candidates_for_door(
+            playground_graph, node, Path(graph_path),
+            door_point=door_point, building=building,
+        )
+    except Exception:
+        interiors = {}
     return GagShopPlan(
         True,
         graph_key=playground_graph,
         door_node=node,
         building=building,
         interiors=interiors,
+        door_point=door_point,
     )
+
+
+def _world_door_point(zone: str, building: str) -> Optional[tuple]:
+    """``data/world/<zone>.json``'s approach point for ``building``, or None.
+
+    The standoff, never the door's own origin, because that is the convention
+    ``ResolvedDestination.door_point`` carries everywhere else and mixing the
+    two would compare a target against a table drawn to a different one.
+
+    Silent on every failure and imported locally: this module is on the
+    task-planning path, ``world_region`` pulls numpy in, and an install with no
+    ``data/world/`` must degrade to exactly the graph-only behaviour it had.
+    """
+    try:
+        from ttbot.navigation.world_region import load_region
+        region = load_region(zone)
+    except Exception:
+        return None
+    if region is None:
+        return None
+    door = region.door_by_building(building)
+    approach = getattr(door, "approach", None) if door is not None else None
+    if not approach or len(approach) < 2:
+        return None
+    return (float(approach[0]), float(approach[1]))
 
 
 # ---------------------------------------------------------------------------

@@ -200,6 +200,34 @@ SPRINT_PERIOD_S = 2.0
 SPRINT_TAP_S = 0.08
 SPRINT_GAP_S = 0.12
 SPRINT_HOLD_S = 0.6
+# How much room the last REAL pose must have before the blind recovery is
+# allowed to STEP. Below it the recovery still runs, turn-only.
+#
+# BEING BLIND NEXT TO A 12-UNIT DROP IS NOT THE MOMENT TO HOLD FORWARD, and
+# Donald's Dock is where that stopped being hypothetical (live 2026-08-09,
+# recordings/20260809-120901-flight). A reset landed the toon on the quay at
+# (-63.0, -79.0) -- inside the region, ``boundary_margin`` **6.0** -- the panel
+# did not read, the recovery began at +176.9 s, and 0.8 s later the toon was at
+# (-53.3, -68.0), which ``load_region('donaldsdock').contains`` calls False. It
+# then fell to z **-12.308** and spent **29 s** walking the harbour floor with
+# RECOVER STUCK reporting "0.0 units moved in 15s". 20260809-121616-flight does
+# the same at +132..+153.7 and ends the run on the seabed.
+#
+# 8.2 units is ONE FORWARD PULSE -- ``WIGGLE_ON_S`` 0.4 s at the 20.5 units/s
+# ``tools/evaluate_dead_reckoning`` measures -- which is the same number
+# ``indoor_visit.WIGGLE`` is argued from, and it is the smallest threshold that
+# catches the incident (the quay pose reads 6.0). It is a MITIGATION and not a
+# proof: the sprint double-tap is the faster gesture and the incident covered
+# 8.6 units of ground before it left the region, so a toon that starts at 8.3
+# can still reach an edge. Raising it buys little for what it costs -- over
+# every recording on disk the ticks whose margin falls between 8 and 12 are
+# 6-11% per zone -- and the honest fix for the rest is that the FIELD should
+# not seed a route at the water's edge, which is not this module's.
+#
+# What it does NOT gate is a HANDLER's pulse (``_handler_wiggle_forward``):
+# ``unstick_recovery`` holds forward into the very obstacle that stopped the
+# toon on purpose, and it owns its own start condition and its own budget.
+WIGGLE_FORWARD_MIN_MARGIN = 8.2
 # Battle: walking into a cog starts a battle that hides the coordinate
 # panel; without a battle concept the runner wiggles into the cog's face
 # until a timeout (recording 20260722-034922). The red gag panel is the
@@ -553,11 +581,49 @@ class TunnelTarget:
                 else " or ".join(self.labels) or "a tunnel")
 
 
+@dataclass(frozen=True)
+class InteriorLabelTarget:
+    """A labelled spot INSIDE a building, graph node optional.
+
+    :class:`LabelTarget` with :class:`StandTarget`'s node-or-point shape, and
+    it exists because an interior can have a region and no hand graph.  The Pet
+    Shop is the case that forced it: ``data/world/petshop.json`` names ``npc``,
+    ``exit`` and ``expected-spawn``, ``graphs.json`` has no ``petshop`` entry,
+    and both indoor missions steer at those labels -- so the room the
+    extraction knows exactly could not be routed at all, and four live visits
+    to Donald's Dock stood still inside the real Pet Shop.
+
+    :meth:`resolve` asks the GRAPH first and returns the node whenever the
+    label lands, so every graphed interior is driven byte-for-byte as before:
+    the same target id, the same route, the same arrival.  Only a label the
+    graph cannot name resolves to this object itself, which ``_target_point``
+    reads the point off and ``--nav graph`` refuses by name rather than
+    failing obscurely.  A graph that cannot name it AND no point re-raises the
+    graph's own error, so a mis-labelled interior fails exactly as it did.
+
+    Frozen, so it is hashable and can BE the resolved target id.
+    """
+
+    label: str
+    point: tuple[float, float] | None = None
+
+    def resolve(self, graph: nx.Graph):
+        try:
+            return resolve_target_node(graph, self.label)
+        except ValueError:
+            if self.point is None:
+                raise
+            return self
+
+    def describe(self) -> str:
+        return self.label
+
+
 # Targets that can BE their own resolved id, carrying a world point instead of
 # a graph node.  Every place that has to ask "did this leg resolve to something
 # the graph planner cannot route to" asks it of this tuple, so adding a third
 # kind is one entry rather than a search for `isinstance(..., DoorTarget)`.
-POINT_TARGETS = (DoorTarget, StandTarget, TunnelTarget)
+POINT_TARGETS = (DoorTarget, StandTarget, TunnelTarget, InteriorLabelTarget)
 
 
 @dataclass(frozen=True)
@@ -611,7 +677,7 @@ class Leg:
 
     graph_name: str
     target: (LabelTarget | AnyLabelTarget | AdjacentTarget | NodeTarget
-             | DoorTarget | StandTarget)
+             | DoorTarget | StandTarget | InteriorLabelTarget)
     drive_through: bool = False
     avoidance: bool = True
     home_target: HomeTarget | None = None
@@ -719,6 +785,14 @@ class CurrentArea:
 
     @property
     def graphed(self) -> bool:
+        """Is there a coordinate frame for this area at all?
+
+        **NOT the question a gate should ask** -- "can the run continue from
+        here" is ``task_missions.area_is_workable``, which takes the extracted
+        world as well as graphs.json and refuses a Cog HQ courtyard that this
+        would pass. Kept because the dashboard's "(ungraphed)" cue is about
+        exactly this and nothing else; nothing in the run reads it.
+        """
         return self.graph_key is not None
 
 
@@ -780,6 +854,12 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
     2. ``wiggle_forward`` pulses forward with the sweep layered on.  This is
        FM-3's camera-settle recovery AND, since the handler seam gained the
        same primitive, whatever a recovery handler is pulsing for.
+    2b. ``wiggle_turn`` WITHOUT ``wiggle_forward`` is the same recovery with
+       its step refused -- the toon turns on the spot instead of walking off
+       whatever it is standing next to (``WIGGLE_FORWARD_MIN_MARGIN``).  It has
+       to be its own clause because a ``ControlCommand`` with ``forward``
+       False is not what clause 2 emits, and the difference between the two is
+       the whole of the Donald's Dock harbour fix.
     3. ``handler_command`` is a recovery state steering explicitly (door
        recovery walking back out of a shop); it wins the tick outright.
 
@@ -791,10 +871,10 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
     """
     if perceived.fix.lost and not directive.suppress_coordinate_loss:
         controller.stop()
-    if directive.wiggle_forward:
+    if directive.wiggle_forward or directive.wiggle_turn:
         controller.apply(
             ControlCommand(
-                forward=True,
+                forward=directive.wiggle_forward,
                 left=directive.wiggle_turn > 0,
                 right=directive.wiggle_turn < 0,
                 arrived=False,
@@ -811,6 +891,34 @@ def apply_directive_keys(controller, directive, perceived, drive) -> None:
         drive.position = perceived.fix.position
         drive.heading = perceived.fix.heading
         drive.smoothed_coordinate = perceived.fix.smoothed
+
+
+def wiggle_boundary_margin(nav, leg, position) -> float | None:
+    """Room around ``position`` in this leg's extracted region, or None.
+
+    What :data:`Observation.boundary_margin` carries.  None for every way of
+    not knowing -- no region for the zone, no pose, or a region that raises --
+    because the runner reads None as "step exactly as you did before this
+    existed", and a zone the extractor has not covered must not lose its FM-3
+    recovery over a question nobody can answer there.
+
+    The caller asks it only while the coordinates are LOST, which is the only
+    time the runner consults it and is also what makes ``drive.position`` the
+    right pose: it is then the last read the loop got, frozen at the moment the
+    panel stopped answering, rather than a live one.
+    """
+    if position is None or leg is None or nav is None:
+        return None
+    try:
+        region = nav.region_for_leg(leg)
+    except Exception:                            # pragma: no cover - defensive
+        return None
+    if region is None:
+        return None
+    try:
+        return float(region.boundary_margin(position))
+    except Exception:                            # pragma: no cover - defensive
+        return None
 
 
 # The boards around a fishing pod measure ~6 units; 14 keeps the routed line
@@ -1033,7 +1141,11 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
         # through to a graph planner that has no Donald's Dock graph, so an
         # ungraphed zone turned one step of walking into a failed mission and
         # a forty-second reset chain.
-        snapped = follower.field.nearest_reachable(drive.position, max_radius=30.0)
+        # The radius is the planner's own (``FlowField.SNAP_RADIUS``), not a
+        # number spelled again here: Donald's Dock's Back-to-Playground landing
+        # is 43.9 units from anything the field can route from, and 30 made
+        # every resumed leg in that hood unplannable.
+        snapped = follower.field.nearest_reachable(drive.position)
         if snapped is None:
             log(f"model nav: {drive.position} is not on the field for "
                 f"{leg.graph_name}")
@@ -1241,6 +1353,12 @@ def drive_tick(
     status = perceived.fix.status
     if directive.wiggle_forward:
         status += " | WIGGLING FORWARD"
+    elif directive.wiggle_turn:
+        # The same recovery with its step refused (WIGGLE_FORWARD_MIN_MARGIN).
+        # It has to say so here too: this is the string the dashboard shows
+        # while the toon is blind, and a recovery that reads as "COORDINATES
+        # LOST" and nothing else is one nobody can tell is running.
+        status += " | WIGGLING - TURN ONLY (NO ROOM AHEAD)"
     return status
 
 
@@ -1644,6 +1762,18 @@ class Observation:
     # plan site so a detector can offer a recovery; with no detector registered
     # the runner fails the mission exactly as the escaping ValueError used to.
     plan_failure: PlanFailure | None = None
+    # How far the last pose the loop READ is from the nearest non-walkable cell
+    # of this leg's extracted region (``WalkableRegion.boundary_margin``), or
+    # None when the zone has no extracted world or the loop is holding no pose.
+    #
+    # **None means "behave exactly as before this field existed"** and it is the
+    # common answer, not an edge case: twenty-odd zones have no region, an
+    # interior visit and every zone crossing drop the pose
+    # (``DrivingState.clear_perception``), and the FM-3 wiggle's own home
+    # ground -- the tick after a tunnel -- has neither. Measured over every
+    # recording on disk, 6 071 of 40 416 forward-pulsing ticks are held with no
+    # pose at all. Read only by :meth:`MissionRunner._wiggle_step`.
+    boundary_margin: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1671,8 +1801,15 @@ class Directive:
     wiggle_forward: bool = False
     # Cosine left/right sweep layered on the forward pulse (Part B2): +1 steers
     # LEFT, -1 steers RIGHT, 0 straight. Derived purely from ``observation.now``
-    # so it is deterministic and carries no new wall-clock state; only non-zero
-    # while ``wiggle_forward`` is active.
+    # so it is deterministic and carries no new wall-clock state.
+    #
+    # **IT IS NO LONGER TIED TO** ``wiggle_forward``, which is the whole of the
+    # quay fix: the two used to be emitted together, so the runner could not
+    # turn without stepping and suppressing the step would have disabled the
+    # recovery outright. A tick with ``wiggle_turn`` non-zero and
+    # ``wiggle_forward`` False is the recovery TURNING IN PLACE -- which is what
+    # FM-3 says un-sticks the oversized F1 bubble anyway, and what
+    # ``indoor_visit.WIGGLE`` already ships one storey down.
     wiggle_turn: int = 0
     # ---- integration seam (additive; default = pre-integration behavior) ----
     # ``controls_enabled`` is the key-sender gate the live loop mirrors onto
@@ -1843,8 +1980,9 @@ class NavigationResources:
 
         ``graph_for``'s empty stand-in is what makes an ungraphed leg resolve
         at all: a :class:`TunnelTarget` / :class:`DoorTarget` /
-        :class:`StandTarget` finds no node in it and answers with ITSELF,
-        carrying the extracted world point the field is seeded from.
+        :class:`StandTarget` / :class:`InteriorLabelTarget` finds no node in it
+        and answers with ITSELF, carrying the extracted world point the field
+        is seeded from.
         """
         return [leg.target.resolve(self.graph_for(leg)) for leg in mission.legs]
 
@@ -2062,6 +2200,7 @@ class MissionRunner:
         wiggle_on: float = WIGGLE_ON_S,
         wiggle_off: float = WIGGLE_OFF_S,
         wiggle_turn_period: float = WIGGLE_TURN_PERIOD_S,
+        wiggle_forward_min_margin: float = WIGGLE_FORWARD_MIN_MARGIN,
         sprint_window: float = SPRINT_WINDOW_S,
         battle_timeout: float = BATTLE_TIMEOUT_S,
         battle_confirm_ticks: int = BATTLE_CONFIRM_TICKS,
@@ -2088,6 +2227,7 @@ class MissionRunner:
         self.wiggle_on = wiggle_on
         self.wiggle_off = wiggle_off
         self.wiggle_turn_period = wiggle_turn_period
+        self.wiggle_forward_min_margin = wiggle_forward_min_margin
         self.sprint_window = sprint_window
         self.battle_timeout = battle_timeout
         self.battle_confirm_ticks = battle_confirm_ticks
@@ -3719,6 +3859,32 @@ class MissionRunner:
         """
         return wiggle_sweep(observation.now, period=self.wiggle_turn_period)
 
+    def _wiggle_step(self, observation: Observation) -> bool:
+        """May the blind recovery hold FORWARD this tick, or must it only turn?
+
+        The recovery's job is to make the oversized F1 bubble readable again,
+        and FM-3's own note says the thing that does it is the TURN
+        (``WIGGLE_TURN_PERIOD_S``, "what un-sticks the oversized F1 bubble").
+        The step is what carries the toon somewhere -- which is fine in the
+        middle of a street and is how a live run walked off Donald's Dock's
+        quay into the harbour (see ``WIGGLE_FORWARD_MIN_MARGIN``).
+
+        So the step is spent only where there is room for it: the last pose the
+        loop READ must be at least ``wiggle_forward_min_margin`` from the
+        nearest non-walkable cell of the leg's extracted region.
+
+        **NOT KNOWING IS NOT A REFUSAL.** ``boundary_margin`` is None whenever
+        the zone has no extracted world or the loop is holding no pose, and
+        that is the ordinary answer rather than a corner: the tick after a
+        tunnel -- the FM-3 wiggle's home ground -- has both. None steps exactly
+        as it did before this existed, which is what keeps the recovery whole
+        for every zone the extractor has not covered.
+        """
+        margin = observation.boundary_margin
+        if margin is None:
+            return True
+        return float(margin) >= self.wiggle_forward_min_margin
+
     def _directive(
         self, observation: Observation, *, release_keys: bool
     ) -> Directive:
@@ -3731,6 +3897,9 @@ class MissionRunner:
             # A handler is driving the pulse itself (it owns the duty cycle and
             # its own start condition), so the runner's FM-3 gating -- which
             # only ever fires in ACQUIRING/DRIVING/TRANSITION -- does not apply.
+            # Nor does the boundary gate below: ``unstick_recovery`` holds
+            # forward into the obstacle that stopped the toon on purpose, and
+            # it is bounded by its own per-episode budget.
             wiggle = True
             wiggle_turn = self._handler_wiggle_turn
             sprinting = False
@@ -3739,9 +3908,28 @@ class MissionRunner:
             # A turn between the taps is not a double-tap, so the sweep is
             # suppressed for the sprint window and only the pulse sweeps.
             sprinting = wiggle and self._sprinting(observation)
-            wiggle_turn = (
-                0 if sprinting else (self._wiggle_turn(observation) if wiggle else 0)
-            )
+            # THE STEP AND THE SWEEP ARE SEPARATE NOW. Refusing the step where
+            # the ground runs out (WIGGLE_FORWARD_MIN_MARGIN) is only a
+            # recovery at all because the sweep can go out without it; while
+            # they were one flag, "do not step here" meant "do not recover
+            # here". The sweep is what FM-3 credits with the cure anyway.
+            if wiggle and not self._wiggle_step(observation):
+                wiggle = False
+                sprinting = False
+                # Turn on the ticks the pulse would have STEPPED, so the
+                # gesture keeps its duty cycle and the reader still gets still
+                # frames between sweeps.
+                wiggle_turn = self._wiggle_turn(observation)
+            else:
+                wiggle_turn = (
+                    0 if sprinting
+                    else (self._wiggle_turn(observation) if wiggle else 0)
+                )
+        # The recovery is putting keys out this tick, stepping or not. What
+        # reads it is the coordinate-loss key release below: a turn-only sweep
+        # is exactly as blind as a pulse, so releasing the keys under it would
+        # cancel the gesture on the tick it goes out.
+        turning = wiggle_turn != 0 and not wiggle
         # A handler driving this tick (command, a forward hold or a wiggle)
         # suppresses the loop's coordinate-loss key release so its steering
         # survives.
@@ -3756,6 +3944,11 @@ class MissionRunner:
             status += " | SPRINT DOUBLE-TAP"
         elif wiggle:
             status += " | WIGGLING FORWARD"
+        elif turning:
+            # Same family of words on purpose: every tool that greps the status
+            # for "WIGGLING" was looking for this recovery, and a turn-only
+            # tick is the same recovery with its step refused.
+            status += " | WIGGLING - TURN ONLY (NO ROOM AHEAD)"
         if self._handler_detail:
             status += f" | {self._handler_detail}"
         directive = Directive(
@@ -3771,6 +3964,7 @@ class MissionRunner:
                 self.state == self.ENTERING_TUNNEL
                 or in_grace
                 or wiggle
+                or turning
                 or handler_driving
             ),
             reset_coordinates="reset" in self._pending,
@@ -4239,6 +4433,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not open the coordinate-loss recovery with a sprint "
         "double-tap (FM-16's shifted camera; default: sprint first)",
+    )
+    parser.add_argument(
+        "--wiggle-step-margin",
+        type=float,
+        default=WIGGLE_FORWARD_MIN_MARGIN,
+        metavar="UNITS",
+        help="how much room the last read pose needs before the blind "
+        "coordinate-loss recovery may hold FORWARD; below it the recovery "
+        f"turns on the spot (default {WIGGLE_FORWARD_MIN_MARGIN}, 0 restores "
+        "the old always-step behaviour)",
     )
     parser.add_argument(
         "--no-coord-relocate",
@@ -5298,6 +5502,7 @@ def main() -> None:
         detectors=detectors,
         handlers=handlers,
         sprint_window=0.0 if args.no_sprint_recovery else SPRINT_WINDOW_S,
+        wiggle_forward_min_margin=args.wiggle_step_margin,
         # "Back to Playground was clicked, but the page would not read" ->
         # the playground the current street hangs off (_reset_landing_fallback).
         playground_of=lambda key: _playground_of_graph(key, args.graph),
@@ -5590,12 +5795,28 @@ def main() -> None:
         )
         window.set_image(visualizer.render(status=view_status), force=True)
         window.set_status(runner.status(), laff_floor=args.laff_floor)
-        if window.overlaps_game:
+        # **OVERLAP ONLY MATTERS TO A BACKEND THAT READS THE DESKTOP**
+        # (2026-08-09).  This guard is dxcam-era: duplication returns the
+        # COMPOSITED desktop, so a dashboard over the game really was what
+        # every reader saw and every click landed on.  Neither is true of the
+        # defaults since 2026-08-06 -- ``WgcCapture`` streams the window's own
+        # frames whatever is on top of it, and ``PostedInput`` sends the click
+        # to the game's HWND -- so on a screen with no room beside the game the
+        # guard was pausing ``--auto`` over a condition that costs nothing.
+        # Live 2026-08-09 that stood a Donald's Dock run down before it read a
+        # single pixel: ``auto: the dashboard is covering the game -- standing
+        # by``, and the supervisor then read the exit as a crash loop and
+        # restarted the client.
+        blinded = window.overlaps_game and (
+            getattr(capture, "reads_the_desktop", True)
+            or getattr(input_backends.current(), "needs_foreground", True)
+        )
+        if blinded:
             print(
                 "WARNING: no screen room beside the game, so the dashboard "
                 "overlaps it. Move the dashboard (or the game) before pressing "
-                "INIT -- capture reads that screen region, so an overlapped "
-                "game means the readers see the dashboard instead."
+                "INIT -- this capture backend reads that screen region, so an "
+                "overlapped game means the readers see the dashboard instead."
             )
             window.set_message(
                 "dashboard overlaps the game - move it before INIT", DASH_DANGER
@@ -5609,10 +5830,15 @@ def main() -> None:
                     "dashboard overlaps the game - move it, then press START",
                     DASH_DANGER,
                 )
-        elif auto is not None:
-            window.set_message("auto: surveying the toon...")
         else:
-            window.set_message("press INIT to survey the toon")
+            if window.overlaps_game:
+                print("note: the dashboard overlaps the game, which is harmless "
+                      "on this capture/input pair - the frames come from the "
+                      "window and the clicks are posted to it.")
+            if auto is not None:
+                window.set_message("auto: surveying the toon...")
+            else:
+                window.set_message("press INIT to survey the toon")
         window.pump()
     for remaining in range(args.countdown, 0, -1):
         print(f"Starting in {remaining}...")
@@ -6244,10 +6470,28 @@ def main() -> None:
         # rather than looping. `last_preflight` is cleared because the gate
         # below never ran -- a stale verdict here would let a minutes-old
         # `needs_laff` turn this into an unbounded wait.
-        if not runner.current_area.graphed:
+        #
+        # **THE QUESTION IS ``area_is_workable``, NOT "is there a graph"**, and
+        # the two stopped being the same thing when twenty-four zones became
+        # drivable on the extracted world alone (docs/CROSS_TOONTOWN.md §4).
+        # ``CurrentArea.graphed`` is a graphs.json test by history, and asking
+        # it in Donald's Dock -- a playground with a region, a name, a routable
+        # gag shop and no graphs.json entry -- refuses a START the run can
+        # perfectly well plan. Live 2026-08-09
+        # (recordings/20260809-114724-flight) that was eleven refusals between
+        # +156 s and +211 s with the toon standing in a playground it went on
+        # to drive for 350 s. ``area_is_workable`` is where that answer lives
+        # for every caller (the loop's own workable-area gate, the reset
+        # landing, ``book_reset``'s ``_available_graphs``), and it is also
+        # STRICTER than the old test where it matters: a Cog HQ courtyard has a
+        # key and no way out, and used to pass here.
+        from ttbot.mission import task_missions as _tm_gate
+        if not _tm_gate.area_is_workable(
+            runner.current_area.graph_key, args.graph
+        ):
             last_preflight = None
             where = runner.current_area.name or "unknown"
-            why = f"the toon is in no graphed area ({where})"
+            why = f"the toon is in no area the run can route in ({where})"
             print(f"preflight REFUSE: {why} -- resetting before planning")
             if window is not None:
                 window.set_message(f"cannot start: {why}; resetting",
@@ -6356,6 +6600,10 @@ def main() -> None:
                 street=gag_shop.graph_key,
                 street_name=area_display_name(gag_shop.graph_key),
                 door_node=gag_shop.door_node,
+                # None for a graphed playground, where the node is the target.
+                # A shop in one of the five hoods graphs.json has no entry for
+                # has only this, exactly as an ungraphed task door does.
+                door_point=gag_shop.door_point,
                 building=gag_shop.building,
             )
         if destination is None:
@@ -6454,6 +6702,7 @@ def main() -> None:
             street=shop_plan.graph_key,
             street_name=area_display_name(shop_plan.graph_key),
             door_node=shop_plan.door_node,
+            door_point=shop_plan.door_point,
             building=shop_plan.building,
         )
         try:
@@ -7481,6 +7730,18 @@ def main() -> None:
                     ),
                     black_screen=black,
                     battle=battle,
+                    # How much room the last READ pose has, for the blind
+                    # recovery's step gate. Computed only while the coordinates
+                    # are lost -- the only ticks the runner asks about it, and
+                    # the only ticks on which ``drive.position`` means "where
+                    # the toon was when the panel stopped answering" rather
+                    # than "where it is".
+                    boundary_margin=(
+                        None if perceived.fix.ready
+                        else wiggle_boundary_margin(
+                            nav, runner.leg, drive.position
+                        )
+                    ),
                     # A book reader has the Shticker book open over the F1
                     # panel: the runner must hold still and stop its clocks, not
                     # fail the mission for coordinates the bot itself hid.

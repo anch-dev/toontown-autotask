@@ -395,10 +395,11 @@ prefers it, the same way it already prefers an extracted door approach.
 #### What it does NOT do
 
 **It does not replace `match_interior`.** Extraction says what a layout looks
-like inside; it cannot say what is behind a door. Which interiors a door could
-lead to is still `graph_io.interior_candidates`, and
-`task_missions.world_interior_spawns` only swaps in a better spawn for each
-candidate — so it can add precision and never remove a candidate.
+like inside; it cannot say what is behind a door — *except where the DNA says
+so outright*, which is the 2026-08-09 exception below. Wherever
+`graph_io.interior_candidates` answers anything at all it is still what
+answers, and `task_missions.world_interior_spawns` only swaps in a better spawn
+for each candidate — so it can add precision and never remove a candidate.
 
 **And it does not tighten the match, because the separation was never the
 extractor's to set.** The spawn is a fixed offset from a door origin, so the
@@ -415,6 +416,60 @@ therefore a spawn to **0.00 units**. Nothing breaks, because a door that NAMES
 its interior is never offered to the matcher (`graph_io.named_interiors`) —
 which turns that exclusion from a nicety into the thing holding NPC-building
 identification up.
+
+#### A door in a zone with no hand graph (2026-08-09)
+
+Live, four runs drove `Visit | Donald's Dock / Pet Shop`, entered the **right**
+door (`entry_crossing: expected`) and then stood motionless inside the real Pet
+Shop for ~45 s on *"inside -- no graphed interior for this door (read 1.2,
+-14.9)"*, resetting until the budget was spent. That read is `petshop.json`'s
+own `expected-spawn` `[1.19, -15.07]` **to 0.17 units**: the answer was on disk
+and nothing asked for it. Three things were wrong, each a rule that had been
+right for the case it was measured on.
+
+* **The shell was derived by the wrong rule for a SPECIAL building.**
+  `interior_shell_for_zone` reproduces the client's random `TI_room` draw,
+  measured 8-of-8 over recorded visits to NPC *buildings*, and was then applied
+  to every landmark — so all **66** special doors got a random NPC room.
+  `SPECIAL_INTERIOR_SHELLS` keys on the DNA `building_type` first
+  (`hq`→`toonhq`, `gagshop`→`gagshop`, `petshop`→`petshop`), because
+  open-toontown's `DistributedBuildingMgrAI` hands those blocks to their own
+  building AIs, which each load one model by name. Donald's Dock has five doors
+  and every one is special, so all five said `indoor0`. **A clothing shop is
+  not one of them** — there is no `DistributedClothshopInterior`, the manager
+  does not special-case the type, and TTR ships no clothing-shop interior model
+  at all (`clothshopTT` and its five siblings are facades, alongside
+  `PetShopExterior_*`), so it draws a `TI_room` like any NPC building.
+  `kartshop` and Toon Hall (category `TI_hall`, picked on the ZONE, not the
+  type) answer **None**: their interiors are real models nobody has extracted,
+  and None keeps the visit in the park-for-the-user path rather than naming a
+  room the bot cannot see. 61 doors in 24 zones changed shell; nothing else in
+  `data/world` moved and `validate_world` is byte-identical.
+* **An empty candidate pool refused instead of asking.**
+  `interior_candidates_for_door` returned `{}` the moment there was no
+  `door_node`, which is every door in a zone `graphs.json` has no entry for.
+  It now falls back to `extracted_interior_candidate(shell)` — guarded, because
+  naming a room nothing can route in is worse than parking: a shell with a
+  `graphs.json` entry is judged by **that** entry (`interior_problems` refuses
+  a half-graphed one exactly as the graph pool does), and a shell with none
+  needs an extracted region carrying `npc`, `exit` and `expected-spawn`.
+  Nothing is narrowed and nothing is chosen between, so it is deliberately not
+  behind `--interior-from-zone`: an empty pool has nothing to narrow.
+* **An interior with a region and no hand graph could not be steered at.**
+  Both indoor missions aim at a LABEL, and `LabelTarget.resolve` raises on the
+  empty graph an ungraphed zone gets. `InteriorLabelTarget` gives it
+  `StandTarget`'s node-or-point shape: the graph is asked FIRST, so all five
+  graphed rooms resolve to the same node id, the same route and the same
+  arrival as before (asserted per room per label), and only a label the graph
+  cannot name resolves to the target itself carrying
+  `region.point_by_label(...)`. It is in `POINT_TARGETS`, so `_target_point`
+  reads its point and `--nav graph` refuses it by name.
+
+Donald's Dock's **Gag Shop** and **Toon Headquarters** became drivable on the
+first change alone — `gagshop` and `toonhq` already have `graphs.json` entries —
+and the **Pet Shop** on all three. Offline: both `petshop` legs plan, the field
+is finite from the spawn to `npc` and to `exit`, and `evaluate_field_nav --zone
+petshop` drives 4/4. **Not driven live.**
 
 #### Measured
 

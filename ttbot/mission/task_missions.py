@@ -112,12 +112,13 @@ from ttbot.navigation.graph_io import (
     INTERIOR_SPAWN_LABEL,
     interior_candidates,
     interior_problems,
+    interior_spawn,
 )
 from ttbot.mission.navigate_mission import (
     AdjacentTarget,
     DoorTarget,
     HomeTarget,
-    LabelTarget,
+    InteriorLabelTarget,
     Leg,
     Mission,
     StandTarget,
@@ -579,13 +580,21 @@ def interior_shell_for_door(
 ) -> Optional[str]:
     """Which layout the extracted world says is behind this door, or None.
 
-    Derived offline from the interior's own zone number
-    (``tools/extract_world.interior_shell_for_zone``), so it is known before
-    the toon has moved -- where ``match_interior`` cannot answer until a pose
-    has been read, and answers with a 1.07-unit error budget when it does.
+    Derived offline from the building's DNA type and then from its interior
+    zone (``tools/extract_world.interior_shell_for_building``), so it is known
+    before the toon has moved -- where ``match_interior`` cannot answer until a
+    pose has been read, and answers with a 1.07-unit error budget when it does.
 
     The door is found by POSITION when one is given, never by name alone: a
     building can have two doors and this is a per-DOOR fact.
+
+    **The nearest door is the nearest DOOR, not the nearest door that has a
+    shell.**  Shortlisting on ``d.interior_shell`` was harmless while every
+    door had one and is not now that a kart shop and Toon Hall answer None
+    (their interiors are real models nobody has extracted): it deletes exactly
+    the door being asked about and hands back its NEIGHBOUR's layout, which is
+    a positive wrong answer where None is the honest one.  Measured on the TTC
+    playground, where Toon Hall came back ``indoor0`` -- the Library's shell.
     """
     if not street:
         return None
@@ -599,9 +608,8 @@ def interior_shell_for_door(
     door = None
     if door_point:
         point = (float(door_point[0]), float(door_point[1]))
-        candidates = [d for d in region.doors if d.interior_shell]
-        if candidates:
-            door = min(candidates,
+        if region.doors:
+            door = min(region.doors,
                        key=lambda d: (d.x - point[0]) ** 2 + (d.y - point[1]) ** 2)
     elif building:
         door = region.door_by_building(building)
@@ -633,17 +641,84 @@ def interior_candidates_for_door(
     half-graphed interior is still refused for the reason
     ``interior_problems`` gives and this can never introduce a key nothing can
     drive.
+
+    **An EMPTY pool falls back to the extracted shell**
+    (:func:`extracted_interior_candidate`), and that is not the same question
+    as the narrowing above.  The graph pool is empty for every door in a zone
+    ``graphs.json`` has no entry for -- there is no ``door_node`` to ask about,
+    so the answer used to be "no interior for this door", always.  Live on
+    2026-08-09, four runs drove Donald's Dock (ungraphed) to its Pet Shop,
+    entered the right door, and stood in the real Pet Shop for 45 s on "no
+    graphed interior for this door" while ``data/world/petshop.json`` held the
+    spawn the toon was standing on to **0.17 units**.  Nothing is narrowed here
+    and nothing is chosen between: an empty pool has nothing to narrow, which
+    is why this is not behind ``INTERIOR_FROM_ZONE``, and refusing is the bug.
     """
-    if door_node is None:
-        return {}
-    pool = world_interior_spawns(
-        interior_candidates(Path(graphs_path), street, door_node)
+    pool = (
+        world_interior_spawns(
+            interior_candidates(Path(graphs_path), street, door_node)
+        )
+        if door_node is not None
+        else {}
     )
+    if not pool:
+        return extracted_interior_candidate(
+            interior_shell_for_door(street, door_point, building), graphs_path
+        )
     if INTERIOR_FROM_ZONE and len(pool) > 1:
         shell = interior_shell_for_door(street, door_point, building)
         if shell in pool:
             return {shell: pool[shell]}
     return pool
+
+
+def extracted_interior_candidate(
+    shell: str | None, graphs_path: Path | str = GRAPHS_JSON
+) -> dict[str, tuple[float, float]]:
+    """``{shell: spawn}`` if that shell can actually be driven, else ``{}``.
+
+    The guard is the whole function: naming an interior nobody can route in
+    would swap "the visit parks for the user" for a toon walking at a target
+    that does not resolve, which is strictly worse.  Two ways to be drivable
+    and they are asked in this order:
+
+    * **The shell has a ``graphs.json`` entry** -- then that entry decides, and
+      a half-graphed one is refused for the reason :func:`interior_problems`
+      gives, exactly as the graph pool refuses it.  A graph that exists is
+      what the leg will be planned against, so an extracted region cannot
+      overrule it.
+    * **The shell has none, but an extracted region** carrying the two points
+      an indoor visit steers at (``npc`` and ``exit``) and a spawn to be
+      identified by.  That is the Pet Shop: ``data/world/petshop.json`` and no
+      ``graphs.json`` entry.  It is drivable because an interior label resolves
+      to a POINT when the graph has no node for it (``InteriorLabelTarget``)
+      and ``NavigationResources`` drives an ungraphed zone on the flow field.
+
+    The spawn is the extracted one wherever there is one, for
+    :func:`world_interior_spawns`' reason: it is where the toon lands to 0.01
+    units, against a hand node's several.  Import stays local and failure
+    silent -- this module is on the task-planning path and ``world_region``
+    pulls in cv2/numpy, so an install without it must plan exactly as before.
+    """
+    if not shell:
+        return {}
+    entry = _load_graphs(graphs_path).get(shell)
+    if isinstance(entry, dict):
+        if interior_problems(entry):
+            return {}
+        spawn = interior_spawn(entry)
+        return world_interior_spawns({shell: spawn}) if spawn else {}
+    try:
+        from ttbot.navigation.world_region import load_region
+    except ImportError:
+        return {}
+    region = load_region(shell)
+    if region is None:
+        return {}
+    spawn = region.point_by_label(INTERIOR_SPAWN_LABEL)
+    steers_at = all(region.point_by_label(label) is not None
+                    for label in (INTERIOR_NPC_LABEL, INTERIOR_EXIT_LABEL))
+    return {shell: spawn} if spawn is not None and steers_at else {}
 
 
 def interior_problems_for(entry: dict[str, Any]) -> list[str]:
@@ -653,6 +728,30 @@ def interior_problems_for(entry: dict[str, Any]) -> list[str]:
     answer, reachable from the mission layer without a second import.
     """
     return interior_problems(entry)
+
+
+def _interior_target(interior: str, label: str) -> InteriorLabelTarget:
+    """The interior's labelled spot, carrying the extracted point as a fallback.
+
+    The point is only ever REACHED FOR when the hand graph cannot name the
+    label (:class:`InteriorLabelTarget`), so a graphed interior plans against
+    the same node id it always did; it is attached here because this is the
+    only place that knows which interior the leg is in.  A key with no
+    extracted world carries None and behaves exactly as ``LabelTarget`` did.
+
+    Import is local and failure silent for :func:`world_interior_spawns`'
+    reason: this module is on the task-planning path and ``world_region``
+    pulls in cv2/numpy.
+    """
+    point = None
+    try:
+        from ttbot.navigation.world_region import load_region
+    except ImportError:
+        return InteriorLabelTarget(label)
+    region = load_region(interior)
+    if region is not None:
+        point = region.point_by_label(label)
+    return InteriorLabelTarget(label, point)
 
 
 def build_approach_mission(interior: str) -> Mission:
@@ -673,7 +772,7 @@ def build_approach_mission(interior: str) -> Mission:
         legs=(
             Leg(
                 interior,
-                LabelTarget(INTERIOR_NPC_LABEL),
+                _interior_target(interior, INTERIOR_NPC_LABEL),
                 drive_through=False,
                 avoidance=False,
                 arrival_radius=INTERIOR_ARRIVAL_RADIUS,
@@ -701,7 +800,7 @@ def build_exit_mission(interior: str) -> Mission:
         legs=(
             Leg(
                 interior,
-                LabelTarget(INTERIOR_EXIT_LABEL),
+                _interior_target(interior, INTERIOR_EXIT_LABEL),
                 drive_through=True,
                 avoidance=False,
             ),

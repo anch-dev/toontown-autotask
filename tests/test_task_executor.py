@@ -1585,6 +1585,39 @@ class FailurePathTests(unittest.TestCase):
         self.assertIsNone(ex.failure_reason)
         self.assertEqual(ex.resets, 1)
 
+    def test_a_reset_into_an_UNGRAPHED_playground_resumes_too(self) -> None:
+        """Donald's Dock has a region, a name, and no graphs.json entry.
+
+        Live 2026-08-09 (``recordings/20260809-114724-flight``) the reset
+        landed there at +397.4 s and this method parked the run -- after 350 s
+        of driving that exact playground successfully, with the map column
+        drawing its region under the toon.  A zone with a region and no hand
+        graph is drivable (docs/CROSS_TOONTOWN.md §4) and the one place that
+        answer lives is ``task_missions.area_is_workable``.
+        """
+        from ttbot.mission.task_missions import area_is_workable
+        self.assertTrue(area_is_workable("donaldsdock"))
+        ex = self._reset_into(
+            self._area("donaldsdock", "Donald's Dock / Playground")
+        )
+        self.assertTrue(ex.active, ex.failure_reason)
+        self.assertIsNone(ex.failure_reason)
+        self.assertEqual(ex.resets, 1)
+
+    def test_a_key_is_no_longer_taken_as_proof(self) -> None:
+        """A Cog HQ courtyard has a key, a region and no way out.
+
+        The game ships no outbound ``linktunnel`` from any of the four, so
+        ``area_is_workable`` is False there -- and the old "a key we have is
+        workable by construction" resumed the task in one.
+        """
+        from ttbot.mission.task_missions import area_is_workable
+        self.assertFalse(area_is_workable("sellbothq"))
+        ex = self._reset_into(self._area("sellbothq", "Sellbot HQ"))
+        self.assertFalse(ex.active)
+        self.assertIn("cannot route", ex.failure_reason)
+        self.assertEqual(ex.resets, 0)
+
     def test_an_area_it_cannot_name_is_not_evidence_of_anything(self) -> None:
         # No name and no key is "I do not know", which is the state a resume is
         # FOR -- a reset that could not read its landing must keep retrying

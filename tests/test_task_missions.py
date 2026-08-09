@@ -146,9 +146,13 @@ class PlaygroundDoorWithNoGraphNodeTests(unittest.TestCase):
         self.assertEqual(plan.kind, "VISIT")
         self.assertIsNone(plan.door_node)
         self.assertEqual(plan.building, "Toontown Library")
-        # No graphed interior for it, so the visit stops on the doormat and the
-        # indoor half is the user's -- exactly as before interiors were graphed.
-        self.assertEqual(plan.interiors, {})
+        # The hand graph has no interior for it -- and since 2026-08-09 the
+        # EXTRACTED shell answers when the graph pool is empty, so the indoor
+        # half is driven rather than left on the doormat.  The Library is an
+        # ordinary NPC building (no DNA ``building_type``), so its layout is
+        # the zone draw, which is what ``interior_shell_for_zone`` is measured
+        # 8-of-8 on.
+        self.assertEqual(plan.interiors, {"indoor0": (1.19, 0.84)})
         (leg,) = plan.mission.legs
         self.assertEqual(leg.graph_name, "ttc")
         self.assertIsInstance(leg.target, DoorTarget)
@@ -836,22 +840,38 @@ class InteriorCandidateTests(unittest.TestCase):
         self.assertEqual(set(plan.interiors), {"layout"})
         self.assertEqual(plan.interiors["layout"], (4.0, 4.0))
 
-    def test_an_unbound_door_with_nothing_graphed_offers_nothing(self) -> None:
+    def test_an_unbound_door_with_nothing_graphed_falls_back_to_the_world(
+            self) -> None:
+        """The GRAPH offers nothing here, and the extraction still does.
+
+        The fixture graphs nothing this door could lead to, which used to be
+        the end of it.  Since 2026-08-09 an empty pool asks the extracted world
+        (:func:`extracted_interior_candidate`), and the real Toontown Central
+        Gag Shop door is a ``gagshop`` DNA type -- one fixed interior model,
+        with a ``data/world/gagshop.json`` to drive it on.
+        """
         with _graphs_file(_playground_with_shop()) as path:
             plan = build_task_mission(
                 _shop_dest(), current_graph="ttc", graphs_path=path
             )
-        self.assertEqual(plan.interiors, {})
+        self.assertEqual(set(plan.interiors), {"gagshop"})
         self.assertEqual(len(plan.mission.legs), 1)
 
     def test_an_unlabelled_interior_is_not_offered(self) -> None:
+        """The graph's own ``shop`` is refused; only the extracted shell is left.
+
+        ``interior_problems`` is what refuses it, and the fallback cannot
+        overrule that -- see
+        ``ExtractedInteriorFallbackTests.test_a_graphed_shell_is_judged_by_its_GRAPH``.
+        """
         graphs = _playground_with_shop(interior="shop")
         graphs["shop"]["nodes"][1]["label"] = None      # no "npc" to steer at
         with _graphs_file(graphs) as path:
             plan = build_task_mission(
                 _shop_dest(), current_graph="ttc", graphs_path=path
             )
-        self.assertEqual(plan.interiors, {})
+        self.assertNotIn("shop", plan.interiors)
+        self.assertEqual(set(plan.interiors), {"gagshop"})
 
     def test_the_approach_mission_walks_to_the_npc(self) -> None:
         mission = build_approach_mission("shop")
@@ -1005,6 +1025,110 @@ class InteriorFromZoneTests(unittest.TestCase):
             tm.INTERIOR_FROM_ZONE = False
             wide = tm.interior_candidates_for_door("ttc", 1, path)
         self.assertEqual(wide, {})   # nothing graphed in the fixture
+
+
+class ExtractedInteriorFallbackTests(unittest.TestCase):
+    """An EMPTY graph pool falls back to the extracted shell.
+
+    ``interior_candidates`` needs a door NODE, and a zone ``graphs.json`` has
+    no entry for has none -- so every door in Donald's Dock answered "no
+    interior for this door", always.  Live on 2026-08-09, four runs entered the
+    right Pet Shop door and then stood inside the real Pet Shop for 45 s while
+    ``data/world/petshop.json`` held the spawn the toon was standing on to 0.17
+    units.
+
+    Nothing is narrowed here and nothing is chosen between, which is why it is
+    not behind ``INTERIOR_FROM_ZONE``: an empty pool has nothing to narrow.
+    """
+
+    def setUp(self):
+        from ttbot.navigation.world_region import available_zones, load_region
+
+        if "donaldsdock" not in available_zones():
+            self.skipTest("no data/world (run tools.extract_world)")
+        self._load_region = load_region
+        self.dd = load_region("donaldsdock")
+
+    def _for(self, building, zone="donaldsdock"):
+        region = self.dd if zone == "donaldsdock" else self._load_region(zone)
+        door = region.door_by_building(building)
+        return tm.interior_candidates_for_door(
+            zone, None, door_point=door.approach, building=door.building)
+
+    def test_donalds_dock_shops_now_name_an_interior(self):
+        """The three the fix was for, and two of them need no new geometry:
+        ``gagshop`` and ``toonhq`` have ``graphs.json`` entries already, so
+        naming them is the whole of making them drivable."""
+        self.assertEqual(set(self._for("Gag Shop")), {"gagshop"})
+        self.assertEqual(set(self._for("Toon Headquarters")), {"toonhq"})
+        self.assertEqual(set(self._for("Pet Shop")), {"petshop"})
+
+    def test_the_pet_shop_spawn_is_where_the_toon_really_stood(self):
+        """The live read was (1.2, -14.9) on all four runs."""
+        spawn = self._for("Pet Shop")["petshop"]
+        self.assertLess(math.dist(spawn, (1.2, -14.9)), 0.25)
+
+    def test_a_shell_nothing_can_drive_leaves_the_pool_empty(self):
+        """The guard: park for the user beats a target that cannot resolve."""
+        self.assertEqual(tm.extracted_interior_candidate(None), {})
+        self.assertEqual(tm.extracted_interior_candidate(""), {})
+        self.assertEqual(tm.extracted_interior_candidate("nosuchinterior"), {})
+        # A kart shop and Toon Hall have real interiors nobody has extracted,
+        # so the extraction answers None and this is where that lands.
+        self.assertEqual(self._for("Toon Hall", "ttc"), {})
+        kart = next(d for d in self._load_region("goofyspeedway").doors
+                    if d.building_type == "kartshop")
+        self.assertEqual(
+            tm.interior_candidates_for_door(
+                "goofyspeedway", None, door_point=kart.approach), {})
+
+    def test_a_graphed_shell_is_judged_by_its_GRAPH(self):
+        """A graph that exists is what the leg will be planned against.
+
+        So a half-graphed one is refused for the reason ``interior_problems``
+        gives -- exactly as the graph pool refuses it -- and an extracted
+        region cannot overrule it.
+        """
+        broken = copy.deepcopy(_INSIDE)
+        broken["nodes"] = [n for n in broken["nodes"]
+                           if n.get("label") != "npc"]
+        with _graphs_file({"gagshop": broken}) as path:
+            self.assertEqual(
+                tm.extracted_interior_candidate("gagshop", path), {})
+        with _graphs_file({"gagshop": copy.deepcopy(_INSIDE)}) as path:
+            pool = tm.extracted_interior_candidate("gagshop", path)
+        # ...and the spawn is still the extracted one, which is where the toon
+        # lands to 0.01 units against the hand node's several.
+        self.assertEqual(
+            pool,
+            {"gagshop": self._load_region("gagshop")
+                            .point_by_label("expected-spawn")})
+
+    def test_a_region_with_nowhere_to_steer_is_refused(self):
+        """``npc`` and ``exit`` are what the two indoor missions aim at."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ttbot.navigation import world_region
+
+        naked = SimpleNamespace(
+            point_by_label=lambda label: ((1.19, -15.07)
+                                          if label == "expected-spawn"
+                                          else None))
+        with _graphs_file({}) as path:
+            with mock.patch.object(world_region, "load_region",
+                                   lambda key, *a, **k: naked):
+                self.assertEqual(
+                    tm.extracted_interior_candidate("petshop", path), {})
+
+    def test_a_pool_the_graph_filled_is_not_touched(self):
+        """The fallback is for the EMPTY case only."""
+        pool = tm.interior_candidates_for_door("loopylane", 32)
+        self.assertGreater(len(pool), 1)
+        self.assertEqual(
+            pool,
+            tm.world_interior_spawns(
+                graph_io.interior_candidates(GRAPHS_JSON, "loopylane", 32)))
 
 
 class ShippedInteriorDriveTests(unittest.TestCase):

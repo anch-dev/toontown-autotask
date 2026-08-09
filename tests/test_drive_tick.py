@@ -287,6 +287,51 @@ class ApplyDirectiveKeysTests(unittest.TestCase):
         self.assertTrue(pulse.left)
         self.assertFalse(pulse.right)
 
+    def test_a_turn_without_a_step_holds_only_the_rotation_key(self) -> None:
+        """The Donald's Dock quay: sweep, do not walk.
+
+        The runner refuses the step when the last read pose has no room ahead
+        (``WIGGLE_FORWARD_MIN_MARGIN``) and emits the sweep alone.  This clause
+        is what turns that into keys -- a ``ControlCommand`` with ``forward``
+        False, which the pulse clause never produced -- and it also keeps dead
+        reckoning honest, since the reckoner integrates the keys it is handed
+        and a rotation translates nothing.
+        """
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(
+                MissionRunner.DRIVING,
+                a_leg(),
+                suppress_coordinate_loss=True,
+                wiggle_forward=False,
+                wiggle_turn=-1,
+            ),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(controller.calls, ["apply"])
+        turn = controller.commands[0]
+        self.assertFalse(turn.forward)
+        self.assertFalse(turn.left)
+        self.assertTrue(turn.right)
+
+    def test_no_wiggle_and_no_turn_touches_nothing(self) -> None:
+        controller, drive = FakeController(), DrivingState()
+        apply_directive_keys(
+            controller,
+            a_directive(
+                MissionRunner.DRIVING,
+                a_leg(),
+                suppress_coordinate_loss=True,
+                wiggle_forward=False,
+                wiggle_turn=0,
+            ),
+            FakePerceived(ready=False, lost=True),
+            drive,
+        )
+        self.assertEqual(controller.calls, [])
+
     def test_a_handler_command_is_applied_last(self) -> None:
         controller, drive = FakeController(), DrivingState()
         handler_command = ControlCommand(

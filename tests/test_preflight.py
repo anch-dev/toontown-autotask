@@ -277,16 +277,78 @@ class PlanGagShopTests(unittest.TestCase):
         self.assertEqual(plan.building, "Gag Shop")
         self.assertIsNotNone(plan.door_node)
 
-    def test_a_graph_without_the_door_explains_how_to_fix_it(self):
-        """Street graphs have no gag shop; the reason must be actionable."""
+    def test_a_zone_neither_source_knows_says_so(self):
+        """A street has no gag shop in EITHER source; the reason must say both.
+
+        It used to advise graphing the door in Graph Studio, which was never
+        the fix here -- Loopy Lane has no gag shop to graph -- and is wrong
+        advice now that an ungraphed zone's doors come from the extraction.
+        """
         plan = plan_gag_shop("loopylane", str(GRAPHS_JSON))
         self.assertFalse(plan.available)
-        self.assertIn("Graph Studio", plan.reason)
+        self.assertIn("graph 'loopylane'", plan.reason)
+        self.assertIn("extracted world", plan.reason)
 
     def test_finds_a_graphed_door_by_building_name(self):
         plan = plan_gag_shop("ttc", str(GRAPHS_JSON), building="Toon HQ")
         self.assertTrue(plan.available)
         self.assertEqual(plan.door_node, 11)
+
+    def test_the_graphed_playground_still_targets_its_NODE(self):
+        """TTC must not move: a hand node beats the extracted point.
+
+        The graph's node is what the leg target resolves against, so a
+        playground that has one keeps it and carries no ``door_point`` at all.
+        """
+        plan = plan_gag_shop("ttc", str(GRAPHS_JSON))
+        self.assertEqual(plan.door_node, 14)
+        self.assertIsNone(plan.door_point)
+        self.assertEqual(plan.interiors, {"gagshop": (1.19, 0.84)})
+
+    def test_an_ungraphed_playground_routes_on_the_extracted_door(self):
+        """Five of the six shops in the game are in a zone graphs.json lacks.
+
+        Donald's Dock, Daisy Gardens, Minnie's Melodyland, The Brrrgh and
+        Donald's Dreamland each ship a ``Gag Shop`` door in
+        ``data/world/<key>.json`` and no graph, so ``load_graph`` raised
+        ``Unknown graph`` and the detour reported "could not load graph" in
+        every hood but Toontown Central -- a toon that ran out of gags there
+        could not be restocked at all.
+        """
+        for key in ("donaldsdock", "daisygardens", "minniesmelodyland",
+                    "thebrrrgh", "donaldsdreamland"):
+            with self.subTest(key):
+                plan = plan_gag_shop(key, str(GRAPHS_JSON))
+                self.assertTrue(plan.available, plan.reason)
+                self.assertIsNone(plan.door_node)
+                self.assertIsNotNone(plan.door_point)
+                # The extracted APPROACH, which is what a
+                # ResolvedDestination.door_point means everywhere else.
+                self.assertEqual(len(plan.door_point), 2)
+                # And the shell behind it, which the empty graph pool can only
+                # get from task_missions' extracted fallback.
+                self.assertEqual(plan.interiors, {"gagshop": (1.19, 0.84)})
+
+    def test_the_ungraphed_shop_plans_a_drivable_mission(self):
+        """The point of the point: build_task_mission must accept it."""
+        from ttbot.mission import task_missions
+        from ttbot.tasks import task_resolver
+
+        plan = plan_gag_shop("donaldsdock", str(GRAPHS_JSON))
+        dest = task_resolver.ResolvedDestination(
+            resolvable=True,
+            target_kind=task_resolver.DOOR,
+            street=plan.graph_key,
+            street_name="Donald's Dock",
+            door_node=plan.door_node,
+            door_point=plan.door_point,
+            building=plan.building,
+        )
+        mission = task_missions.build_task_mission(
+            dest, current_graph="donaldsdock"
+        ).mission
+        self.assertEqual([leg.graph_name for leg in mission.legs],
+                         ["donaldsdock"])
 
 
 # The shop-exit watcher itself lives in building_exit.py (the task executor's
