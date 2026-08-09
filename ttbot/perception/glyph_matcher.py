@@ -107,21 +107,43 @@ FONT_SIZE_RANGE = range(8, 73)
 #
 #   margin   correct  wrong  pose
 #   0.004      203      1     525
-#   0.008      203      1     520
-#   0.012      203      1     486     <-- MIN_MARGIN
+#   0.008      203      1     520     <-- MIN_MARGIN (was 0.012, see below)
+#   0.012      203      1     486
 #   0.020      198      1     455
 #   0.030      196      0     419
 #   0.040      186      0     366
 #
-# 0.012 is the last setting that keeps full recall on the hand-read set, and
-# the single remaining error is a 2-degree heading (`168.191` read for
-# `166.191`, a 6-vs-8 at 12 px of ink -- eval tag A100).  Two settings would be
-# defensible and this file should say why this one was taken: 0.030 buys that
-# last error at the price of 67 pose-complete frames in 933, and the shipped
-# matcher -- the thing actually being replaced -- is wrong on **11.7% of the
-# rows it reads** against 0.5% here.  Refusing more than 0.030 does not make
-# the reader safer, it makes it blind, which is the failure this module exists
-# to end.
+# The single remaining error is a 2-degree heading (`168.191` read for
+# `166.191`, a 6-vs-8 at 12 px of ink -- eval tag A100).  0.030 buys that last
+# error at the price of 67 pose-complete frames in 933, and the shipped matcher
+# -- the thing actually being replaced -- is wrong on **11.7% of the rows it
+# reads** against 0.5% here.  Refusing more than 0.030 does not make the reader
+# safer, it makes it blind, which is the failure this module exists to end.
+#
+# **0.012 -> 0.008 on 2026-08-09, and a live run is what moved it.**  Read the
+# top three rows of that table again: accuracy is FLAT from 0.004 to 0.012 --
+# 203 correct, 1 wrong, at every one -- so 0.012 was never buying correctness,
+# it was only refusing rows.  What it refused, live in Donald's Dock: the toon
+# wedged against a fence with the F1 panel large, crisp, centred and
+# unobstructed, plainly reading `(62.877, 106.112, 3.281) H: 301.398`, and the
+# reader delivered **y, z and h and no x** -- because the leading `6` of
+# `62.877` won by a margin of **0.0105** against a floor of 0.012.  Short by
+# 0.0015.  No x is no position, so the run reported COORDINATES LOST on a
+# perfect panel, spun on the spot for 15 s, failed the mission and spent a 40 s
+# book teleport recovering from a digit it had already recognised
+# (`recordings/20260809-181803-flight`, +203..+216 s; the frame is
+# `rec_12367968.jpg` and it reads x correctly at 0.008).  This is FM-76's own
+# failure mode -- the ring digits 0/6/9 separating by a hundredth -- surviving
+# into the matcher written to end it, because the floor sat inside the band
+# where real sixes live.
+#
+# Re-measured on the corpus as it stands rather than trusting the table above:
+# the hand-read set is IDENTICAL at 0.012 and 0.008 (203 read, 1 wrong, 2
+# abstained, 2 invented, and the same per-stratum counts), and over 2 500
+# random recorded frames pose-complete goes 976 -> 984 and rows parsed
+# 4 125 -> 4 134.  A small recall gain for no accuracy at all, which is the
+# whole argument: the cost of this floor was never paid in wrong numbers, it
+# was paid in blind minutes.
 #
 # **Hole counting was measured as a way to settle 6-vs-8 and REJECTED**: over
 # all 1 025 hand-read glyphs the enclosed-counter count disagrees with the true
@@ -135,7 +157,7 @@ FONT_SIZE_RANGE = range(8, 73)
 # nothing legitimate has ever come near it and moving it between 0.55 and 0.70
 # changes not one read.  It exists for the crop nobody has captured yet.
 MIN_SCORE = 0.62
-MIN_MARGIN = 0.012
+MIN_MARGIN = 0.008
 
 
 @dataclass(frozen=True)
