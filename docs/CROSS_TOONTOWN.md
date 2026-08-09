@@ -397,14 +397,24 @@ itself rather than ground anybody chose to stand on.)
 
 **Validated, and it made things better rather than merely not worse:**
 
-* `evaluate_field_nav` **1 243 → 1 245 of 1 269 (98.1%)**, all of the gain in
-  Donald's Dock, **24/32 → 26/32**. Toontown Central 48/48, all three of its
+* `evaluate_field_nav` **1 243 → 1 245 of 1 269 (98.1%)**, all of the movement
+  in Donald's Dock, **24/32 → 26/32**. Toontown Central 48/48, all three of its
   streets 100%, Barnacle Boulevard 44/44, The Brrrgh unchanged at 18/21.
+* **Donald's Dock's 24 → 26 is a TRADE, not a clean win**, and the composition
+  matters more than the total. Before: 8 failures and **every one of them Toon
+  Headquarters** — both doorways, to all four tunnels, stalling on the start
+  point, so §7's "the lap will resolve and the leg will not arrive" was the
+  whole of it. After: 6 failures, of which **one** is Toon HQ. The cut changes
+  the component structure around that porch and 7 of its 8 pairs now arrive.
+  What it costs is five pairs along the SOUTH SHORE that used to arrive and now
+  stall (Pet Shop and Lighthouse Lane toward Barnacle Boulevard and Seaweed
+  Street), where the harbour cut has narrowed the walk. Nothing there is on the
+  live route, and it is the thing to look at next in this zone.
 * `validate_world`: **0 door and 0 tunnel approaches off the walkable region
   anywhere**, unchanged — and **not one of the 561 doors or 58 tunnels moved
   its approach by so much as a centimetre**, in any zone. Donald's Dock's Toon
-  HQ is still on the pocketed standoff §7 warns about; that predates this and
-  is untouched by it.
+  HQ sits on the same pocketed standoff §7 warns about; what changed is what
+  that pocket connects to, not where the door is.
 * Donald's Dock recall reads **71/288 (24.65%)** and that number is the fix
   working, so the report says which: recall now has a fourth bucket beside
   "OCR outlier" and "zone-transition frame", and all **217** of the outside
