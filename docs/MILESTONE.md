@@ -371,6 +371,28 @@ it for six minutes. Unrecognised screens now get two presses and are then
 handed to the bot, which is a far better judge of a world with a UI up than
 this loop is.
 
+## Live validation log — 2026-08-08 (fishing in the BACKGROUND, FM-88)
+
+Two runs on the **default posted input backend**, with another window holding
+the foreground throughout. `20260808-214810-flight`: the press point moved from
+the toon's shoe to the Cast disc, the jar went 40 -> 39 and a Party Clown Fish
+landed — the cast had been landing all along, and the "posted input cannot
+cast" gate had been measured through a reader that was pointing at the wrong
+thing. `20260808-220504-flight`, with the gold-disc rung in:
+**17 casts, 3 catches, bucket 1/20 -> 4/20, walk to the fisherman, Sell All,
+task acked** — the first complete fishing lap the bot has driven without owning
+the screen.
+
+What that leaves. **VERIFY is still unreached and still cannot be reached under
+injection** (the section below is unchanged and still explains why); the ack
+printed its `UNVERIFIED` warning exactly as designed. **A book reset per lap**:
+after the sale the F1 panel is legible on screen and the reader returns y, z
+and h but no x for 15 s, so the walk back to the dock fails for want of a lock
+— that is FM-85's camera, not the fishing stack, and it is the one thing worth
+fixing before anyone calls this efficient. And the fishing UI closed on its own
+after 17 casts with beans still in the jar; the session handled it correctly by
+going to sell, and nothing on screen says why.
+
 ## Live validation log — 2026-08-04 (fishing: the pale Cast disc, FM-56)
 
 One run, `recordings/20260804-210127-flight`. The bot drove to the TTC pond in

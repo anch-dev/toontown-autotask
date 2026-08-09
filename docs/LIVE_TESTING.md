@@ -1,8 +1,8 @@
-# Live testing with several agents
+# Live testing
 
-Several agents work this repo at once and there is **one Toontown client**.
-This is the protocol for sharing it. It is short on purpose; the only two
-commands you have to remember are `acquire` and `release`.
+Several agents **can** work this repo at once, and there is **one Toontown
+client**. This is the protocol for sharing it. The only two commands you have
+to remember are `acquire` and `release`.
 
 ```
 python -m ttbot.live_lock status                       # who has the game?
@@ -14,29 +14,21 @@ python -m ttbot.live_lock release --left "toon in TTC playground, book closed"
 ## Why a lock at all
 
 Two runs at once is not a slow run, it is **two blind ones**, and nothing on
-screen says so:
-
-- **Input is POSTED at the game's HWND** (`ttbot/input/posted_input.py`), so a
-  second bot does not steal a window or a cursor the way pyautogui would. It
-  quietly drives the same toon. Both runs then read the wreckage as an OCR or
-  a steering failure and go hunting in the wrong module.
-- **Capture is background-capable** (`ttbot/capture/wgc_capture.py`), so
-  neither run needs the foreground and neither will notice the other.
-- **The client is shared state.** `tools/run_bot_supervised.py` kills and
-  relaunches it, and `world_freeze` does so unprompted after 180 s of a
-  bit-identical pose. A relaunch under somebody else's run ends their session.
-- **The toon's save file is shared state, and this is the one that outlives a
-  `taskkill`.** A run that accepts a task spends a task slot. A gag-shop
-  detour spends jellybeans. A visit ACKs a task. `--inject-task` **renames
-  your scenario file to `.consumed`**, so the same command twice finds
-  nothing. Whatever the next agent measures against, you may have changed it.
+screen says so. Input is POSTED at the game's HWND
+(`ttbot/input/posted_input.py`) and capture is background-capable
+(`ttbot/capture/wgc_capture.py`), so a second bot steals no window and no
+cursor — it quietly drives the same toon, and both runs read the wreckage as an
+OCR or steering failure and go hunting in the wrong module. The client is
+shared state too (`run_bot_supervised.py` and `world_freeze` relaunch it
+unprompted), and so is **the toon's save file, which outlives a `taskkill`**: a
+run spends task slots, jellybeans and ACKs, and `--inject-task` renames your
+scenario file to `.consumed`.
 
 What the lock deliberately does **not** cover: the unittest suite,
-`tools/replay_recording.py`, `tools/ab_*`, `tools/evaluate_*`,
-`tools/watch_incident.py`, reading `recordings/`, and `tools/extract_world.py`.
-All of it is offline and read-only, most verification in this repo happens
-there, and a protocol that makes you queue for `git diff` is a protocol
-everyone routes around.
+`replay_recording`, `ab_*`, `evaluate_*`, `watch_incident`, reading
+`recordings/`, `extract_world`. All offline and read-only — most verification
+in this repo happens there, and a protocol that makes you queue for `git diff`
+is one everyone routes around.
 
 ## What takes the lock
 
@@ -128,8 +120,14 @@ not been done.
 
 ## The preflight, which does not trust the lock
 
-The entry points call `live_lock.guard()` **before importing the driver**, so
-a refusal is instant rather than costing a torch load. It does two things:
+The entry points call `live_lock.guard()` **before importing the driver**, so a
+refusal is instant rather than costing a torch load. It scans for a live bot
+process (psutil, matching the four driver names; ancestors excluded, or the
+supervisor could never spawn its own bot) and refuses if one exists *whatever
+the lock says* — this is the layer that catches the agent who forgot, and an
+agent who forgot did not write a lock file either. Then it acquires the lock
+for the run and releases it at exit, so a plain `python navigate_mission.py` is
+protected without a second command and a longer session hold nests inside it.
 
 1. **Scans for a live bot process** (psutil, matching `navigate_mission` /
    `navigate_street` / `navigate_ttc` / `run_bot_supervised` in the command
@@ -159,14 +157,33 @@ Two things to know:
   conflict. Use the shim. (Moving the call into `main()` is a one-line commit
   once the worktree split has settled.)
 - **`TTBOT_LIVE_LOCK=off` bypasses everything**, for a machine with no other
-  agents on it, or for the user driving by hand. It is not a way to jump a
-  queue.
+  agents or for the user driving by hand. Not a way to jump a queue.
+
+## Restart generously
+
+**When the world goes degenerate, restart. Do not try to nurse the toon back
+by hand.** Recovering a wedged toon, a half-open book, a stray modal or a
+mid-conversation NPC by hand is exactly the kind of fiddly stateful screen
+work an LLM is worst at: it burns hold time, and it usually ends in a state
+nobody can describe in `--left`. A client restart costs a couple of minutes
+and lands the toon in a known playground with a fresh INIT.
+
+So restart **early and often** — on a wedge against geometry, a client that
+has stopped serving the world, a book or Settings panel left open, an unknown
+zone, a stand-down you cannot explain, or simply a screen you are no longer
+sure you are reading correctly. There is no prize for hand-recovering, and a
+restart is never the wrong call when it is a toss-up. Prefer
+`run_bot_supervised.py`, which does the whole sequence for you; a manual kill
+plus relaunch is fine when you want the bot's fresh INIT and not the client's.
+
+The one thing a restart cannot undo is the save file — a spent task slot,
+spent jellybeans, an acked task. Restart freely; note those in `--left`.
 
 ## The restart script: `tools/run_bot_supervised.py`
 
-**This is what restarts the bot AND the Toontown client**, and it is how an
-unattended run should be started — never a bare `navigate_mission.py`,
-because the thing that ends a night is not the bot, it is the client.
+**This restarts the bot AND the Toontown client**, and it is how an unattended
+run should be started — never a bare `navigate_mission.py`, because the thing
+that ends a night is not the bot, it is the client.
 
 ```
 python tools/run_bot_supervised.py -- --auto
@@ -189,74 +206,72 @@ pipe buffers until it dies, and one `| tail` swallowed ten minutes of a live
 run whole. The file is also the only copy that survives the shell that
 launched it. What it does:
 
-- restarts a bot that has **stood down** and stayed that way for 7 minutes
-  (`auto: standing down`, `executor: task NOT acked`, `Parking in IDLE:`) —
-  nothing inside the process ever un-parks it and a fresh INIT clears the
-  repeat guard;
-- restarts the **client** when the world stops (`ttbot/recovery/world_freeze.py`:
-  bit-identical x, y, heading and mission state for `--freeze-seconds`, 180 by
-  default, in a state the bot is trying to move in). That watchdog reads the
-  run's own `telemetry.jsonl`, so **`--no-flight-record` means no freeze
-  watchdog** and it says so once at startup. Do not pass it during a live
-  test; you want the recording anyway.
+- restarts a bot that has **stood down** for 7 minutes (`auto: standing down`,
+  `executor: task NOT acked`, `Parking in IDLE:`) — nothing inside the process
+  ever un-parks it, and a fresh INIT clears the repeat guard;
+- restarts the **client** when the world stops
+  (`ttbot/recovery/world_freeze.py`: bit-identical x, y, heading and mission
+  state for `--freeze-seconds`, 180 by default, in a state the bot is trying to
+  move in). That watchdog reads the run's own `telemetry.jsonl`, so
+  **`--no-flight-record` means no freeze watchdog**. Do not pass it during a
+  live test; you want the recording anyway.
 
-Because it kills and relaunches the client, it is the loudest thing in the
-repo. It takes the lock before its first `ensure_playable`, for that reason.
+Because it kills and relaunches the client it is the loudest thing in the repo,
+and it takes the lock before its first `ensure_playable`.
 
-`TOON_CARD_FRAC` in it names **which toon** the picker clicks (slot 1, top
-left). If the account's toon moves slots, that constant is wrong and a
-reconnect will log in as the wrong toon and drive it.
+`TOON_CARD_FRAC` names **which toon** the picker clicks (slot 1, top left). If
+the account's toon moves slots, a reconnect logs in as the wrong toon and
+drives it.
 
 ## The shape of a live session
 
 Hold time is the scarce thing, so:
 
-1. **Write the test down before you acquire.** What are you going to look at
-   on screen, and what result would change your mind? Three door-to-door
-   visits is a plan; "run it and see" is a 40-minute hold.
+1. **Write the test down before you acquire.** What will you look at on screen,
+   and what result would change your mind? Three door-to-door visits is a plan;
+   "run it and see" is a 40-minute hold.
 2. `acquire --why "<one line>"`.
-3. Run it **with recording on** (the default). Watch the screen for the one
-   thing only the screen can tell you — **the game screen is ground truth**,
-   and a console line is what the bot *commanded*, never what the game did.
-4. Kill the run, `release --left "<where the toon is>"`.
-5. **Analyse the recording after releasing**, not during. `replay_recording`,
-   `watch_incident` and the `ab_*` harnesses are all offline; this is what
-   keeps four agents from queueing behind one agent's reading.
+3. Run it **with recording on** (the default). Watch for the one thing only the
+   screen can tell you — **the game screen is ground truth**, and a console
+   line is what the bot *commanded*, never what the game did.
+4. Restart rather than hand-recover (above) whenever the world goes strange.
+5. Kill the run, `release --left "<where the toon is>"`.
+6. **Analyse the recording after releasing**, not during: `replay_recording`,
+   `watch_incident` and the `ab_*` harnesses are all offline, and this is what
+   keeps other agents from queueing behind your reading.
 
 ## Handing over
 
 `release --left "..."` is not paperwork; the next agent inherits your world. A
-toon parked in Goofy Speedway with the Shticker book open costs the next agent
-twenty minutes, and per FM-66 the bot cannot get itself out of that zone at
-all. Say plainly:
+toon parked in Goofy Speedway with the book open costs them twenty minutes, and
+per FM-66 the bot cannot get itself out of that zone at all. Say plainly:
 
-- where the toon is standing (playground, street, indoors), and whether the
-  book is closed and no modal is up;
+- where the toon is standing, and whether the book is closed and no modal is up;
 - whether the client is alive;
 - **anything spent that does not come back**: a task slot, jellybeans, a task
   acked, a `scenarios/*.json` renamed to `.consumed`;
 - what you were testing and whether it held.
 
 The canonical resting state is **toon standing in the Toontown Central
-playground, book closed, client alive, no modal**. If you cannot get there,
-say so in `--left` rather than leaving it to be discovered.
+playground, book closed, client alive, no modal** — a restart is the cheapest
+way to get there. If you cannot, say so in `--left` rather than leaving it to
+be discovered.
 
-Findings still go where they always went — docs/FAILURE_MODES.md,
-docs/MILESTONE.md, the module docstring. The journal
-(`python -m ttbot.live_lock status`) is a lock history, not a lab notebook.
+Findings go where they always went — docs/FAILURE_MODES.md, docs/MILESTONE.md,
+the module docstring. The journal (`live_lock status`) is a lock history, not a
+lab notebook.
 
 ## One worktree per agent
 
-Each agent works in its own `git worktree`, because a live run tests whatever
-is on disk at launch: with four agents editing one tree, a run proves nothing
+Each agent works in its own `git worktree`, because a live run tests whatever is
+on disk at launch: with several agents editing one tree a run proves nothing
 about "the change", and a restart — which is how INIT happens — picks up
-whoever saved last. The lock records the worktree, branch and commit it was
-taken from, so the journal says what was actually driven.
+whoever saved last. The lock records the worktree, branch and commit, so the
+journal says what was actually driven.
 
-Each agent makes and **names its own** (`docs/WORKTREE_SPLIT.md` has the
-migration). Name it after the feature, not after yourself, and give the branch
-and the directory the same word — the lock's holder line is the directory
-name, and that is what everyone else reads to find out who is driving.
+Name it after the feature, not yourself, and give the branch and directory the
+same word — the lock's holder line is the directory name
+(`docs/WORKTREE_SPLIT.md` has the migration).
 
 ```
 git worktree add ../toontown-worktrees/<name> -b <name>
@@ -268,15 +283,13 @@ New-Item -ItemType Junction -Path "<wt>\recordings" -Target "<main>\recordings"
 ```
 
 Both junctions matter. `venv/` is gitignored, so a fresh worktree has no
-interpreter and the documented `.\venv\Scripts\python.exe` fails; a junction
-costs nothing and `python -m` still resolves `ttbot` from the worktree's own
-cwd, so you run **your** code against the shared interpreter. `recordings/` is
-`REPO_ROOT / "recordings"` (`ttbot/paths.py`), so without the junction your
-worktree starts with an empty corpus and the 258 recordings every `ab_*`
-harness measures against stay in the main checkout — which the harness will
-not tell you, it will just measure nothing.
+interpreter and `.\venv\Scripts\python.exe` fails; with the junction `python -m`
+still resolves `ttbot` from the worktree's own cwd, so you run **your** code
+against the shared interpreter. `recordings/` is `REPO_ROOT / "recordings"`
+(`ttbot/paths.py`), so without it your worktree starts with an empty corpus and
+every `ab_*` harness silently measures nothing.
 
-**Take the junctions out before you ever remove a worktree**
+**Remove the junctions before you ever remove a worktree**
 (`cmd /c rmdir "<path>\venv"`, which removes the link and not its target). A
 recursive delete that follows a junction takes the real `venv` and the whole
 recordings corpus with it.

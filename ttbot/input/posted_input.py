@@ -361,6 +361,22 @@ class PostedInput:
         device can do that.  So the drag borrows pyautogui and everything else
         -- keys, held steering, every click -- stays posted and stays in the
         background.
+
+        **AND IT CASTS.  VERIFIED LIVE 2026-08-08**: a fishing task run on the
+        default posted backend made 17 casts, caught 3 fish, walked to the
+        fisherman, sold the bucket and acked -- the jar counting 40 -> 39 on
+        the first cast, which is the game charging for a gesture it accepted.
+        A fourth measurement used to sit under the three above, saying that
+        even this device drag did not cast in an otherwise posted run, and
+        fishing was gated behind ``--input-backend foreground`` because of it.
+        That measurement was real and its conclusion was wrong: at the time
+        `fishing_vision.detect_cast_button` was returning the toon's SHOE on
+        every dock frame, so what was being compared was two backends both
+        dragging from a point 60 px below the Cast button.  The control that
+        supposedly worked -- the same task under ``foreground`` -- failed the
+        same way when it was re-run on 2026-08-08, which is what gave the game
+        away.  **A backend difference measured through a broken reader is not a
+        backend difference**, and the gate is gone.
         """
         device = getattr(self, "_device_backend", None)
         if device is None:
@@ -441,7 +457,10 @@ class PostedInput:
         (:meth:`_restore_cursor`).  A cast is ~0.6 s, so that is 0.6 s of the
         mouse not being yours -- the honest cost, and confined to the one
         gesture in the bot that needs it.  Everything else -- keys, held
-        steering, clicks -- stays fully background.
+        steering, clicks -- stays fully background.  Live 2026-08-08 that is
+        enough to fish a whole bucket (see :attr:`_device`); the real click
+        also hands the game the foreground on its way in, which is part of the
+        cost and is not restored.
         """
         self._pointer = self._client_point(x, y)
         with self._gesture_lock:

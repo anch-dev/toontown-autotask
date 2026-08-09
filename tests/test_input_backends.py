@@ -148,7 +148,7 @@ class PostedMouseTests(unittest.TestCase):
         self.assertEqual(up[2], 0)
 
     def test_the_drag_verbs_go_to_the_REAL_device(self):
-        """The cast drag is the one gesture posting cannot do.
+        """The cast drag is the one gesture posted MESSAGES cannot make.
 
         Measured live in order: posted moves alone never move the game's
         pointer; posted moves with the button held are the same 0.000 no-op;
@@ -156,6 +156,10 @@ class PostedMouseTests(unittest.TestCase):
         visibly move to Cast with no click landing, because genuine motion then
         interferes with the posted messages. Real motion and a real button have
         to arrive together, which only the device can do.
+
+        That is a statement about the messages, not about fishing: live
+        2026-08-08 this device path cast 17 times and caught 3 fish inside an
+        otherwise fully posted run.
         """
         with PostedRecorder() as rec:
             backend = PostedInput(HWND)
@@ -326,27 +330,6 @@ class DefaultBackendReachabilityTests(unittest.TestCase):
         self.assertEqual([e[0] for e in backend.events], ["click"])
 
 
-class FishingGateTests(unittest.TestCase):
-    """A fishing task is refused while input is posted.
-
-    Refusing beats driving: the toon otherwise walks to the pond, casts twelve
-    times at nothing and walks back, which reads as a working feature.
-    """
-
-    def tearDown(self):
-        input_backends.reset()
-
-    def test_posted_input_refuses_a_dock_task(self):
-        from ttbot.mission.task_missions import (
-            UnsupportedTaskError, _refuse_unverified_cast)
-
-        input_backends.install(PostedInput(HWND))
-        with self.assertRaises(UnsupportedTaskError) as caught:
-            _refuse_unverified_cast()
-        self.assertIn("--input-backend foreground", str(caught.exception))
-
-    def test_the_foreground_backend_still_fishes(self):
-        from ttbot.mission.task_missions import _refuse_unverified_cast
-
-        input_backends.install(ForegroundInput())
-        self.assertIsNone(_refuse_unverified_cast())
+# The fishing gate that used to live here is gone: see
+# `test_fishing_pipeline.TheInputBackendIsNotAFishingGateTests`, which asserts
+# a DOCK mission builds under posted input, and the reason it has to.

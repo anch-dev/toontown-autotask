@@ -228,6 +228,36 @@ class RefuseDoorTypedPondTests(GraphFixture):
         self.assertNotIn("no node labelled", dest.reason)
 
 
+class TheInputBackendIsNotAFishingGateTests(GraphFixture):
+    """A fishing task must build under EITHER input backend.
+
+    It was gated behind ``--input-backend foreground`` from 2026-08-06, on the
+    reading that the cast drag "does not land under posted input, and does
+    under foreground".  Both halves of that were measured through
+    `fishing_vision.detect_cast_button`, which was at the time returning the
+    TOON'S SHOE on every dock frame of every session involved -- so what was
+    compared was two backends both dragging from the wrong point, and the
+    foreground control that supposedly worked has since been re-run and failed
+    in exactly the same way (0/20 bucket, jar unmoved).  A gate whose evidence
+    turns out to be a reader bug is a gate that has to come off, or the fix
+    cannot be tested.  This test is what keeps it off by accident.
+    """
+
+    GRAPHS = {"ttc": _ttc()}
+
+    def test_a_dock_mission_builds_under_posted_input(self):
+        from ttbot.input import backends as input_backends
+        from ttbot.input.posted_input import PostedInput
+
+        input_backends.install(PostedInput(1234))
+        try:
+            plan = task_missions.build_task_mission(
+                self.resolve(), graphs_path=self.graphs, current_graph="ttc")
+        finally:
+            input_backends.reset()
+        self.assertTrue(plan.mission.legs)
+
+
 class RefuseUngraphedPondTests(GraphFixture):
     GRAPHS = {"ttc": _ttc(dock=False, fisherman=False)}
 
@@ -970,6 +1000,36 @@ class FishingActionsTests(unittest.TestCase):
         self.assertIn(fs.EXIT_FISHING, line)
         # A cast with only one point is refused rather than half-made.
         self.assertIn("no drag", session.perform(fs.CAST, (1, 1), None))
+
+    def test_a_cast_is_written_down_as_it_goes_out(self):
+        """`fishing_cast` is the only record of what a drag actually was.
+
+        It emits through a swallow, so a failure inside it is invisible: the
+        gain was read with a bare ``__import__("fishing_aim")``, which became
+        an ImportError the day the modules moved into packages, and every
+        recorded fishing session since has 0 cast rows -- the telemetry the
+        aim calibration is fitted on.  Assert the event goes out AND carries
+        the drag, or the next such regression is silent too.
+        """
+        from ttbot.fishing import fishing_actions
+        from ttbot.mission import street_runtime
+
+        events: list = []
+        original = street_runtime.emit_event
+        street_runtime.emit_event = lambda kind, data=None: events.append(
+            (kind, data))
+        try:
+            session = fishing_actions.FishingUiSession(
+                self._actions(), vision=object(), log=lambda *a: None)
+            session.perform(fs.CAST, (400, 445), (400, 690))
+        finally:
+            street_runtime.emit_event = original
+
+        casts = [d for kind, d in events if kind == "fishing_cast"]
+        self.assertEqual(len(casts), 1)
+        self.assertEqual(casts[0]["press"], [400, 445])
+        self.assertEqual(casts[0]["release"], [400, 690])
+        self.assertIsNotNone(casts[0]["predicted_landing"])
 
     def test_the_read_is_throttled_and_a_skipped_tick_returns_none(self):
         from ttbot.fishing import fishing_actions

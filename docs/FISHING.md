@@ -4,6 +4,21 @@
 the last section records which of its unknowns that settled and which it did
 not.*
 
+**2026-08-08 — it fishes on the DEFAULT (posted, background) input backend,
+and the gate that said it could not is gone.** A whole lap ran with the
+foreground held by another window: 17 casts, 3 catches, walk to the fisherman,
+Sell All, ack (`recordings/20260808-220504-flight`). Fishing had been refused
+under posted input since 2026-08-06 on a measurement that was real and a
+conclusion that was wrong — `detect_cast_button` was returning the toon's SHOE,
+so both backends were being compared while dragging from 60 px below the Cast
+button, and the foreground "control" failed identically when it was finally
+re-run. **FM-88** has the whole story and the numbers; the two reader fixes it
+turns on are `CAST_SEARCH_FRAC` (the disc is drawn on the screen, not on the
+toon) and the saturation ladder `CAST_STRICT_SAT` / `CAST_GOLD_HUE` — the
+latter being a FOURTH disc state, gold, which is what the button looks like for
+the whole time a line is in the water. `tools/ab_cast_button.py` scores the
+reader over every recorded dock frame; run it after touching any of them.
+
 **Live, 2026-08-04** (`recordings/20260804-185951-flight`): the bot drove to
 the TTC pond, cast **50** times, caught **17 fish**, dismissed every catch
 card, ran the jellybean jar to 0, took the exit X on its own and walked to the
@@ -374,6 +389,26 @@ list that follows):
 
 Still open: **4** (the book on the dock — the run reset from the *fisherman*,
 not mid-bucket, so the question is untouched), **5**, **6**, and the aim.
+
+**Settled by the posted-backend session, 2026-08-08** (FM-88):
+
+- **The drag works with the game in the BACKGROUND.** The cast borrows the real
+  cursor and the real device for ~0.6 s (`posted_input.drag_move`) and
+  everything else in the run stays posted; the game charged a jellybean for the
+  first cast, which is the client accepting a gesture, not a log line saying it
+  was sent.
+- **The disc has FOUR states, not three.** Red (clickable), pale red (the cast
+  animation, FM-56), green (the mouse held, refused deliberately) and **gold**
+  (a line in the water). The gold one lasts `no_bite_s`, so it is the state the
+  bot sees most of, and refusing it walked the toon off the dock after every
+  single cast.
+- **Pressing the gold disc re-casts**, exactly as `_cast_due`'s docstring
+  assumed: 16 of the 17 casts in that lap were re-casts on a line already out,
+  at the 10 s cadence, and they cost a bean and caught fish like any other.
+- **Not settled, and it costs a reset per lap**: after the fisherman's sale the
+  F1 panel is legible on screen and the reader delivers y, z and h but no x for
+  15 s, so the walk back to the dock fails for want of a lock. That is the
+  big-bubble camera (FM-85), not the fishing stack.
 
 1. **The drag.** The single biggest unknown. `cast_drag` walks the pointer out
    in 8 steps over 0.4 s with 80 ms holds either side, because a client that

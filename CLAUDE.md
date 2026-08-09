@@ -184,17 +184,24 @@ Perception → planning → keys, one tick at a time:
   Zero costs 0.07 ms a press and the panel still reads. The dashboard was the
   wrong suspect (`--dashboard-fps 5` recovered 1-2 fps); `--input-backend
   foreground` recovering 6 is what pointed at the backend.
-  **FISHING IS THE ONE THING THIS CANNOT DO** and it is gated
-  (`task_missions._refuse_unverified_cast`, refusing a `DOCK` destination with
-  a dashboard reason). The cast is the only DRAG in the bot: posted moves with
-  the cursor parked away are a 0.000 no-op, so the drag collapses to a press
-  and release at one point — a click on Cast, no pull, no cast; moves with the
-  BUTTON HELD are the same no-op; borrowing the real cursor with `SetCursorPos`
-  plus posted buttons moves the mouse visibly and lands no click; and routing
-  the drag verbs to the DEVICE inside an otherwise posted run still does not
-  cast. Confirmed background-specific: the same task under `--input-backend
-  foreground` fishes normally. The mechanism of that last case is OPEN — do not
-  guess at it.
+  **FISHING WORKS IN THE BACKGROUND, and the gate that said it could not was
+  measured through a broken reader** (2026-08-08, FM-88). The cast is the only
+  DRAG in the bot and posted MESSAGES genuinely cannot make one — posted moves
+  with the cursor parked away are a 0.000 no-op, held button or not — so
+  `drag_move`/`mouse_down`/`mouse_up` borrow the real cursor and the real
+  device for the ~0.6 s of the gesture and everything else stays posted. That
+  much was always true. What was not is the fourth bullet that used to follow
+  it, "the drag routed to the DEVICE still does not cast, and the same task
+  under `--input-backend foreground` fishes normally": at the time
+  `fishing_vision.detect_cast_button` was returning **the toon's SHOE** on
+  every dock frame of every session involved, so both backends were dragging
+  from 60 px below the Cast button, and the foreground control failed
+  identically when it was re-run on 2026-08-08. Live on the DEFAULT posted
+  backend with another window holding the foreground: 17 casts, 3 fish, walk to
+  the fisherman, Sell All, ack. `_refuse_unverified_cast` is deleted and
+  `test_fishing_pipeline.TheInputBackendIsNotAFishingGateTests` keeps it
+  deleted. **A backend difference measured through a broken reader is not a
+  backend difference** — re-run the control before writing down a mechanism.
   **THE GAME SCREEN IS GROUND TRUTH.** Every real finding today came from
   watching it (a click sound and a one-frame flicker → keys cancel clicks; a
   book icon absent from the corner → the detector was right), and the one wrong
@@ -2391,6 +2398,30 @@ Perception → planning → keys, one tick at a time:
   performs the relayed action because it owns the mouse: the same three-way
   split as `indoor_ui` / `indoor_ui_actions` / `npc_interaction`, so the
   session tests against a list of scripted readings.
+  **THE WHOLE FEATURE HANGS OFF ONE 27 px DISC, and for three sessions the
+  reader was pointing at the toon's SHOE** (2026-08-08, FM-88,
+  `tools/ab_cast_button.py`). `detect_cast_button` is both the presence test
+  and the point every cast is pressed at, so getting it wrong does not look
+  like a reader failure — it looks like a bot that fishes for twenty minutes
+  and catches nothing, and it got written up as an INPUT-BACKEND limitation.
+  Two rules, each measured over every recorded dock frame (13 sessions, 1 998
+  frames: **1 589 on-disc / 283 wrong -> 1 856 / 1**, the healthy sessions
+  frame-for-frame identical, false positives on non-fishing frames 5.80% ->
+  3.95%). **The disc is drawn on the SCREEN, not on the toon** — (399.6, 440.1)
+  on the reference captures and the same point on two later sessions with a
+  different toon — so `CAST_SEARCH_FRAC` is 0.44-0.56 / 0.66-0.80 and the shoe
+  at (380, 500), which is round and solid and passed every shape test, is
+  0.10 of a frame outside it. And **a component is measured whole**, so a
+  salmon arm crossing the disc merges into a 45x33 blob at fill 0.47 that the
+  shape gates rightly reject: the disc's own red is pure (sat 254-255 against
+  the toon's 135-140), so `CAST_STRICT_SAT` 180 is tried FIRST and severs the
+  merge. It is a LADDER, not a floor — FM-56's pale disc (sat 82-114) is the
+  second rung, and **gold** (`CAST_GOLD_HUE`, hue 30) is the third, because the
+  disc is a solid gold ball for the whole time a line is in the water. That
+  fourth state is the one that cost a live bucket: it outlives the 2.5 s
+  absence grace by design (`no_bite_s` is 10 s), so refusing it made
+  `ui_present` False three seconds after every cast and walked the toon off the
+  dock with a fish on the line.
   **A cast is a DRAG, and it is the only one in the bot** — mouse down on the
   Cast button, pull the *opposite* way, release — so `cast_drag` walks the
   pointer out in 8 steps over 0.4 s with holds either side, because a client
@@ -2964,8 +2995,13 @@ docs/CROSS_TOONTOWN.md (**driving a hood other than TTC — BUILT, NEVER DRIVEN*
 Toontown's full tunnel topology derived from the DNA, what landed in §0-§5 and
 §7 with its measurements, the pocketed-door defect, what the first live run
 should point at, and why the map teleport is still parked),
-docs/WATCHING.md (`tools/watch_incident.py` — incident timeline + filmstrip
-sheets an AI agent can read off any recording).
+docs/WATCHING.md (`tools/watch_incident.py` — **the observation tool, and
+observing comes before debugging**: `--storyboard` sheets a WHOLE run with a
+map-beside-frame panel per cell — walkable region, route, goal, 20 s pose
+trail — so looping and belief-vs-world mismatches, which fire NO anomaly and
+which telemetry alone cannot surface, are one-glance judgments; `--list` /
+`--incident` stay the anomaly-window view. ~10 image Reads covers a run:
+watch it before forming a hypothesis and again after the change).
 Also on disk, none of them current work: docs/PERF_HANDOFF.md (the lag hunt,
 RESOLVED — §2's `--f1-settle` A/B is the one live thing it still wants),
 docs/HANDOVER_COORD_SIGN.md (RESOLVED as FM-42; kept because
