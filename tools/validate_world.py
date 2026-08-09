@@ -311,9 +311,22 @@ def report(key, world_dir=None):
         # those as region bugs blames the geometry for a labelling lag.
         others = {k: region_of(load(k, world_dir))
                   for k in _sibling_keys(key, world_dir, world.get("hood"))}
-        far, transition, unexplained = [], [], []
+        # ... and a position in this zone's own WATER is the fourth kind, new
+        # with the water cut and the loudest of the four if it is not named.
+        # Donald's Dock's only recordings are the run that DROWNED there, so
+        # 213 of its 288 distinct positions are the toon in the harbour: the
+        # raw recall reads 24.65% and every one of the missing poses is the
+        # incident this cut exists to prevent.  A pose the region deliberately
+        # does not contain is not a region bug -- but it is not an OCR outlier
+        # or a labelling lag either, so it gets its own line rather than being
+        # folded into "unexplained" (which would look like a defect) or into
+        # "effective" (which would hide it).
+        water = region_of({"walkable": world.get("water") or []})
+        far, wet, transition, unexplained = [], [], [], []
         for d, p in outside:
-            if d >= 30:
+            if not water.is_empty and water.distance(Point(p)) <= 1.5:
+                wet.append((d, p))
+            elif d >= 30:
                 far.append((d, p))
             elif any(r.contains(Point(p)) for r in others.values()):
                 transition.append((d, p))
@@ -321,8 +334,9 @@ def report(key, world_dir=None):
                 unexplained.append((d, p))
         print(f"    of the {len(outside)} outside: {len(far)} OCR outliers (>30 units), "
               f"{len(transition)} zone-transition frames (inside a sibling zone), "
+              f"{len(wet)} IN THIS ZONE'S WATER (cut on purpose), "
               f"{len(unexplained)} unexplained")
-        print(f"    effective recall excluding both: "
+        print(f"    effective recall excluding all three: "
               f"{100.0 * (n - len(unexplained)) / n:.2f}%")
         if unexplained:
             worst = sorted(unexplained, reverse=True)[:5]

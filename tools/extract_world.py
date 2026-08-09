@@ -30,11 +30,13 @@ positions, containment holds flat to ~1.2 and falls off a cliff by 1.5 --
 that cliff is the toon's collision sphere, and TOON_RADIUS sits just under it.
 
 *A floor is not automatically somewhere to walk.*  The ponds are floors like
-any other and the toon wades straight into them, so the extractor also carries
-each floor's HEIGHT and emits the ground whose top surface is underwater --
-``low_ground`` below.  **Nothing consumes it** as of 2026-08-06: pricing those
-cells up in the field was tried and did not stop the toon wading (CLAUDE.md's
-pond paragraph).  The polygons are measured and kept for whoever retries it.
+any other and the toon wades straight into them.  **The game NAMES its water**
+and since 2026-08-09 the extractor cuts it out of the region --
+:data:`WATER_FLOORS` and :func:`water_surface`, which is what stopped the toon
+drowning in Donald's Dock harbour.  ``low_ground`` below is the older
+HEIGHT-based reading of the same question; it is kept because it still answers
+the two ponds nobody named, and because its "the surface at a point is the
+topmost floor over it" rule is what the name test reuses.
 z is only ever read that
 way: it says nothing about hazard PROPS (the fishing dock is raised, the
 party gate sits at 2.6), which are named by the DNA instead.
@@ -379,11 +381,17 @@ FLOOR_MASK = 0x02
 CAMERA_MASK = 0x04
 
 
-def collision_solids(root: NodePath, ignore=(), camera_walls=True):
+def collision_solids(root: NodePath, ignore=(), camera_walls=True, water=()):
     """[(kind, payload)] for every collision solid under ``root``, in its frame.
 
-    ``kind`` is 'floor' | 'wall' for polygons, 'capsule' | 'sphere' for the
-    point obstacles props use (hydrants, trees, lamp posts).
+    ``kind`` is 'floor' | 'water' | 'wall' for polygons, 'capsule' | 'sphere'
+    for the point obstacles props use (hydrants, trees, lamp posts).
+
+    ``water`` is the set of node names this model draws its pond with
+    (:data:`WATER_FLOORS`, keyed by the caller on the model code).  Such a node
+    is reported 'water' instead of 'floor' -- it is still a floor and the
+    surface logic still needs it, so the caller keeps it in ``floors`` AND cuts
+    the exposed part out of the region.
 
     Classification is by COLLIDE MASK first and geometry second.  Orientation
     alone cannot tell a wall from a camera baffle, and the two are
@@ -476,7 +484,8 @@ def collision_solids(root: NodePath, ignore=(), camera_walls=True):
                 # they go with the floors when the node is a floor node.
                 if horizontal or abs(normal[2]) > WALL_DOT:
                     if mask & FLOOR_MASK:
-                        out.append(("floor", [(p[0], p[1], p[2]) for p in pts]))
+                        kind = "water" if cnp.get_name() in water else "floor"
+                        out.append((kind, [(p[0], p[1], p[2]) for p in pts]))
                 elif mask & WALL_MASK and (camera_walls or not mask & CAMERA_MASK):
                     out.append(("wall", [(p[0], p[1], p[2]) for p in pts]))
             elif isinstance(solid, CollisionCapsule):
@@ -558,10 +567,210 @@ def door_throats(doors, radius=DOOR_THROAT_RADIUS):
     return [Point((d["x"], d["y"])).buffer(radius) for d in doors]
 
 
+# --------------------------------------------------------------------------
+# water
+# --------------------------------------------------------------------------
+
+# **The game names its water, so the waterline is a LOOKUP and not a height.**
+#
+# Live 2026-08-08 the toon walked off the Donald's Dock lip into the harbour
+# and could not climb out -- an 11.7-unit drop, the run over
+# (docs/CROSS_TOONTOWN.md "THE BLOCKER").  The obvious repair is to cut ground
+# below some z out of the region, and it does not survive contact with the
+# rest of the game: ``WATER_Z`` is a Toontown Central calibration, Minnie's
+# Melodyland's whole PLAYGROUND sits at a modal z of -14.60 and Lawbot HQ's
+# plaza at -68.40, so an absolute threshold calls those zones a lake and severs
+# them.  A per-zone threshold is no better on its own -- measured over the
+# surface height of every walkable square unit in all thirty zones, "more than
+# 3 below this zone's own modal ground" takes 11,525 sq units of The Brrrgh,
+# which is its FROZEN pond and the snowfield around it, both of which the toon
+# walks on.
+#
+# What actually separates them is in the DNA.  Every pond and the harbour are
+# their own ``CollisionNode``, and the names say so.  Keyed on (model code,
+# node name) -- the pair, never the node alone, because ``prop_DD_street_water``
+# calls its water simply ``floor``.
+#
+# Each entry was read off ``tools/floor_inventory.py``, which lists every floor
+# collision node in the game with its area and z band.  The four rows worth
+# knowing:
+#
+#   * ``donalds_dock/underwater_floor_coll`` is ONE polygon of 44,312 sq units
+#     at z -12.33 and it runs UNDER the whole playground -- the dock, the piers
+#     and the islands are separate floors stacked on top of it.  So water is
+#     never subtracted raw; :func:`water_surface` takes the topmost-floor rule
+#     off ``low_ground`` first, or cutting it would delete Donald's Dock.
+#   * ``prop_DD_street_water`` is the one model whose names LIE, and a pure
+#     "'water' in the node name" test gets it exactly backwards: the water is
+#     the 957 sq basin called ``floor`` (z -2.00, bounds 9.5..40.5) and
+#     ``DD_street_water_floor_collisions`` is the 1,600 sq BANK around it
+#     (z 0.00, bounds 0..50, the two overlapping by 57 sq).
+#   * The frozen ponds are NOT here.  ``the_burrrgh/col_M_frozenPondFloor_01``
+#     and ``col_M_frozenPondFloorSlippery_01`` (640 and 11,966 sq) are ice the
+#     toon walks across, which is why the test is a table and not "'pond' in
+#     the name".
+#   * A pond's BANK reads almost identically to its bed -- ``collision_DDpd_pond``
+#     (-4.00) against ``collision_DDpd_floor`` (0.00), and the same pairing on
+#     all five street ponds -- so the table names the bed and the bank stays
+#     walkable, which is the ground the fishing dock sits on.
+#
+# **Two ponds are not in the DNA's vocabulary and are deliberately not here**:
+# Toontown Central's (inside ``toontown_central/coll_mainFoolr``, sic) and
+# Acorn Acres' (inside ``outdoor_zone/collision_ground``) are modelled straight
+# into the terrain mesh with no node of their own, so only ``low_ground``'s
+# height rule finds them.  TTC's is the one CLAUDE.md records the toon wading
+# through and walking back out of -- cosmetic, where the harbour is fatal --
+# and Acorn Acres has never been driven.  ``WATER_UNNAMED`` records both so
+# the gap is a written-down measurement rather than an omission.
+WATER_FLOORS = {
+    # the harbour -- the one that drowns a toon
+    ("donalds_dock", "underwater_floor_coll"),
+    # playground ponds that are their own node
+    ("minnies_melody_land", "mid_fishpond"),
+    ("daisys_garden", "collision_pond"),
+    ("donalds_dreamland", "collision_DLpd_pond"),
+    # the five street pond tiles, one per hood
+    ("street_TT_pond", "collisoin_TTpd_pond"),   # sic -- the game's own typo
+    ("street_DD_pond", "collision_DDpd_pond"),
+    ("street_DG_pond", "collision_DGpd_pond"),
+    ("street_DL_pond", "collision_DLpd_pond"),
+    ("street_MM_pond", "collision_MMpd_pond"),
+    ("street_BR_pond", "col_M_streetPondFloorCamCollide_01"),
+    # Lighthouse Lane's water tile; ``floor`` IS the basin, see above
+    ("prop_DD_street_water", "floor"),
+}
+
+# Ponds the DNA does not name, with the model whose terrain mesh holds them.
+# Reported by ``--water-report`` so the two numbers stay measured.
+WATER_UNNAMED = {
+    "ttc": ("toontown_central", "coll_mainFoolr"),
+    "acornacres": ("outdoor_zone", "collision_ground"),
+}
+
+# Floor nodes that MENTION water and are walkable anyway.  Listed so the guard
+# below can tell "the game added a pond" from "we already looked at this one".
+WATER_NOT = {
+    ("the_burrrgh", "col_M_frozenPondFloor_01"),
+    ("the_burrrgh", "col_M_frozenPondFloorSlippery_01"),
+    ("street_BR_pond", "col_M_snowfieldGroundFloor_01"),
+    ("street_TT_pond", "cllision_TTpd_floor"),        # sic
+    ("street_DD_pond", "collision_DDpd_floor"),
+    ("street_DG_pond", "collision_floor_DGpd"),
+    ("street_DL_pond", "collision_DLpd_floor"),
+    ("street_MM_pond", "collision_MMpd_floor"),
+    ("street_MM_pond", "collision_MMpd_drum"),
+    ("prop_DD_street_water", "DD_street_water_floor_collisions"),
+    ("donalds_dock", "water_camera_collision"),       # 0x4, never reaches here
+    ("donalds_dreamland", "collision_DLpd_floor"),
+    # The fishing boards.  33 sq units each, out OVER the water, and walkable
+    # on purpose -- standing on them is how a fishing task starts.  They are
+    # guarded at the other end, as ``HAZARD_PROPS`` keepouts, because the
+    # hazard is the fishing UI covering the F1 panel rather than the drop.
+    ("fishing_spot", "floor_collision"),
+    ("fishing_spot_extra", "floor_collision"),
+    ("fishing_spot_BR", "col_M_floor_01"),
+    ("fishing_spot_extra_BR", "col_M_floor_01"),
+    ("fishing_spot_DL", "col_M_floor_01"),
+    ("fishing_spot_extra_DL", "col_M_floor_01"),
+}
+
+# How far back from the water's edge the region stops: the toon's own radius,
+# so a shore is exactly as forbidding as a wall and the mask means the same
+# thing at both -- the toon's whole footprint is on dry land.
+#
+# **A WIDER SHORE WAS THE OBVIOUS IDEA AND IT BUYS NOTHING**, which is only
+# obvious once it is measured.  The reasoning for it was that a wall is
+# enforced by the game and water is not, so the mask is the only thing between
+# the follower's +/-15-20 unit wander (FM-72) and a drop it cannot climb out
+# of.  True, and it is the FIELD that answers it rather than this number:
+# ``field_planner`` prices clearance up to ``WALL_COMFORT`` (6.0), so the route
+# already stands six units off any boundary, and the margin only says where
+# clearance reaches zero.
+#
+# Swept over Donald's Dock against the 288 distinct poses the drowning run
+# recorded there -- read wet or dry by the F1 panel's own third number, which
+# is cleanly bimodal at -12.31 (harbour) and 5.69 (dock) with nothing between:
+#
+#     margin   poses kept, in/entering the water   poses kept, on the dock
+#       0.0                 1 / 214                        74 / 74
+#       1.2                 1 / 214                        70 / 74
+#       2.5                 1 / 214                        61 / 74
+#
+# The cut it exists for is DONE at every margin, and past the toon's radius it
+# only eats dock.  (The 214 counts 199 poses reading z < -5 plus the 15 on the
+# ramp between -0.77 and 5.49, which are one continuous walk over the side at
+# two spots -- the drowning itself, not ground anybody chose to stand on.)
+# ``python -m tools.water_report`` is the sweep; docs/CROSS_TOONTOWN.md has the
+# per-zone table.
+WATER_MARGIN = TOON_RADIUS
+
+
+def water_surface(waters, floors):
+    """The named water that is actually EXPOSED: nothing is stacked over it.
+
+    The same rule as :func:`low_ground` and for the same reason -- floors
+    stack.  ``underwater_floor_coll`` is a single 44,312 sq unit rectangle
+    under the whole of Donald's Dock, so subtracting it raw would take the
+    dock, the piers and both islands with it; what a toon can fall into is the
+    part with no floor over it.
+
+    ``floors`` is every floor in the zone INCLUDING the water, so the water's
+    own polygons are excluded by identity rather than by height (a pond whose
+    rim rises above its neighbour's bank -- ``collision_MMpd_pond`` runs
+    -2.50..1.50 -- must not subtract itself).
+    """
+    if not waters:
+        return None
+    wet = unary_union([p for _z, p in waters])
+    ids = {id(p) for _z, p in waters}
+    dry = [p for _z, p in floors if id(p) not in ids]
+    if dry:
+        wet = wet.difference(unary_union(dry))
+    return wet if not wet.is_empty else None
+
+
+_WATER_WORDS = ("pond", "water", "lake", "river", "sea_", "harbour", "harbor")
+_unclassified_cache: dict[str, tuple] = {}
+
+
+def _unclassified_water(code, node):
+    """(code, name) for every FLOOR node here that names water and is in
+    neither :data:`WATER_FLOORS` nor :data:`WATER_NOT`.
+
+    The tables are a measurement of one game patch.  A patch that adds a pond
+    would otherwise change nothing visible until a toon walked into it, so the
+    extractor says so on the way past.
+
+    FLOOR nodes only, and the first run said why: Toontown Central's fountain
+    ships ``collide_water_walls`` and Lighthouse Lane's water tile
+    ``DD_street_water_wall_collisions``.  Both are walls, both already stop the
+    toon, and neither is a decision anybody has to make -- reporting them would
+    train the reader to skim the one line that matters.
+    """
+    hit = _unclassified_cache.get(code)
+    if hit is None:
+        named = set()
+        for np_ in node.find_all_matches("**/+CollisionNode"):
+            n = np_.get_name()
+            if not any(w in n.lower() for w in _WATER_WORDS):
+                continue
+            if not np_.node().get_into_collide_mask().get_word() & FLOOR_MASK:
+                continue
+            if (code, n) not in WATER_FLOORS and (code, n) not in WATER_NOT:
+                named.add((code, n))
+        hit = tuple(sorted(named))
+        _unclassified_cache[code] = hit
+    return hit
+
+
 def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
-                 verbose=True):
-    floors, barriers, obstacles = [], [], []
+                 verbose=True, water_margin=WATER_MARGIN):
+    floors, barriers, obstacles, waters = [], [], [], []
     missing = set()
+    # Floor nodes that name a pond and are in NEITHER table: a game patch that
+    # adds water anywhere would otherwise be silent, and silent here means the
+    # toon walks into it.  Reported, never guessed at.
+    unclassified = set()
 
     def add_solids(code, pos, heading):
         node = resolver.node(code) if code else None
@@ -570,12 +779,14 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
                 missing.add(code)
             return
         dz = float(pos[2]) if len(pos) > 2 else 0.0
+        wet = {n for c, n in WATER_FLOORS if c == code}
+        unclassified.update(_unclassified_water(code, node))
         # ``camera_walls=False`` is the outdoor half of the split
         # ``collision_solids`` documents: a landmark's camera-masked polygons
         # are baffles drawn around a building nothing walks into, where an
         # interior's are the room itself.
-        for kind, payload in collision_solids(node, camera_walls=False):
-            if kind in ("floor",):
+        for kind, payload in collision_solids(node, camera_walls=False, water=wet):
+            if kind in ("floor", "water"):
                 p = _poly(ttr_dna.place(payload, pos, heading))
                 if p is not None:
                     # ``place`` is a yaw and a translation, so z survives it
@@ -585,6 +796,12 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
                     # and nothing else -- see ``low_ground``.
                     zs = [q[2] + dz for q in payload]
                     floors.append((sum(zs) / len(zs), p))
+                    # Water is a floor AND a hole.  It stays in ``floors``
+                    # because the surface rule needs it (and because the
+                    # ground under a pier is the pier, not the pond), and it
+                    # is remembered here so the exposed part can be cut.
+                    if kind == "water":
+                        waters.append((sum(zs) / len(zs), p))
             elif kind == "wall":
                 world = ttr_dna.place(payload, pos, heading)
                 distinct = sorted(set(world))
@@ -641,6 +858,17 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
             blockers.append(Point(ob["c"]).buffer(pad))
         else:
             blockers.append(LineString([ob["a"], ob["b"]]).buffer(pad))
+    # WATER IS A BARRIER, and it goes in beside the walls rather than being
+    # withheld from ``ground``, because the two questions are different: the
+    # harbour IS floor (it is what the client's ray lands on, which is how the
+    # drowned toon still read a z at all), and what makes it unwalkable is that
+    # a toon in it cannot get out.  Cutting it here also means it passes
+    # through ``keep_reachable``'s ordering unchanged -- connectivity judged on
+    # raw ground first -- so a shore reachable only across the water is dropped
+    # as the fragment it is, exactly as one behind a wall would be.
+    wet = water_surface(waters, floors)
+    if wet is not None:
+        blockers.append(wet.buffer(water_margin))
     barrier = unary_union(blockers) if blockers else None
     # A door is a hole in the building; no barrier of that building's may seal
     # it.  See ``door_throats`` -- one building in the game needs this and it
@@ -651,7 +879,15 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
 
     if verbose and missing:
         print(f"    unresolved codes: {sorted(missing)}")
-    return ground, barrier, obstacles, floors, throats
+    if verbose and wet is not None:
+        print(f"    water: {wet.area:,.0f} sq units exposed, cut with a "
+              f"{water_margin:g}-unit shore "
+              f"(deepest {min(z for z, _p in waters):.2f})")
+    if unclassified:
+        # Loud on purpose: see ``_unclassified_water``.
+        print(f"    NOTE floor node(s) naming water in NEITHER water table -- "
+              f"classify before trusting this zone: {sorted(unclassified)}")
+    return ground, barrier, obstacles, floors, throats, wet
 
 
 # A pocket smaller than this is not somewhere a toon can be: the toon's own
@@ -1316,7 +1552,7 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
     # in ``door_origins`` needs the region -- it is geometry and the names
     # table -- so this is a reordering and not a new dependency.
     doors = door_origins(scene, resolver, names)
-    ground, barrier, obstacles, floors, throats = build_region(
+    ground, barrier, obstacles, floors, throats, wet = build_region(
         scene, spec, resolver, doors=doors, verbose=verbose)
 
     seeds = [Point(x, y) for (kind, x, y, _z, _b) in scene.suit_points.values()
@@ -1350,13 +1586,21 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
         "hood": spec["hood"],
         "source": {"dna": os.path.basename(scene.path), "tool": "tools/extract_world.py",
                    "toon_radius": TOON_RADIUS, "door_standoff": DOOR_STANDOFF,
-                   "water_z": WATER_Z,
+                   "water_z": WATER_Z, "water_margin": WATER_MARGIN,
                    "names": (names or building_names.load()).source.get("fetched", "")},
         "bounds": [round(v, 2) for v in region.bounds],
         "area": round(region.area, 1),
         "walkable": region_to_json(region),
-        # Walkable, and the toon should not choose to walk it: ponds.  A COST
-        # to the field, never a hole -- see world_region.WalkableRegion.
+        # The named water this zone's region has been CUT AROUND -- the harbour
+        # and the ponds, already absent from ``walkable``.  Emitted so a
+        # validator, the map column and a human reading the file can see what
+        # was removed and why the shore stops where it does; nothing on the
+        # driving path needs it, because the hole IS the answer.
+        "water": region_to_json(wet) if wet is not None else [],
+        # Ground still IN the region whose top surface is below ``water_z``.
+        # It used to be every pond; since the named cut it is the leftover --
+        # Toontown Central's and Acorn Acres' terrain-baked ponds, which no
+        # DNA node names (``WATER_UNNAMED``).  Still nothing consumes it.
         "low_ground": [dict(depth=round(depth, 2), **poly)
                        for depth, part in water
                        for poly in region_to_json(part)],
@@ -1647,6 +1891,10 @@ def extract_interior(spec, verbose=True):
         "bounds": [round(v, 2) for v in room.bounds],
         "area": round(room.area, 1),
         "walkable": region_to_json(room),
+        # An interior has no pond, and its floors run to z -5 on purpose (Toon
+        # HQ's sunken middle), which is why neither water reading is computed
+        # here -- see the ``low_ground`` note in ``extract_interior``.
+        "water": [],
         "low_ground": [],
         "doors": [],
         "tunnels": [],

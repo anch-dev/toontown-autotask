@@ -624,7 +624,10 @@ Perception → planning → keys, one tick at a time:
   the field routed straight through and the toon waded across TTC at
   `(-68.627, 24.462, -6.158)`. `extract_world.low_ground` marks them, and the
   marking is measured and correct — the extracted floors predict `fix.raw.z`
-  to a median 0.03 — but as of 2026-08-06 **NOTHING CONSUMES IT**.
+  to a median 0.03 — but **NOTHING CONSUMES IT**, then or now. Since the named
+  cut below it also means something narrower than it used to: not the ponds,
+  but the two the DNA never NAMED (Toontown Central's and Acorn Acres'), which
+  are the only ones still in the region for it to find.
   **Pricing the water up in the field was tried, shipped, and did not keep the
   toon out of the pond**, so `field_planner.low_ground_cost` / `WATER_WEIGHT`
   and `WalkableRegion.low_mask` / `is_low_ground` are gone. The reason it could
@@ -641,12 +644,47 @@ Perception → planning → keys, one tick at a time:
   figures are fabricated. History is merged, so the message cannot be edited —
   this paragraph is the correction. Do not cite it, and do not treat WATER_WEIGHT
   12 as a calibrated constant anywhere it survives in an old diff.
-  If anyone retries this, the real question is whether water should be CUT from
-  the mask GapPlanner reads — a hazard-style keepout, which is the only layer
-  that can push a displaced toon out — and the thing that has to be checked
-  first is live: that such a keepout does not sever the TTC playground, since
-  a keep-out big enough to cover a pond can cut a zone in two and a severed
-  zone is an unroutable leg. Measure that; do not assert it.
+  **THAT RETRY HAPPENED AND THE WATER IS CUT FROM THE MASK NOW** (2026-08-09,
+  docs/CROSS_TOONTOWN.md §8) — the paragraph above is why a COST could never
+  work and stays as the record; what follows is what does. The trigger was
+  live: a toon walked off the Donald's Dock lip into the harbour, an 11.7-unit
+  drop, and the run ended there. **The answer is a LOOKUP, not a height**: the
+  DNA gives every pond and the harbour its own `CollisionNode` and names it, so
+  `extract_world.WATER_FLOORS` is eleven (model, node) pairs read off
+  `tools/floor_inventory.py`, and `water_surface` cuts the exposed part —
+  the topmost-floor rule again, because `underwater_floor_coll` is one 44 312
+  sq unit polygon running UNDER the whole playground and subtracting it raw
+  deletes Donald's Dock. Cut at EXTRACTION time with a `TOON_RADIUS` shore, so
+  the hole is in `data/world/<zone>.json` and nothing on the driving path
+  changed: `GapPlanner` sees a boundary exactly as it sees a wall.
+  Three things are load-bearing and each is a threshold rule that was measured
+  and thrown away. **`WATER_Z` is a Toontown Central calibration** — by it
+  Minnie's Melodyland is 98.8% water and Lawbot HQ 100%, because those hoods
+  simply sit low (modal walkable z **−14.60** and **−68.40**). **A per-zone
+  threshold is no better**: "more than 3 below this zone's own modal ground"
+  takes **11 525 sq units of The Brrrgh**, which is its FROZEN pond and the
+  snowfield beside it, ice the toon walks across. And **the names can lie** —
+  `prop_DD_street_water` calls its 957 sq unit basin `floor` and the 1 600 sq
+  unit BANK around it `DD_street_water_floor_collisions`, so a `"water" in
+  name` rule gets Lighthouse Lane exactly backwards; hence a table keyed on the
+  pair, plus `WATER_NOT` and a guard that prints any water-named floor node in
+  neither (0 today).
+  The severing CLAUDE.md demanded be measured was measured, and it improved
+  rather than merely held: `evaluate_field_nav` **1 243 → 1 245 / 1 269**, all
+  of it Donald's Dock **24/32 → 26/32**, TTC 48/48 and its three streets 100%;
+  0 door and 0 tunnel approaches off the region anywhere; no tunnel approach
+  moved. **TTC's own pond is UNCHANGED and that is not an accident** — it is
+  baked into `toontown_central/coll_mainFoolr` with no node of its own, so the
+  name table cannot see it (`WATER_UNNAMED`, with Acorn Acres), and it is the
+  one the toon has waded through and walked back OUT of. A wider shore was
+  tried and rejected: past `TOON_RADIUS` it only eats dock, because the six
+  units of standoff the route actually keeps come from `WALL_COMFORT`, not from
+  the margin. **NOT DRIVEN LIVE.**
+  One limit, written down rather than fixed: of 269 recorded poses reading
+  z ≈ −12.31 the cut removes 268, and the survivor is where the run froze —
+  11.1 units in from the water's edge on genuinely dry region, because the
+  harbour floor runs UNDER the dock. A plan-view mask stops a toon walking IN;
+  it cannot represent one already beneath the floor.
   **The surface at a
   point is the TOPMOST floor over it**, never "a floor below the line": floors
   stack, and testing them one at a time calls 29% of the playground water,

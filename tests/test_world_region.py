@@ -467,25 +467,38 @@ class HazardPropTests(unittest.TestCase):
         # ... and the original is untouched: regions are cached and shared.
         self.assertTrue(region.contains(near))
 
-    def test_the_pond_is_walkable_and_nothing_says_otherwise(self):
+    def test_the_ttc_pond_is_still_walkable_and_that_is_the_known_gap(self):
         """``(-68.627, 24.462, -6.158)``: the F1 panel with the toon in the water.
 
-        The region contains it because the game's own collision does, and
-        that is now the whole story -- pricing the water up in the field was
-        tried, shipped and did NOT keep the toon out of it (CLAUDE.md's pond
-        paragraph).  ``low_ground`` survives in data/world/*.json, measured
-        and correct, with no consumer.
+        Toontown Central's pond is modelled straight into the terrain mesh
+        (``toontown_central/coll_mainFoolr``, sic) and the DNA gives it no node
+        of its own, so :data:`extract_world.WATER_FLOORS` -- which is a table
+        of NAMES -- cannot see it.  It is left walkable on purpose and the two
+        halves of that decision are both measured: pricing it up in the field
+        was tried, shipped and did not keep the toon out (CLAUDE.md's pond
+        paragraph), and the toon has waded through this pond and walked back
+        out of it, which is what makes it cosmetic where Donald's Dock harbour
+        was fatal.
+
+        So this asserts a GAP, not a design.  ``extract_world.WATER_UNNAMED``
+        is the other half of the record.
         """
         region = load_region("ttc")
         self.assertTrue(region.contains((-68.63, 24.46)))
         self.assertFalse(hasattr(region, "low_mask"))
 
     def test_the_extracted_low_ground_is_still_on_disk(self):
-        """Unused, deliberately kept: whoever retries this needs the polygons."""
+        """Unused, deliberately kept: whoever retries this needs the polygons.
+
+        Since the named cut it means something narrower than it used to --
+        low ground the region still CONTAINS, i.e. the ponds nobody named.
+        Toontown Central is one of the two zones that still has any.
+        """
         import json
         from ttbot.navigation.world_region import WORLD_DIR
         data = json.loads((WORLD_DIR / "ttc.json").read_text(encoding="utf-8"))
         self.assertTrue(data.get("low_ground"))
+
 
     def test_cutting_every_hazard_severs_nothing(self):
         from ttbot.navigation.field_planner import FlowField
@@ -497,6 +510,173 @@ class HazardPropTests(unittest.TestCase):
             for tunnel in region.tunnels:
                 self.assertTrue(field.reachable(tunnel.approach),
                                 f"{key}: hazard cut severed tunnel {tunnel.label!r}")
+
+
+class WaterTests(unittest.TestCase):
+    """The named water is a HOLE in the region, not a cost over it.
+
+    Live 2026-08-08 the toon walked off the Donald's Dock lip into the harbour
+    and could not climb out; the route was dry end to end and the mask was what
+    did not know (docs/CROSS_TOONTOWN.md "THE BLOCKER").
+    """
+
+    def setUp(self):
+        if not available_zones():
+            self.skipTest("no data/world/*.json (run tools.extract_world)")
+
+    def _payload(self, key):
+        import json
+        from ttbot.navigation.world_region import WORLD_DIR
+        return json.loads((WORLD_DIR / f"{key}.json").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _inside(poly, x, y):
+        """Ray cast, holes included.  No shapely -- the tests stay stdlib.
+
+        ``tools/`` may depend on shapely and panda3d; nothing under ``tests/``
+        does, for the same reason ``ttbot`` does not.
+        """
+        def ring(pts):
+            hit = False
+            n = len(pts)
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                if (y0 > y) != (y1 > y):
+                    if x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+                        hit = not hit
+            return hit
+        if not ring(poly["exterior"]):
+            return False
+        return not any(ring(h) for h in poly["holes"])
+
+    def _deep_samples(self, poly, step=2.0, inset=1.5):
+        """Grid points well INSIDE a water polygon.
+
+        A vertex is not a useful probe: the mask is a 1-unit raster, so a point
+        on the cut's own boundary lands in a cell ``fillPoly`` may have filled
+        either way -- 254 of Donald's Dock's water vertices read walkable while
+        being 1.19 units outside the region shapely computed.  A sample counts
+        only if the four points ``inset`` away are inside the water too, which
+        is that quantisation with a unit to spare.
+        """
+        xs = [p[0] for p in poly["exterior"]]
+        ys = [p[1] for p in poly["exterior"]]
+        out = []
+        y = min(ys)
+        while y <= max(ys):
+            x = min(xs)
+            while x <= max(xs):
+                if all(self._inside(poly, x + dx, y + dy)
+                       for dx, dy in ((0, 0), (inset, 0), (-inset, 0),
+                                      (0, inset), (0, -inset))):
+                    out.append((x, y))
+                x += step
+            y += step
+        return out
+
+    # Distinct poses the drowning run recorded with the F1 panel reading
+    # z = -12.308, i.e. the toon on the harbour FLOOR.  Hard-coded because
+    # recordings are local-only and this is the incident the feature exists
+    # for: docs/CROSS_TOONTOWN.md, recordings/20260808-230426.
+    DROWNED = [(-92.891, -46.390), (-89.956, -48.347), (-85.609, -51.245),
+               (-81.963, -53.675), (-79.969, -55.005), (-71.767, -50.896)]
+
+    # ... and the one pose the cut does NOT reach, kept as the honest limit.
+    # It is 11.1 units in from the water's edge and genuinely on dry region:
+    # the harbour floor runs UNDER the dock there, so the toon was beneath a
+    # walkable surface rather than beside it.  A plan-view mask can stop a toon
+    # WALKING IN; it cannot represent one that is already under the floor.
+    DROWNED_UNREACHABLE = (-96.941, -58.727)
+
+    def test_the_harbour_is_not_walkable(self):
+        """The one that ended a run.  ``underwater_floor_coll``, z -12.33."""
+        self.assertTrue(self._payload("donaldsdock").get("water"),
+                        "donaldsdock: the harbour is not in the payload at all")
+        region = load_region("donaldsdock")
+        for point in self.DROWNED:
+            self.assertFalse(region.contains(point),
+                             f"donaldsdock: {point} read z=-12.308 live and is "
+                             f"still walkable")
+
+    def test_the_pose_under_the_dock_is_the_known_limit(self):
+        """Documented, not fixed -- see ``DROWNED_UNREACHABLE``."""
+        region = load_region("donaldsdock")
+        self.assertTrue(region.contains(self.DROWNED_UNREACHABLE))
+
+    def test_every_named_pond_is_cut_out_of_its_region(self):
+        """A pond in the payload and in the mask at once would be the old bug."""
+        ponds = walkable = 0
+        for key in outdoor_zones():
+            region = load_region(key)
+            for poly in self._payload(key).get("water") or ():
+                ponds += 1
+                for point in self._deep_samples(poly):
+                    if region.contains(point):
+                        walkable += 1
+                        self.fail(f"{key}: water at {point} is walkable")
+        self.assertGreater(ponds, 0, "no zone has any water -- the table is dead")
+
+    def test_the_frozen_pond_is_still_walkable(self):
+        """The Brrrgh walks ON its pond, and a HEIGHT rule would have cut it.
+
+        ``col_M_frozenPondFloor_01`` / ``col_M_frozenPondFloorSlippery_01``
+        are 640 and 11,966 square units of ice.  Ground more than 3 units
+        below The Brrrgh's own modal height takes 11,525 of them -- which is
+        the measurement that sent the whole feature at the DNA's names
+        instead of at a threshold.
+        """
+        region = load_region("thebrrrgh")
+        if region is None:
+            self.skipTest("thebrrrgh not extracted")
+        self.assertFalse(self._payload("thebrrrgh").get("water"))
+        # The ice is a large connected part of the playground; the region
+        # keeping most of its own area is what the height rule would break.
+        self.assertGreater(region.mask.sum() * region.cell ** 2, 40_000)
+
+    def test_a_pond_keeps_its_bank(self):
+        """``collision_DDpd_pond`` is water, ``collision_DDpd_floor`` is not.
+
+        The bank is where the fishing dock stands and where the street runs
+        past, so cutting the pair together would take the street with it.
+        """
+        region = load_region("barnacleboulevard")
+        if region is None:
+            self.skipTest("barnacleboulevard not extracted")
+        data = self._payload("barnacleboulevard")
+        self.assertTrue(data.get("water"))
+        for poly in data["water"]:
+            xs = [p[0] for p in poly["exterior"]]
+            ys = [p[1] for p in poly["exterior"]]
+            centre = (sum(xs) / len(xs), sum(ys) / len(ys))
+            self.assertFalse(region.contains(centre))
+            # ... and the ground a few metres off it still is.
+            self.assertTrue(
+                any(region.contains((centre[0] + dx, centre[1] + dy))
+                    for dx, dy in ((30, 0), (-30, 0), (0, 30), (0, -30))),
+                "the pond took its whole bank with it")
+
+    def test_cutting_the_water_severs_no_tunnel(self):
+        """The failure CLAUDE.md warns about, asked of the shipped data.
+
+        A keepout big enough to cover a pond can cut a zone in two, and a
+        severed zone is an unroutable leg.  Every tunnel has to stay reachable
+        from every other one.
+        """
+        from ttbot.navigation.field_planner import FlowField
+        for key in hood_zones():
+            data = self._payload(key)
+            if not data.get("water"):
+                continue
+            region = load_region(key)
+            if len(region.tunnels) < 2:
+                continue
+            field = FlowField(region, region.tunnels[0].approach)
+            for tunnel in region.tunnels[1:]:
+                self.assertTrue(field.reachable(tunnel.approach),
+                                f"{key}: the water cut severed tunnel "
+                                f"{tunnel.label!r}")
+
 
 
 class ShippedInteriorTests(unittest.TestCase):

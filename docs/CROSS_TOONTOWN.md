@@ -1,6 +1,6 @@
 # Walking across Toontown
 
-**Where we are (2026-08-08).** The bot plans routes across the whole game. All
+**Where we are (2026-08-09).** The bot plans routes across the whole game. All
 thirty outdoor zones are extracted, the four tables that said "the playground is
 Toontown Central" are derived rather than listed, routing reads the extracted
 world beside `graphs.json`, and `task_missions._prefix`'s fifth case — the toon
@@ -11,8 +11,14 @@ refusal.
 Central → Punchline Place → Barnacle Boulevard on foot, including a leg planned
 and driven on the extracted region with **no hand graph at all**, ending inside
 the building it was sent to. The walk BACK failed, and not for a routing
-reason: **the toon fell in Donald's Dock harbour and drowned** — see "THE
-BLOCKER" below, which is the next thing to fix and the first thing to read.
+reason: **the toon fell in Donald's Dock harbour and drowned.**
+
+**That is FIXED offline as of 2026-08-09, and the fix is a lookup rather than a
+threshold: the game NAMES its water** (§8 below). The harbour and every pond
+are cut out of the walkable region, so they are a hole in the mask exactly like
+a wall. `evaluate_field_nav` goes **1 243 → 1 245 of 1 269** and Donald's Dock
+itself **24/32 → 26/32**, with every Toontown Central zone unchanged. **Nobody
+has driven it.**
 
 **Transport is WALKING.** Toontown is one connected walking graph — every hood,
 every Cog HQ entrance and every minigame hub is reachable on foot through
@@ -313,6 +319,119 @@ resolves to `(-22.18, 104.15)`, which is one of the POCKETED doors
 not arrive. That is the pocketed-door defect, not a routing one, and it is the
 strongest argument for fixing it first.
 
+### §8 The water is cut out of the region — DONE, from the game's own names
+
+**The blocker above, and it turned out not to be a geometry problem at all.**
+
+Live 2026-08-08 the toon walked off the Donald's Dock lip into the harbour and
+could not climb out; the run ended there. The route was dry end to end — the
+segment it walked, `(-86.9, -52.6) -> (-95.35, -63.51)`, never crosses the
+water and the tunnel approach sits 10.8 units clear of it — so a better path
+was never the answer. The walk simply BEGINS on the dock lip, the follower's
+ordinary ±15-20 unit wander (FM-72) put the toon over the side, and there was
+nothing in the mask to stop it. An 11.7-unit drop is not something it climbs
+back out of. In Toontown Central wading through the pond is cosmetic; here it
+ends the run.
+
+**Every threshold rule fails somewhere, and each was measured before it was
+dropped.** `WATER_Z = -1.0` is a Toontown Central calibration, and by it
+Minnie's Melodyland is 98.8% water and Lawbot HQ 100% — those hoods just sit
+low, at a modal walkable z of **-14.60** and **-68.40**. Per-zone thresholds
+are no better: over the surface height of every walkable square unit in all
+thirty zones, "more than 3 below this zone's own modal ground" takes **11,525
+sq units of The Brrrgh**, which is its FROZEN pond and the snowfield beside
+it — ice the toon walks across.
+
+**The DNA names its water.** Every pond and the harbour is its own
+`CollisionNode` with a name that says so, so the waterline is a lookup:
+`extract_world.WATER_FLOORS`, keyed on **(model code, node name)** and read off
+`python -m tools.floor_inventory --water`, which lists every floor collision
+node in the game with its area and z band. Eleven entries cover the whole game
+— the harbour, three playground ponds, the five street pond tiles (one per
+hood), and Lighthouse Lane's water tile.
+
+Four things it would be easy to get wrong, all of them cases that bit:
+
+* **The harbour runs UNDER the playground.** `donalds_dock/underwater_floor_coll`
+  is ONE polygon of 44,312 sq units at z -12.33, and the dock, the piers and
+  both islands are separate floors stacked on top of it. So water is never
+  subtracted raw: `water_surface` takes the topmost-floor rule off `low_ground`
+  first and cuts only the **14,288 sq units** with nothing over them. Skip that
+  and you delete Donald's Dock.
+* **One model's names LIE**, and a plain "'water' in the node name" test gets
+  it exactly backwards. `prop_DD_street_water` calls its 957 sq unit basin
+  `floor` and the 1,600 sq unit BANK around it
+  `DD_street_water_floor_collisions`. That is why the table is keyed on the
+  pair and read by eye rather than matched.
+* **A pond's bed and its bank look alike.** `collision_DDpd_pond` (z -4.00) is
+  water; `collision_DDpd_floor` (z 0.00) is the ground it sits in, and the same
+  pairing is on all five street tiles. The bank is where the fishing dock
+  stands.
+* **Ice is not water**, and neither are the fishing boards — 33 sq units each,
+  out over the water, walkable on purpose because standing on them is how a
+  fishing task starts. Both are in `WATER_NOT`, which exists so that
+  `_unclassified_water` can tell "the game added a pond" from "we already
+  looked at this one". It reports **0 unclassified** today and prints loudly
+  when a patch changes that.
+
+**The shore is `TOON_RADIUS`, and a wider one was measured and rejected.** The
+reasoning for more was that a wall is enforced by the game and water is not, so
+the mask is the only thing between the wander and the drop. It is the FIELD
+that answers that: `field_planner` prices clearance up to `WALL_COMFORT` (6.0),
+so the route already stands six units off any boundary and the margin only says
+where clearance reaches zero. Swept over Donald's Dock against the 288 distinct
+poses the drowning run recorded there, read wet or dry by the F1 panel's own
+third number — cleanly bimodal at **-12.31** (harbour) and **5.69** (dock),
+nothing in between:
+
+| shore | poses kept, in/entering the water | poses kept, on the dock |
+|---|---|---|
+| 0.0 | 1 / 214 | 74 / 74 |
+| **1.2 (`TOON_RADIUS`)** | **1 / 214** | **70 / 74** |
+| 2.5 | 1 / 214 | 61 / 74 |
+
+The cut it exists for is done at every width; past the toon's radius it only
+eats dock. (The 214 is 199 poses reading z < -5 plus the 15 on the ramp between
+-0.77 and 5.49 — one continuous walk over the side at two spots, the drowning
+itself rather than ground anybody chose to stand on.)
+
+**Validated, and it made things better rather than merely not worse:**
+
+* `evaluate_field_nav` **1 243 → 1 245 of 1 269 (98.1%)**, all of the gain in
+  Donald's Dock, **24/32 → 26/32**. Toontown Central 48/48, all three of its
+  streets 100%, Barnacle Boulevard 44/44, The Brrrgh unchanged at 18/21.
+* `validate_world`: **0 door and 0 tunnel approaches off the walkable region
+  anywhere**, unchanged — and **not one of the 561 doors or 58 tunnels moved
+  its approach by so much as a centimetre**, in any zone. Donald's Dock's Toon
+  HQ is still on the pocketed standoff §7 warns about; that predates this and
+  is untouched by it.
+* Donald's Dock recall reads **71/288 (24.65%)** and that number is the fix
+  working, so the report says which: recall now has a fourth bucket beside
+  "OCR outlier" and "zone-transition frame", and all **217** of the outside
+  poses land in it — *IN THIS ZONE'S WATER (cut on purpose)*, **0 unexplained,
+  effective recall 100.00%**.
+* 3 296 unit tests, no new failures. `tests/test_world_region.WaterTests` holds
+  the six invariants, including the frozen pond staying walkable.
+
+**One limit, documented rather than fixed.** Of the 269 recorded poses whose
+panel read z ≈ -12.31, the cut removes 268. The survivor is `(-96.941,
+-58.727)` — the pose the run froze at — and it is **11.1 units in from the
+water's edge, genuinely on dry region with 6.2 units of clearance**, because
+the harbour floor runs UNDER the dock there. A plan-view mask can stop a toon
+walking IN; it cannot represent one that is already beneath the floor. The
+size of that blind spot is `low_ground`'s new reading for the zone: **23 pools,
+4,978 sq units, all at -12.33**, which is harbour still under walkable dock.
+`WaterTests.DROWNED_UNREACHABLE` asserts it so the limit stays written down.
+
+**Two ponds are deliberately NOT cut**, because the DNA does not name them:
+Toontown Central's (baked into `toontown_central/coll_mainFoolr`, sic) and
+Acorn Acres' (`outdoor_zone/collision_ground`). `WATER_UNNAMED` records both
+and `low_ground` still finds them — 7,527 and 13,255 sq units. TTC's is the one
+the toon has waded through and walked back out of, so it is cosmetic where the
+harbour was fatal, and Acorn Acres has never been driven. Cutting them needs a
+height rule inside a terrain mesh, which is the thing this section exists to
+avoid; do not add one without measuring The Brrrgh again.
+
 ---
 
 ## What is left
@@ -351,61 +470,6 @@ street is routable (a VISIT is driven on the field) and not patrollable, and
 tunnels, its graph labels 0". Turning that into a field-driven shuttle means
 inventing an "approach the tunnel and stop" target whose standoff does not
 trigger the crossing; it has not been attempted.
-
-### THE BLOCKER — the toon drowns in Donald's Dock
-
-**Harbour water is a ONE-WAY DROP and the walkable region does not know it.**
-This is what stopped the walk home, and it is the next thing to fix.
-
-Measured on `recordings/20260808-230426`, leg 1 of the return
-(`donaldsdock -> the tunnel to barnacleboulevard`). The console said *"tunnel
-entry never produced a zone transition"* and the pose was frozen at
-`(-96.9, -58.7)`. **The frames say the toon was underwater** — arms out,
-sinking, with the F1 panel plainly legible over its head:
-
-```
-(-45.798, -12.308)   H: 167.718   Zone: 1000
-```
-
-`z = -12.308`, and the extraction agrees to two decimals: `low_ground` for
-`donaldsdock` is **20,921 sq units at depth -12.33, 34.1% of the region**. So
-the model knows exactly where the harbour is. **Nothing consumes it.** The
-field COST built on `low_ground` was tried and removed on 2026-08-06 because it
-did not keep the toon dry (CLAUDE.md's pond paragraph), and the mask keepout
-that would have — the layer `GapPlanner` steers by — was never built.
-
-**The route was not at fault, so a better path will not fix it.** The straight
-segment the toon walked, `(-86.9, -52.6) -> (-95.35, -63.51)`, never crosses
-`low_ground` and lies wholly inside the walkable region, and the tunnel
-approach sits **14.2 units clear of the water** on the zone's main dry
-component. What went wrong is that the walk BEGINS **0.45 units from the
-water's edge** — on the dock lip — and the follower's ordinary ±15-20 unit
-wander (FM-72) put the toon over the side. There is no wall there in the mask,
-so nothing stopped it, and an 11.7-unit drop is not something it climbs back
-out of. In Toontown Central wading through the pond was cosmetic; here it ends
-the run.
-
-**And the obvious fix has a trap in it, measured before it was believed.**
-Cutting `low_ground` from the mask is safe in the zones this route uses and
-catastrophic in others, because `WATER_Z = -1.0` is a **Toontown Central
-calibration** ("the deepest dry ground the toon has ever stood on is the road
-at -0.50") and several hoods simply sit lower than it. Dry ground remaining
-after subtracting `low_ground`, as a share of the walkable region:
-
-| zone | water | main dry component | verdict |
-|---|---|---|---|
-| sillystreet / loopylane / punchlineplace | 1.1-1.5% | 97.9-98.5% | safe |
-| `ttc` | 10.5% | 87.9% | safe — answers CLAUDE.md's "would a keepout sever TTC" |
-| `barnacleboulevard` | 3.8% | 96.2% | safe |
-| **`donaldsdock`** | **34.4%** | **63.3%** | safe, and the zone that needs it |
-| `donaldsdreamland` | 73.1% | **8.9%** in 30 parts | **would sever the zone** |
-| `minniesmelodyland` | 98.8% | **31.9%** in 39 parts | **whole playground reads as lake** |
-| `lawbothq` / `cashbothq` | 100% / 96.9% | 0% / 3.1% | **whole zone reads as lake** |
-
-So `WATER_Z` has to become a per-zone question — ground far below that zone's
-own modal walkable height, or below its own recorded poses — before any keepout
-is switched on globally. For Donald's Dock the signal is unambiguous whatever
-the waterline: the dock is at `z ≈ -0.6` and the harbour at `-12.33`.
 
 ### Read the FRAMES first, then debug
 
@@ -472,19 +536,21 @@ on the second spelling.
 
 ### What the next live run should do
 
-1. **Fix the water, or keep out of Donald's Dock.** Until the mask knows about
-   the harbour, any route through that playground can end in it. Cheap interim:
-   cut `low_ground` for `donaldsdock` / `ttc` / the streets only, where the
-   table above says it is safe, and leave the lower-lying hoods alone.
-2. **Get the toon home** — it was left standing in the Donald's Dock
-   playground because the bot could not walk it out, which is this bug and not
-   a separate one.
-3. **Goofy Speedway -> Toontown Central on foot**, FM-66's escape, now one leg
+1. **The walk home, the leg that drowned** — Donald's Dock → the Barnacle
+   Boulevard tunnel → Toontown Central. That is the direct test of §8 and the
+   thing to watch is the toon's own z on the F1 panel: **it must never read
+   below -1** in that playground. `--record`, so a second failure is a
+   filmstrip rather than an argument.
+2. **Goofy Speedway -> Toontown Central on foot**, FM-66's escape, now one leg
    and still undriven.
-4. **A location box in the remaining five hoods**, for §6.
-5. **A VISIT to a Donald's Dock building** past the doormat: the outward run
+3. **A location box in the remaining five hoods**, for §6.
+4. **A VISIT to a Donald's Dock building** past the doormat: the outward run
    stopped there correctly, and nothing beyond it is tested in a hood the hand
    graphs have never seen.
+5. **Watch a pond on a Toontown Central street go past.** The three most-driven
+   streets in the bot all had their pond cut this change (~1,200 sq units
+   each), and while `evaluate_field_nav` is 100% on all three, no live tick has
+   been driven against the new mask anywhere.
 
 ---
 
@@ -497,6 +563,16 @@ on the second spelling.
 * `python -m tools.evaluate_field_nav [--zone <key>]` — simulated drives between
   every door and tunnel. **This is the one that caught Donald's Dock**; a zone
   that passes `validate_world` can still be undrivable.
+* `python -m tools.floor_inventory --water` — every floor collision node in the
+  game with its area and z band, and whether `WATER_FLOORS` calls it water.
+  Run it when the extractor reports a water-named node in neither table; it
+  should end *"covers every water-named floor node in the game"*.
+* `python -m tools.water_report [--margin 0,1.2,2.5]` — what cutting the water
+  costs per zone and per shore width: the cut, the share of the region left in
+  its main component, doors and tunnels falling off it, and **recorded poses
+  inside the cut**, which is the only one of the four that can say the cut is
+  wrong on its own. It re-extracts from the DNA rather than reading
+  `data/world`, because the point is to sweep before the payload is written.
 * `python -m tools.street_cog_spawns --refresh` — re-derive the suit table (it
   asserts the three known rows).
 * `python -m tools.building_names --refresh` — re-derive the building names.

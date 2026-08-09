@@ -194,10 +194,22 @@ class WalkableRegion:
         # one; scaled to world units on read.
         self._clearance = cv2.distanceTransform(mask, cv2.DIST_L2, 5) * self.cell
 
-        # The extractor still emits ``low_ground`` (the ponds) into
-        # data/world/*.json and it is measured and correct, but NOTHING reads
-        # it: pricing the water up in the field was tried and did not keep the
-        # toon dry.  See CLAUDE.md's pond paragraph before wiring it back in.
+        # NOTHING here reads water, and since 2026-08-09 nothing has to: the
+        # named ponds and Donald's Dock harbour are already ABSENT from
+        # ``walkable``, cut at extraction time with a shore
+        # (``extract_world.WATER_FLOORS``), so they are a hole in this mask
+        # exactly like a wall and ``GapPlanner`` pushes a displaced toon back
+        # out of them.  That is the layer a COST could never be: pricing the
+        # water up in the field was tried on 2026-08-06 and did not keep the
+        # toon dry, because a cost bends the chosen route and nothing bends the
+        # follower's own +/-15-20 unit wander.
+        #
+        # ``low_ground`` still rides in the payload and still has no consumer.
+        # It is no longer "the ponds": it is the ponds the DNA does not NAME,
+        # which is Toontown Central's and Acorn Acres' (both baked into the
+        # terrain mesh).  TTC's is the one the toon has waded through and
+        # walked back out of, so it is cosmetic where the harbour was fatal --
+        # see docs/CROSS_TOONTOWN.md before cutting it too.
 
     # -- construction ------------------------------------------------------
 
