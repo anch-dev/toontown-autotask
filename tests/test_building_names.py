@@ -67,6 +67,24 @@ class TableTests(unittest.TestCase):
         self.assertIsNone(table.title(2601))
 
 
+# The ONE peopled-but-nameless door in the game, measured over all thirty
+# extracted zones: Goofy Speedway's kart shop (``toon_landmark_GS_kart_shop``,
+# interior zone 8501) has FOUR NPCs -- Anita Winn, Graham Pree, Ivona Race and
+# Phil Errup -- and no name from any source.  ``zone2TitleDict`` has no entry
+# anywhere in the 8000 block, the DNA ``<sign>`` is empty (the name is painted
+# into the texture, as it is for the seven cinemas), and there is no
+# ``kartshop`` in ``building_names.TYPE_TITLES``.
+#
+# It is deliberately left UNNAMED rather than given a descriptive one.  Those
+# four hand out RACING tasks, which are not the building-visit cards
+# ``task_resolver`` routes; and a generic stand-in like "Kart Shop" would be a
+# fuzzy-match magnet -- exactly the failure ``task_vocab._PLACEHOLDER`` exists
+# for, where a short generic name pulls in garbled OCR that should have failed
+# cleanly.  If a card is ever seen naming it, ``building_names.overrides`` is
+# the slot, filled with the name read off the game rather than guessed.
+KART_SHOP = ("goofyspeedway", 8501)
+
+
 class ExtractedDoorTests(unittest.TestCase):
     """The names as they landed in data/world/*.json."""
 
@@ -102,10 +120,22 @@ class ExtractedDoorTests(unittest.TestCase):
         (2619, 'Sheriff Sherry') that correspond to no landmark in the shipped
         DNA at all -- Silly Street has no block 19 -- so they are rooms with no
         way in rather than doors with no name.
+
+        **One building in the whole game breaks it and it is named here rather
+        than papered over** -- see :data:`KART_SHOP`.
         """
         for key, door in self._doors():
             if not door.get("building"):
+                if (key, door.get("interior_zone")) == KART_SHOP:
+                    continue
                 self.assertFalse(door.get("npcs"), f"{key}: {door}")
+
+    def test_the_kart_shop_is_the_only_exception(self):
+        """A named exception has to be a SHORT list or it is not an exception."""
+        broken = {(key, door.get("interior_zone"))
+                  for key, door in self._doors()
+                  if not door.get("building") and door.get("npcs")}
+        self.assertEqual(broken, {KART_SHOP})
 
 
 if __name__ == "__main__":

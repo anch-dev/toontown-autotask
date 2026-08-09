@@ -125,6 +125,23 @@ HOOD_STORAGE = {
     for hood in ("TT", "DD", "MM", "DG", "BR", "DL")
 }
 
+# The zones that are not a hood, and therefore not a `storage_XX_town.xml`.
+# Goofy Speedway, Acorn Acres (``OZ``, the "outdoor zone") and the golf hub
+# follow the hood naming with no town file; the four Cog HQ courtyards use a
+# name of their own.  Each is walkable ground a toon can be standing on and
+# must be able to leave, which is the whole reason they are extracted -- see
+# docs/CROSS_TOONTOWN.md.  Kept out of the comprehension above rather than
+# folded into it: a missing file is skipped silently by ``Storage``, so
+# generating names that do not exist would hide a real typo.
+HOOD_STORAGE.update({
+    hood: ["storage.xml", f"storage_{hood}.xml", f"storage_{hood}_sz.xml"]
+    for hood in ("GS", "GZ", "OZ")
+})
+HOOD_STORAGE.update({
+    f"COG_{dept.upper()}": ["storage.xml", f"cog_hq_{dept}_storage.xml"]
+    for dept in ("sellbot", "cashbot", "lawbot", "bossbot")
+})
+
 
 class Storage:
     """DNA code -> (model path, node name inside it).
@@ -156,6 +173,28 @@ class Storage:
 # --------------------------------------------------------------------------
 # DNA scene
 # --------------------------------------------------------------------------
+
+
+def _num(elem, attr, default=0.0, cast=float):
+    """An XML attribute, defaulting when it is ABSENT.
+
+    **TTR's XML converter omits an attribute whose value is zero.**  So a
+    ``store_suit_point`` arrives with no ``z`` when it sits at ground level, no
+    ``id`` when it is point 0, and a ``suit_edge`` with no ``a`` when it starts
+    at point 0 -- there is nothing wrong with those elements, the zero is simply
+    not written down.  Reading them with a bare ``float(sp.get("z"))`` raises,
+    and it raises on four of the fourteen streets the cross-hood walk needs
+    (``daisys_garden_5100``, ``daisys_garden_5200``, ``donalds_dreamland_9100``,
+    ``minnies_melody_land_4300``), including the ONLY way into Donald's
+    Dreamland.
+
+    Measured over all 108 shipped DNA files: ``store_suit_point`` omits ``id``
+    3 times, ``y`` 12 and ``z`` 239; ``suit_edge`` omits ``a`` and ``b`` 5 times
+    each.  :func:`_xyz` and :func:`_heading` already default for exactly this
+    reason and have never been the problem.
+    """
+    value = elem.get(attr)
+    return default if value is None else cast(value)
 
 
 def _xyz(elem, tag="pos"):
@@ -282,10 +321,12 @@ def parse_scene(path: str) -> Scene:
     root = ET.parse(path).getroot()
     scene = Scene(zone=_zone(root.get("zone"), 0), path=path)
 
+    # Every numeric read here defaults -- see :func:`_num`: a zero attribute is
+    # not written at all, so an absent one means 0 and never "malformed".
     for sp in root.iter("store_suit_point"):
-        scene.suit_points[int(sp.get("id"))] = (
-            sp.get("type"), float(sp.get("x")), float(sp.get("y")),
-            float(sp.get("z")), int(sp.get("building", -1)),
+        scene.suit_points[_num(sp, "id", 0, int)] = (
+            sp.get("type"), _num(sp, "x"), _num(sp, "y"),
+            _num(sp, "z"), _num(sp, "building", -1, int),
         )
 
     def walk(node, zone):
@@ -296,11 +337,12 @@ def parse_scene(path: str) -> Scene:
                 scene.zones.add(z)
                 walk(child, z)
             elif tag == "suit_edge":
-                scene.suit_edges.append((int(child.get("a")), int(child.get("b"))))
+                scene.suit_edges.append((_num(child, "a", 0, int),
+                                         _num(child, "b", 0, int)))
             elif tag == "battle_cell":
                 scene.battle_cells.append((
-                    float(child.get("x")), float(child.get("y")),
-                    float(child.get("width")), float(child.get("height")), zone))
+                    _num(child, "x"), _num(child, "y"),
+                    _num(child, "width"), _num(child, "height"), zone))
             elif tag == "landmark_building":
                 scene.landmarks.append(Landmark(
                     block=_block_of(child.get("id")), code=child.get("code"),

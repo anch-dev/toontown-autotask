@@ -194,10 +194,25 @@ class HqOptionTests(unittest.TestCase):
         self.assertIn("UNAVAILABLE", option.label)
         self.assertIn("unknown", option.destination.reason)
 
-    def test_graph_without_a_toon_hq_door_is_unavailable_with_reason(self):
-        option = hq_pickup_option("loopylane")
+    def test_a_playground_with_no_toon_hq_is_unavailable_with_reason(self):
+        # Acorn Acres is a safe zone with a pond and no Toon HQ -- every other
+        # playground has one, so this is the only key that states the rule.
+        option = hq_pickup_option("acornacres")
         self.assertFalse(option.runnable)
         self.assertIn("Toon HQ", option.destination.reason)
+
+    def test_an_ungraphed_playground_resolves_off_the_extracted_door(self):
+        """Six of the seven playgrounds have no hand graph at all.
+
+        Two of them -- Donald's Dock and Minnie's Melodyland -- also call the
+        building "Toon Headquarters" rather than "Toon HQ", which is the game's
+        own table and not a typo (task_resolver.TOON_HQ_BUILDINGS).
+        """
+        option = hq_pickup_option("donaldsdock")
+        self.assertTrue(option.runnable)
+        self.assertIsNone(option.destination.door_node)
+        self.assertIsNotNone(option.destination.door_point)
+        self.assertEqual(option.destination.building, "Toon Headquarters")
 
 
 # ---------------------------------------------------------------------------
@@ -246,9 +261,17 @@ class RunInitTests(unittest.TestCase):
         self.assertEqual(report.playground_graph, "ttc")
         self.assertEqual(report.errors, [])
 
-    def test_an_ungraphed_street_falls_back_to_the_playground_graph(self):
+    def test_an_extracted_street_is_its_own_frame(self):
+        """Every street in the game has a region now, so every one of them IS
+        a coordinate frame the bot can plan in -- and rounding a toon up to its
+        playground's frame is FM-10 (docs/CROSS_TOONTOWN.md §3)."""
         report = self.survey(
             location_fn=lambda: FakeLocation(street="Maple Street"))
+        self.assertEqual(report.area_graph, "maplestreet")
+
+    def test_a_street_nobody_has_heard_of_falls_back_to_the_playground(self):
+        report = self.survey(
+            location_fn=lambda: FakeLocation(street="Nowhere Street"))
         self.assertEqual(report.area_graph, "ttc")
 
     def test_the_toon_hq_option_still_targets_the_playground(self):
@@ -258,8 +281,8 @@ class RunInitTests(unittest.TestCase):
         self.assertEqual(len(hq), 1)
         self.assertEqual(hq[0].destination.street, "ttc")
 
-    def test_area_text_flags_an_ungraphed_playground(self):
-        report = self.survey(location_fn=lambda: FakeLocation("Donald's Dock"))
+    def test_area_text_flags_an_unknown_playground(self):
+        report = self.survey(location_fn=lambda: FakeLocation("Nowhere Town"))
         self.assertIsNone(report.area_graph)
         self.assertIn("ungraphed", report.area_text)
         self.assertTrue(any("no graph mapping" in e for e in report.errors))
@@ -413,16 +436,31 @@ class LocationGraphKeyTests(unittest.TestCase):
         self.assertEqual(self.key("Toontown Central", "Playground"), "ttc")
         self.assertEqual(self.key("Toontown Central", None), "ttc")
 
-    def test_an_ungraphed_playground_has_no_key(self) -> None:
-        self.assertIsNone(self.key("Donald's Dock", "Playground"))
+    def test_every_playground_now_has_a_key(self) -> None:
+        # docs/CROSS_TOONTOWN.md §2: the name->key table is derived from the
+        # extracted world, so all seven playgrounds resolve. It used to be
+        # Toontown Central and nothing else.
+        self.assertEqual(self.key("Donald's Dock", "Playground"), "donaldsdock")
 
-    def test_an_ungraphed_street_rounds_up_only_when_lenient(self) -> None:
+    def test_a_place_the_bot_has_never_heard_of_has_no_key(self) -> None:
+        self.assertIsNone(self.key("Nowhere Town", "Playground"))
+
+    def test_an_unknown_street_rounds_up_only_when_lenient(self) -> None:
         # Lenient is right for a dashboard label ("somewhere in Toontown
         # Central") and wrong as a coordinate frame, which is what a caller
         # establishing where to PLAN from is asking for.
-        self.assertEqual(self.key("Toontown Central", "Elm Street"), "ttc")
+        self.assertEqual(self.key("Toontown Central", "Nowhere Street"), "ttc")
         self.assertIsNone(
-            self.key("Toontown Central", "Elm Street", strict=True))
+            self.key("Toontown Central", "Nowhere Street", strict=True))
+
+    def test_an_extracted_street_needs_no_rounding_at_all(self) -> None:
+        """Since every street is extracted there is no street this has to
+        round up: Elm Street is Daisy Gardens', has a region, and is the frame
+        a toon standing on it is in."""
+        for strict in (False, True):
+            self.assertEqual(
+                self.key("Daisy Gardens", "Elm Street", strict=strict),
+                "elmstreet")
 
     def test_a_graphed_street_is_unaffected_by_strict(self) -> None:
         self.assertEqual(

@@ -1,40 +1,274 @@
 {
-    "source": "Toontown Rewritten Wiki (toontownrewritten.wiki / toontownrewritten.fandom.com) street pages, cross-checked against the classic Toontown Online street suit distributions and StrategyWiki Toontown Central Info.",
+    "source": "open-toontown toontown/suit/SuitPlannerBase.py SuitHoodInfo -- the game's own suit planner table, one row per street",
     "source_urls": [
-        "https://toontownrewritten.wiki/Loopy_Lane",
-        "https://toontownrewritten.wiki/Silly_Street",
-        "https://toontownrewritten.wiki/Punchline_Place",
-        "https://strategywiki.org/wiki/Disney's_Toontown_Online/Toontown_Central_Info"
+        "https://github.com/open-toontown/open-toontown",
+        "https://raw.githubusercontent.com/open-toontown/open-toontown/master/toontown/suit/SuitPlannerBase.py"
     ],
-    "date": "2026-07-24",
+    "origin": "https://raw.githubusercontent.com/open-toontown/open-toontown/master/toontown/suit/SuitPlannerBase.py",
+    "date": "2026-08-08",
+    "tool": "tools/street_cog_spawns.py",
     "notes": [
-        "suit_split values are percentages of roaming cogs by department and sum to 100 per street.",
-        "Loopy Lane is Lawbot-heavy (70%). The TASK_READER task prompt's '=~40% Lawbot' was an approximation; the sourced TTR value is 70%. The qualitative TTR wiki text ('high percentage of Lawbots, equally low percentage of the others') is consistent with 70/10/10/10.",
-        "Silly Street is an even 25% split across all four departments.",
-        "Punchline Place is Sellbot/Cashbot-heavy (40%/40%), Lawbot/Bossbot low (10%/10%).",
-        "level_range is the normal roaming cog level band for all three Toontown Central streets (1-3); a Sellbot field office can push a stray Sellbot to level 4, and cog invasions raise the whole street to levels 1-8. These extremes are NOT reflected in level_range.",
-        "Only Loopy Lane is currently graphed (graphs.json key 'loopylane'); Silly Street and Punchline Place have no graph yet (graph: null) so the resolver marks DEFEAT/RECOVER tasks routed to them as not-yet-navigable."
+        "suit_split values are percentages of roaming cogs by department and sum to 100 per street; they are SuitHoodInfo's own dept ratio, indexed by SuitDNA.suitDepts = c/l/m/s = Bossbot, Lawbot, Cashbot, Sellbot.",
+        "level_range is the min and max of the row's own level tuple.",
+        "A cog INVASION raises a whole street to levels 1-8 and a Sellbot field office can push a stray Sellbot above the band. Neither is in the table and neither is invented here.",
+        "The three Toontown Central rows reproduce the hand-collected wiki values of 2026-07-24 exactly, which is what makes the other fourteen trustworthy (KNOWN_ROWS asserts it every refresh).",
+        "'graph' is null for a street graphs.json does not cover. It is decorative: task_resolver decides graphed-ness from graphs.json itself, and a street with an extracted world is routable either way (docs/CROSS_TOONTOWN.md §3)."
     ],
-    "conflict_note": "One qualitative TTR source described Loopy Lane only as 'high Lawbot / equally low others' without numbers; a numeric source gave 70/10/10/10. Numeric TTR-specific value preferred. No source conflict on Silly Street (25 each) or Punchline Place (40/40/10/10).",
-    "playground": "Toontown Central",
     "streets": {
-        "Loopy Lane": {
-            "graph": "loopylane",
-            "connects_to": "Minnie's Melodyland",
-            "suit_split": {"Sellbot": 10, "Cashbot": 10, "Lawbot": 70, "Bossbot": 10},
-            "level_range": [1, 3]
+        "Barnacle Boulevard": {
+            "graph": null,
+            "zone": 1100,
+            "connects_to": "Toontown Central",
+            "suit_split": {
+                "Bossbot": 90,
+                "Lawbot": 10,
+                "Cashbot": 0,
+                "Sellbot": 0
+            },
+            "level_range": [
+                2,
+                4
+            ]
+        },
+        "Seaweed Street": {
+            "graph": "seaweedstreet",
+            "zone": 1200,
+            "connects_to": "Daisy Gardens",
+            "suit_split": {
+                "Bossbot": 0,
+                "Lawbot": 0,
+                "Cashbot": 90,
+                "Sellbot": 10
+            },
+            "level_range": [
+                3,
+                6
+            ]
+        },
+        "Lighthouse Lane": {
+            "graph": null,
+            "zone": 1300,
+            "connects_to": "The Brrrgh",
+            "suit_split": {
+                "Bossbot": 40,
+                "Lawbot": 40,
+                "Cashbot": 10,
+                "Sellbot": 10
+            },
+            "level_range": [
+                3,
+                6
+            ]
         },
         "Silly Street": {
-            "graph": null,
+            "graph": "sillystreet",
+            "zone": 2100,
             "connects_to": "Daisy Gardens",
-            "suit_split": {"Sellbot": 25, "Cashbot": 25, "Lawbot": 25, "Bossbot": 25},
-            "level_range": [1, 3]
+            "suit_split": {
+                "Bossbot": 25,
+                "Lawbot": 25,
+                "Cashbot": 25,
+                "Sellbot": 25
+            },
+            "level_range": [
+                1,
+                3
+            ]
+        },
+        "Loopy Lane": {
+            "graph": "loopylane",
+            "zone": 2200,
+            "connects_to": "Minnie's Melodyland",
+            "suit_split": {
+                "Bossbot": 10,
+                "Lawbot": 70,
+                "Cashbot": 10,
+                "Sellbot": 10
+            },
+            "level_range": [
+                1,
+                3
+            ]
         },
         "Punchline Place": {
-            "graph": null,
+            "graph": "punchlineplace",
+            "zone": 2300,
             "connects_to": "Donald's Dock",
-            "suit_split": {"Sellbot": 40, "Cashbot": 40, "Lawbot": 10, "Bossbot": 10},
-            "level_range": [1, 3]
+            "suit_split": {
+                "Bossbot": 10,
+                "Lawbot": 10,
+                "Cashbot": 40,
+                "Sellbot": 40
+            },
+            "level_range": [
+                1,
+                3
+            ]
+        },
+        "Walrus Way": {
+            "graph": null,
+            "zone": 3100,
+            "connects_to": "Donald's Dock",
+            "suit_split": {
+                "Bossbot": 90,
+                "Lawbot": 10,
+                "Cashbot": 0,
+                "Sellbot": 0
+            },
+            "level_range": [
+                5,
+                7
+            ]
+        },
+        "Sleet Street": {
+            "graph": null,
+            "zone": 3200,
+            "connects_to": "Minnie's Melodyland",
+            "suit_split": {
+                "Bossbot": 10,
+                "Lawbot": 20,
+                "Cashbot": 30,
+                "Sellbot": 40
+            },
+            "level_range": [
+                5,
+                7
+            ]
+        },
+        "Polar Place": {
+            "graph": null,
+            "zone": 3300,
+            "connects_to": "Lawbot HQ",
+            "suit_split": {
+                "Bossbot": 5,
+                "Lawbot": 85,
+                "Cashbot": 5,
+                "Sellbot": 5
+            },
+            "level_range": [
+                7,
+                9
+            ]
+        },
+        "Alto Avenue": {
+            "graph": "altoavenue",
+            "zone": 4100,
+            "connects_to": "Toontown Central",
+            "suit_split": {
+                "Bossbot": 0,
+                "Lawbot": 0,
+                "Cashbot": 50,
+                "Sellbot": 50
+            },
+            "level_range": [
+                2,
+                4
+            ]
+        },
+        "Baritone Boulevard": {
+            "graph": null,
+            "zone": 4200,
+            "connects_to": "The Brrrgh",
+            "suit_split": {
+                "Bossbot": 0,
+                "Lawbot": 0,
+                "Cashbot": 90,
+                "Sellbot": 10
+            },
+            "level_range": [
+                3,
+                6
+            ]
+        },
+        "Tenor Terrace": {
+            "graph": null,
+            "zone": 4300,
+            "connects_to": "Donald's Dreamland",
+            "suit_split": {
+                "Bossbot": 50,
+                "Lawbot": 50,
+                "Cashbot": 0,
+                "Sellbot": 0
+            },
+            "level_range": [
+                3,
+                6
+            ]
+        },
+        "Elm Street": {
+            "graph": null,
+            "zone": 5100,
+            "connects_to": "Toontown Central",
+            "suit_split": {
+                "Bossbot": 0,
+                "Lawbot": 20,
+                "Cashbot": 10,
+                "Sellbot": 70
+            },
+            "level_range": [
+                2,
+                4
+            ]
+        },
+        "Maple Street": {
+            "graph": null,
+            "zone": 5200,
+            "connects_to": "Donald's Dock",
+            "suit_split": {
+                "Bossbot": 10,
+                "Lawbot": 70,
+                "Cashbot": 0,
+                "Sellbot": 20
+            },
+            "level_range": [
+                3,
+                6
+            ]
+        },
+        "Oak Street": {
+            "graph": null,
+            "zone": 5300,
+            "connects_to": "Sellbot HQ",
+            "suit_split": {
+                "Bossbot": 5,
+                "Lawbot": 5,
+                "Cashbot": 5,
+                "Sellbot": 85
+            },
+            "level_range": [
+                3,
+                6
+            ]
+        },
+        "Lullaby Lane": {
+            "graph": null,
+            "zone": 9100,
+            "connects_to": "Minnie's Melodyland",
+            "suit_split": {
+                "Bossbot": 25,
+                "Lawbot": 25,
+                "Cashbot": 25,
+                "Sellbot": 25
+            },
+            "level_range": [
+                6,
+                9
+            ]
+        },
+        "Pajama Place": {
+            "graph": null,
+            "zone": 9200,
+            "connects_to": "Cashbot HQ",
+            "suit_split": {
+                "Bossbot": 5,
+                "Lawbot": 5,
+                "Cashbot": 85,
+                "Sellbot": 5
+            },
+            "level_range": [
+                6,
+                9
+            ]
         }
     }
 }

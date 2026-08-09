@@ -36,8 +36,12 @@ Resolution rules
   whitelists, so it is kept wherever it exists; the point is what lets a door
   with no node be driven to at all.
 * **DEFEAT_COG** -- if the task pins a street, use it; otherwise pick the best
-  Toontown Central street for the cog's department from ``street_cog_spawns.json``
-  (e.g. a Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.
+  street for the cog's department from ``street_cog_spawns.json`` (e.g. a
+  Lawbot task -> Loopy Lane, 70% Lawbot).  Target = COG spec.  That table now
+  covers all seventeen streets, derived from the game's own ``SuitHoodInfo``
+  (``tools/street_cog_spawns.py``), so the choice is constrained to the toon's
+  OWN hood first -- Polar Place is 85% Lawbot at levels 7-9, which is a fight a
+  Toontown Central toon should not be walked five zones to lose.
 * **RECOVER** -- resolves exactly like DEFEAT_COG (the item drops from
   defeating those cogs).
 * **RECOVER_ACTIVITY** -- "by: Fishing" and friends.  No cog drops the item, so
@@ -107,6 +111,16 @@ FISHERMAN_LABEL = "fisherman"
 # than a game fact.
 DEFAULT_FISHING_PLAYGROUND = "ttc"
 
+# ---- cog hunts ------------------------------------------------------------
+# Which hood to farm in when the toon's own is unknown.  Not a preference: the
+# suit table covers all seventeen streets now and it carries the LEVEL band
+# with the split, so the globally densest street for a department is usually
+# one the toon has no business on -- Polar Place is 85% Lawbot at levels 7-9
+# against Loopy Lane's 70% at 1-3.  Toontown Central is the one hood every toon
+# can fight in, so an unknown location gets it rather than the global best.
+# The same shape, and the same reasoning, as DEFAULT_FISHING_PLAYGROUND.
+DEFAULT_COG_PLAYGROUND = "ttc"
+
 # ---- fixed public cog -> department table (32 suits) ----------------------
 COG_DEPARTMENTS: dict[str, str] = {
     name: dept for dept, names in COGS.items() for name in names
@@ -164,13 +178,33 @@ def homing_spec(
 _PLACEHOLDER = vocab._PLACEHOLDER
 
 # Playground graphs and their display names.  A DOOR target on one of these is
-# reached without a tunnel leg (see task_missions.build_task_mission).  Source
-# of truth for the mapping is book_reset.PLAYGROUND_GRAPHS; kept local so the
-# resolver stays import-light, exactly as task_missions.PLAYGROUND_GRAPHS is.
-PLAYGROUND_GRAPH_NAMES: dict[str, str] = {"ttc": "Toontown Central"}
+# reached without a tunnel leg (see task_missions.build_task_mission).
+# DERIVED from the extracted world (``ttbot.world_index``, a stdlib-only leaf,
+# so the resolver stays import-light) rather than listed -- the fourth of the
+# four tables docs/CROSS_TOONTOWN.md §2 is about, and the one the name of a
+# hood is read out of.  The literal is the fallback for an install with no
+# data/world/.
+def _playground_graph_names() -> dict[str, str]:
+    from ttbot import world_index
+
+    return world_index.playground_names() or {"ttc": "Toontown Central"}
+
+
+PLAYGROUND_GRAPH_NAMES: dict[str, str] = _playground_graph_names()
 
 # The building a finished task is handed in at, as graphs.json names its door.
 TOON_HQ_BUILDING = "Toon HQ"
+
+# ...and as THE GAME names it, which is not one string: ``zone2TitleDict``
+# leaves every HQ blank and the name is filled in from the DNA building TYPE
+# (``building_names.TYPE_TITLES``) -- except in Donald's Dock and Minnie's
+# Melodyland, whose two playground HQs the table does name, as **"Toon
+# Headquarters"**.  Measured over all thirty extracted zones: 22 doors read
+# "Toon HQ" and those two read "Toon Headquarters", nothing else.  So the
+# turn-in door is found by either spelling and the resolved ``building`` is
+# whichever one that door actually carries -- ``region.door_by_building`` is
+# asked with it later and matches on the name the extraction wrote.
+TOON_HQ_BUILDINGS = (TOON_HQ_BUILDING, "Toon Headquarters")
 
 # Where ``tools/extract_world.py`` writes its zones.  Kept local, and read with
 # plain ``json``, for the same reason PLAYGROUND_GRAPH_NAMES is kept local: the
@@ -623,28 +657,54 @@ def _load_spawns(spawns_path: Path) -> dict[str, Any]:
 
 
 def _best_street_for_dept(dept: str | None, spawns: dict[str, Any],
-                          available: set[str]) -> tuple[str | None, str]:
+                          available: set[str],
+                          home: str | None = None) -> tuple[str | None, str]:
     """Pick the (street_name, note) with the highest share of `dept`.
 
-    Ties and the generic (dept is None) case prefer a graphed street.
+    **The toon's OWN HOOD outranks the share, and that is a safety rule.**
+    Since 2026-08-08 the suit splits cover all seventeen streets rather than
+    Toontown Central's three (``tools/street_cog_spawns.py``, derived from the
+    game's own ``SuitHoodInfo``), and the table carries the LEVEL band with the
+    split: Barnacle Boulevard is 90% Bossbot at levels 2-4, Walrus Way is 90%
+    Bossbot at levels 5-7 and Polar Place is 85% Lawbot at 7-9.  Ranking on
+    share alone would answer "find me a Bossbot" for a starter toon in
+    Toontown Central with a street in The Brrrgh -- a five-crossing walk to a
+    fight it cannot win.  A card's own street still wins over all of this; this
+    is only consulted when the card names none.
+
+    ``home`` is the toon's playground graph key.  ``_resolve_cog`` never
+    passes None -- an unknown location gets :data:`DEFAULT_COG_PLAYGROUND`,
+    because "I do not know where the toon is" must not become "walk to The
+    Brrrgh" -- but None is honoured here as the unconstrained global answer,
+    which is what the old rule was.  Ties and the generic (dept is None) case
+    prefer a graphed street, since only a graphed street can be patrolled.
     """
     streets: dict[str, Any] = spawns.get("streets", {})
     if not streets:
         return None, "no suit-split data available"
-    ranked: list[tuple[float, int, str]] = []
+    from ttbot import world_index
+
+    attached = world_index.parent_playgrounds()
+    ranked: list[tuple[int, float, int, str]] = []
     for name, info in streets.items():
+        key = graph_key(name)
         share = float(info.get("suit_split", {}).get(dept, 0)) if dept else 0.0
-        is_graphed = 1 if graph_key(name) in available else 0
-        ranked.append((share, is_graphed, name))
-    # highest share, then graphed, wins
-    ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    best = ranked[0][2]
+        at_home = 1 if (home and attached.get(key) == home) else 0
+        is_graphed = 1 if key in available else 0
+        ranked.append((at_home, share, is_graphed, name))
+    # own hood, then highest share, then graphed
+    ranked.sort(key=lambda t: t[:3], reverse=True)
+    best = ranked[0][3]
+    where = (f" in {world_index.display_name(home) or home}"
+             if home and ranked[0][0] else "")
     if dept is None:
         # generic cogs roam every street; steer to a graphed one if any
-        graphed = [n for _, g, n in ranked if g]
+        graphed = [n for h, _s, g, n in ranked if g and (not home or h)]
         best = graphed[0] if graphed else best
-        return best, "generic cogs: any street works, chose a graphed street"
-    return best, f"{dept} is densest on {best} ({streets[best]['suit_split'][dept]}%)"
+        return best, ("generic cogs: any street works, chose a graphed street"
+                      + where)
+    return best, (f"{dept} is densest on {best}"
+                  f" ({streets[best]['suit_split'][dept]}%){where}")
 
 
 # ---------------------------------------------------------------------------
@@ -717,7 +777,8 @@ def _resolve_visit(task: "Task", graphs_path: Path,
 
 
 def _resolve_complete(task: "Task", graphs_path: Path,
-                      world_dir: Path | str = WORLD_DIR) -> ResolvedDestination:
+                      world_dir: Path | str = WORLD_DIR,
+                      current_graph: str | None = None) -> ResolvedDestination:
     """A FINISHED task: drive to wherever it is handed in.
 
     The card's own "Return to:" block says where.  Two shapes exist:
@@ -729,10 +790,17 @@ def _resolve_complete(task: "Task", graphs_path: Path,
       toon out on a street gets walked back in through the tunnel first
       (``build_task_mission`` handles the playground-door case).
 
-    Which playground: the resolver is not told where the toon is standing, so
-    it takes the first graphed one.  That is exact while ``ttc`` is the only
-    graphed playground and there is no inter-playground router either way; a
-    second graphed playground needs the toon's current one passed in here.
+    Which playground: **the toon's own, then any other**.  Every hood has a
+    Toon HQ and any HQ Officer will take a finished task, so the nearest one
+    is the right one -- and now that there IS an inter-playground router
+    (docs/CROSS_TOONTOWN.md §4) the difference is a five-crossing walk rather
+    than nothing.  ``current_graph`` is the toon's ``CurrentArea.graph_key``;
+    a street resolves to its own playground, and an unknown area falls through
+    to the old "first one" order, which is what this always did.
+
+    The DOOR comes from :func:`_door_candidates`, so a playground the hand
+    graph never covered still resolves: the extraction names all seven Toon
+    HQs and the graph names one.
 
     The turn-in itself is the user's: like every other DOOR task the executor
     parks inside with controls off and acks once the toon walks back out.
@@ -750,33 +818,36 @@ def _resolve_complete(task: "Task", graphs_path: Path,
         return _unresolvable(
             NONE, "COMPLETE task: the card names nowhere to turn it in")
 
-    from ttbot.navigation.graph_io import find_building, load_graph
-
-    available = _available_graphs(graphs_path)
-    for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & available):
-        try:
-            graph = load_graph(Path(graphs_path), key)
-        except (OSError, ValueError):
-            continue
-        node = find_building(graph, TOON_HQ_BUILDING)
-        if node is None:
+    known = _available_graphs(graphs_path) | _world_keys(world_dir)
+    home = _playground_graph_of(current_graph, graphs_path)
+    order = [key for key in (home,) if key in PLAYGROUND_GRAPH_NAMES]
+    order += [key for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & known)
+              if key not in order]
+    for key in order:
+        doors = [c for c in _door_candidates(graphs_path, key, world_dir)
+                 if c.name in TOON_HQ_BUILDINGS]
+        # A Toon HQ has TWO doorways and only one of them is usually paired to
+        # a graph node.  Prefer the paired one, so Toontown Central resolves to
+        # node 11 and drives byte-for-byte as it did.
+        hq = next((c for c in doors if c.node is not None),
+                  doors[0] if doors else None)
+        if hq is None:
             continue
         name = PLAYGROUND_GRAPH_NAMES[key]
         who = f" ({task.npc})" if task.npc else ""
-        hq = next((c for c in _door_candidates(graphs_path, key, world_dir)
-                   if c.node == node), None)
         return ResolvedDestination(
             resolvable=True, target_kind=DOOR, playground=name,
-            street=key, street_name=name, door_node=node,
-            door_point=hq.point if hq else None,
-            building=TOON_HQ_BUILDING,
-            reason=f"turn the finished task in at {name}'s Toon HQ{who}")
+            street=key, street_name=name, door_node=hq.node,
+            door_point=hq.point,
+            building=hq.name,
+            reason=f"turn the finished task in at {name}'s {hq.name}{who}")
     return _unresolvable(
-        NONE, f"no graphed {TOON_HQ_BUILDING!r} door to turn the task in at")
+        NONE, f"no known {TOON_HQ_BUILDING!r} door to turn the task in at")
 
 
 def _resolve_cog(task: "Task", graphs_path: Path,
-                 spawns_path: Path) -> ResolvedDestination:
+                 spawns_path: Path,
+                 current_graph: str | None = None) -> ResolvedDestination:
     available = _available_graphs(graphs_path)
     spawns = _load_spawns(spawns_path)
     dept = _dept_of(task)
@@ -784,7 +855,10 @@ def _resolve_cog(task: "Task", graphs_path: Path,
     street = task.location.street
     note = ""
     if not street:
-        street, note = _best_street_for_dept(dept, spawns, available)
+        street, note = _best_street_for_dept(
+            dept, spawns, available,
+            home=(_playground_graph_of(current_graph, graphs_path)
+                  or DEFAULT_COG_PLAYGROUND))
         if street is None:
             return _unresolvable(NONE, note)
 
@@ -937,16 +1011,21 @@ def _resolve_activity(
     if what not in vocab.SUPPORTED_ACTIVITIES:
         return _unresolvable(NONE, f"recovering by {what.lower()} is not supported")
 
-    available = _available_graphs(graphs_path)
+    # Graphed OR extracted: every playground ships a pond and an
+    # ``npc_fisherman_origin_0``, so "which ponds exist" is no longer a
+    # graphing question (docs/CROSS_TOONTOWN.md §7).
+    known = _available_graphs(graphs_path) | _world_keys(world_dir)
     # The toon's own playground first (a street counts as its playground), then
-    # the default, then whatever else is graphed -- so a run never fails for
-    # want of a pond that exists somewhere.
+    # the default, then whatever else is known -- so a run never fails for
+    # want of a pond that exists somewhere.  ``DEFAULT_FISHING_PLAYGROUND`` is
+    # therefore only ever reached when the toon's own playground has no pond
+    # either source can name, or when the area is unknown.
     home = _playground_graph_of(current_graph, graphs_path)
     order: list[str] = []
     for key in (home, DEFAULT_FISHING_PLAYGROUND):
-        if key and key in available and key not in order:
+        if key and key in known and key not in order:
             order.append(key)
-    for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & available):
+    for key in sorted(set(PLAYGROUND_GRAPH_NAMES) & known):
         if key not in order:
             order.append(key)
     if not order:
@@ -1005,6 +1084,11 @@ def _playground_graph_of(
 
     Local rather than imported from `task_missions`, which imports THIS module:
     the dependency only runs one way, and the question is one lookup deep.
+
+    Two sources, graph first, exactly as ``task_missions.street_playgrounds``
+    has them: a playground graph labels its tunnel nodes with the street key
+    behind each, and the extracted world derives the same attachment from the
+    DNA for the twenty-four zones no graph covers.
     """
     if not graph:
         return None
@@ -1013,13 +1097,15 @@ def _playground_graph_of(
     try:
         graphs = json.loads(Path(graphs_path).read_text())
     except (OSError, ValueError):
-        return None
+        graphs = {}
     for key in PLAYGROUND_GRAPH_NAMES:
         entry = graphs.get(key) or {}
         for node in entry.get("nodes", ()):
             if node.get("type") == "tunnel" and node.get("label") == graph:
                 return key
-    return None
+    from ttbot import world_index
+
+    return world_index.parent_playgrounds().get(graph)
 
 
 def _playground(street: str | None) -> str | None:
@@ -1045,11 +1131,13 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     """Resolve one Task into a :class:`ResolvedDestination`.
 
     ``current_graph`` (a graphs.json key -- ``CurrentArea.graph_key``) is only
-    consulted by the kinds that have a CHOICE of destination, which today is
-    fishing: every playground has a pond, so the toon's own is the shortest
-    trip.  Keyword-only and defaulted, so the two-positional call every existing
-    caller makes -- including `TaskExecutor.resolve_fn` and its fakes -- is
-    unchanged.
+    consulted by the kinds that have a CHOICE of destination: fishing (every
+    playground has a pond, so the toon's own is the shortest trip), a COMPLETE
+    handed in at an HQ Officer (every playground has a Toon HQ, and any officer
+    takes any task) and a cog hunt whose card names no street (every hood has
+    cogs, and the ones in another hood are levels 5-9).  Keyword-only and defaulted, so the
+    two-positional call every existing caller makes -- including
+    `TaskExecutor.resolve_fn` and its fakes -- is unchanged.
     """
     graphs_path = Path(graphs_path)
     spawns_path = Path(spawns_path)
@@ -1057,11 +1145,11 @@ def resolve(task: "Task", graphs_path: Path | str = GRAPHS_JSON,
     if kind in ("VISIT", "DELIVER"):
         return _resolve_visit(task, graphs_path, world_dir)
     if kind in ("DEFEAT_COG", "WANTED", "RECOVER"):
-        return _resolve_cog(task, graphs_path, spawns_path)
+        return _resolve_cog(task, graphs_path, spawns_path, current_graph)
     if kind == "RECOVER_ACTIVITY":
         return _resolve_activity(task, graphs_path, current_graph, world_dir)
     if kind == "DEFEAT_BUILDING":
         return _unresolvable(NONE, "cog-building tasks are not supported")
     if kind == "COMPLETE":
-        return _resolve_complete(task, graphs_path, world_dir)
+        return _resolve_complete(task, graphs_path, world_dir, current_graph)
     return _unresolvable(NONE, f"unhandled task kind '{kind}'")

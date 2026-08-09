@@ -1,11 +1,12 @@
-# Watching an incident (for an AI agent)
+# Watching a run (for an AI agent)
 
 `tools/watch_incident.py` is `tools/replay_recording.py --view` for an agent instead of
 a human. An agent pays real tokens per image, so the deliverable is **not
 video** and **not** a folder of hundreds of annotated stills: it is a small
 number of montage "filmstrip" sheets with the bot's beliefs burned into
 every cell, plus one markdown digest. The design target is that a whole
-incident is understandable in **about three file Reads**.
+incident is understandable in **about three file Reads**, and a whole RUN
+in about ten.
 
 It reads recordings exactly as RECORDING.md documents them, plus the
 optional `events.jsonl` described below, and it **never writes outside
@@ -13,9 +14,19 @@ optional `events.jsonl` described below, and it **never writes outside
 detector retraining and are never touched.
 
 ```powershell
+.\venv\Scripts\python.exe tools/watch_incident.py recordings\20260802-223651 --storyboard
 .\venv\Scripts\python.exe tools/watch_incident.py recordings\20260802-223651 --list
 .\venv\Scripts\python.exe tools/watch_incident.py recordings\20260802-223651 --incident 28
 ```
+
+**Which mode to reach for**: `--storyboard` to observe BEHAVIOUR (the
+default first move on any "how did the run go" / "improve X" question), and
+`--list` + `--incident` to investigate a specific ANOMALY. The worst
+behaviour problems — a toon looping near a crate, or pressing into a fence
+the model calls walkable — fire no anomaly at all: the bot is DRIVING with
+coordinates locked the whole time, so the incident timeline never points at
+them. Telemetry may only say WHERE to look; the conclusion must come from
+the pixels.
 
 ## The three-Read workflow
 
@@ -33,6 +44,11 @@ detector retraining and are never touched.
    answers the question.
 
 That is the budget: one command, one markdown Read, one or two image Reads.
+
+The storyboard workflow is the same shape one level up: `--storyboard`,
+Read `watch\storyboard\run.md`, then every sheet in order. Six to ten
+image Reads covers a whole run, which is cheap enough to do BEFORE forming
+a hypothesis and again AFTER a change ships.
 
 ## Modes
 
@@ -78,7 +94,167 @@ left behind, so an agent never Reads a stale sheet as part of the current
 incident.
 
 Other flags: `--cols` / `--rows` (default 3x4 = 12 cells per sheet),
-`--sheet-width` (default 1280), `--no-annotate` (skip the overlay).
+`--sheet-width` (default 1280), `--no-annotate` (skip the overlay),
+`--map` (add the storyboard's map panel to an incident window's cells).
+
+### `--storyboard`
+
+```powershell
+.\venv\Scripts\python.exe tools/watch_incident.py recordings\20260808-183921-flight --storyboard
+```
+
+The whole run, evenly, to `watch\storyboard\`: `run.md` plus 2x3-cell
+sheets, one cell per `--cell-s` (default 10) seconds of run, capped at
+`--max-sheets` (default 12) sheets. Hitting the cap stretches the spacing
+and SAYS SO — in `run.md` and on stdout — never silently. A ~5 minute run
+is ~6 sheets: read `run.md`, then every sheet in order. That is the whole
+budget of "watching a run".
+
+Each cell is the game frame (left, with the usual belief overlay) beside a
+**map panel** (right) — see "The map panel" below. The frame is what
+HAPPENED; the map is what the bot BELIEVED; a behaviour bug is usually the
+two disagreeing.
+
+`run.md` narrates the run in behavioural order: **Where the run went**
+(contiguous zone visits, each with the world units actually walked during
+THAT visit — teleports and telemetry gaps excluded, so "309 units in 17 s"
+is real walking), the state timeline, coordinate health, an event census,
+and a sheet index with each sheet's time range, zones and states.
+
+Sampling differences from an incident window, both deliberate:
+
+- **Events do not claim cells** (state changes still do). Anchors claim
+  cells in time order, and a hundred coordinate refusals in the first
+  battle would spend half the storyboard on the first minute. Event
+  markers still land on whichever cell is nearest.
+- **Remaining capacity fills farthest-point, not left-to-right**, so
+  coverage stays even around whatever the anchors took and the END of the
+  run is never starved.
+
+## The map panel
+
+The right half of a storyboard cell (opt-in per incident with `--map`,
+off with `--no-map`). Drawn per cell from recorded telemetry plus
+`data/world/<zone>.json`:
+
+- **the extracted walkable region** — fill, boundary, holes — with doors
+  (orange squares), tunnels (cyan circles) and an interior's labelled
+  points in the dashboard's colours. A zone with no extracted world draws
+  the manifest's **hand-graph snapshot** instead, captioned `(hand
+  graph)`; a zone with neither is a captioned empty panel. Nothing here
+  can raise: a map must never lose a cell.
+- **the recorded route and goal** (`route_node_ids` against the graph
+  snapshot; the goal ring clamps to the panel edge when it is off-map).
+- **a trail of the last ~20 s of poses** (`--trail-s`), same zone only,
+  BROKEN across a >20-unit jump or a >3 s gap — a segment drawn across a
+  teleport would be a walk that never happened. A loop is a visible
+  circle in the trail.
+- **the toon** as the dashboard's own dot with a heading arrow. The dot
+  is **hollow** when the pose is not a current report — a LOST tick whose
+  recorded position is the carried last-known value, or a cell centred on
+  a stale pose (up to 10 s old) because this tick read nothing.
+
+Two honesty rules, both from real sheets:
+
+- **The zone is the TOON's, not the leg's** (`current_area` over
+  `graph_name`): the F1 panel reads in the frame of the zone the toon is
+  standing in, and the two diverge whenever a cross-zone leg is loaded.
+  When they differ a `leg: <graph>` caption says so, and the route (which
+  lives in the leg's frame) is not drawn.
+- **`pose off walkable - wrong zone?`** appears when the pose lands
+  nowhere within 30 units of the zone's walkable area. That is what a
+  coordinate-frame mismatch looks like — seen live when a reset left
+  `current_area` unknown and the run kept the leg's stale graph while the
+  toon stood in a playground — and without the caption an empty panel
+  with a floating dot cannot be told from a viewport over bare ground.
+
+The viewport is centred on the pose at a fixed `--map-span` (default 90)
+world units — NOT fitted to the zone, which would render the follower's
+whole +/-20-unit wander envelope at three pixels. A cell with no usable
+pose falls back to fitting the zone. The `10u` scale bar is bottom-right;
+the zone key is the caption, top-left.
+
+`--world-dir` points the region loader somewhere else (tests, A/B of an
+extraction change: render the same recording against two world dirs and
+compare sheets).
+
+## Gap lines — the machine watches between the cells
+
+A storyboard cell every ~10 s cannot show what happened between two cells,
+but the frames between them are already on disk (~1 fps keyframes in
+flight mode) and the telemetry is 30 Hz. So every gap of 4 s or more is
+SCANNED — up to 40 intermediate frames classified, the telemetry summed —
+and the verdict lands as one caption line on the later cell:
+
+```
+>> gap 14s: 134u gross/112u net | 1 state flip | lost 4s | void 2s
+!! gap 10s: scene void 6s | 1u gross/1u net | lost 10s
+```
+
+`>>` is information; `!!` is a FLAG — the machine already thinks you
+should zoom, the cell gets an amber-red border, and run.md's **"Zoom
+these"** section carries a ready-to-run `--around-ms` command per flag.
+That section also carries RUN-LEVEL flags no single gap can see: a FAILED
+stretch, a terminal state still active at the last tick past 60 s ("run
+ends parked: IDLE for 221s" / "run ends in BATTLE — still active at the
+last tick"), and a `battle_start`/`battle_end` imbalance ("a fight never
+closed"). The caption parts:
+
+- **`Nu gross/Mu net`** — world units walked (gross, teleports and gaps
+  excluded) against straight-line displacement. Gross high with net low is
+  churning in place; net far above gross means an unaccounted relocation.
+- **`teleported Nu`** — the largest single-step same-zone jump past the
+  walking filter. Named whenever it happens; what it FLAGS depends on
+  what explains it. An `entry_crossing` event in (or just before — the
+  event fires at the blackout, the pose jumps on the far side) the gap
+  supplies the honest label: verdict `expected` is `crossed as planned`
+  and no flag; a wrong/unknown verdict flags as `crossing: <the event's
+  own sentence>`. No crossing, no RESET, no battle/tunnel state → flag
+  `teleport w/o reset`, the FM-33 shape. On `20260808-183921-flight`
+  these flags independently rediscovered the FM-86 tunnel-retreat
+  crossings.
+- **`moved w/o keys Nu`** — same-zone movement while no key was held:
+  human intervention, or the game moving the toon. Flagged unless a
+  battle/tunnel/RESET explains it. On the FM-86 recording it marks
+  exactly the stretch CLAUDE.md records as "the user walking the toon
+  into the tunnel by hand".
+- **`void Ns` / `black Ns`** — scene classes from the frame scan,
+  calibrated 2026-08-09 over the recorded corpus: `black` is mean
+  brightness under 20; `void` is a Sobel-edge fraction under 0.30 (real
+  tunnel-void frames measure 0.215–0.246 against driving-world frames at
+  0.385+), which catches the camera inside geometry — wedges, tunnel
+  interiors, bare-wall closeups. FLAGGED (`scene void Ns`) when a
+  non-world run holds ≥ 3 s OUTSIDE ±4 s grace windows around transitions
+  the game repaints the screen for (ENTERING TUNNEL, TRANSITION, BATTLE).
+  **A transition into a recovery state grants no grace** — a RESET is the
+  CONSEQUENCE of a bad scene, and letting it excuse the pixels that
+  caused it is how the 20260809-011919 tunnel void first evaded its flag.
+
+Flags point, they never conclude: the zoom is where the judgment happens.
+
+Four more things the reader trials asked for and got:
+
+- **`run.md`'s zone table is titled "Where the run believed it went"**,
+  because it is built from the run's own `graph_name` and can be wrong —
+  one trial run reported "barnacleboulevard for 233.7s" for a toon that
+  stood in Donald's Dock the whole time. The map's `pose off walkable -
+  wrong zone?` caption is the tell (suppressed for 6 s after a genuine
+  zone change or tunnel/transition state, where a stale pose is normal).
+- **A `## Battles` table** (from `battle_start`/`battle_end` events,
+  outcomes untruncated; an unpaired start renders "never ended" — that
+  row IS the finding, not a parse error).
+- **Identical cells collapse**: ≥3 consecutive cells with the same pose,
+  heading, state and keys become one cell captioned `unchanged for 135s
+  (13 cells collapsed)`, and the freed budget is re-spent on the busy
+  stretches — a run that parks for 70% of its length no longer spends
+  half its sheets proving it.
+- **`--frame-at <run_seconds>`** copies the nearest raw frame, untouched,
+  to `watch/frames/` — for reading the F1 bubble, a sign, or a dialog at
+  native resolution. Sheets show THAT something is on screen; the raw
+  frame is what it says. Zoom cells also carry `[run +Ts]` beside their
+  window-relative time, and `summary.md` prints the run's `t0`, so
+  citations stay in one clock. Event text in `run.md`/`summary.md` is
+  never truncated (`--list` still truncates; it is a terminal).
 
 ## What a cell shows
 

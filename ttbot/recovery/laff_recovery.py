@@ -59,11 +59,21 @@ from typing import Any, Callable, Optional
 
 from ttbot.mission.mission_contracts import BaseStateHandler, HandlerResult, TickSnapshot
 
-# Graph keys where laff regenerates on its own: the playgrounds.  Mirrors
-# ``task_missions.PLAYGROUND_GRAPHS`` (itself a mirror of ``book_reset``'s
-# name->key map) rather than importing it, because that module pulls the whole
-# graph stack and this one is deliberately stdlib-only.
-HEALING_GRAPHS: frozenset[str] = frozenset({"ttc", "ttc-old"})
+# Graph keys where laff regenerates on its own: the playgrounds.  DERIVED from
+# the extracted world like every other playground table
+# (docs/CROSS_TOONTOWN.md §2), through ``ttbot.world_index`` -- which is a
+# stdlib-only leaf, so this module stays stdlib-only too; importing
+# ``task_missions`` would pull the whole graph stack in.
+#
+# ``ttc-old`` is a superseded hand graph with no extracted world of its own and
+# is kept by name: a run driving it is still standing in Toontown Central.
+def _healing_graphs() -> frozenset[str]:
+    from ttbot import world_index
+
+    return (world_index.playground_keys() or frozenset({"ttc"})) | {"ttc-old"}
+
+
+HEALING_GRAPHS: frozenset[str] = _healing_graphs()
 
 # How far ABOVE the floor the toon must heal before the run resumes.  Resuming
 # at exactly the floor means the next hit puts it straight back here, so the

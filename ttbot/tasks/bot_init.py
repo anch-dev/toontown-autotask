@@ -178,10 +178,13 @@ def hq_pickup_option(
 ) -> TaskOption:
     """The synthetic "pick up a task from Toon HQ" option.
 
-    Resolves to the Toon HQ door node of ``playground_graph`` so the runner can
-    drive to it with the ordinary DOOR machinery.  When the playground is
-    unknown or has no graphed Toon HQ door the option is still offered, but
-    unresolvable-with-reason so the dashboard can say why it cannot be run.
+    Resolves to the Toon HQ door of ``playground_graph`` so the runner can
+    drive to it with the ordinary DOOR machinery -- the graph node where the
+    hand graph has one, the extracted approach point otherwise, which is what
+    makes this work in the six playgrounds nobody has graphed.  When the
+    playground is unknown or neither source knows a Toon HQ door the option is
+    still offered, but unresolvable-with-reason so the dashboard can say why it
+    cannot be run.
     """
     label = "Pick up a task from Toon HQ"
     if not playground_graph:
@@ -189,11 +192,12 @@ def hq_pickup_option(
             resolvable=False, reason="current playground is unknown or ungraphed"
         )
     else:
-        node = _toon_hq_node(playground_graph, graph_path)
-        if node is None:
+        door = _toon_hq_door(playground_graph, graph_path)
+        if door is None:
             destination = task_resolver.ResolvedDestination(
                 resolvable=False,
-                reason=f"no {TOON_HQ_BUILDING!r} door in graph {playground_graph!r}",
+                reason=f"no {TOON_HQ_BUILDING!r} door known in "
+                       f"{playground_graph!r}",
             )
         else:
             destination = task_resolver.ResolvedDestination(
@@ -204,9 +208,11 @@ def hq_pickup_option(
                 # A playground graph has no street name; show the playground.
                 street_name=playground_name
                 or task_resolver._street_name(playground_graph)
+                or task_resolver.PLAYGROUND_GRAPH_NAMES.get(playground_graph)
                 or playground_graph,
-                door_node=node,
-                building=TOON_HQ_BUILDING,
+                door_node=door.node,
+                door_point=door.point,
+                building=door.name,
             )
     return TaskOption(
         key=HQ_OPTION_KEY,
@@ -223,17 +229,30 @@ def hq_pickup_option(
 
 
 def street_graph_key(street_name: Optional[str], graph_path: Any) -> Optional[str]:
-    """graphs.json key for a street the book named, or None.
+    """The planning key for a street the book named, or None.
 
-    None covers all three "not a graphed street" cases: no sub-location at all,
-    the playground itself ("Playground" is the book's word, never a graph), and
-    a street nobody has graphed yet -- callers then fall back to the playground
-    graph.
+    None covers all three "not a street the bot can plan in" cases: no
+    sub-location at all, the playground itself ("Playground" is the book's word,
+    never a graph), and a street NEITHER source knows -- callers then fall back
+    to the playground graph.
+
+    **Two sources since 2026-08-08, and the second is what makes a cross-hood
+    landing plannable** (docs/CROSS_TOONTOWN.md §3).  A street with an extracted
+    region and no hand graph is driven on the flow field, so it IS a coordinate
+    frame the bot can plan in -- and it is the frame a toon standing on it is
+    actually in.  Without this, a reset landing on Sleet Street answered
+    ``thebrrrgh`` leniently (the playground's frame, 100+ units away: FM-10) and
+    None strictly, when the true answer was available all along.
     """
     if not street_name or street_name == book_reset_playground_word():
         return None
     key = task_resolver.graph_key(street_name)
-    return key if key in _graph_keys(graph_path) else None
+    if key in _graph_keys(graph_path):
+        return key
+    from ttbot import world_index
+
+    place = world_index.zone(key)
+    return key if place is not None and place.kind == "street" else None
 
 
 def location_graph_key(
@@ -309,15 +328,25 @@ def book_reset_playground_word() -> str:
         return "Playground"
 
 
-def _toon_hq_node(graph_key: str, graph_path: Any) -> Any:
-    """Graph node id of the Toon HQ door in ``graph_key`` (or None)."""
-    try:
-        from ttbot.navigation.graph_io import find_building, load_graph
+def _toon_hq_door(graph_key: str, graph_path: Any):
+    """The Toon HQ door of ``graph_key``, hand graph or extracted world.
 
-        graph = load_graph(Path(graph_path), graph_key)
-        return find_building(graph, TOON_HQ_BUILDING)
-    except Exception:
+    Returns a ``task_resolver._DoorCandidate`` or None.  Two sources, because
+    six of the seven playgrounds have no hand graph at all and two of them --
+    Donald's Dock and Minnie's Melodyland -- call the building **"Toon
+    Headquarters"** rather than "Toon HQ" (:data:`task_resolver.
+    TOON_HQ_BUILDINGS`).  The node-bearing candidate wins where there is one,
+    so Toontown Central resolves to the same node it always did.
+    """
+    try:
+        doors = [c for c in task_resolver._door_candidates(
+                     Path(graph_path), graph_key)
+                 if c.name in task_resolver.TOON_HQ_BUILDINGS]
+    except Exception:                        # pragma: no cover - defensive
         return None
+    if not doors:
+        return None
+    return next((c for c in doors if c.node is not None), doors[0])
 
 
 def build_task_options(
