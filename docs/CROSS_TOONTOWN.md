@@ -13,12 +13,19 @@ and driven on the extracted region with **no hand graph at all**, ending inside
 the building it was sent to. The walk BACK failed, and not for a routing
 reason: **the toon fell in Donald's Dock harbour and drowned.**
 
-**That is FIXED offline as of 2026-08-09, and the fix is a lookup rather than a
-threshold: the game NAMES its water** (§8 below). The harbour and every pond
-are cut out of the walkable region, so they are a hole in the mask exactly like
-a wall. `evaluate_field_nav` goes **1 243 → 1 245 of 1 269** and Donald's Dock
-itself **24/32 → 26/32**, with every Toontown Central zone unchanged. **Nobody
-has driven it.**
+**That is FIXED, and the fix is a lookup rather than a threshold: the game
+NAMES its water** (§8 below). The harbour and every pond are cut out of the
+walkable region, so they are a hole in the mask exactly like a wall.
+`evaluate_field_nav` goes **1 243 → 1 245 of 1 269** and Donald's Dock itself
+**24/32 → 26/32**, with every Toontown Central zone unchanged.
+
+**DRIVEN LIVE 2026-08-09 and it held**: over 1 690 Donald's Dock ticks the bot
+never drove into the harbour — every wet tick is in RESET, after a human took
+the controls. The run found and fixed one real regression (a pinched-off shore
+strip the planner could not snap off) and then hit a blocker that is **not
+water at all**: whole buildings come out non-solid, because their only wall
+collision is camera-masked. Barnacle Boulevard loses **19 of 20**. Read §8
+before working this zone.
 
 **Transport is WALKING.** Toontown is one connected walking graph — every hood,
 every Cog HQ entrance and every minigame hub is reachable on foot through
@@ -528,6 +535,72 @@ calibrated on. §6 is downgraded below accordingly — five hoods still unmeasur
 Toon HQ | Donald's Dock / Toon Headquarters"`, resolved off the extracted door
 on the second spelling.
 
+### §8 DRIVEN LIVE, 2026-08-09 — the water held, and it uncovered the real blocker
+
+Two runs from the Donald's Dock playground, both `--record`, both aimed at the
+same VISIT (Punchline Place / Zippy's Zingers) so the first leg is exactly the
+one that drowned. Recordings `20260809-005141` and `20260809-011919`.
+
+**The water cut held. The bot never drove into the harbour.** Over the second
+run's 1 690 Donald's Dock ticks with a real `z`, the median is **3.280** (the
+dock) and every one of the **121** ticks reading `z = -12.308` is in state
+**RESET** — not one while DRIVING, ACQUIRING or recovering. And those 121 are
+not the bot's doing either: the user was watching, took manual control to help
+the toon past an obstacle, and **that** is what put it over the side. So the
+one thing this section set out to prove is proved, and the toon still ended up
+wet — for a reason with nothing to do with the mask.
+
+**Run 1 found a real regression in the cut, now fixed.** The leg failed to plan
+at all: `cannot plan donaldsdock -> the tunnel to barnacleboulevard`. The pose
+was `(32.633, -63.276)`, which is **inside the old region and 1.01 units
+outside the new one** — a strip of shore the 1.2-unit cut had pinched off, that
+a wedge recovery had just pushed the toon onto. The mask called it walkable
+(the 1-unit raster rounds it in), the field called it unreachable, and
+`_plan_leg_field`'s snap was a **no-op**: it asked
+`WalkableRegion.nearest_walkable`, which answers *is this cell walkable* and so
+handed the pose straight back. `plan_leg` then fell through to the graph
+planner, which has no Donald's Dock graph, and the leg failed into a reset.
+
+The fix is `FlowField.nearest_reachable` — the snap asks the FIELD, because
+reachability is the field's own question and a pocket can never satisfy it.
+**Verified live in run 2**: `model nav: snapped (56.459, -86.922) ->
+(57.29, -87.15)` and `model nav: snapped (-97.61, -77.96) -> (-94.71, -74.15)`,
+each followed by a route — the second leaving the toon **11 units from the
+tunnel** where run 1 could not plan at all. `NearestReachableTests` covers it.
+
+**THE REMAINING BLOCKER IS NOT WATER — IT IS THAT WHOLE BUILDINGS ARE NOT
+SOLID.** The user watched the toon wiggle left and right in front of an
+obstacle near the Pet Shop that the region does not know about: at the stall
+point the region reports **5.0 units of clearance and zero obstacles within
+12**. The cause is the camera-baffle rule (2026-08-08): TTR sets the camera bit
+beside the wall bit, `build_region` passes `camera_walls=False`, and in
+Donald's Dock **`toon_landmark_DD_pet_shop`'s entire collision is 11 wall
+polygons, every one camera-masked**, so the building is dropped whole. Counted
+per zone — landmarks whose walls are ALL camera-masked, i.e. buildings that
+come out non-solid:
+
+| zone | landmarks with walls | dropped whole |
+|---|---|---|
+| sillystreet | 42 | **0** |
+| ttc | 8 | **6** (Toon Hall, Library, Bank, School House, Gag Shop, Pet Shop) |
+| donaldsdock | 4 | **2** (Gag Shop, Pet Shop) |
+| **barnacleboulevard** | 20 | **19** |
+
+`validate_world`'s own solid-building probe already says so and nobody had read
+it: Donald's Dock's *Clothing Shop, Gag Shop and Pet Shop are walkable **12
+units inside the building***. The rule was measured on Toontown Central's
+STREETS, where it is right 42 times out of 42; it was never measured on a
+playground or on another hood. `donalds_dock_wall_collisions` — the harbour's
+own retaining wall, z -14.3..7.7 — is camera-masked too, which is plausibly why
+a toon could walk over the side in the first place.
+
+**Do not just flip the flag.** CLAUDE.md's paragraph is measured in the other
+direction: camera-masked wall polygons enclose 221 recorded poses in Toontown
+Central, and keeping them fenced off Toon Hall's porch. Both are true, so the
+mask alone cannot decide it and the next person needs a discriminator plus the
+221 poses re-examined. That is the next piece of work in this zone, and it is
+bigger than water.
+
 ### Two more findings, neither of them this change's
 
 * **A wedge in the Toontown Central playground beat `unstick_recovery` to it.**
@@ -546,21 +619,22 @@ on the second spelling.
 
 ### What the next live run should do
 
-1. **The walk home, the leg that drowned** — Donald's Dock → the Barnacle
-   Boulevard tunnel → Toontown Central. That is the direct test of §8 and the
-   thing to watch is the toon's own z on the F1 panel: **it must never read
-   below -1** in that playground. `--record`, so a second failure is a
-   filmstrip rather than an argument.
-2. **Goofy Speedway -> Toontown Central on foot**, FM-66's escape, now one leg
+1. **The camera-masked buildings**, §8's table. Nothing else in Donald's Dock
+   or Barnacle Boulevard can be trusted until a building is solid again: the
+   toon walks into shopfronts the region calls open ground, and 19 of Barnacle
+   Boulevard's 20 landmarks are affected. It needs a discriminator better than
+   the mask, and CLAUDE.md's 221 recorded poses re-examined before the rule
+   moves.
+2. **Finish the walk home** once that is fixed — Donald's Dock → Barnacle
+   Boulevard → Punchline Place. Run 2 reached 11 units from the first tunnel
+   and has never crossed it southbound.
+3. **Goofy Speedway -> Toontown Central on foot**, FM-66's escape, now one leg
    and still undriven.
-3. **A location box in the remaining five hoods**, for §6.
-4. **A VISIT to a Donald's Dock building** past the doormat: the outward run
-   stopped there correctly, and nothing beyond it is tested in a hood the hand
-   graphs have never seen.
+4. **A location box in the remaining five hoods**, for §6.
 5. **Watch a pond on a Toontown Central street go past.** The three most-driven
    streets in the bot all had their pond cut this change (~1,200 sq units
-   each), and while `evaluate_field_nav` is 100% on all three, no live tick has
-   been driven against the new mask anywhere.
+   each), and while `evaluate_field_nav` is 100% on all three, the only live
+   ticks against the new mask so far are Donald's Dock's.
 
 ---
 

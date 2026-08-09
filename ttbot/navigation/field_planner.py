@@ -231,6 +231,52 @@ class FlowField:
     def reachable(self, point) -> bool:
         return math.isfinite(self.cost_at(point))
 
+    def nearest_reachable(self, point, max_radius: float = 30.0):
+        """The closest cell this field can actually route FROM, or None.
+
+        ``WalkableRegion.nearest_walkable`` answers a different question --
+        *is this cell walkable* -- and the two come apart exactly where it
+        matters.  For a pose in a walkable POCKET the goal cannot be reached
+        from, that method is a NO-OP: the point is walkable, so it hands the
+        point straight back, and the caller is left with nowhere to go but
+        refuse the leg.
+
+        Live 2026-08-09, and it cost a run: a wedge recovery left the toon on
+        a one-cell strip of Donald's Dock shore that the water cut had pinched
+        off.  The mask said walkable, the field said unreachable, the snap
+        returned the pose unchanged, and ``plan_leg`` fell back to a graph
+        planner that has no Donald's Dock graph -- so the leg failed, and the
+        reset chain spent forty seconds on ground the toon could have stepped
+        off.  Reachability is the field's own question, so the field answers
+        it, and it is answered against ``self.field`` rather than the mask so
+        a pocket can never satisfy it.
+        """
+        if self.reachable(point):
+            return point
+        row, col = self.to_cell(point)
+        steps = int(math.ceil(max_radius / self.cell))
+        for radius in range(1, steps + 1):
+            best, best_d2 = None, None
+            for dr in range(-radius, radius + 1):
+                edge = abs(dr) == radius
+                cols = (range(-radius, radius + 1) if edge
+                        else (-radius, radius))
+                for dc in cols:
+                    r, c = row + dr, col + dc
+                    if not self._in_bounds(r, c):
+                        continue
+                    if not math.isfinite(float(self.field[r, c])):
+                        continue
+                    world = self.to_world(r, c)
+                    d2 = (world[0] - point[0]) ** 2 + (world[1] - point[1]) ** 2
+                    if best_d2 is None or d2 < best_d2:
+                        best, best_d2 = world, d2
+            # Ring by ring, so the first ring with anything in it wins: the
+            # rings are square, so a nearer cell can never sit in a later one.
+            if best is not None:
+                return best
+        return None
+
     def remaining(self, point) -> float:
         """Geometric length of the cheapest route from here to the goal."""
         row, col = self.to_cell(point)

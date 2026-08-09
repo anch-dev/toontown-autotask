@@ -21,6 +21,56 @@ def open_region(size=120.0, cell=1.0):
     return WalkableRegion(key="open", polygons=[poly], bounds=[0, 0, size, size], cell=cell)
 
 
+def pocket_region(cell=1.0):
+    """A main body and a separate island, both walkable, no way between.
+
+    The shape the water cut leaves at a shore, and the shape a pocketed door
+    has always had: ``contains`` is True on the island and no route exists.
+    """
+    main = {"exterior": [[0, 0], [60, 0], [60, 60], [0, 60]], "holes": []}
+    island = {"exterior": [[70, 20], [90, 20], [90, 40], [70, 40]], "holes": []}
+    return WalkableRegion(key="pocket", polygons=[main, island],
+                          bounds=[0, 0, 100, 60], cell=cell)
+
+
+class NearestReachableTests(unittest.TestCase):
+    """The snap must ask the FIELD, not the mask -- see FlowField.
+
+    Live 2026-08-09: a wedge recovery left the toon on a pinched-off strip of
+    Donald's Dock shore, ``nearest_walkable`` handed the pose back unchanged
+    because it WAS walkable, and the leg was refused into a reset.
+    """
+
+    def test_a_reachable_pose_is_returned_unchanged(self):
+        field = FlowField(open_region(), (60.0, 60.0))
+        self.assertEqual(field.nearest_reachable((30.0, 30.0)), (30.0, 30.0))
+
+    def test_the_mask_says_walkable_and_the_field_says_no(self):
+        region = pocket_region()
+        field = FlowField(region, (10.0, 10.0))
+        stranded = (80.0, 30.0)
+        # Exactly the trap: walkable, and no route to the goal from it.
+        self.assertTrue(region.contains(stranded))
+        self.assertFalse(field.reachable(stranded))
+        self.assertEqual(region.nearest_walkable(stranded), stranded)
+
+    def test_it_snaps_off_the_island_onto_the_main_body(self):
+        region = pocket_region()
+        field = FlowField(region, (10.0, 10.0))
+        snapped = field.nearest_reachable((70.0, 30.0), max_radius=30.0)
+        self.assertIsNotNone(snapped)
+        self.assertTrue(field.reachable(snapped))
+        # Off the island (which starts at x=70) and onto the body, whose last
+        # cell CENTRE is 60.5 -- the half-cell is the raster, not a miss.
+        self.assertLess(snapped[0], 65.0)
+
+    def test_it_gives_up_rather_than_teleporting_across_the_zone(self):
+        region = pocket_region()
+        field = FlowField(region, (10.0, 10.0))
+        # The island's far side is more than the radius from anything routable.
+        self.assertIsNone(field.nearest_reachable((90.0, 30.0), max_radius=5.0))
+
+
 class FieldTests(unittest.TestCase):
     def test_cost_falls_toward_the_goal(self):
         region = open_region()

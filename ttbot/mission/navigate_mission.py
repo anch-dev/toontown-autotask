@@ -1019,11 +1019,22 @@ def _plan_leg_field(nav, leg, leg_index, drive, controller, region, log) -> bool
     if not follower.field.reachable(drive.position):
         # The pose is off the field: outside the region, or in a pocket the
         # goal cannot be reached from.  Unlike the graph planner this is not a
-        # refusal -- ``nearest_walkable`` recovers an OCR wobble or a wedge
-        # against geometry, which is the RECOVER_LOCALIZATION trip the field
-        # is meant to make unnecessary.
-        snapped = region.nearest_walkable(drive.position, max_radius=30.0)
-        if snapped is None or not follower.field.reachable(snapped):
+        # refusal -- snapping recovers an OCR wobble or a wedge against
+        # geometry, which is the RECOVER_LOCALIZATION trip the field is meant
+        # to make unnecessary.
+        #
+        # **The snap asks the FIELD, not the mask** (2026-08-09).  It used to
+        # call ``region.nearest_walkable``, which answers "is this cell
+        # walkable" -- and for the one case that reaches here, a pose in a
+        # walkable POCKET, that is a NO-OP: the pose is walkable, so it comes
+        # straight back, it is still unreachable, and the leg is refused.
+        # Live, a wedge recovery left the toon on a one-cell strip of Donald's
+        # Dock shore the water cut had pinched off; ``plan_leg`` then fell
+        # through to a graph planner that has no Donald's Dock graph, so an
+        # ungraphed zone turned one step of walking into a failed mission and
+        # a forty-second reset chain.
+        snapped = follower.field.nearest_reachable(drive.position, max_radius=30.0)
+        if snapped is None:
             log(f"model nav: {drive.position} is not on the field for "
                 f"{leg.graph_name}")
             return False
