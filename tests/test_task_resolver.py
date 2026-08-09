@@ -369,6 +369,73 @@ class TestHomingSpec(unittest.TestCase):
                 self.assertIn(name, COG_NAMES)
 
 
+class ThePlaygroundIsAPinNotAHint(unittest.TestCase):
+    """A card naming a playground must resolve THAT playground's building.
+
+    Against the LIVE extraction, not the fixture slice, because the whole
+    failure is that the seven real playgrounds ship the same building names: a
+    Pet Shop, a Gag Shop and a Clothing Shop exist in every one at fuzzy 100,
+    so a slice with one playground in it can neither reproduce the bug nor
+    prove the fix.
+
+    Live 2026-08-09, four Donald's Dock runs.  A card for a building in a
+    playground puts the bare word "Playground" in its STREET slot and the
+    playground's name on the line below, so it pins ``location.playground``
+    and no street -- and ``_resolve_visit`` searched every zone it knew and
+    broke ties toward a GRAPHED one, which is Toontown Central.  Donald's
+    Dock's Pet Shop resolved to Toontown Central's door at (-117.54, 68.43).
+    """
+
+    def _visit(self, building: str, playground: str):
+        return tres.resolve(
+            Task(kind="VISIT",
+                 location=Location(building=building, playground=playground)))
+
+    def test_donalds_dock_pet_shop_is_not_toontown_centrals(self):
+        dest = self._visit("Pet Shop", "Donald's Dock")
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.street, "donaldsdock")
+
+    def test_every_playground_resolves_its_own_shared_buildings(self):
+        # The buildings sharing a name across playgrounds are exactly the ones
+        # the unpinned search could not tell apart.
+        for key, display in tres.PLAYGROUND_GRAPH_NAMES.items():
+            for building in ("Pet Shop", "Gag Shop", "Clothing Shop"):
+                dest = self._visit(building, display)
+                if not dest.resolvable:
+                    continue  # not every hub ships all three
+                self.assertEqual(
+                    dest.street, key,
+                    f"{building} in {display!r} resolved to {dest.street!r}")
+
+    def test_a_building_the_named_playground_lacks_is_REFUSED(self):
+        # Not silently answered from another hood, which is the bug.
+        dest = self._visit("Toontown Library", "Donald's Dock")
+        self.assertFalse(dest.resolvable)
+
+    def test_an_unknown_playground_does_not_search_everything_instead(self):
+        dest = self._visit("Pet Shop", "Nowhere Gardens")
+        self.assertFalse(dest.resolvable)
+        self.assertIn("Nowhere Gardens", dest.reason)
+
+    def test_a_street_pinned_card_is_untouched(self):
+        # The street branch runs first and must keep answering exactly as it
+        # did -- the path every graphed VISIT has always taken.
+        dest = tres.resolve(
+            Task(kind="VISIT",
+                 location=Location(building="Cast Iron Kites",
+                                   street="Loopy Lane",
+                                   playground="Toontown Central")))
+        self.assertTrue(dest.resolvable, dest.reason)
+        self.assertEqual(dest.street, "loopylane")
+
+    def test_the_key_lookup_tolerates_hand_typed_capitals(self):
+        self.assertEqual(tres._playground_key("donald's dock"), "donaldsdock")
+        self.assertEqual(tres._playground_key("Donald's Dock"), "donaldsdock")
+        self.assertIsNone(tres._playground_key(""))
+        self.assertIsNone(tres._playground_key(None))
+
+
 if __name__ == "__main__":
     unittest.main()
 

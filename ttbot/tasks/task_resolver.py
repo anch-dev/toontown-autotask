@@ -731,10 +731,25 @@ def _resolve_visit(task: "Task", graphs_path: Path,
         return _unresolvable(
             NONE, f"{task.kind or 'VISIT'} task has no building name to match")
 
-    # Candidate zones to search: the pinned street, else everything this repo
-    # knows the doors of -- graphed or extracted.  A playground key is in that
-    # set, which is what lets a card naming the Toontown Library resolve at all:
-    # such a card pins ``location.playground``, never a street.
+    # Candidate zones to search: the pinned street, else the pinned PLAYGROUND,
+    # else everything this repo knows the doors of -- graphed or extracted.
+    #
+    # THE PLAYGROUND PIN IS LOAD-BEARING AND WAS MISSING (2026-08-09).  A card
+    # for a building in a playground puts the bare word "Playground" in its
+    # STREET slot and the playground's own name on the line below, so it pins
+    # ``location.playground`` and never a street -- which this function knew
+    # (the comment said so) and did not read.  The unpinned branch then scored
+    # the building against EVERY zone and broke ties toward a graphed one, and
+    # a Pet Shop, a Gag Shop and a Clothing Shop exist in all seven
+    # playgrounds at fuzzy 100.  Measured: ``VISIT Pet Shop / Donald's Dock``
+    # resolved to **Toontown Central**'s door at (-117.54, 68.43), as did the
+    # Gag Shop; only "Toon Headquarters" escaped, and only because Toontown
+    # Central spells its own "Toon HQ".  The whole of Donald's Dock's
+    # playground was therefore unreachable by name.
+    #
+    # Strict, exactly as ``street`` is: a card that names a playground and a
+    # building not in it is a card that did not read, and refusing says so
+    # where the wide search silently drives to another hood.
     if street:
         key = graph_key(street)
         if key not in known:
@@ -743,6 +758,15 @@ def _resolve_visit(task: "Task", graphs_path: Path,
                 street=key, street_name=street,
                 reason=f"street '{street}' is not graphed yet")
         search = [(street, key)]
+    elif task.location.playground:
+        pinned = task.location.playground
+        key = _playground_key(pinned)
+        if key is None or key not in known:
+            return ResolvedDestination(
+                resolvable=False, target_kind=DOOR, playground=pinned,
+                street=key, street_name=pinned,
+                reason=f"playground '{pinned}' has no extracted world yet")
+        search = [(pinned, key)]
     else:
         search = [(_zone_display_name(k), k) for k in sorted(known)]
 
@@ -1117,6 +1141,33 @@ def _street_name(key: str) -> str | None:
     for s in vocab.ALL_STREETS:
         if graph_key(s) == key:
             return s
+    return None
+
+
+def _playground_key(name: str | None) -> str | None:
+    """Zone key for a playground's own NAME, the inverse of
+    :data:`PLAYGROUND_GRAPH_NAMES`.
+
+    The names are the extraction's, which ``extract_world`` writes as the
+    ``task_vocab`` spelling verbatim -- so read the other way this table IS the
+    book's name-to-key map, and an exact hit is the normal case.  The
+    casefolded compare is only for the apostrophe-and-capital noise a hand
+    written scenario file carries ("donald's dock"); nothing OCR produces
+    reaches here, because the location box is matched against a closed
+    vocabulary long before this.
+    """
+    if not name:
+        return None
+    wanted = name.strip()
+    if not wanted:
+        return None
+    for key, display in PLAYGROUND_GRAPH_NAMES.items():
+        if display == wanted:
+            return key
+    folded = wanted.casefold()
+    for key, display in PLAYGROUND_GRAPH_NAMES.items():
+        if display.casefold() == folded:
+            return key
     return None
 
 
