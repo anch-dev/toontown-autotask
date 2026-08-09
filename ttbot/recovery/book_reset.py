@@ -1584,6 +1584,17 @@ class BookResetMachine:
     anyway, so a detector that is wrong somewhere unforeseen degrades to the
     old behaviour rather than to a refusal.
 
+    **PAST THE GO HOME CLICK THIS MACHINE IS COMMITTED**, and the detour is
+    where that stops being obvious: the toon is between two zones, the corner
+    serves no book precisely BECAUSE the reset is working, and the handler may
+    have rebuilt the machine around the journey (its estate retry).  So
+    ``_went_home`` is seeded from the constructor and counts against
+    ``untouched``, which is what keeps a rebuilt machine from handing the tick
+    back mid-teleport; the indefinite hold that replaces the hand-back is
+    bounded by ``ESTATE_BUDGET_S``, because at the estate there is nothing to
+    hand back TO and nothing else counting the seconds.  See
+    ``GO_HOME_BLACKOUT_S`` for the 60 ms that started all of it.
+
     **Unless the caller vouched the toon was already relocated**
     (``allow_in_place``): a battle RUN drops the toon in the playground the
     reset is trying to reach, so the Go Home -> estate -> Back to Playground
@@ -1622,10 +1633,50 @@ class BookResetMachine:
     # started and wrong for a read that is only confirming one.
     LANDING_BUDGET_S = 30.0
 
+    # How long the Go Home CLICK may take to produce its teleport blackout.
+    #
+    # MEASURED, and the old value was a CLICK-SETTLING budget spent on a ZONE
+    # TELEPORT.  Over the three Go Home detours on disk -- three separate live
+    # runs of 2026-08-09 (``recordings/20260809-114724-flight``,
+    # ``-120901-flight``, ``-121616-flight``) -- the blackout arrives
+    # **5.67 / 5.70 / 5.69 s** after the LAST frame of the map page, i.e. after
+    # the tick that read the page and before the tick that clicked the button.
+    # Against ``step_timeout`` 6.0 that is a margin of at most 0.3 s on a loop
+    # whose own perf line reports a worst tick of 466 ms, so which side of the
+    # deadline the blackout lands on is a COIN FLIP -- which is exactly what
+    # "sometimes the detour works and often it does not" looked like from
+    # outside.  Losing the flip finished the machine with "already in a
+    # playground and Go Home did not teleport" while the toon was mid-teleport;
+    # see the estate guards below for what that then cost.
+    #
+    # 20 s is 3.5x the measured wait and still well under the
+    # ``zone_load_timeout`` the module already spends on the load that FOLLOWS
+    # this blackout.  What the extra patience costs is a Go Home click that
+    # genuinely missed, which is bounded by this same deadline and handled by
+    # the estate retry either way.
+    GO_HOME_BLACKOUT_S = 20.0
+
+    # How long the corner may refuse to serve the book AT THE ESTATE before the
+    # machine gives up on it.  The pre-Go-Home hold is deliberately indefinite
+    # (FM-58 hands that tick back instead), but once Go Home has been clicked
+    # there is nothing to hand back TO: the toon is at its estate, no mission
+    # leg plans there, and a hold emits no deferral, so ``DeferralWatch`` --
+    # the run's other end-of-patience clock -- never sees it.  Without a bound
+    # here a corner that never comes back is a run that never ends.
+    #
+    # 60 s against a measured 2.06 s from the teleport blackout to the corner
+    # serving the book again on the estate side (``20260809-114724-flight``:
+    # black at t=114779.67, ``corner_serves_book`` True at 114781.73).  The
+    # whole detour is therefore bounded by
+    # ``(MAX_ESTATE_RETRIES + 1) x ESTATE_BUDGET_S`` before the handler
+    # escalates and the runner goes to FAILED.
+    ESTATE_BUDGET_S = 60.0
+
     def __init__(self, actions: "BookResetActions", *, time_fn=None,
                  allow_in_place: bool = False,
                  force_go_home: bool = False,
                  verify_landing: bool = True,
+                 at_estate: bool = False,
                  read_only: bool = False) -> None:
         self.a = actions
         self.allow_in_place = allow_in_place
@@ -1667,7 +1718,17 @@ class BookResetMachine:
         self._corner_log_at: float = 0.0
         # Journey-level (survive _reset_stage): the Go Home detour is one-shot,
         # and whether the button was drawn is the useful half of a failure.
-        self._went_home = False
+        #
+        # ``at_estate`` SEEDS it, which is what makes a machine REBUILT
+        # mid-detour honest about the game it inherits.  A caller that already
+        # clicked Go Home (BookResetHandler's estate retry) is handing over a
+        # toon at its estate, not a fresh screen: seeding this keeps the machine
+        # out of ``untouched`` -- so its corner guard HOLDS instead of handing
+        # the tick back mid-teleport -- keeps READ from taking the one-shot
+        # detour a second time, and makes every failure it can report carry
+        # ``at_estate``, which is the only thing that says where the toon
+        # actually is.
+        self._went_home = bool(at_estate)
         self._saw_back_button = True
         # The landing pass is running (OPEN/MAP_TAB/READ are being re-run over
         # the DESTINATION, not the origin), and when it must give up.
@@ -1685,15 +1746,29 @@ class BookResetMachine:
         """True while the machine has changed nothing about the game.
 
         The precondition for DEFER (HandlerResult.DEFER): still at OPEN, the
-        book never opened, and not even a corner click issued and awaiting
-        confirmation.  Once any of those is false the reset owns screen state
-        -- most sharply an OPEN book covering the F1 panel -- and handing the
-        tick back would drive the toon blind.
+        book never opened, not even a corner click issued and awaiting
+        confirmation, and no Go Home behind us.  Once any of those is false the
+        reset owns screen state -- most sharply an OPEN book covering the F1
+        panel, or a teleport it started and the runner cannot see -- and handing
+        the tick back would drive the toon blind.
+
+        **THE GO HOME CLAUSE IS ABOUT A MACHINE THAT IS NOT THE ORIGINAL ONE.**
+        A machine reaches its second OPEN pass with ``book_opened`` already
+        True, so the first three clauses covered it for as long as the detour
+        ran in ONE machine.  It does not: ``BookResetHandler``'s estate retry
+        REBUILDS the machine, and a rebuilt one has ``book_opened`` False and
+        ``_attempts`` 0 -- untouched by its own reckoning, on a screen the
+        episode has already teleported.  That is what put a live run back into
+        DRIVING 60 ms before the Go Home blackout landed (2026-08-09; see
+        GO_HOME_BLACKOUT_S for the 60 ms).  ``_went_home`` is seeded from the
+        constructor for exactly this, so the question is asked of the JOURNEY
+        rather than of the object.
         """
         return (
             self._stage == self.OPEN
             and not self.book_opened
             and self._attempts == 0
+            and not self._went_home
         )
 
     # -- stage helpers -----------------------------------------------------
@@ -1735,6 +1810,21 @@ class BookResetMachine:
             self._landing_pass
             and self._landing_deadline is not None
             and now >= self._landing_deadline
+        )
+
+    def _estate_hold_expired(self, now: float) -> bool:
+        """Has the corner refused the book AT THE ESTATE for too long?
+
+        Clocked off ``_options_since``, which is the current UNBROKEN hold (it
+        is cleared the moment the corner serves again), so a client that
+        flickers the icon is a client that is alive and gets the patience back.
+        Only after Go Home, where the hold is indefinite and nothing else is
+        counting -- see ESTATE_BUDGET_S.
+        """
+        return (
+            self._went_home
+            and self._options_since is not None
+            and now - self._options_since >= self.ESTATE_BUDGET_S
         )
 
     def _click_until_step(self, frac, label, predicate, now) -> str:
@@ -1816,15 +1906,31 @@ class BookResetMachine:
                         # detectors and cannot enter BATTLE.
                         return self._finish_landing(
                             "the book icon never came back after the teleport")
-                    if self._attempts == 0 and not self.book_opened:
-                        # Nothing clicked, nothing opened: safe to hand back.
+                    if self._estate_hold_expired(now):
+                        # AT THE ESTATE the hold below is not indefinite, and
+                        # it is the one place a bound is load-bearing: there is
+                        # nothing to hand the tick back to, and a hold emits no
+                        # deferral, so the run's other patience clock never sees
+                        # it.  Failing here is what lets the handler retry the
+                        # reset from the estate and, once that is spent,
+                        # escalate with the toon's real whereabouts attached
+                        # (``_finish`` stamps ``at_estate``).
+                        return self._finish(BookResetResult(
+                            False, False, self.book_opened, self.location,
+                            "the book icon never came back at the estate "
+                            f"({self.ESTATE_BUDGET_S:.0f}s)"))
+                    if self.untouched:
+                        # Nothing clicked, nothing opened, nowhere teleported:
+                        # safe to hand back.
                         return self.DEFER
                     # The machine has already touched the game -- a corner
                     # click awaiting confirmation, or the second OPEN pass
                     # after the Go Home detour teleported the toon to the
-                    # estate.  There is no earlier state to hand back TO, so
-                    # this keeps the old indefinite hold, logged every ~30 s
-                    # so it never reads as a hang.
+                    # estate (whether that pass runs in THIS machine or in one
+                    # the handler rebuilt around the same journey -- see
+                    # ``untouched``).  There is no earlier state to hand back
+                    # TO, so this keeps the old indefinite hold, logged every
+                    # ~30 s so it never reads as a hang.
                     if now - self._corner_log_at >= 30.0:
                         self._corner_log_at = now
                         self.a.log("still waiting for the book icon "
@@ -2027,7 +2133,10 @@ class BookResetMachine:
                 self.a._click(GO_HOME_FRAC, "Go Home")
                 self._clicked_home = True
                 self._went_home = True
-                self._deadline = now + self.a.step_timeout
+                # A ZONE TELEPORT, not a click settling: GO_HOME_BLACKOUT_S,
+                # measured, where this used to spend ``step_timeout`` and lose
+                # the race by 60 ms.
+                self._deadline = now + self.GO_HOME_BLACKOUT_S
                 if self.a.dry_run:
                     # No live blackout to observe -> assume the teleport
                     # started and the estate is up; re-run the book flow.
@@ -2042,7 +2151,8 @@ class BookResetMachine:
             if now >= (self._deadline or now):
                 return self._finish(BookResetResult(
                     False, False, True, self.location,
-                    "already in a playground and Go Home did not teleport"))
+                    "already in a playground and Go Home did not teleport "
+                    f"within {self.GO_HOME_BLACKOUT_S:.0f}s"))
             return self.BUSY
 
         if self._stage == self.HOME_LOAD:
@@ -2189,6 +2299,14 @@ class BookResetHandler(BaseStateHandler):
         self.last_result: Optional[BookResetResult] = None
         self._battle_hold = False
         self._estate_retries = 0
+        # THIS EPISODE has clicked Go Home, whatever became of the machine that
+        # did it.  Episode-level because the machine is not: the estate retry
+        # drops it (``_machine = None``) and the next tick builds a fresh one,
+        # and for the tick in between ``_book_untouched`` would otherwise
+        # answer "nothing has happened" about a toon the reset has teleported
+        # to its estate -- which is a licence for the battle branch and the
+        # cause-has-cleared branch to abandon it there.
+        self._went_home = False
         # Why this reset is running (``MissionRunner.reset_context``), captured
         # at entry.  Read by the cause-has-cleared check in ``step``.
         self._context = ""
@@ -2202,6 +2320,7 @@ class BookResetHandler(BaseStateHandler):
         self.last_result = None
         self._battle_hold = False
         self._estate_retries = 0
+        self._went_home = False
         # Decided at ENTRY, not per step: the context describes why THIS reset
         # started and must not drift if some later anomaly restamps it while
         # the machine is mid-flight.
@@ -2228,10 +2347,32 @@ class BookResetHandler(BaseStateHandler):
                      "in place")
 
     def _available_graph_names(self) -> Optional[set]:
-        """The set of graphs.json keys, or None if it cannot be determined.
+        """Zones the run can plan in, or None if that cannot be determined.
 
         None means "don't filter" (assume the mapped graph exists); a set
         enables the ungraphed-playground guard.
+
+        **TWO SOURCES, AND ASKING ONLY graphs.json UNDID THE WHOLE CROSS-HOOD
+        FEATURE** (2026-08-09, live).  A zone with an extracted region and no
+        hand graph is drivable -- ``NavigationResources.ensure_graph`` records
+        the absence, ``graph_for`` hands back an empty ``nx.Graph`` and the leg
+        runs on the flow field -- which is exactly what
+        ``street_graph_key`` and ``task_resolver`` already take both sources
+        for.  This guard did not, so the six ungraphed playgrounds were still
+        "no graph for this playground" the moment a reset landed in one.
+
+        Measured live in Donald's Dock (``runs/supervised/bot-20260809-124720``):
+        INIT read the book, resolved ``donaldsdock``, listed three routable
+        VISITs and DROVE the first one across the playground and through the
+        Pet Shop door.  The visit then stuck indoors (that interior is not
+        extracted), the reset teleported home correctly and read its own
+        landing correctly -- ``landed in Donald's Dock / Playground`` -- and
+        this line threw it away: ``parking in IDLE, no graph swap (playground
+        graph 'donaldsdock' is not in graphs.json)``.  ``CurrentArea`` went to
+        None, START refused with "the toon is in no graphed area", the loop
+        spent both FM-66 escape teleports trying to leave a hood it was
+        perfectly able to work in, and ``--auto`` stood the run down.  Nothing
+        else in the run was wrong.
         """
         src = self._available_graphs
         if callable(src):
@@ -2241,14 +2382,20 @@ class BookResetHandler(BaseStateHandler):
                 return None
         if src is not None:
             return set(src)
+        keys: set = set()
         if self.graph_path is not None:
             try:
                 import json
                 from pathlib import Path
-                return set(json.loads(Path(self.graph_path).read_text()))
+                keys |= set(json.loads(Path(self.graph_path).read_text()))
             except (OSError, ValueError):
                 return None
-        return None
+        try:
+            from ttbot import world_index
+            keys |= set(world_index.zones())
+        except Exception:                         # pragma: no cover - defensive
+            pass
+        return keys or None
 
     def _resolve_playground_graph(
         self, location: Optional[LocationReading], observed: bool = False
@@ -2308,11 +2455,15 @@ class BookResetHandler(BaseStateHandler):
         """True while this reset has changed nothing about the game.
 
         No machine yet means no tick has run, which is the most untouched a
-        reset can be.  A machine that cannot answer (a test double) counts as
-        TOUCHED: every caller uses this to decide whether the reset may be
-        abandoned, and abandoning one that has already clicked something is the
-        expensive mistake.
+        reset can be -- UNLESS this episode has already been to the estate, in
+        which case there is no machine because this handler just dropped the one
+        that clicked Go Home, and the game is mid-teleport.  A machine that
+        cannot answer (a test double) counts as TOUCHED: every caller uses this
+        to decide whether the reset may be abandoned, and abandoning one that
+        has already clicked something is the expensive mistake.
         """
+        if self._went_home:
+            return False
         return self._machine is None or bool(
             getattr(self._machine, "untouched", False))
 
@@ -2474,6 +2625,12 @@ class BookResetHandler(BaseStateHandler):
                 self._machine = BookResetMachine(
                     self.actions, allow_in_place=self._allow_in_place,
                     force_go_home=self._force_go_home,
+                    # A retry from the estate is a NEW machine on an OLD
+                    # screen.  Told nothing, it would call itself untouched,
+                    # hand the tick back off its corner guard and take the
+                    # detour again from a zone that has no playground to go
+                    # back to.
+                    at_estate=self._went_home,
                 )
             status = self._machine.advance()
         except Exception as exc:                  # pragma: no cover - safety
@@ -2481,6 +2638,16 @@ class BookResetHandler(BaseStateHandler):
             self.log(f"book reset raised: {exc!r}")
             return HandlerResult.escalate(f"book reset error: {exc!r}")
         if status == BookResetMachine.DEFER:
+            if not self._book_untouched():
+                # A MACHINE may be untouched while the EPISODE is not, and a
+                # deferral here is what killed four live runs: the toon was
+                # mid-Go-Home-teleport, the runner took the tick back to
+                # DRIVING, consumed the estate blackout as the door leg's
+                # arrival and drove a Donald's Dock plan on the estate for the
+                # rest of the run.  The machine's own guard covers this now
+                # (``untouched`` asks the journey), so this is the belt to that
+                # brace and the answer for a machine that cannot answer at all.
+                return HandlerResult.busy(release_keys=True)
             # The corner will not serve the book and nothing has been clicked.
             # Drop the machine so the next entry starts clean -- it holds no
             # progress worth keeping, and its corner clock would otherwise
@@ -2548,6 +2715,10 @@ class BookResetHandler(BaseStateHandler):
             # mission layer. Bounded, because a reset that cannot leave the
             # estate must still end as an escalation and not a hang.
             self._estate_retries += 1
+            # BEFORE the machine is dropped, and it must outlive it: the next
+            # tick has no machine to ask, and the tick after that has a fresh
+            # one that would call itself untouched.
+            self._went_home = True
             if self._estate_retries <= self.MAX_ESTATE_RETRIES:
                 self.log(
                     f"reset: the toon is at its ESTATE and did not get out "

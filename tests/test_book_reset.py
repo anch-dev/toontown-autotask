@@ -2135,3 +2135,241 @@ class TestHandlerPrefersTheLanding(unittest.TestCase):
         self.assertEqual(result.status, HandlerResult.DONE)
         self.assertIsNone(result.reset_graph)
         self.assertIn("Donald's Dock", result.reset_area)
+
+
+# --------------------------------------------------------------------------
+# The Go Home detour must survive its own teleport (live 2026-08-09)
+# --------------------------------------------------------------------------
+
+class _NoCornerGame(FakeGame):
+    """A playground Go Home whose teleport blackout arrives LATE.
+
+    Two things ``FakeGame`` gets wrong for this bug, and the bug needed both.
+    It blacks out on the CLICK, where the live game takes 5.67 / 5.70 / 5.69 s
+    to start the fade (three separate runs of 2026-08-09); and its closed-book
+    frame always draws the corner icon, where a client mid-teleport draws no
+    icon at all -- which is what ``corner_serves_book`` refuses and what the
+    reset used to hand the tick back for.
+    """
+
+    def __init__(self, clock, delay, **kw):
+        super().__init__(in_playground=True, **kw)
+        self._clock = clock
+        self._delay = delay
+        self._home_at = None
+
+    def capture(self):
+        if self._home_at is not None:
+            if self._clock() - self._home_at >= self._delay:
+                self._home_at = None
+                self.state = "black"
+                self._black_left = self.load_frames
+                self._after_black = "closed"
+            else:
+                # Teleporting: the world is still drawn and the corner serves
+                # nothing.  Plain backdrop -- no book rails, no corner icon.
+                return np.full((600, 800, 3), 140, np.uint8)
+        return super().capture()
+
+    def click(self, sx, sy):
+        near = (abs(sx - br.GO_HOME_FRAC[0] * 800) < 40
+                and abs(sy - br.GO_HOME_FRAC[1] * 600) < 40)
+        if near and self.state == "map":
+            self.clicks.append((sx, sy))
+            self.went_home = True
+            self.in_playground = False        # the estate has the button
+            self.state = "closed"
+            self._home_at = self._clock()
+            return
+        super().click(sx, sy)
+
+
+class TheGoHomeDetourSurvivesItsOwnTeleport(unittest.TestCase):
+    """A reset that has clicked Go Home may not be handed back or restarted.
+
+    Live 2026-08-09, four runs.  The toon wedged in the Donald's Dock
+    playground, the reset correctly took the Go Home detour, and then:
+    ``GO_HOME`` timed out 60 ms before the teleport blackout it was waiting
+    for, ``_finish`` reported ``at_estate``, the handler's estate retry dropped
+    the machine, the REBUILT machine called itself untouched, and its corner
+    guard DEFERred the tick back to DRIVING mid-teleport.  The runner then
+    consumed the estate blackout as the door leg's arrival and drove a
+    Donald's Dock plan on the player estate for the rest of the run.
+    """
+
+    def _snap(self, now=0.0):
+        return TickSnapshot(now=now, state="RESET", leg_index=0,
+                            leg_description="leg")
+
+    def _plain_actions(self, clock):
+        """Actions over a frame that is neither black nor serving the book."""
+        return br.BookResetActions(
+            capture_fn=lambda: np.full((600, 800, 3), 140, np.uint8),
+            click_fn=lambda x, y: None, dry_run=False, click_delay=0,
+            poll_interval=0, sleep_fn=lambda s: None, time_fn=clock,
+            log=lambda *a: None)
+
+    def _handler(self, game, clock, **kwargs):
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Donald's Dock", "Playground"]),
+            dry_run=False, click_delay=0, poll_interval=0, home_settle=0.0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        kwargs.setdefault("available_graphs", {"donaldsdock"})
+        return br.BookResetHandler(acts, log=lambda *a: None, **kwargs)
+
+    def _drive(self, handler, clock, *, dt=0.1, limit=4000):
+        """Tick like the mission loop until a non-BUSY verdict."""
+        for _ in range(limit):
+            result = handler.step(self._snap(clock.t))
+            if result.status != HandlerResult.BUSY:
+                return result
+            clock.t += dt
+        raise AssertionError("reset handler never resolved (stuck BUSY)")
+
+    # -- the budget --------------------------------------------------------
+
+    def test_the_go_home_budget_covers_the_measured_teleport(self):
+        """A ZONE TELEPORT is not a click settling, and 6.0 s was a coin flip.
+
+        The blackout arrives 5.67-5.70 s after the last frame of the map page
+        over the three Go Home detours on disk, from a click that lands a tick
+        or more later still, on a loop whose perf line reports a worst tick of
+        466 ms.
+        """
+        self.assertGreater(br.BookResetMachine.GO_HOME_BLACKOUT_S, 5.70 * 2)
+
+    def test_a_slow_teleport_no_longer_gives_the_tick_back(self):
+        """5.7 s is the MEASURED wait and 6.0 s was the budget, so which of the
+        two won was decided by where one tick fell.  Both delays here are the
+        same client behaviour: the measurement, and the measurement plus the
+        loop's own worst tick (466 ms) and change.
+        """
+        for delay in (5.7, 6.5):
+            with self.subTest(delay=delay):
+                clock = FakeClock()
+                game = _NoCornerGame(clock, delay=delay)
+                handler = self._handler(game, clock)
+                handler.enter(self._snap())
+                result = self._drive(handler, clock)
+                self.assertEqual(result.status, HandlerResult.DONE)
+                self.assertTrue(game.went_home)
+                # It got OUT of the estate rather than being abandoned in it,
+                # and spent no estate retry on a teleport that worked.
+                self.assertTrue(handler.last_result.teleport_initiated)
+                self.assertFalse(handler.last_result.at_estate)
+                self.assertEqual(handler._estate_retries, 0)
+
+    # -- the guard, independent of the budget ------------------------------
+
+    def test_the_guard_holds_even_when_the_budget_is_lost(self):
+        """Belt AND braces: with the old budget the run still survives.
+
+        The budget stops the detour failing for no reason; this is what stops
+        a detour that fails ANYWAY from killing the run.  Same slow teleport,
+        a budget too short for it: the machine gives up, the handler retries
+        from the estate, and not one tick is handed back to DRIVING.
+        """
+        clock = FakeClock()
+        game = _NoCornerGame(clock, delay=5.7)
+        handler = self._handler(game, clock)
+        handler.enter(self._snap())
+        with mock.patch.object(br.BookResetMachine, "GO_HOME_BLACKOUT_S", 5.0):
+            result = self._drive(handler, clock)
+        self.assertEqual(result.status, HandlerResult.DONE)
+        self.assertGreaterEqual(handler._estate_retries, 1)
+
+    def test_a_machine_rebuilt_at_the_estate_is_not_untouched(self):
+        acts = br.BookResetActions(
+            capture_fn=lambda: make_frame(is_open=False, is_map=False),
+            dry_run=True, click_delay=0, sleep_fn=lambda s: None,
+            log=lambda *a: None)
+        self.assertTrue(br.BookResetMachine(acts).untouched)
+        self.assertFalse(br.BookResetMachine(acts, at_estate=True).untouched)
+
+    def test_a_machine_that_went_home_never_defers_off_the_corner(self):
+        """The corner guard's own rule, asked of the JOURNEY not the object."""
+        clock = FakeClock()
+        machine = br.BookResetMachine(self._plain_actions(clock),
+                                      at_estate=True)
+        for _ in range(5):
+            self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+            clock.t += 0.1
+
+    def test_the_estate_retry_hands_the_next_machine_the_estate(self):
+        """The handler's memory outlives the machine it dropped."""
+        clock = FakeClock()
+        game = _NoCornerGame(clock, delay=5.7)
+        handler = self._handler(game, clock)
+        handler.enter(self._snap())
+        handler._machine = None
+        handler._went_home = True
+        self.assertFalse(handler._book_untouched())
+        handler.step(self._snap(clock.t))
+        self.assertTrue(handler._machine._went_home)
+
+    def test_a_defer_from_a_machine_is_refused_once_the_episode_moved(self):
+        """The belt: a machine that cannot answer must not abandon the toon."""
+        class _AlwaysDefer:
+            untouched = True
+
+            def advance(self):
+                return br.BookResetMachine.DEFER
+
+        clock = FakeClock()
+        game = _NoCornerGame(clock, delay=5.7)
+        handler = self._handler(game, clock)
+        handler.enter(self._snap())
+        handler._went_home = True
+        handler._machine = _AlwaysDefer()
+        result = handler.step(self._snap(clock.t))
+        self.assertEqual(result.status, HandlerResult.BUSY)
+
+    # -- FM-58 must not regress -------------------------------------------
+
+    def test_a_reset_that_has_touched_nothing_still_defers(self):
+        """The whole reason DEFER exists: a corner that will not serve the
+        book BEFORE anything is clicked hands the tick back, so a battle
+        forming around the toon can be fought."""
+        clock = FakeClock()
+        acts = self._plain_actions(clock)
+        self.assertEqual(br.BookResetMachine(acts).advance(),
+                         br.BookResetMachine.DEFER)
+        handler = br.BookResetHandler(acts, log=lambda *a: None)
+        handler.enter(self._snap())
+        self.assertEqual(handler.step(self._snap()).status,
+                         HandlerResult.DEFER)
+
+    # -- and the hold is bounded ------------------------------------------
+
+    def test_the_estate_hold_gives_up_and_says_where_the_toon_is(self):
+        """A hold with nothing to hand back to must still end.
+
+        Nothing else counts these seconds: the runner's deferral watch only
+        sees deferrals, and a toon at its estate has no leg to drive.  So the
+        machine gives up on the corner after ESTATE_BUDGET_S and reports the
+        one fact that matters.
+        """
+        clock = FakeClock()
+        machine = br.BookResetMachine(self._plain_actions(clock),
+                                      at_estate=True)
+        self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+        clock.t += br.BookResetMachine.ESTATE_BUDGET_S + 0.1
+        self.assertEqual(machine.advance(), br.BookResetMachine.DONE)
+        self.assertTrue(machine.result.at_estate)
+        self.assertFalse(machine.result.success)
+        self.assertIn("estate", machine.result.detail)
+
+    def test_the_whole_detour_is_bounded_when_the_corner_never_returns(self):
+        """End to end: MAX_ESTATE_RETRIES + 1 goes, then ESCALATE."""
+        clock = FakeClock()
+        handler = br.BookResetHandler(self._plain_actions(clock),
+                                      log=lambda *a: None)
+        handler.enter(self._snap())
+        handler._went_home = True
+        result = self._drive(handler, clock, dt=1.0)
+        self.assertEqual(result.status, HandlerResult.ESCALATE)
+        self.assertIn("ESTATE", result.detail)
+        self.assertIn("at home", result.detail)
+        self.assertEqual(handler._estate_retries,
+                         br.BookResetHandler.MAX_ESTATE_RETRIES + 1)
