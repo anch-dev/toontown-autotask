@@ -38,20 +38,49 @@ def load(key, world_dir=None):
 _POS_CACHE = REPO_ROOT / "build" / "recorded_positions.json"
 
 
-def recorded_positions(graph_name, use_cache=True):
-    """Distinct positions the toon really occupied, from the ring recordings.
+def _corpus_stamp() -> str:
+    """What the cache was built FROM: how many recordings, and the newest one.
+
+    **A STALE CACHE IS SILENT AND IT LIES QUIETLY** (2026-08-09).  The old
+    cache had no stamp, so a corpus that had grown since it was written was
+    never re-read -- and the failure has no error in it: ``validate_world``
+    simply printed *"recall: no recordings for this zone"* for Donald's Dock
+    on the very day two Donald's Dock runs were recorded, and every ``ab_*``
+    harness silently measured the old set.  Deleting the file by hand was the
+    documented remedy and it is not one, because nothing tells you to.
+    """
+    names = sorted(os.path.basename(d)
+                   for d in glob.glob(os.path.join(str(RECORDINGS), "*"))
+                   if os.path.exists(os.path.join(d, "telemetry.jsonl")))
+    return f"{len(names)}:{names[-1] if names else ''}"
+
+
+def recorded_poses(graph_name, use_cache=True):
+    """[(x, y, z or None)] the toon really occupied, from the ring recordings.
+
+    ``z`` is the F1 panel's third number for that position -- the lowest one
+    seen there, so a spot the toon both walked over and fell through reads as
+    the fall.  It is what separates *the region cut this on purpose (it is
+    water)* from *the region is wrong here*, which
+    :func:`validate_world.report` could not tell apart while it had only x/y.
 
     Cached under build/: the sweep reads every telemetry line in every
     recording (~1.5 M rows), which is 40 s a zone and makes iterating on the
-    extractor painful.  Delete build/recorded_positions.json after a new run.
+    extractor painful.  The cache carries a corpus stamp and re-reads itself
+    when the recordings change -- see :func:`_corpus_stamp`.
     """
+    stamp = _corpus_stamp()
+    cache = {}
     if use_cache and _POS_CACHE.exists():
-        cache = json.loads(_POS_CACHE.read_text())
-        if graph_name in cache:
+        try:
+            cache = json.loads(_POS_CACHE.read_text())
+        except Exception:
+            cache = {}
+        if cache.get("_corpus") != stamp:
+            cache = {}
+        elif graph_name in cache:
             return [tuple(p) for p in cache[graph_name]]
-    else:
-        cache = {}
-    seen = set()
+    seen: dict = {}
     for d in sorted(glob.glob(os.path.join(str(RECORDINGS), "*"))):
         tp = os.path.join(d, "telemetry.jsonl")
         if not os.path.exists(tp):
@@ -64,21 +93,32 @@ def recorded_positions(graph_name, use_cache=True):
                     continue
                 if row.get("graph_name") != graph_name or not row.get("position"):
                     continue
-                if (row.get("fix") or {}).get("dead_reckoned"):
+                fix = row.get("fix") or {}
+                if fix.get("dead_reckoned"):
                     continue
                 p = row["position"]
-                seen.add((round(float(p[0]), 1), round(float(p[1]), 1)))
-    out = sorted(seen)
+                key = (round(float(p[0]), 1), round(float(p[1]), 1))
+                raw = fix.get("raw")
+                z = raw.get("z") if isinstance(raw, dict) else None
+                if z is not None:
+                    z = float(z)
+                previous = seen.get(key, "missing")
+                if previous == "missing":
+                    seen[key] = z
+                elif z is not None and (previous is None or z < previous):
+                    seen[key] = z
+    out = [(x, y, z) for (x, y), z in sorted(seen.items())]
     if use_cache:
-        if _POS_CACHE.exists():
-            try:
-                cache = json.loads(_POS_CACHE.read_text())
-            except Exception:
-                cache = {}
+        cache["_corpus"] = stamp
         cache[graph_name] = out
         _POS_CACHE.parent.mkdir(parents=True, exist_ok=True)
         _POS_CACHE.write_text(json.dumps(cache))
     return out
+
+
+def recorded_positions(graph_name, use_cache=True):
+    """Distinct (x, y) the toon really occupied.  See :func:`recorded_poses`."""
+    return [(x, y) for x, y, _z in recorded_poses(graph_name, use_cache)]
 
 
 def draw_region(ax, world, **kw):

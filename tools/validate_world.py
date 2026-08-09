@@ -38,7 +38,7 @@ from shapely.ops import unary_union
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ttbot.paths import DATA, RECORDINGS  # noqa: E402
 from ttbot.tasks import task_vocab as vocab  # noqa: E402
-from tools.plot_world import load, recorded_positions  # noqa: E402
+from tools.plot_world import load, recorded_poses, recorded_positions  # noqa: E402
 
 
 def _sibling_keys(key, world_dir=None, hood=None):
@@ -295,7 +295,9 @@ def report(key, world_dir=None):
         interior_report(key, world, region, recorded_positions(key))
         return world, region
 
-    positions = recorded_positions(key)
+    poses = recorded_poses(key)
+    heights = {(x, y): z for x, y, z in poses}
+    positions = [(x, y) for x, y, _z in poses]
     if positions:
         outside = [(region.distance(Point(p)), p) for p in positions
                    if not region.contains(Point(p))]
@@ -321,11 +323,25 @@ def report(key, world_dir=None):
         # or a labelling lag either, so it gets its own line rather than being
         # folded into "unexplained" (which would look like a defect) or into
         # "effective" (which would hide it).
+        # **WET IS A HEIGHT, NOT A PLACE** (2026-08-09).  This used to ask
+        # only whether the pose sat inside the water polygon, which reads every
+        # miss along a shoreline as "cut on purpose" -- and at Donald's Dock
+        # that hid a real defect behind a reassuring line: 85 distinct poses
+        # the panel read at z 3.28 to 7.73, up to 13.7 units inside what the
+        # region calls solid, counted as the toon being in the harbour.  A pose
+        # the panel read ABOVE the waterline was on something; only its own z
+        # can say so, and a pose with no z read stays wet-if-in-the-water,
+        # which is the old behaviour for the only case that cannot be judged.
         water = region_of({"walkable": world.get("water") or []})
-        far, wet, transition, unexplained = [], [], [], []
+        waterline = float((world.get("source") or {}).get("water_z", -1.0))
+        far, wet, dry_solid, transition, unexplained = [], [], [], [], []
         for d, p in outside:
             if not water.is_empty and water.distance(Point(p)) <= 1.5:
-                wet.append((d, p))
+                z = heights.get(tuple(p))
+                if z is None or z <= waterline:
+                    wet.append((d, p))
+                else:
+                    dry_solid.append((d, p, z))
             elif d >= 30:
                 far.append((d, p))
             elif any(r.contains(Point(p)) for r in others.values()):
@@ -335,9 +351,16 @@ def report(key, world_dir=None):
         print(f"    of the {len(outside)} outside: {len(far)} OCR outliers (>30 units), "
               f"{len(transition)} zone-transition frames (inside a sibling zone), "
               f"{len(wet)} IN THIS ZONE'S WATER (cut on purpose), "
+              f"{len(dry_solid)} DRY but inside the cut, "
               f"{len(unexplained)} unexplained")
         print(f"    effective recall excluding all three: "
-              f"{100.0 * (n - len(unexplained)) / n:.2f}%")
+              f"{100.0 * (n - len(unexplained) - len(dry_solid)) / n:.2f}%")
+        if dry_solid:
+            worst = sorted(dry_solid, reverse=True)[:5]
+            print(f"    {len(dry_solid)} pose(s) the panel read ABOVE the "
+                  f"waterline (z > {waterline:g}) that the region calls solid "
+                  f"-- these are region defects, not water: "
+                  f"{[(round(d, 1), p, round(z, 2)) for d, p, z in worst]}")
         if unexplained:
             worst = sorted(unexplained, reverse=True)[:5]
             print(f"    worst unexplained: {[(round(d, 1), p) for d, p in worst]}")

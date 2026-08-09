@@ -56,6 +56,7 @@ opposite of the street pipeline's.
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -260,10 +261,20 @@ INTERIORS = [
     # has happened.  Live-tested by the user, 2026-08-07.
     {"key": "toonhq", "model": "phase_3.5/models/modules/HQ_interior"},
     {"key": "gagshop", "model": "phase_4/models/modules/gagShop_interior"},
-    # Extracted for coverage, routable by nothing yet: no graphs.json entry, so
-    # no mission can name it and ``interior_candidates`` never offers it.  See
-    # docs/NAVIGATION.md "Interiors".
+    # ROUTABLE as of 2026-08-09 with no graphs.json entry at all: the doors
+    # that lead here are ``petshop``-typed, so ``SPECIAL_INTERIOR_SHELLS``
+    # names this key, ``task_missions.extracted_interior_candidate`` offers it
+    # when the graph pool is empty, and ``InteriorLabelTarget`` steers at the
+    # ``npc`` / ``exit`` labels below by POINT.  See docs/NAVIGATION.md
+    # "Interiors".
     {"key": "petshop", "model": "phase_4/models/modules/PetShopInterior"},
+    # NOT extracted, and each is a deliberate None in SPECIAL_INTERIOR_SHELLS:
+    #   kartshop   phase_6/models/karting/KartShop_Interior
+    #   Toon Hall  phase_3.5/models/modules/tt_m_ara_int_toonhall (category
+    #              TI_hall; the AI picks it on the ZONE, not the DNA type)
+    # A CLOTHING SHOP needs no entry: the game has no clothing-shop interior
+    # model and no DistributedClothshopInterior -- it is an ordinary
+    # DistributedToonInterior, so it draws a TI_room like an NPC building.
 ]
 
 # Where the toon LANDS coming through a street door, in the DOOR's own frame:
@@ -380,8 +391,86 @@ WALL_MASK = 0x01
 FLOOR_MASK = 0x02
 CAMERA_MASK = 0x04
 
+# Words that exempt a camera-masked wall polygon from the drop, matched
+# case-insensitively against ``<dna code>/<node name>``.  See
+# :func:`is_camera_wall_kept` -- one word so far, and it is a whole fence set.
+CAMERA_WALL_KEEP = ("fence",)
 
-def collision_solids(root: NodePath, ignore=(), camera_walls=True, water=()):
+
+def is_camera_wall_kept(code: str, node_name: str) -> bool:
+    """Is this camera-masked wall node a real barrier the drop must not take?
+
+    **A FENCE IS A FENCE, whatever bit it wears** (2026-08-09).  ``0x5`` on a
+    *landmark* means a baffle drawn around a building nothing walks into, which
+    is what the camera-bit rule was measured on and is still true.  It is false
+    for the game's fence sets: a fence is a thin vertical thing the toon cannot
+    pass and the camera cannot pass either, so TTR gives it both bits, and
+    dropping it opens the ground behind it.
+
+    Donald's Dock is the zone that found it.  Its ground is ONE node --
+    ``donalds_dock/donalds_dock_floor_collisions``, 46 triangles, 37,663 sq
+    units -- and it is the topmost floor at every corner of the map
+    ((-120,150), (-100,190), (60,180), (60,-100), (-110,60), (80,60)), i.e. the
+    DNA's floor for Donald's Dock is not the shape of the dock.  What bounds it
+    in the game is the fence set, and the extractor was throwing all of it
+    away: ``fence_collision_2/3/4`` are 443.7 units of barrier across 26
+    polygons.  Live 2026-08-09
+    (``recordings/20260809-114724-flight``, watch sheet 7) the toon spent **37
+    seconds** pressed against ``fence_collision_3`` at (-81.4, 131.5) with the
+    forward key held and the pose bit-identical, three missions replanned from
+    that point and ``unstick_recovery`` spending all six rounds -- because the
+    region agreed with the toon: ``clearance((-81.4, 131.5))`` was **15.79**,
+    the nearest wall it kept being 17.1 units away.
+
+    **The evidence is the same one-way test the camera rule itself rests on**
+    and it is unanimous: distinct dry recorded poses inside the
+    ``TOON_RADIUS``-buffered wall, per node, over the whole corpus.  Across all
+    31 extracted zones there are **13 distinct fence-named camera-masked wall
+    nodes** in 22 (zone, node) instances -- five pond fence sets
+    (``street_TT_pond/collision_TTpd_fence`` and its DG / BR / DD / DL twins,
+    3,248 units of it), Donald's Dock's three, Daisy Gardens' three,
+    Donald's Dreamland's and Toontown Central's ``prop_wood_fence/coll`` --
+    holding **0 recorded poses between them**, against 244,580 dry poses in the
+    six zones the corpus covers.  Nothing the exemption restores has ever had a
+    toon inside it.
+
+    **And the sharper test says the same thing: nothing ever WALKED THROUGH
+    one.**  A pose inside a buffer proves a wall covers ground the toon stood
+    on; it cannot tell a wall from a doorway, and a doorway is the failure that
+    matters, because sealing one severs a route.  So: consecutive real poses in
+    a single recording, at most 6 units apart, crossing the segment.  Over
+    **256,927** such steps in the six zones with recordings, the restored
+    fences are crossed **0 times** -- 0 in 4,259 Donald's Dock steps, 0 in
+    80,682 Toontown Central, 0 in 56,766 Loopy Lane, 0 in 68,514 Punchline
+    Place, 0 in 46,647 Silly Street.  The control is the discrimination: the
+    camera-masked walls that STAY dropped are crossed **82** times over the
+    same steps -- ``DD_gag_shop/collision`` 26, ``donalds_dock_wall_collisions``
+    16, ``toontown_central/collision_1`` 9, ``hqTT_cambarrier`` 2, and so on.
+    A baffle gets walked through; a fence never does.
+
+    Restoring a fence is not the last word on it: see the SHORELINE rule in
+    :func:`build_region`, which drops the six Donald's Dock segments that run
+    along the harbour lip, where the water's own cut has already answered.
+
+    **Both fields are asked and each is load-bearing.**  The pond sets name the
+    fence in the NODE (``street_TT_pond/collision_TTpd_fence``) and Toontown
+    Central's names it in the CODE (``prop_wood_fence/coll``), so a node-only
+    rule misses 20 units of real fence in the playground the whole bot was
+    calibrated in and a code-only rule misses 2,700 units of pond railing.
+
+    **What it deliberately does NOT restore is the wall next door.**
+    ``donalds_dock/donalds_dock_wall_collisions`` is the largest dropped node
+    in that zone (347.6 units, 10 polygons) and it holds **65** recorded poses,
+    so it is a baffle by the same measurement that makes the fences barriers,
+    and it goes on being dropped.  A name test is what separates them; the
+    mask cannot, because both wear ``0x5``.
+    """
+    text = f"{code or ''}/{node_name or ''}".lower()
+    return any(word in text for word in CAMERA_WALL_KEEP)
+
+
+def collision_solids(root: NodePath, ignore=(), camera_walls=True, water=(),
+                     code: str = ""):
     """[(kind, payload)] for every collision solid under ``root``, in its frame.
 
     ``kind`` is 'floor' | 'water' | 'wall' for polygons, 'capsule' | 'sphere'
@@ -417,6 +506,12 @@ def collision_solids(root: NodePath, ignore=(), camera_walls=True, water=()):
     for ``cambarrier``, neither of which a ``"camera" in name`` rule would
     catch.  Not one of the 438 wall polygons on the other side of the test
     carries the camera bit.
+
+    **The drop has one NAMED exemption and it is a whole fence set** --
+    :func:`is_camera_wall_kept`, which is the only reason this function needs
+    ``code``.  Read it before widening either rule: the mask cannot tell
+    Donald's Dock's fences from the baffle 20 units away, because both wear
+    ``0x5``, and the recorded poses can.
 
     **It is NOT what pinches the Toon HQ door**, which was the other suspect
     and did not survive being measured.  ``hqTT_cambarrier`` does cover the
@@ -486,8 +581,15 @@ def collision_solids(root: NodePath, ignore=(), camera_walls=True, water=()):
                     if mask & FLOOR_MASK:
                         kind = "water" if cnp.get_name() in water else "floor"
                         out.append((kind, [(p[0], p[1], p[2]) for p in pts]))
-                elif mask & WALL_MASK and (camera_walls or not mask & CAMERA_MASK):
-                    out.append(("wall", [(p[0], p[1], p[2]) for p in pts]))
+                elif mask & WALL_MASK:
+                    exempt = (not camera_walls and mask & CAMERA_MASK
+                              and is_camera_wall_kept(code, cnp.get_name()))
+                    if camera_walls or not mask & CAMERA_MASK or exempt:
+                        # 'fence' is a wall the EXEMPTION kept, reported apart
+                        # so ``build_region`` can drop the ones the water has
+                        # already answered.  Every other path is unchanged.
+                        out.append(("fence" if exempt else "wall",
+                                    [(p[0], p[1], p[2]) for p in pts]))
             elif isinstance(solid, CollisionCapsule):
                 if not mask & WALL_MASK:
                     continue
@@ -766,13 +868,18 @@ def _unclassified_water(code, node):
 def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
                  verbose=True, water_margin=WATER_MARGIN):
     floors, barriers, obstacles, waters = [], [], [], []
+    # Walls the camera-bit drop would have taken and :func:`is_camera_wall_kept`
+    # put back.  Held apart until the water is known -- see ``shoreline`` below.
+    fences = []
     missing = set()
     # Floor nodes that name a pond and are in NEITHER table: a game patch that
     # adds water anywhere would otherwise be silent, and silent here means the
     # toon walks into it.  Reported, never guessed at.
     unclassified = set()
+    # Landmarks whose camera-masked walls had to be put back; reported below.
+    naked = []
 
-    def add_solids(code, pos, heading):
+    def add_solids(code, pos, heading, landmark=False):
         node = resolver.node(code) if code else None
         if node is None:
             if code:
@@ -785,7 +892,40 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
         # ``collision_solids`` documents: a landmark's camera-masked polygons
         # are baffles drawn around a building nothing walks into, where an
         # interior's are the room itself.
-        for kind, payload in collision_solids(node, camera_walls=False, water=wet):
+        #
+        # **A BUILDING WITH NO BARRIER AT ALL IS NOT A BAFFLE, IT IS A HOLE**
+        # (2026-08-09, the Donald's Dock playground).  The camera-bit rule was
+        # measured on landmarks whose real barrier SURVIVES it: Toon Hall, the
+        # Library and the Bank are banks of capsules, so all the drop takes is
+        # the box the camera bounces off, and that is where the 221 recorded
+        # poses came from.  It is false whenever the camera bit sits on the
+        # model's ONLY collision node, which is how TTR ships
+        # ``TT_gag_shop/collision``, ``*_pet_shop/cambarrier`` and every flat
+        # landmark on Barnacle Boulevard -- there the drop leaves the building
+        # with no wall, no capsule and no sphere and the region runs straight
+        # through it.  Measured: 3 of Toontown Central's 8 landmarks, 2 of
+        # Donald's Dock's 4 and 20 of Barnacle Boulevard's 20.
+        #
+        # Live 2026-08-09 (``recordings/20260809-011919`` sheets 0-1): a leg
+        # across the Donald's Dock playground drove INTO the Pet Shop, wedged
+        # against the façade at ``(48.8, -88.4)`` -- 10 units from that shop's
+        # own door origin -- was freed by ``unstick_recovery`` after 10 s, and
+        # the field, which still called the building walkable, steered it back
+        # to the same point 7 s later.
+        #
+        # So the rule gains a floor and keeps its measured half: a LANDMARK the
+        # drop leaves with no barrier of any kind keeps its camera-masked
+        # walls.  Anything with a surviving capsule, sphere or wall is
+        # untouched, which is every landmark the pose measurement was about.
+        solids = collision_solids(node, camera_walls=False, water=wet, code=code)
+        if landmark and not any(k in ("wall", "fence", "capsule", "sphere")
+                                for k, _ in solids):
+            restored = collision_solids(node, camera_walls=True, water=wet,
+                                        code=code)
+            if any(k in ("wall", "capsule", "sphere") for k, _ in restored):
+                solids = restored
+                naked.append(code)
+        for kind, payload in solids:
             if kind in ("floor", "water"):
                 p = _poly(ttr_dna.place(payload, pos, heading))
                 if p is not None:
@@ -802,11 +942,12 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
                     # is remembered here so the exposed part can be cut.
                     if kind == "water":
                         waters.append((sum(zs) / len(zs), p))
-            elif kind == "wall":
+            elif kind in ("wall", "fence"):
                 world = ttr_dna.place(payload, pos, heading)
                 distinct = sorted(set(world))
                 if len(distinct) >= 2:
-                    barriers.append(LineString([distinct[0], distinct[-1]]))
+                    line = LineString([distinct[0], distinct[-1]])
+                    (fences if kind == "fence" else barriers).append(line)
             elif kind == "capsule":
                 (ax, ay), (bx, by), r = payload
                 a, b = ttr_dna.place([(ax, ay, 0), (bx, by, 0)], pos, heading)
@@ -829,7 +970,7 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
     for code, pos, heading, _zone in scene.streets:
         add_solids(code, pos, heading)
     for lm in scene.landmarks:
-        add_solids(lm.code, lm.pos, lm.heading)
+        add_solids(lm.code, lm.pos, lm.heading, landmark=True)
     for code, _name, pos, heading, _zone in scene.props:
         add_solids(code, pos, heading)
     # Tunnels carry their own floor.  Skipping them leaves a hole exactly at
@@ -869,6 +1010,38 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
     wet = water_surface(waters, floors)
     if wet is not None:
         blockers.append(wet.buffer(water_margin))
+    # A FENCE ON THE WATER'S EDGE IS THE SHORELINE TWICE (2026-08-09).  The
+    # restored fences (:func:`is_camera_wall_kept`) are the game's perimeter
+    # railing, and around a harbour the railing IS the lip: measured on
+    # Donald's Dock, six of its 26 fence segments lie **0.00 to 0.69 units**
+    # from the cut water.  Both get a ``TOON_RADIUS`` buffer and the water gets
+    # ``WATER_MARGIN`` on top, so the shore is cut back roughly twice where the
+    # game cuts it once -- and the south pier is only about that wide.
+    #
+    # What that cost, before the rule: Donald's Dock's south-east corner
+    # CLOSED.  The pier carries 22 distinct recorded poses between (57.8,-86.6)
+    # and (59.8,-82.7); the region kept them at 2.4 units of free width and the
+    # fence buffer took it.  The barnacleboulevard -> lighthouselane geodesic
+    # went 358.6 -> 718.0 units (the field detouring right round the north),
+    # and with the fishing and party-gate discs cut out
+    # (``navigate_mission.masked_region``) the lighthouselane tunnel became
+    # UNREACHABLE -- one of Donald's Dock's four ways out, gone.
+    #
+    # The threshold is ``water_margin``, which is what makes it a statement and
+    # not a fudge: inside it the water's own cut already stops the toon, so the
+    # fence adds nothing but stolen shore; outside it the fence is bounding dry
+    # land and is kept.  It drops **6 of 26** segments in Donald's Dock and
+    # **0 of the other 20**, including the north-west run 11.21 units inland
+    # that the live 37-second wedge was pressed against.  Nothing in any other
+    # zone moves: no pond fence anywhere else comes within ``water_margin`` of
+    # its own pond.
+    kept_fences = fences
+    if wet is not None and fences:
+        kept_fences = [f for f in fences if f.distance(wet) > water_margin]
+        if verbose and len(kept_fences) != len(fences):
+            print(f"    fence: {len(fences) - len(kept_fences)}/{len(fences)} "
+                  f"segment(s) dropped as shoreline the water already cuts")
+    blockers += [f.buffer(toon_radius) for f in kept_fences]
     barrier = unary_union(blockers) if blockers else None
     # A door is a hole in the building; no barrier of that building's may seal
     # it.  See ``door_throats`` -- one building in the game needs this and it
@@ -879,6 +1052,10 @@ def build_region(scene, spec, resolver, doors=(), toon_radius=TOON_RADIUS,
 
     if verbose and missing:
         print(f"    unresolved codes: {sorted(missing)}")
+    if verbose and naked:
+        counted = sorted(collections.Counter(naked).items())
+        print("    camera-masked walls RESTORED, no other barrier: "
+              + ", ".join(f"{c} x{n}" if n > 1 else c for c, n in counted))
     if verbose and wet is not None:
         print(f"    water: {wet.area:,.0f} sq units exposed, cut with a "
               f"{water_margin:g}-unit shore "
@@ -1026,6 +1203,46 @@ def low_ground(floors, region, threshold=WATER_Z):
 #     3  TI_room_T   toon_interior_T    -> indoor2
 INTERIOR_SHELLS = ("indoor0", "indoor0", "indoor1", "indoor2")
 
+# A SPECIAL building's interior is a fixed model, not a draw.  The DNA type is
+# what says which, and open-toontown's ``DistributedBuildingMgrAI`` is where
+# that is decided: it sorts a street's blocks by ``buildingType`` and hands
+# ``hq`` / ``gagshop`` / ``petshop`` / ``kartshop`` to their own building AIs,
+# each of which loads one model and never touches ``randomDNAItem('TI_room')``
+# -- ``DistributedHQInterior`` ``phase_3.5/models/modules/HQ_interior``,
+# ``DistributedGagshopInterior`` ``phase_4/models/modules/gagShop_interior``,
+# ``DistributedPetshopInterior`` ``phase_4/models/modules/PetShopInterior``.
+#
+# ``kartshop`` is deliberately None: the model exists
+# (``phase_6/models/karting/KartShop_Interior``) and nothing has extracted it,
+# and None is the answer that leaves a caller in the "no interior for this
+# door" path it was already in.  Naming a shell nobody extracted would be a
+# route into a room the bot cannot see.
+#
+# **``clotheshop`` is NOT here, and that is the measured surprise.**  There is
+# no ``DistributedClothshopInterior`` in open-toontown, the manager does not
+# special-case the type, and TTR ships no clothing-shop interior model at all
+# (``clothshopTT``/``clothshopDD``/... are FACADES, siblings of
+# ``PetShopExterior_*``) -- so a clothing shop falls through to
+# ``DistributedBuildingAI`` -> ``DistributedToonInterior`` and gets the
+# ordinary ``TI_room`` draw, exactly like an NPC building.  The zone draw is
+# right for it; do not "fix" it.
+SPECIAL_INTERIOR_SHELLS = {
+    "hq": "toonhq",
+    "gagshop": "gagshop",
+    "petshop": "petshop",
+    "kartshop": None,
+}
+
+# Toon Hall is the one building whose interior is special without its DNA type
+# saying so.  ``DistributedBuildingAI`` picks ``DistributedToonHallInteriorAI``
+# on the ZONE (``ZoneUtil.getCanonicalZoneId(interior) == ToonHall``, and
+# ``ToontownGlobals.ToonHall`` is 2513), and that interior draws from category
+# ``TI_hall`` -- ``phase_3.5/models/modules/tt_m_ara_int_toonhall``, a room
+# nobody has extracted.  So the answer is None rather than a TI_room the toon
+# will never be standing in.  Canonical zone: every hood's Toon Hall maps to
+# this one number, and Toontown Central's playground is the only place it is.
+TOONHALL_INTERIOR_ZONE = 2513
+
 
 def interior_shell_for_zone(zone: int | None) -> str | None:
     """Which layout is behind a door, from its interior ZONE alone.
@@ -1050,10 +1267,44 @@ def interior_shell_for_zone(zone: int | None) -> str | None:
     thing this would replace -- agrees on **8 of 8** distinct interior zones.
     The Python 3 spelling of the same draw scores 2 of 8, which is what makes
     the Python 2 expression evidence rather than a coincidence.
+
+    **This is the ORDINARY building's rule and only that.**  The measurement
+    above is over NPC buildings, and the function was then applied to every
+    landmark -- so all 66 special doors in the game (46 Toon HQ, 6 gag shops,
+    6 pet shops, 6 clothing shops, 2 kart shops) were given a random NPC room.
+    Donald's Dock has five doors and every one of them is special, so all five
+    said ``indoor0``.  Callers ask :func:`interior_shell_for_building`, which
+    keys on the DNA type first and falls through to here.
     """
     if zone is None:
         return None
     return INTERIOR_SHELLS[int(random.Random(zone).random() * len(INTERIOR_SHELLS))]
+
+
+def interior_shell_for_building(
+    zone: int | None, building_type: str | None = None
+) -> str | None:
+    """Which layout is behind a door: the DNA TYPE first, then the zone draw.
+
+    The type is asked first because it is the stronger fact -- a special
+    building's interior is one fixed model the client loads by name
+    (:data:`SPECIAL_INTERIOR_SHELLS`), where an ordinary building's is drawn
+    from the zone (:func:`interior_shell_for_zone`).  Getting that order wrong
+    is what put a random NPC room behind Donald's Dock's Pet Shop: live, four
+    runs entered the right door and then stood in the real Pet Shop for 45 s
+    on "no graphed interior for this door", with the shell on disk naming a
+    room the toon was not in.
+
+    None means "nothing here knows", which is the answer every caller already
+    handles by not claiming an interior at all -- a kart shop, Toon Hall, or a
+    door with no interior zone.
+    """
+    shell = SPECIAL_INTERIOR_SHELLS.get(building_type or "", "")
+    if shell != "":
+        return shell
+    if zone is not None and zone == TOONHALL_INTERIOR_ZONE:
+        return None
+    return interior_shell_for_zone(zone)
 
 
 def door_origins(scene, resolver, names=None):
@@ -1091,10 +1342,12 @@ def door_origins(scene, resolver, names=None):
             doors.append({
                 "building": title, "sign": lm.sign,
                 "block": lm.block, "interior_zone": zone,
-                # Which layout is behind this door, derived from the zone --
-                # the answer ``match_interior`` spends the toon's first indoor
-                # pose working out.  See ``interior_shell_for_zone``.
-                "interior_shell": interior_shell_for_zone(zone), "code": lm.code,
+                # Which layout is behind this door, derived from the building's
+                # DNA TYPE and then from its zone -- the answer
+                # ``match_interior`` spends the toon's first indoor pose
+                # working out.  See ``interior_shell_for_building``.
+                "interior_shell": interior_shell_for_building(
+                    zone, lm.building_type), "code": lm.code,
                 "npcs": list(names.npc_names(zone)),
                 "origin_node": origin.get_name(), "building_type": lm.building_type,
                 "x": round(lm.pos[0] + dx, 2), "y": round(lm.pos[1] + dy, 2),
@@ -1118,8 +1371,15 @@ _STANDOFFS = (4.0, 5.0, 3.0, 6.0, 7.0, 2.5, 8.0, 9.0, 10.0)
 APPROACH_MARGIN = 1.0
 
 
-def main_body(region):
-    """The zone's largest walkable component -- everything drives on it.
+# How far an anchor may be from a component and still be counted as ON it.
+# A door origin sits on the façade and a tunnel mouth on the region's own edge,
+# so neither is reliably INSIDE anything; ``DOOR_STANDOFF`` is the distance the
+# pipeline already calls "in front of this doorway".
+ANCHOR_SNAP = DOOR_STANDOFF
+
+
+def main_body(region, anchors=()):
+    """The walkable component the zone's own entrances are on.
 
     A region has dozens of components: the street, plus every scrap of pavement
     the barrier subtraction pinched off behind a wall.  A door whose approach
@@ -1127,9 +1387,75 @@ def main_body(region):
     the worst of both -- ``FieldFollower`` builds a field that never reaches it
     and the leg silently falls back to the graph planner (or, with no graph
     node, fails).
+
+    **AREA IS A PROXY FOR THAT AND IT HOLDS ONLY WHILE A ZONE'S GROUND IS ONE
+    SLAB** (2026-08-09).  Donald's Dock's ground IS one slab --
+    ``donalds_dock/donalds_dock_floor_collisions`` fans 46 triangles out to
+    every corner of the map, and it is the topmost floor at all of them -- so
+    the moment anything cuts it, the biggest piece is whichever lump of terrain
+    happens to be biggest, and that need not be the playground.  Measured on
+    the intermediate build where :func:`is_camera_wall_kept` was in and the
+    shoreline rule was not: the largest component was **17,089** square units
+    of terrain outside the fence holding **0** of that zone's 4,089 recorded
+    poses, against the 4,124 square units of playground holding **2,142**.
+    Area picked the phantom.
+
+    So the pick is EVIDENCE: each anchor -- a tunnel approach, a door's own
+    outward standoff -- votes for the component nearest it (within
+    :data:`ANCHOR_SNAP`, because a door origin is on the façade and a tunnel
+    mouth is on the region's edge, so neither is reliably inside anything), and
+    the component with the most votes wins.  Ties, and a zone whose anchors
+    reach nothing, fall back to area: the four Cog HQ courtyards and the golf
+    hub ship no doors at all, and two of them ship no tunnel either, so there
+    is nothing to vote with and largest is the only answer left.
+
+    **As shipped it is a GUARD, not a fix, and that is the honest reading**:
+    over all 31 extracted zones -- every street, every playground, both hubs
+    and all five Cog HQ zones -- the vote picks the SAME polygon as
+    ``max(area)``, both before the fences went back and after.  What it is for
+    is the state in between, which was one bad interaction away and which area
+    could not have survived.
+
+    Note what this is NOT: shapely components are not the connectivity the bot
+    steers by.  ``WalkableRegion`` rasterises at 1 unit and ``FlowField``
+    floods that raster, so two components a hair apart are one place to the
+    follower -- which is why Donald's Dock survives being shattered into 52
+    components with ``evaluate_field_nav`` still at 32/32.  This function
+    answers "which component is the zone about", for the approach preference
+    and the pocket diagnostics, and nothing more.
     """
     parts = list(getattr(region, "geoms", [region]))
-    return max(parts, key=lambda g: g.area) if parts else region
+    if not parts:
+        return region
+    votes = collections.Counter()
+    for point in anchors:
+        p = Point(point)
+        best, best_d = None, ANCHOR_SNAP
+        for i, part in enumerate(parts):
+            d = part.distance(p)
+            if d < best_d:
+                best, best_d = i, d
+        if best is not None:
+            votes[best] += 1
+    if votes:
+        top = max(votes.values())
+        winners = [parts[i] for i, v in votes.items() if v == top]
+        return max(winners, key=lambda g: g.area)
+    return max(parts, key=lambda g: g.area)
+
+
+def body_anchors(doors, tunnels):
+    """Points that say where a zone's traffic is: see :func:`main_body`.
+
+    A door contributes its NOMINAL outward standoff rather than its resolved
+    approach, because the resolve is what this feeds and running it twice is
+    not free of consequence -- ``resolve_approaches`` FLIPS ``nx``/``ny`` on a
+    mirrored door, so a second pass over the same dicts flips it back.
+    """
+    out = [tuple(t["approach"]) for t in tunnels]
+    out += [(d["x"] + d["nx"] * DOOR_STANDOFF, d["y"] + d["ny"] * DOOR_STANDOFF)
+            for d in doors]
+    return out
 
 
 def resolve_approaches(doors, region, body=None, verbose=True):
@@ -1562,9 +1888,13 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
     region = keep_reachable(ground, barrier, seeds, throats, verbose=verbose)
     region = region.simplify(0.01, preserve_topology=True)
 
-    body = main_body(region)
-    resolve_approaches(doors, region, body, verbose=verbose)
+    # TUNNELS BEFORE THE BODY, and the body before the approaches.  A tunnel
+    # approach is the one anchor already stepped onto walkable ground, so it is
+    # the strongest vote :func:`main_body` has -- and ``extract_tunnels`` needs
+    # only the region, so this is a reordering and not a new dependency.
     tunnels = extract_tunnels(scene, resolver, region)
+    body = main_body(region, body_anchors(doors, tunnels))
+    resolve_approaches(doors, region, body, verbose=verbose)
     hazards = extract_hazards(scene)
     fishing = extract_fishing(scene, region)
     water = low_ground(floors, region)
