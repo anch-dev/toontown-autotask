@@ -231,7 +231,18 @@ class FlowField:
     def reachable(self, point) -> bool:
         return math.isfinite(self.cost_at(point))
 
-    def nearest_reachable(self, point, max_radius: float = 30.0):
+    #: How far ``nearest_reachable`` will look for ground the field can route
+    #: from.  **60, and the number is the Donald's Dock playground's own**
+    #: (2026-08-09, live): *Back to Playground* lands the toon at
+    #: ``(-22.0, 13.0)``, which is inside a **29.5 sq unit island** of a region
+    #: whose routable body is 34,877 -- and the island's nearest routable
+    #: neighbour is **43.9 units** away, so the old 30 found nothing, the snap
+    #: returned None and every resumed leg in that hood failed to plan.  The
+    #: cost of looking further is a longer blind walk toward ground the region
+    #: got wrong; the cost of not looking is the leg, and then the run.
+    SNAP_RADIUS = 60.0
+
+    def nearest_reachable(self, point, max_radius: float = SNAP_RADIUS):
         """The closest cell this field can actually route FROM, or None.
 
         ``WalkableRegion.nearest_walkable`` answers a different question --

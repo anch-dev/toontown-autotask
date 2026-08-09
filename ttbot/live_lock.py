@@ -206,6 +206,40 @@ def _break_if_stale(root: Path, holder: dict, log=print) -> bool:
     return True
 
 
+def driving_pids(pids, *, exclude: set[int] | None = None) -> list[int]:
+    """Which of ``pids`` are ALIVE and are actually driving the game.
+
+    "Alive" is not enough to tell a supervisor apart from the shell that took a
+    session hold and exited, and the difference is the whole of
+    :func:`acquire`'s re-entrancy rule.
+    """
+    skip = set(exclude or ())
+    try:
+        import psutil
+    except ImportError:                       # pragma: no cover - psutil is a dep
+        return [p for p in _alive(pids) if p not in skip]
+    out = []
+    for candidate in _alive(pids):
+        if candidate in skip:
+            continue
+        try:
+            proc = psutil.Process(candidate)
+        except Exception:
+            # Not a process at all -- a stale pid, or a test's fake one.  It
+            # cannot be driving anything, so it is not a rival.
+            continue
+        try:
+            cmd = " ".join(proc.cmdline() or ())
+        except Exception:
+            # It EXISTS and will not say what it is.  Unreadable-but-alive on a
+            # live holder is the case this guard is for, so it counts.
+            out.append(candidate)
+            continue
+        if any(m in cmd for m in BOT_MARKERS):
+            out.append(candidate)
+    return out
+
+
 def acquire(*, label: str | None = None, note: str = "", session_hold: bool,
             pid: int | None = None, cwd: Path | None = None,
             log=print) -> dict:
@@ -213,6 +247,20 @@ def acquire(*, label: str | None = None, note: str = "", session_hold: bool,
 
     Re-entrant for the same worktree: the supervisor holds it and the bot it
     spawns joins the same hold rather than deadlocking against its own parent.
+
+    **RE-ENTRANT FOR ONE RUN, NOT FOR ONE DIRECTORY** (2026-08-09).  The test
+    used to be the owner alone, so ANY second process in the same worktree
+    joined the hold -- which is the case the lock exists to prevent.  Live that
+    day, two supervisor+bot pairs drove the same toon twice, and neither the
+    lock nor ``running_bots`` said a word: the second pair joined a hold the
+    first pair already had, and both runs then read the wreckage as their own
+    steering.
+    The rule the docstring always meant is ANCESTRY.  A hold may be joined when
+    every live process on it is either my own ancestor (the supervisor that
+    spawned me) or not a driver at all (the shell that ran ``live_lock
+    acquire`` for a session hold and exited).  A live DRIVER that is nobody's
+    parent of mine is a second run, and it is refused exactly like another
+    worktree's.
     """
     root = lock_root(cwd)
     owner = _owner_id(cwd)
@@ -225,6 +273,14 @@ def acquire(*, label: str | None = None, note: str = "", session_hold: bool,
             if holder is None:              # torn down between the two calls
                 continue
             if holder.get("owner") == owner:
+                mine = _ancestors(pid)
+                rival = driving_pids(holder.get("pids"), exclude=mine)
+                if rival:
+                    raise LockBusy(
+                        f"{describe(holder)} -- and pid {rival[0]} on that hold "
+                        f"is a SECOND run in this same worktree, not this "
+                        f"process's supervisor. Stop it first."
+                    )
                 holder["pids"] = sorted(set(_alive(holder.get("pids")) + [pid]))
                 holder["heartbeat"] = time.time()
                 holder["session_hold"] = bool(holder.get("session_hold")) or session_hold

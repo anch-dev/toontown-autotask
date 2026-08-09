@@ -71,6 +71,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ttbot import live_lock                       # noqa: E402
 from ttbot.live_lock import guard                 # noqa: E402
 from ttbot.recovery.world_freeze import (         # noqa: E402
     FREEZE_SECONDS,
@@ -736,6 +737,22 @@ class Bot:
         self.runs = 0
 
     def start(self) -> None:
+        # **CHECK FOR A RIVAL EVERY TIME, NOT ONLY AT STARTUP** (2026-08-09).
+        # ``guard()`` runs once, before the first ``ensure_playable``; a second
+        # run started during the minutes this one spends between bot runs --
+        # driving the launcher, waiting out a crash backoff -- is invisible to
+        # it, and from then on two bots drive one toon and each reads the
+        # other's steering as its own.  Live that day it happened twice.  This
+        # is the cheap half of the fix (``live_lock.acquire`` is the other, and
+        # it is the one that cannot be raced); the run is ABANDONED rather than
+        # paused, because a supervisor that waits is a supervisor that will
+        # start a third bot later.
+        rivals = live_lock.running_bots()
+        if rivals:
+            pid, cmd = rivals[0]
+            self.log(f"supervisor: REFUSING to start a bot -- pid {pid} is "
+                     f"already driving: {cmd[:120]}")
+            raise SystemExit(2)
         self.runs += 1
         self.log_dir.mkdir(parents=True, exist_ok=True)
         # Timestamped, because a supervisor that is itself restarted would
@@ -838,8 +855,28 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     passthrough = [a for a in args.bot_args if a != "--"]
 
+    # **THE SUPERVISOR TEES ITS OWN LINES TOO** (2026-08-09).  It already gives
+    # the BOT a file, and its own commentary -- which bot run this is, why the
+    # client was restarted, whether a stand-down was seen -- went to stdout
+    # alone.  That is fine at a terminal and useless everywhere else: one
+    # ``| tail`` swallowed ten minutes of a live run whole, because the pipe
+    # buffers until the process ends and this process is meant not to end.
+    # A file is also the only copy that survives the shell that launched it.
+    log_dir = Path(args.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    own_log = log_dir / f"supervisor-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    own_handle = open(own_log, "w", encoding="utf-8", errors="replace")
+
     def log(message: str) -> None:
-        print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+        line = f"[{time.strftime('%H:%M:%S')}] {message}"
+        print(line, flush=True)
+        try:
+            own_handle.write(line + "\n")
+            own_handle.flush()
+        except Exception:                     # pragma: no cover - defensive
+            pass
+
+    log(f"supervisor: logging to {own_log}")
 
     # One agent drives the client at a time (docs/LIVE_TESTING.md), and this
     # script is the loudest thing in the repo: it KILLS the client and drives
@@ -903,14 +940,34 @@ def main(argv=None) -> int:
                 # start is a client problem until proven otherwise, so hand the
                 # screen to `ensure_playable` (which knows the launcher's GO
                 # button) and slow down while it keeps failing.
+                #
+                # **EXIT CODE 0 IS NOT A CRASH**, and reading it as one costs
+                # two minutes and a relogin (2026-08-09, live).  A bot that
+                # refuses to START -- the dashboard-overlap pause, a preflight
+                # REFUSE, an injected file that would not load -- closes its own
+                # window and returns 0 within seconds, which this branch read as
+                # "the client must be broken": ``ensure_playable`` then drove
+                # the launcher, logged the toon back in and spent 94 s on a
+                # client that had never stopped being playable, while the real
+                # fault was still there for run 2 to hit.  A crash is a NON-ZERO
+                # code (an unhandled traceback, or a capture that cannot find
+                # the window), and only that buys the client check.  The BACKOFF
+                # is kept either way: whatever it was, restarting instantly is
+                # how a supervisor spins.
                 if ran_for < CRASH_LOOP_SECONDS:
                     crash_backoff = min(
                         MAX_CRASH_BACKOFF_S,
                         max(CRASH_BACKOFF_S, crash_backoff * 2),
                     )
-                    log(f"supervisor: that was a crash loop - checking the "
-                        f"client, then waiting {crash_backoff:.0f}s")
-                    ensure_playable(log=log)
+                    if code != 0:
+                        log(f"supervisor: that was a crash loop - checking the "
+                            f"client, then waiting {crash_backoff:.0f}s")
+                        ensure_playable(log=log)
+                    else:
+                        log(f"supervisor: it exited CLEANLY after "
+                            f"{ran_for:.0f}s, so the client is not the suspect "
+                            f"- waiting {crash_backoff:.0f}s "
+                            f"(check the bot log for why it stood down)")
                     time.sleep(crash_backoff)
                 else:
                     crash_backoff = 0.0

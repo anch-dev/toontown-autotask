@@ -63,9 +63,18 @@ Anything that presses a key, clicks, or restarts the client:
 - **Identity is your worktree**, not a name you type. Nothing to configure,
   no way to typo into someone else's hold, and the holder line names a
   directory a human can go and look at.
-- **It is re-entrant for one owner.** The supervisor holds it and the
-  `navigate_mission.py` it spawns joins the same hold instead of deadlocking
-  against its own parent.
+- **It is re-entrant for one RUN, not for one directory.** The supervisor
+  holds it and the `navigate_mission.py` it spawns joins the same hold instead
+  of deadlocking against its own parent — but a hold may only be joined when
+  every live process on it is either your own **ancestor** (that supervisor)
+  or **not a driver at all** (the shell that ran `live_lock acquire` for a
+  session hold and exited). A live driver that is nobody's parent of yours is
+  a *second run*, and it is refused exactly like another worktree's.
+  This was owner-only until 2026-08-09, which meant any second process in the
+  same worktree joined the hold — the exact thing the lock exists to prevent.
+  Live that day two supervisor+bot pairs drove the same toon twice and neither
+  the lock nor `running_bots` said a word; each run then read the other's
+  steering as its own.
 - **Heartbeat every turn you still want it**
   (`python -m ttbot.live_lock heartbeat`). A hold whose heartbeat is older
   than 15 minutes **and** none of whose processes are alive is broken
@@ -133,6 +142,15 @@ a refusal is instant rather than costing a torch load. It does two things:
    remembering a second command; an agent's longer session hold just nests
    inside it.
 
+**`guard()` runs ONCE, and a supervisor lives for hours.** The window that
+opens is not small: a supervisor spends whole minutes between bot runs driving
+the launcher back in or waiting out a backoff, and a run started during one of
+those is invisible to a check that already happened. So `Bot.start` re-scans
+before **every** launch and abandons the supervisor if it finds a rival —
+abandons rather than waits, because a supervisor that waits is a supervisor
+that will start a third bot later. That is the cheap half; the lock's ancestry
+rule above is the half that cannot be raced.
+
 Two things to know:
 
 - **`python -m ttbot.mission.navigate_mission` is an unguarded back door.**
@@ -160,7 +178,16 @@ watches the client every `--poll` seconds, and when the client is no longer in
 the world it **stops the bot first** — a dead client is no place to be
 pressing keys — drives whatever is on screen back to a toon standing in a
 playground (modal → launcher GO → title → picker, in whatever order they
-come), and starts the bot again, which *is* the INIT. It also:
+come), and starts the bot again, which *is* the INIT.
+
+**Read `runs/supervised/supervisor-<stamp>.log`, not the terminal.** The
+supervisor tees its own lines the way it already tee'd the bot's — which bot
+run this is, why the client was restarted, whether a stand-down was seen. Its
+own commentary went to stdout alone until 2026-08-09, and that is fine at a
+terminal and useless everywhere else: it is a process meant not to end, so a
+pipe buffers until it dies, and one `| tail` swallowed ten minutes of a live
+run whole. The file is also the only copy that survives the shell that
+launched it. What it does:
 
 - restarts a bot that has **stood down** and stayed that way for 7 minutes
   (`auto: standing down`, `executor: task NOT acked`, `Parking in IDLE:`) —

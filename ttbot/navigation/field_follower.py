@@ -235,25 +235,49 @@ class FieldFollower:
         # that IS clear, and if nothing within the cone is, it fails OPEN:
         # blocking every direction is how a planner stops driving altogether,
         # which is worse than grazing a building the client will slide along.
+        #
+        # **AN ESCAPE THE TOON HAS REACHED MUST BECOME THE TICK'S BEARING, NOT
+        # A TIE-BREAK ON TOP OF THE FIELD'S** (2026-08-09, the Donald's Dock
+        # dock).  The two-authority deadlock above came back through the
+        # `<= steering_deadband` branch, which read "we are already pointing at
+        # the escape, so do nothing" and then let the field-bearing keys
+        # computed further up stand.  Those keys turn AWAY from the escape --
+        # that is what made it an escape -- while `forward` stays vetoed by
+        # `stop_to_turn_angle`, because the field bearing is still tens of
+        # degrees off.  So the toon turns off the escape, the veto fires again,
+        # it turns back, and it never takes a step: one authority per half of
+        # the cycle, ~0.2 s each.
+        #
+        # Live 2026-08-09 (`recordings/20260809-011919` +52.1..+57.4 s): on the
+        # Donald's Dock quayside in front of the ship, field bearing 355 deg
+        # against a facing of 280, the toon alternated LEFT/RIGHT eleven times
+        # over four seconds at a pose fixed to the centimetre -- `keys` never
+        # once carried `up` -- then drifted north out of the walkable region
+        # and fell in the harbour.
+        #
+        # The cure is to stop having two bearings.  A blocked facing means the
+        # field's answer is not walkable FROM HERE, so for this tick the
+        # escape IS the bearing: the error, the keys and the lookahead point
+        # all come off it, `stop_to_turn_angle` gates forward against it, and
+        # reaching it therefore means driving rather than being handed back to
+        # the bearing that was refused.  Position changes, the field is asked
+        # again from somewhere new, and the loop closes.  Punchline's 4-degree
+        # residual (439.7, 63.4) still drives on -- 4 deg is inside both the
+        # deadband and the cone -- which is what that case always wanted.
         if not self._facing_is_clear(position, current_angle):
             escape = self._nearest_clear_bearing(position, bearing)
-            escape_error = (None if escape is None
-                            else signed_angle_error(escape, current_angle))
-            if escape is None or abs(escape_error) <= self.config.steering_deadband:
-                # Nothing to turn to.  Either the whole cone is blocked, or the
-                # only clear heading is one the steering cannot distinguish
-                # from where the toon already points -- and vetoing forward for
-                # a correction smaller than the deadband is a guaranteed
-                # deadlock, not caution: the toon oscillates inside the
-                # deadband, the probe stays blocked, and it never moves again.
-                # Measured at (439.7, 63.4) on Punchline with 2.0 units of
-                # clearance: 4 degrees of residual, 250 ticks of turning, zero
-                # displacement.  Drive on and let the gap planner arbitrate.
+            if escape is None:
+                # The whole cone is blocked.  FAIL OPEN, exactly as before:
+                # refusing every direction is how a planner stops driving
+                # altogether, which is worse than grazing a building the
+                # client will slide along.
                 pass
             else:
-                forward = False
-                left = escape_error >= 0.0
-                right = not left
+                bearing = escape
+                error = signed_angle_error(bearing, current_angle)
+                left = error > self.config.steering_deadband
+                right = error < -self.config.steering_deadband
+                forward = abs(error) <= self._stop_to_turn
 
         angle = radians(bearing)
         lookahead_point = (position[0] + self.config.lookahead * cos(angle),

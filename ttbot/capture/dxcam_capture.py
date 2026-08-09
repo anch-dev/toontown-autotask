@@ -13,6 +13,12 @@ from ttbot.capture.window_focus import (
 
 class DXCamCapture:
 
+    #: This backend duplicates a RECTANGLE OF THE DESKTOP, so anything drawn
+    #: over the game -- the bot's own dashboard included -- is what the readers
+    #: see.  ``WgcCapture`` binds the window itself and answers False.  The
+    #: driver gates its "move the dashboard off the game" guard on this.
+    reads_the_desktop = True
+
     stopped = True
     lock = None
     screenshot = None

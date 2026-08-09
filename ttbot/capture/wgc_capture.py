@@ -143,6 +143,12 @@ class WgcCapture:
     the callback would be reaching into memory the capture owns.
     """
 
+    #: The frames come from the WINDOW, not from the desktop in front of it,
+    #: so something drawn on top changes nothing about what the readers see --
+    #: which is the whole point of this backend (see the covered/uncovered
+    #: measurements above).  ``DXCamCapture`` answers True.
+    reads_the_desktop = False
+
     #: Warn once when a minimised window has starved the stream this long.
     ICONIC_WARN_SECONDS = 2.0
 

@@ -174,6 +174,10 @@ class AutoPilot:
         self._last_label: Optional[str] = None
         self._repeats = 0
         self._survey_failures = 0
+        # Labels that have FAILED since the last task actually finished, so a
+        # lap tries something else rather than the same card again.  See
+        # ``_start_the_first_one``.
+        self._failed: set[str] = set()
         # A wait for something time fixes (see note_waiting): the reason, for
         # the dashboard, and when it started, for the budget.
         self.waiting: Optional[str] = None
@@ -206,6 +210,7 @@ class AutoPilot:
         self._last_label = None
         self._repeats = 0
         self._survey_failures = 0
+        self._failed = set()
         self._clear_wait()
 
     # ------------------------------------------------------------------
@@ -313,11 +318,16 @@ class AutoPilot:
         """A task was acked and the runner parked."""
         self.laps += 1
         self._options = None
+        # Something WORKED, so every earlier failure is stale news: the world
+        # has moved and a card that failed before this may not now.
+        self._failed = set()
         self._clear_wait()
         self.log(f"auto: task {self.laps} finished -- re-reading the list")
 
     def note_task_failed(self, reason: str) -> None:
         """A task was given up on (the executor parked without acking)."""
+        if self._last_label:
+            self._failed.add(self._last_label)
         self._options = None
         self._clear_wait()
         self._wait_until = self.clock() + self.retry_delay_s
@@ -382,7 +392,7 @@ class AutoPilot:
         return AutoDecision(action, reason=reason)
 
     def _start_the_first_one(self) -> AutoDecision:
-        """Start the first RUNNABLE option -- injected ones first.
+        """Start the first RUNNABLE option -- untried ones first, injected first.
 
         ``bot_init`` appends ``--inject-task`` cards after the book's, which is
         the right order for a picker a human reads (what the toon really has,
@@ -392,12 +402,34 @@ class AutoPilot:
         has anything in it. So an injected card is preferred when there is one,
         and everything after -- the runnable test, the repeat guard, the park
         -- is unchanged.
+
+        **A TASK THAT JUST FAILED GOES TO THE BACK OF THE LIST** (2026-08-09,
+        the user's report: "injecting multiple visits leads to the first visit
+        being looped").  ``note_task_failed`` re-reads the book and this method
+        then picked the same first option again, so a task that fails takes the
+        whole ``repeat_limit`` budget on ITS OWN -- and each of those laps
+        spends the executor's full ``max_resets``.  Measured on the Donald's
+        Dock tour: four laps x four door entries and three teleports each,
+        roughly a quarter of an hour of one failing card, while the two
+        perfectly good cards behind it were never tried once.
+        Failure is per-LABEL and remembered until something finishes, so the
+        lap rotates: try what has not failed yet, and only when every runnable
+        option has failed is there nothing left to learn -- which is a park,
+        not another lap.  The supervisor's restart is what buys a fresh
+        attempt, exactly as it does for every other stand-down.
         """
         options = self._options or []
         runnable = [option for option in options if is_runnable(option)]
+        fresh = [o for o in runnable if option_label(o) not in self._failed]
+        if runnable and not fresh:
+            return self._park(
+                "every task on the list has been tried and failed "
+                f"({', '.join(sorted(self._failed))})"
+            )
+        pool = fresh or runnable
         option = next(
-            (o for o in runnable if is_injected(o)),
-            runnable[0] if runnable else None,
+            (o for o in pool if is_injected(o)),
+            pool[0] if pool else None,
         )
         if option is None:
             return self._park(self._nothing_runnable(options))
