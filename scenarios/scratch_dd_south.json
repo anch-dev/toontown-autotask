@@ -1,0 +1,7 @@
+{
+    "_about": "Scratch run 5: Donald's Dock playground doors whose approach is NOT in the pocketed north half -- Gag Shop (-124.26, -28.11) on the west quay and Pet Shop (37.92, -81.12) in the south. Tests whether ordinary playground legs work when the route does not cross the harbour. Toon is sad and gagless, so a gag-shop detour is expected as well.",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Gag Shop", "playground": "Donald's Dock"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Pet Shop", "playground": "Donald's Dock"}, "slot": 1}
+    ]
+}

@@ -1,0 +1,9 @@
+{
+    "_about": "Scratch: Donald's Dock navigation observation tour. Toon starts in Daisy Gardens, so task 1 also drives the cross-hood walk DG -> Maple Street -> Seaweed Street -> Donald's Dock. Task 2 is the known water-near-Toon-HQ case. Task 3 is a Seaweed Street door for street stability.",
+    "_run": ".\\venv\\Scripts\\python.exe navigate_mission.py --auto --inject-task scenarios/scratch_dd_tour.json",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Pet Shop", "playground": "Donald's Dock"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Toon Headquarters", "playground": "Donald's Dock"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Reel 'Em Inn", "street": "Seaweed Street"}, "slot": 1}
+    ]
+}
