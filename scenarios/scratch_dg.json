@@ -1,0 +1,13 @@
+{
+    "_about": "Scratch run 6: Daisy Gardens. Cross-hood walk DD -> Seaweed -> Maple -> Daisy Gardens, then the DG playground Gag Shop at (-14.23, 220.38) -- far north of the tunnels, which is where the ramps and the central maze are.",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Gag Shop",
+                "playground": "Daisy Gardens"
+            },
+            "slot": 1
+        }
+    ]
+}

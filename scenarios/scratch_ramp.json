@@ -1,0 +1,13 @@
+{
+    "_about": "ramp repeat sample -- one traverse per run",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Pet Shop",
+                "playground": "Daisy Gardens"
+            },
+            "slot": 1
+        }
+    ]
+}

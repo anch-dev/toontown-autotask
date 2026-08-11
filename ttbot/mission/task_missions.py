@@ -103,8 +103,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from math import dist as _point_distance
+from math import cos as _cos, dist as _point_distance, radians as _radians, sin as _sin
 from typing import Any, Optional, Sequence
+
+from ttbot.paths import WORLD_DIR
 
 from ttbot.navigation.graph_io import (
     INTERIOR_EXIT_LABEL,
@@ -525,9 +527,112 @@ def _cross_hood_legs(
 # Indoors
 # ---------------------------------------------------------------------------
 
+# Two derived spawns closer together than this are the SAME spawn.  It exists
+# only to absorb the payload's own rounding -- ``door_origins`` and
+# ``expected-spawn`` are both written to two decimal places, so the point
+# derived from an origin reproduces the label it was derived from to ~0.005 --
+# and it sits three orders of magnitude below the 4.14 units separating the two
+# closest interiors, so it can never merge two rooms.  A room whose doorways
+# genuinely landed the toon within half a unit of each other would be one
+# doormat as far as every consumer is concerned.
+SPAWN_DEDUPE_UNITS = 0.5
+
+
+def derived_spawn(
+    origin: tuple[float, float], heading: float, inward: float, right: float
+) -> tuple[float, float]:
+    """Where the toon lands coming in through a door at ``origin``.
+
+    ``tools/extract_world.derived_spawn``'s arithmetic, re-stated here because
+    the RUN needs it and nothing on the driving path may import that module (it
+    pulls panda3d).  The two offsets are not constants here either -- they ride
+    in each payload's ``source`` block, so a re-extraction with a better fit
+    changes the answer with no code change.
+
+    The convention is the part to get right.  A Panda node's own forward is
+    local +Y, so a heading ``h`` faces ``(-sin h, cos h)``; an interior's
+    ``door_origin`` faces OUT at the street, so the room is BEHIND it and
+    ``inward`` is the negation, ``(sin h, -cos h)``.  ``right`` is that turned a
+    quarter turn clockwise, ``(-cos h, -sin h)`` -- the toon does not land on
+    the door's centre line, and the 1.19-unit lateral is as measured as the
+    4.82-unit depth.  Checked against ``toonhq``: ``door_origin_0`` at
+    ``(-5, -13)`` heading 180 (facing -Y, so inward is +Y and the spawn is at
+    GREATER y) gives ``(-3.81, -8.18)``, the shipped ``expected-spawn`` to
+    0.003, and ``door_origin_1`` at ``(-5, 73)`` heading 0 (facing +Y, inward
+    -Y, spawn at LESSER y) gives ``(-6.19, 68.18)``, which is the pose three
+    live runs read and no file records.
+    """
+    angle = _radians(heading)
+    inward_x, inward_y = _sin(angle), -_cos(angle)
+    right_x, right_y = -_cos(angle), -_sin(angle)
+    return (origin[0] + inward_x * inward + right_x * right,
+            origin[1] + inward_y * inward + right_y * right)
+
+
+def world_spawn_candidates(key: str) -> tuple[tuple[float, float], ...]:
+    """Every point the game could drop the toon on, coming into ``key``.
+
+    The shipped ``expected-spawn`` plus one derived per ``door_origin``,
+    deduplicated -- so for the six shipped shells that have a single doorway
+    this is exactly the one point ``labels`` already carried, and for Toon HQ it
+    is two.
+
+    **The extractor writes ONE ``expected-spawn`` and ``HQ_interior`` HAS TWO
+    DOORS**, at opposite ends of an 86-unit hall, and that is the whole reason
+    this function exists.  It needs no re-extraction to fix, because the
+    payload already ships everything the second point is made of: the origins
+    themselves and the two offsets in ``source``.  Live, in three different
+    hoods, a toon that came in through the other door read 76.4 units from the
+    only recorded spawn and ``indoor_visit.match_interior`` refused the building
+    it was standing in.
+
+    Reads the payload with stdlib ``json`` rather than through
+    ``world_region.load_region``, for two reasons: ``door_origins`` and
+    ``source`` are dropped on the way into ``WalkableRegion``, and this keeps
+    the whole path free of cv2/numpy, which is what lets an install without
+    them plan an indoor visit at all.  Cached like ``load_region`` is -- these
+    files are rewritten offline by the extractor, never during a run.
+    """
+    if not key:
+        return ()
+    cached = _SPAWN_CANDIDATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    points: list[tuple[float, float]] = []
+    try:
+        data = json.loads(
+            (WORLD_DIR / f"{key}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _SPAWN_CANDIDATE_CACHE[key] = ()
+        return ()
+    labelled = (data.get("labels") or {}).get(INTERIOR_SPAWN_LABEL)
+    if labelled:
+        points.append((float(labelled[0]), float(labelled[1])))
+    source = data.get("source") or {}
+    inward, right = source.get("spawn_inward"), source.get("spawn_right")
+    if inward is not None and right is not None:
+        for origin in data.get("door_origins") or ():
+            try:
+                points.append(derived_spawn(
+                    (float(origin["x"]), float(origin["y"])),
+                    float(origin["heading"]), float(inward), float(right)))
+            except (KeyError, TypeError, ValueError):
+                continue
+    unique: list[tuple[float, float]] = []
+    for point in points:
+        if all(_point_distance(point, kept) > SPAWN_DEDUPE_UNITS
+               for kept in unique):
+            unique.append(point)
+    _SPAWN_CANDIDATE_CACHE[key] = tuple(unique)
+    return _SPAWN_CANDIDATE_CACHE[key]
+
+
+_SPAWN_CANDIDATE_CACHE: dict[str, tuple[tuple[float, float], ...]] = {}
+
+
 def world_interior_spawns(
-    candidates: dict[str, tuple[float, float]]
-) -> dict[str, tuple[float, float]]:
+    candidates: dict[str, Any]
+) -> dict[str, Any]:
     """Replace each candidate's spawn with the extracted world's, where there is one.
 
     WHICH interiors a door could lead to is still the hand graph's answer --
@@ -546,23 +651,26 @@ def world_interior_spawns(
     lands to **0.01 units** in all five graphed interiors.
 
     A key with no extracted world keeps the graph's spawn, so this can only add
-    precision and never remove a candidate.  Import is local and failure is
-    silent for the same reason ``region_for_leg`` is lazy: this module is on the
-    task-planning path, ``world_region`` pulls in cv2/numpy, and an interior
-    nobody has extracted must plan exactly as it did before.
+    precision and never remove a candidate.
+
+    **The value is a point where the room has one door and a TUPLE of points
+    where it has several** (:func:`world_spawn_candidates`,
+    :data:`indoor_visit.Spawns`).  Polymorphic on purpose: six of the seven
+    shipped shells have exactly one doorway, and they come out of here byte-for
+    -byte what they always were, so nothing downstream of a one-door interior
+    changes at all.  Only ``toonhq`` -- ``HQ_interior``, behind all 47 extracted
+    Toon HQ doors -- gets two, and it is the room the single shipped
+    ``expected-spawn`` was losing live.
     """
     if not candidates:
         return candidates
-    try:
-        from ttbot.navigation.world_region import load_region
-    except ImportError:
-        return candidates
     out = dict(candidates)
     for key in list(out):
-        region = load_region(key)
-        spawn = region.point_by_label(INTERIOR_SPAWN_LABEL) if region else None
-        if spawn is not None:
-            out[key] = spawn
+        points = world_spawn_candidates(key)
+        if len(points) == 1:
+            out[key] = points[0]
+        elif points:
+            out[key] = points
     return out
 
 
@@ -718,7 +826,12 @@ def extracted_interior_candidate(
     spawn = region.point_by_label(INTERIOR_SPAWN_LABEL)
     steers_at = all(region.point_by_label(label) is not None
                     for label in (INTERIOR_NPC_LABEL, INTERIOR_EXIT_LABEL))
-    return {shell: spawn} if spawn is not None and steers_at else {}
+    if spawn is None or not steers_at:
+        return {}
+    # Through the same door-origin derivation as the graphed branch above, or
+    # a two-doored shell nobody graphed would be identified by one of its
+    # doormats and refused at the other.
+    return world_interior_spawns({shell: spawn})
 
 
 def interior_problems_for(entry: dict[str, Any]) -> list[str]:
@@ -954,12 +1067,14 @@ class TaskMissionPlan:
     # above; see `task_resolver._fishing_nodes` for why they are not additive.
     dock_point: tuple[float, float] | None = None
     fisherman_point: tuple[float, float] | None = None
-    # Which interiors this door could lead to, ``{graph key: spawn point}``.
+    # Which interiors this door could lead to, ``{graph key: spawn point(s)}``.
     # NOT a decision: a street's buildings share a handful of layouts, so which
     # one the toon walked into is settled indoors, from its first pose
     # (``indoor_visit.match_interior``). Empty means the mission stops on the
     # doormat and the indoor half is the user's, as before interiors existed.
-    interiors: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # A value is a POINT, or a tuple of them for a room the game opens more than
+    # one door into -- see `world_spawn_candidates` and `indoor_visit.Spawns`.
+    interiors: dict[str, Any] = field(default_factory=dict)
     # COG
     defeat_count: int | None = None
     home_target: HomeTarget | None = None

@@ -1,0 +1,13 @@
+{
+    "_about": "Scratch run 8: force a route across the CENTRE of Daisy Gardens. The toon is parked on the north terrace by the Gag Shop (y~215); the Clothing Shop door is at (81.61, 45.75) in the south-east, so the leg must cross y 60..190 in the middle -- which is where the hedge maze stands in the game and where the extracted region is one open, obstacle-free slab.",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Clothing Shop",
+                "playground": "Daisy Gardens"
+            },
+            "slot": 1
+        }
+    ]
+}

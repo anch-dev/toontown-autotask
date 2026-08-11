@@ -710,6 +710,58 @@ def book_icon_templates_available() -> bool:
     return bool(_book_icon_masked_templates())
 
 
+def dismissable_screen(frame: Optional[np.ndarray]) -> Optional[tuple]:
+    """Where to click to close whatever is covering the corner, or None.
+
+    FM-92, and it is FM-43's aftermath one screen over.  Three live screens
+    -- Daisy Gardens' Party Planner gazebo dialog, the Pet Shop's "Adopt a
+    Doodle" panel, the Clothing Shop's dressing screen -- cover the HUD
+    INCLUDING the book's corner slot, so :func:`corner_serves_book` refuses
+    (rightly), the machine DEFERs (rightly, FM-58: nothing has been touched),
+    and the anomaly re-fires for ever until ``lag_hold.DeferralWatch`` parks
+    the run three minutes later reporting LAG.  It is not lag.  **A connection
+    stall ends by itself and a panel does not**, which is exactly the
+    distinction the Settings panel taught: *dismiss, do not wait out*.
+
+    `indoor_ui.detect_cancel_button` is the reader and it deliberately does
+    NOT name the screen -- it finds the game's one cancel control, the red
+    disc with the white X, and hands back the point it is drawn at.  That is
+    all a stuck reset needs, and it is POSITIVE evidence, which is the whole
+    of FM-43: the click goes to a disc that was found, never to a remembered
+    fraction.
+
+    **THE TOON MUST BE IN THE WORLD**, and that gate is the one thing here
+    that is not about NPCs at all.  The game draws the same red disc on the
+    CLIENT's own modals -- *Your internet connection ... has been unexpectedly
+    broken* offers OK and **Cancel**, and Cancel there quits to the launcher --
+    and those screens belong to ``tools/run_bot_supervised``, which answers
+    them by clicking the blue OK.  Nothing about the disc distinguishes the
+    two; what does is that a client modal is drawn over a world that is no
+    longer there, so the HUD is gone with it.  :func:`detect_options_icon` is
+    already the calibrated reader for "the toon is in the world and something
+    is covering the book" (FM-43), and it separates them cleanly: the three
+    NPC panels score **0.70 / 0.82 / 0.95** against **0.02 / 0.06 / 0.10** for
+    every recorded client modal, on a threshold of 0.65.  POSITIVE evidence
+    again, so an unrecognised corner refuses rather than guesses.
+
+    Imported lazily, so this module still costs nothing to import: `indoor_ui`
+    pulls in cv2 and numpy at module scope, and by the time anything asks this
+    question the corner templates have loaded cv2 anyway.  A missing reader
+    (no cv2, no asset) answers None and the caller waits exactly as it did
+    before this existed.
+    """
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return None
+    if not detect_options_icon(frame):
+        return None
+    try:
+        from ttbot.indoor import indoor_ui
+        state = indoor_ui.detect_cancel_button(frame)
+    except Exception:                              # pragma: no cover - safety
+        return None
+    return state.point if state.present else None
+
+
 def corner_serves_book(frame: Optional[np.ndarray]) -> bool:
     """May the corner be clicked to OPEN the book on this frame?
 
@@ -1620,7 +1672,20 @@ class BookResetMachine:
     OPEN, MAP_TAB, READ, BACK = "open", "map-tab", "read", "back"
     GO_HOME, HOME_LOAD = "go-home", "home-load"
     SETTINGS = "settings-x"
+    # Some screen this machine cannot name is over the corner and it is
+    # carrying a cancel disc: click the disc (FM-92, :func:`dismissable_screen`).
+    DISMISS = "dismiss"
     CLOSE = "close-book"
+
+    # How many times ONE reset episode may try that.  A bound rather than a
+    # budget: a dismiss that works is followed by a corner that serves the
+    # book, so the only way to spend this is to be clicking something that is
+    # not closing anything -- a panel with a decorative disc, or a false
+    # positive.  Counted over the JOURNEY, not the object, for the reason
+    # ``at_estate`` exists: ``BookResetHandler`` drops the machine on every
+    # DEFER, so a per-machine counter would reset once a second and never
+    # bound anything.  Each entry is itself worth up to ``retries`` clicks.
+    MAX_DISMISSALS = 3
     # The landing pass: wait out the teleport, then re-run OPEN -> MAP_TAB ->
     # READ over the DESTINATION and close the book again.
     LAND_LOAD, LAND_CLOSE = "land-load", "land-close"
@@ -1677,6 +1742,7 @@ class BookResetMachine:
                  force_go_home: bool = False,
                  verify_landing: bool = True,
                  at_estate: bool = False,
+                 dismissals: int = 0,
                  read_only: bool = False) -> None:
         self.a = actions
         self.allow_in_place = allow_in_place
@@ -1729,6 +1795,11 @@ class BookResetMachine:
         # ``at_estate``, which is the only thing that says where the toon
         # actually is.
         self._went_home = bool(at_estate)
+        # How many screens this EPISODE has already tried to click away
+        # (FM-92).  Seeded like ``at_estate`` and for the identical reason:
+        # the handler drops the machine on every DEFER, so the count has to
+        # travel with the journey or it is no bound at all.
+        self.dismissals = int(dismissals)
         self._saw_back_button = True
         # The landing pass is running (OPEN/MAP_TAB/READ are being re-run over
         # the DESTINATION, not the origin), and when it must give up.
@@ -1876,6 +1947,27 @@ class BookResetMachine:
                     self._reset_stage()
                     return self.BUSY
                 if not book_open and not corner_serves_book(frame):
+                    # SOMETHING IS OVER THE CORNER AND IT HAS A WAY OUT ON IT.
+                    # Checked here rather than beside the Settings branch on
+                    # purpose: a corner that DOES serve the book needs no
+                    # detour, so this costs nothing on the happy path and its
+                    # false-positive population is only the frames where the
+                    # reset is already stuck.  Dismissing is actionable where
+                    # waiting is not -- the Settings panel's lesson (FM-43)
+                    # applied to the three NPC screens of FM-92, none of which
+                    # ever clears on its own.
+                    if self.dismissals < self.MAX_DISMISSALS:
+                        point = dismissable_screen(frame)
+                        if point is not None:
+                            self.dismissals += 1
+                            self.a.log(
+                                "a screen I cannot name is covering the book's "
+                                f"corner and has a cancel button at {point}: "
+                                f"clicking it ({self.dismissals}/"
+                                f"{self.MAX_DISMISSALS})")
+                            self._stage = self.DISMISS
+                            self._reset_stage()
+                            return self.BUSY
                     # The book icon is not CONFIRMED in its corner (positive
                     # template match, closed or hover state).  Clicking anyway
                     # is FM-43, so the reset cannot start -- but it must not
@@ -1963,6 +2055,41 @@ class BookResetMachine:
                 return self._finish(BookResetResult(
                     False, False, False, None,
                     "Settings panel would not close"))
+            if step == "next":
+                self._stage = self.OPEN
+                self._reset_stage()
+            return self.BUSY
+
+        if self._stage == self.DISMISS:
+            # Click the cancel disc until it is gone, then go back and ask the
+            # corner again -- which is the whole errand: this stage owns no
+            # opinion about what it just closed.
+            frame = self.a.capture_fn()
+            point = None if self.a.dry_run else dismissable_screen(frame)
+            if point is None:
+                # Gone (or dry-run, which has no live game to close).  Note the
+                # absence of a "did it work" test: the corner gate is that
+                # test, one stage along, and it is the only one that matters.
+                self._stage = self.OPEN
+                self._reset_stage()
+                return self.BUSY
+            fh, fw = frame.shape[:2]
+            frac = (point[0] / float(fw), point[1] / float(fh))
+            step = self._click_until_step(
+                frac, "dismiss the screen over the book corner",
+                lambda f: dismissable_screen(f) is None, now)
+            if step == "failed":
+                # A disc that will not go is NOT a failed reset -- unlike the
+                # Settings panel, whose X is a fixed, certain piece of chrome,
+                # this one may be a false positive, and failing a reset over
+                # one would be worse than the wait it replaces.  Fall back to
+                # the corner guard and behave exactly as before FM-92; the
+                # attempt is already counted, so the bound still holds.
+                self.a.log("that screen would not close: back to waiting for "
+                           "the book icon")
+                self._stage = self.OPEN
+                self._reset_stage()
+                return self.BUSY
             if step == "next":
                 self._stage = self.OPEN
                 self._reset_stage()
@@ -2307,6 +2434,10 @@ class BookResetHandler(BaseStateHandler):
         # to its estate -- which is a licence for the battle branch and the
         # cause-has-cleared branch to abandon it there.
         self._went_home = False
+        # How many screens THIS EPISODE has clicked away (FM-92).  Episode-level
+        # for the same reason ``_went_home`` is: the DEFER branch below drops
+        # the machine every lap, so a per-machine bound would be no bound.
+        self._dismissals = 0
         # Why this reset is running (``MissionRunner.reset_context``), captured
         # at entry.  Read by the cause-has-cleared check in ``step``.
         self._context = ""
@@ -2321,6 +2452,7 @@ class BookResetHandler(BaseStateHandler):
         self._battle_hold = False
         self._estate_retries = 0
         self._went_home = False
+        self._dismissals = 0
         # Decided at ENTRY, not per step: the context describes why THIS reset
         # started and must not drift if some later anomaly restamps it while
         # the machine is mid-flight.
@@ -2631,12 +2763,23 @@ class BookResetHandler(BaseStateHandler):
                     # detour again from a zone that has no playground to go
                     # back to.
                     at_estate=self._went_home,
+                    # ...and how many screens this episode has already clicked
+                    # away, for the identical reason (FM-92).
+                    dismissals=self._dismissals,
                 )
             status = self._machine.advance()
         except Exception as exc:                  # pragma: no cover - safety
             self._done = True
             self.log(f"book reset raised: {exc!r}")
             return HandlerResult.escalate(f"book reset error: {exc!r}")
+        # Lift the dismiss count off the machine BEFORE the DEFER branch can
+        # drop it, or the bound would restart every lap (FM-92).  Defensive
+        # ``getattr``: a test double is a legitimate machine here.
+        try:
+            self._dismissals = int(getattr(self._machine, "dismissals",
+                                           self._dismissals))
+        except (TypeError, ValueError):           # pragma: no cover - safety
+            pass
         if status == BookResetMachine.DEFER:
             if not self._book_untouched():
                 # A MACHINE may be untouched while the EPISODE is not, and a

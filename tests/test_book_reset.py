@@ -2373,3 +2373,218 @@ class TheGoHomeDetourSurvivesItsOwnTeleport(unittest.TestCase):
         self.assertIn("at home", result.detail)
         self.assertEqual(handler._estate_retries,
                          br.BookResetHandler.MAX_ESTATE_RETRIES + 1)
+
+
+# --------------------------------------------------------------------------
+# FM-92: a screen over the corner is DISMISSED, not waited out
+# --------------------------------------------------------------------------
+
+PANEL_PET_SHOP_IMG = os.path.join(str(REFERENCE_UI), "indoor_ui",
+                                  "npc_panel_pet_shop_doodle.png")
+PANEL_PARTY_IMG = os.path.join(str(REFERENCE_UI), "indoor_ui",
+                               "npc_panel_party_gate.png")
+PANEL_CLOTHING_IMG = os.path.join(str(REFERENCE_UI), "indoor_ui",
+                                  "npc_panel_clothing_shop.png")
+# The CLIENT's own modal, which draws the identical red disc and whose Cancel
+# quits to the launcher.  It belongs to `tools/run_bot_supervised`, which
+# answers it by clicking the blue OK.
+CONNECTION_MODAL_IMG = os.path.join(str(REFERENCE_UI), "reconnect",
+                                    "connection_broken_dialog.png")
+
+
+class TestDismissableScreenGuard(unittest.TestCase):
+    """The Settings panel's lesson, one screen over.
+
+    Live 2026-08-09, four reproductions: the Daisy Gardens Party Planner
+    gazebo dialog (worst case a 135 s stall), the Pet Shop's "Adopt a Doodle"
+    panel (6 991 consecutive ticks) and the Clothing Shop's dressing screen.
+    Each covers the HUD including the book's corner slot, so
+    ``corner_serves_book`` refuses (FM-43, rightly), the machine DEFERs
+    (FM-58, rightly), the anomaly re-fires, and ``DeferralWatch`` parks the
+    run three minutes later calling it LAG.  A connection stall ends on its
+    own; a panel does not.
+    """
+
+    def _snap(self, now=0.0):
+        return TickSnapshot(now=now, state="RESET", leg_index=0,
+                            leg_description="leg")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(PANEL_PET_SHOP_IMG),
+                         "cv2 or the FM-92 captures missing")
+    def test_the_live_panels_offer_a_click_and_the_others_do_not(self):
+        for path in (PANEL_PET_SHOP_IMG, PANEL_PARTY_IMG):
+            with self.subTest(os.path.basename(path)):
+                self.assertIsNotNone(
+                    br.dismissable_screen(br._load_frame(path)), path)
+        # The dressing screen is the KNOWN GAP -- no control the capture can
+        # see -- and every ordinary frame must stay clear too, or a reset that
+        # was working would start clicking mid-screen.
+        for path in (PANEL_CLOTHING_IMG, MAP_IMG, STREET_IMG, GAG_IMG,
+                     PLAYGROUND_MAP_IMG, BATTLE_WAIT_IMG, SETTINGS_IMG):
+            if not os.path.exists(path):
+                continue
+            with self.subTest(os.path.basename(path)):
+                self.assertIsNone(
+                    br.dismissable_screen(br._load_frame(path)), path)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(CONNECTION_MODAL_IMG),
+                         "cv2 or the reconnect capture missing")
+    def test_the_clients_own_modal_is_never_clicked(self):
+        """The one screen where clicking the red disc is actively harmful.
+
+        *Your internet connection ... has been unexpectedly broken* offers OK
+        and **Cancel**, drawn in the same artwork as the doodle panel's close
+        button -- and Cancel there quits to the launcher.  It belongs to the
+        supervisor, which answers it by clicking the blue OK.  Nothing about
+        the disc separates the two; what does is that a client modal is drawn
+        over a world that is gone, so the HUD went with it and the Options
+        phone is not in the corner (0.059 here against 0.70-0.95 on all three
+        NPC panels, threshold 0.65).
+        """
+        frame = br._load_frame(CONNECTION_MODAL_IMG)
+        self.assertLess(br.options_icon_score(frame),
+                        br.OPTIONS_ICON_MATCH_THRESHOLD)
+        self.assertIsNone(br.dismissable_screen(frame))
+        # ...and the reader itself is NOT what refuses it -- the disc is real.
+        # Stated so that nobody later "fixes" indoor_ui to reject it and
+        # deletes the gate that is actually doing the work.
+        from ttbot.indoor import indoor_ui
+        self.assertTrue(indoor_ui.detect_cancel_button(frame).present)
+
+    def test_a_missing_reader_degrades_to_the_old_behaviour(self):
+        """No frame, no cv2, no asset: answer None and wait exactly as before.
+
+        The whole feature is a refinement on a guard that already worked, so
+        it may never turn a reset that would have waited into one that fails.
+        """
+        self.assertIsNone(br.dismissable_screen(None))
+        self.assertIsNone(br.dismissable_screen(np.zeros((0, 0, 3), np.uint8)))
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(PANEL_PET_SHOP_IMG),
+                         "cv2 or the FM-92 captures missing")
+    def test_the_machine_clicks_the_disc_instead_of_deferring(self):
+        """The live loop: panel up -> click its cancel -> corner serves the
+        book again -> the ordinary reset runs to DONE."""
+        panel = br._load_frame(PANEL_PET_SHOP_IMG)
+        game = FakeGame()
+        state = {"panel": True}
+
+        def capture():
+            return panel if state["panel"] else game.capture()
+
+        def click(sx, sy):
+            if state["panel"]:
+                # Only the disc closes it; anything else lands on the panel.
+                if abs(sx - 308) < 12 and abs(sy - 337) < 12:
+                    state["panel"] = False
+                return
+            game.click(sx, sy)
+
+        acts = br.BookResetActions(
+            capture_fn=capture, click_fn=click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        # It must NOT hand the tick back on the first look: there is something
+        # actionable on screen and deferring is what looped for three minutes.
+        self.assertEqual(machine.advance(), br.BookResetMachine.BUSY)
+        for _ in range(60):
+            if machine.advance() == br.BookResetMachine.DONE:
+                break
+        else:
+            self.fail("the machine never finished after the panel closed")
+        self.assertFalse(state["panel"], "the cancel disc was never clicked")
+        self.assertTrue(machine.result.teleport_initiated)
+        self.assertEqual(machine.dismissals, 1)
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(PANEL_PET_SHOP_IMG),
+                         "cv2 or the FM-92 captures missing")
+    def test_a_screen_that_will_not_close_falls_back_to_the_old_wait(self):
+        """A disc that does not dismiss anything is not a failed reset.
+
+        Unlike the Settings X -- fixed, certain chrome -- this one might be a
+        false positive, so the machine spends its bound and then behaves
+        EXACTLY as it did before FM-92: DEFER, hand the tick back, let the
+        state that can observe do the observing.
+        """
+        panel = br._load_frame(PANEL_PET_SHOP_IMG)
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: panel, click_fn=lambda x, y: None,
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        for _ in range(400):
+            status = machine.advance()
+            if status == br.BookResetMachine.DEFER:
+                break
+            self.assertNotEqual(status, br.BookResetMachine.DONE,
+                                "a stubborn screen must not fail the reset")
+            clock.t += 1.0
+        else:
+            self.fail("the machine never went back to deferring")
+        self.assertEqual(machine.dismissals,
+                         br.BookResetMachine.MAX_DISMISSALS)
+        self.assertTrue(machine.untouched,
+                        "a spent dismiss must leave the machine deferrable")
+
+    @unittest.skipUnless(HAVE_CV2 and os.path.exists(PANEL_PET_SHOP_IMG),
+                         "cv2 or the FM-92 captures missing")
+    def test_the_bound_survives_the_handler_dropping_the_machine(self):
+        """The bound has to be a property of the EPISODE, not of the object.
+
+        ``BookResetHandler`` drops its machine on every DEFER so the next lap
+        starts clean -- which is right, and which would make a per-machine
+        counter reset once a second and bound nothing at all.  Same reasoning
+        as ``at_estate``: ask the journey.
+        """
+        panel = br._load_frame(PANEL_PET_SHOP_IMG)
+        clock = FakeClock()
+        acts = br.BookResetActions(
+            capture_fn=lambda: panel, click_fn=lambda x, y: None,
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, time_fn=clock, log=lambda *a: None)
+        handler = br.BookResetHandler(acts, log=lambda *a: None)
+        handler.enter(self._snap())
+        for _ in range(600):
+            handler.step(self._snap(clock.t))
+            clock.t += 1.0
+            if handler._dismissals >= br.BookResetMachine.MAX_DISMISSALS:
+                break
+        self.assertEqual(handler._dismissals,
+                         br.BookResetMachine.MAX_DISMISSALS)
+        # ...and it stays there however many laps the handler runs.
+        for _ in range(200):
+            handler.step(self._snap(clock.t))
+            clock.t += 1.0
+        self.assertEqual(handler._dismissals,
+                         br.BookResetMachine.MAX_DISMISSALS)
+
+    def test_a_corner_that_serves_the_book_never_asks_the_question(self):
+        """Cost and safety in one: the reader only ever runs on a frame the
+        reset is already stuck on, so it costs nothing on the happy path and
+        its false positives can only ever be drawn from that population."""
+        asked = []
+        game = FakeGame()
+        real = br.dismissable_screen
+
+        def spy(frame):
+            asked.append(True)
+            return real(frame)
+
+        acts = br.BookResetActions(
+            capture_fn=game.capture, click_fn=game.click,
+            ocr=FakeOcr(["You are in: Toontown Central", "Punchline Place"]),
+            dry_run=False, click_delay=0, poll_interval=0,
+            sleep_fn=lambda s: None, log=lambda *a: None)
+        machine = br.BookResetMachine(acts)
+        br.dismissable_screen = spy
+        try:
+            for _ in range(40):
+                if machine.advance() == br.BookResetMachine.DONE:
+                    break
+        finally:
+            br.dismissable_screen = real
+        self.assertTrue(machine.result.teleport_initiated)
+        self.assertEqual(asked, [], "the reader ran on a healthy corner")

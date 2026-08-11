@@ -267,6 +267,57 @@ class ShorelineFenceTests(unittest.TestCase):
         self.assertEqual(ew.WATER_MARGIN, ew.TOON_RADIUS)
 
 
+class WaterSliverTests(unittest.TestCase):
+    """A crumb left by the subtraction is not a pond.
+
+    ``water_surface`` takes the named water and cuts the dry floors out of it,
+    and wherever a bank polygon and its bed share an edge that leaves a sliver
+    of floating-point dust.  Donald's Dock returned **147** parts: the harbour
+    (14,287.73 sq units) and **146** slivers totalling 0.0066, the biggest
+    0.00056.  Both downstream uses treat them as water -- the shore buffer
+    painted phantom keep-out through the playground, and the shoreline rule
+    dropped 6 of the zone's 26 fence segments as "edge" of a crumb 46 units
+    from the harbour.
+    """
+
+    # The two numbers ``WATER_MIN_PART`` sits between, measured over every zone
+    # the extractor writes.
+    LARGEST_SLIVER = 0.056       # Daisy Gardens
+    SMALLEST_POND = 0.81         # Maple Street
+
+    def _surface(self, gap):
+        """Water in two pieces: a 100 sq unit pond and a strip ``gap`` wide."""
+        pond = _box(0, 0, 10, 10)
+        edge = _box(20, 0, 30, 10)
+        waters = [(0.0, pond), (0.0, edge)]
+        # The bank, laid over all of ``edge`` but the last ``gap`` units, the
+        # way a real bank overlaps its own bed.
+        floors = waters + [(0.0, _box(20, 0, 30 - gap, 10))]
+        return ew.water_surface(waters, floors)
+
+    def test_a_sliver_is_not_water(self):
+        wet = self._surface(0.005)       # 0.05 sq units, Daisy Gardens' size
+        self.assertAlmostEqual(wet.area, 100.0, places=6)
+        self.assertFalse(wet.intersects(_box(29.99, 4, 30, 6)))
+
+    def test_a_real_fragment_survives(self):
+        wet = self._surface(0.2)         # 2.0 sq units
+        self.assertAlmostEqual(wet.area, 102.0, places=6)
+        self.assertTrue(wet.intersects(_box(29.9, 4, 30, 6)))
+
+    def test_the_threshold_sits_in_open_space(self):
+        self.assertGreater(ew.WATER_MIN_PART, self.LARGEST_SLIVER)
+        self.assertLess(ew.WATER_MIN_PART, self.SMALLEST_POND)
+
+    def test_water_that_is_all_slivers_is_no_water_at_all(self):
+        """``build_region`` reads ``None`` as "this zone has no water", and a
+        zone whose every part is dust must not get a shore or lose a fence."""
+        edge = _box(20, 0, 30, 10)
+        waters = [(0.0, edge)]
+        floors = waters + [(0.0, _box(20, 0, 29.999, 10))]
+        self.assertIsNone(ew.water_surface(waters, floors))
+
+
 class ShippedWorldTests(unittest.TestCase):
     """The extracted data, not the code that wrote it.
 
@@ -320,6 +371,27 @@ class ShippedWorldTests(unittest.TestCase):
         for tunnel in region.tunnels:
             with self.subTest(tunnel=tunnel.label):
                 self.assertTrue(field.reachable(tunnel.approach))
+
+    def test_donalds_docks_water_is_one_piece_and_toon_hq_is_on_the_main_body(self):
+        """What the slivers cost, read off the shipped payload.
+
+        147 water parts became 1, the region 40,871 -> 44,511 sq units in 21
+        components rather than 44, and ``Toon Headquarters`` came out of the
+        walled-off pocket ``validate_world`` reported it in.
+        """
+        from shapely.geometry import Point, Polygon
+        world = json.loads((WORLD / "donaldsdock.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(world["water"]), 1)
+        parts = [Polygon(p["exterior"], p.get("holes") or [])
+                 for p in world["walkable"]]
+        self.assertLess(len(parts), 30)
+        body = max(parts, key=lambda p: p.area)
+        for door in world["doors"]:
+            if door.get("building") != "Toon Headquarters":
+                continue
+            with self.subTest(door=door["code"]):
+                self.assertTrue(body.contains(Point(door["approach"])),
+                                "Toon HQ's approach is back in a pocket")
 
     def test_the_phantom_terrain_is_still_shipped_and_that_is_deliberate(self):
         """Donald's Dock's outer slab is walkable ground no toon can reach.

@@ -1,0 +1,8 @@
+{
+    "_about": "Scratch run 3: Donald's Dock playground traverse WITHOUT the Toon HQ interior (Clothing Shop is at (-87.98, 108.4), so the leg still crosses the north half of the playground), then two street doors on Seaweed Street and Lighthouse Lane.",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Clothing Shop", "playground": "Donald's Dock"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Reel 'Em Inn", "street": "Seaweed Street"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Rusty Buckets", "street": "Lighthouse Lane"}, "slot": 1}
+    ]
+}

@@ -223,6 +223,29 @@ and it takes the lock before its first `ensure_playable`.
 the account's toon moves slots, a reconnect logs in as the wrong toon and
 drives it.
 
+### When the client crashes: the "Gadzooks!" dialog
+
+**`ensure_playable` cannot dismiss it**, live 2026-08-09/10, and this
+contradicts what `dismiss_launcher_crash_dialog` is documented to do (find the
+window by title, find the **Yes** button by text, post `BM_CLICK`). On Windows
+11 that dialog has **no enumerable Yes button** — the child-window walk finds
+nothing to click — and it can also be sitting on a **negative-coordinate
+monitor**, where a fraction-of-the-screen click lands nowhere near it. Until
+that is fixed the modal sits on top of the launcher's GO for ever, so every
+later click goes to a disabled window and the supervisor's whole recovery
+sequence is a no-op.
+
+What works, by hand, in this order:
+
+1. `PostMessage(hwnd, WM_CLOSE, 0, 0)` at the dialog — it closes;
+2. relaunch `C:\Program Files (x86)\Toontown Rewritten\Launcher.exe`;
+3. `ensure_playable` then behaves normally — GO, title, picker, playground.
+
+**And check the screen before you call a quiet run a bot failure.** TTR's
+servers dropped **five times in one evening** on 2026-08-09. A server drop, an
+AFK kick and a wedged bot all look identical in a log; only the client says
+which.
+
 ## The shape of a live session
 
 Hold time is the scarce thing, so:
@@ -239,6 +262,11 @@ Hold time is the scarce thing, so:
 6. **Analyse the recording after releasing**, not during: `replay_recording`,
    `watch_incident` and the `ab_*` harnesses are all offline, and this is what
    keeps other agents from queueing behind your reading.
+
+**One task per `--inject-task` file.** `ScriptedTaskProvider` re-reads its
+document after every ack, so a scenario holding several cards re-runs **card 1
+for ever** instead of advancing, and a hold spent that way measures one leg
+repeatedly. Split the scenario into one file per card.
 
 ## Handing over
 

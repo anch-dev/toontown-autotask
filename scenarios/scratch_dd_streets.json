@@ -1,0 +1,8 @@
+{
+    "_about": "Scratch run 4: Donald's Dock STREET stability. Three doors, one per street, each reached from the playground and left again -- Seaweed Street, Lighthouse Lane, Barnacle Boulevard.",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Reel 'Em Inn", "street": "Seaweed Street"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Rusty Buckets", "street": "Lighthouse Lane"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Piano Tuna", "street": "Barnacle Boulevard"}, "slot": 1}
+    ]
+}

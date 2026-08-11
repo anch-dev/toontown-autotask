@@ -173,7 +173,7 @@ here -- so it unit-tests with no game, no cv2 and no graphs.
 from __future__ import annotations
 
 from math import dist
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence, Union
 
 from ttbot.indoor import npc_interaction
 from ttbot.indoor.building_exit import BuildingExitWatcher
@@ -321,10 +321,76 @@ DEFAULT_SPAWN_MARGIN = 2.0
 # spawn, and the live miss of 2026-08-05 (FM-67) read 89.8.
 NAMED_DOOR_MAX_SPAWN_DISTANCE = 40.0
 
+# One interior, one spawn -- EXCEPT where the room has more than one door into
+# it, and Toon HQ does.  ``Spawns`` is therefore either a point or a sequence of
+# them, and the two shapes mean the same thing: every place the game could drop
+# the toon coming in.  Kept polymorphic rather than made uniformly a sequence so
+# that a one-door interior -- which is every other shell the game ships -- flows
+# through this module byte-for-byte as it always has, and so that a caller
+# holding a hand-built ``{key: point}`` (every test stock, and
+# ``graph_io.interior_candidates``, which knows nothing about door origins)
+# needs no adapter.  :func:`ttbot.mission.task_missions.world_interior_spawns`
+# is what produces the multi-point form, off the extracted payload's own
+# ``door_origins``.
+Spawn = tuple[float, float]
+Spawns = Union[Spawn, Sequence[Spawn]]
+
+
+def spawn_points(value: Spawns) -> tuple[Spawn, ...]:
+    """Normalise one candidate's spawn entry to a tuple of points.
+
+    A point is a pair of NUMBERS and a set of points is a sequence whose first
+    element is itself a pair, so the two are told apart by looking inside --
+    there is no flag and no wrapper class, because the difference has to be
+    invisible to a caller that only ever has one.  The test is whether that
+    first element is ITSELF indexable rather than whether it is a ``float``:
+    a pose can arrive as any numeric type the reader happened to produce, and
+    ``isinstance(x, float)`` is false for half of them.  An empty or unreadable
+    entry normalises to ``()``, which :func:`match_interior` treats as "this
+    candidate offers no evidence" rather than as a point at the origin.
+    """
+    if value is None:
+        return ()
+    try:
+        if len(value) == 0:
+            return ()
+        first = value[0]
+    except (TypeError, KeyError, IndexError):
+        return ()
+    nested = hasattr(first, "__len__") and hasattr(first, "__getitem__")
+    if not nested:
+        try:
+            return ((float(value[0]), float(value[1])),)
+        except (TypeError, ValueError, IndexError):
+            return ()
+    out: list[Spawn] = []
+    for point in value:
+        try:
+            out.append((float(point[0]), float(point[1])))
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+    return tuple(out)
+
+
+def nearest_spawn_gap(
+    position: tuple[float, float], value: Spawns
+) -> Optional[float]:
+    """How far the toon is from the NEAREST of this candidate's spawns.
+
+    None when the candidate has no usable spawn at all.  Nearest and not, say,
+    the first: the points are alternatives -- the toon came through exactly one
+    of the doors -- so the question every consumer asks is "does ANY of them
+    explain this pose", never "does this particular one".
+    """
+    points = spawn_points(value)
+    if not points:
+        return None
+    return min(dist(position, point) for point in points)
+
 
 def match_interior(
     position: tuple[float, float],
-    spawns: Mapping[str, tuple[float, float]],
+    spawns: Mapping[str, Spawns],
     *,
     max_distance: float = DEFAULT_MAX_SPAWN_DISTANCE,
     margin: float = DEFAULT_SPAWN_MARGIN,
@@ -358,21 +424,36 @@ def match_interior(
     reach. So the named answer still wins every argument a real read can start
     -- a good Toon HQ visit reads 8.5 units off -- and loses only when the pose
     says the toon is not in the building at all.
+
+    **A ROOM MAY HAVE MORE THAN ONE DOOR INTO IT, and an interior is scored by
+    its NEAREST spawn.**  ``HQ_interior`` -- the shell behind all 47 extracted
+    Toon HQ doors -- ships two ``door_origin`` nodes 86 units apart, at opposite
+    ends of the hall, and the extractor writes out one ``expected-spawn``.  A
+    toon that comes in through the other door reads **76.4 units** from it, so
+    the FM-67 sanity check above rejected a building the toon was standing in
+    the middle of: measured live in three hoods (Daisy Gardens, Donald's Dock,
+    Toontown Central), the visit parked, asked for a reset, walked back out of
+    the correct building and lost the task.  The candidates are derived by
+    ``task_missions.world_interior_spawns`` from the payload's own
+    ``door_origins`` -- so "nearest of several" is the same question this
+    function always asked, asked of a complete list.
     """
-    if not spawns:
+    gaps: dict[str, float] = {}
+    for key, value in spawns.items():
+        gap = nearest_spawn_gap(position, value)
+        if gap is not None:
+            gaps[key] = gap
+    if not gaps:
         return None, "no graphed interior for this door"
-    if len(spawns) == 1:
-        only = next(iter(spawns))
-        gap = dist(position, spawns[only])
+    if len(gaps) == 1:
+        only, gap = next(iter(gaps.items()))
         if gap > NAMED_DOOR_MAX_SPAWN_DISTANCE:
             return None, (
                 f"the door names {only}, but the toon spawned {gap:.1f} units "
                 f"from its doormat - this is not that building"
             )
         return only, f"the door leads to {only}"
-    ranked = sorted(
-        ((dist(position, spawn), key) for key, spawn in spawns.items()),
-    )
+    ranked = sorted((gap, key) for key, gap in gaps.items())
     best_distance, best = ranked[0]
     if best_distance > max_distance:
         return None, (
@@ -457,11 +538,13 @@ class NpcInteractionWatcher:
 class IndoorVisit:
     """Camera, identify, walk in, wait, walk out, camera back.
 
-    ``candidates`` is ``{interior graph key: expected spawn point}`` from
+    ``candidates`` is ``{interior graph key: expected spawn point(s)}`` from
     :func:`graph_io.interior_candidates` -- one entry for a door that names its
     interior, several for an NPC building, none at all for a building nobody
     has graphed (in which case the bot still fixes the camera and still waits,
-    it just never drives).
+    it just never drives).  A VALUE is a point, or a sequence of them for a room
+    the game opens more than one door into (:data:`Spawns`); Toon HQ is the only
+    such room today and it is why the distinction exists at all.
 
     ``outside_graph`` is where the toon lands when it walks back out -- the
     graph the door was on.  Entering set ``CurrentArea`` to the interior (the
@@ -1192,8 +1275,13 @@ class IndoorVisit:
                     and dist(position, self._backing_from)
                     >= self.back_off_units):
                 stop = True
-            spawn = self.candidates.get(self.interior or "")
-            if spawn is not None and dist(position, spawn) <= self.doormat_keepout:
+            # Nearest of the interior's spawns, because a room with two doors
+            # has two doormats and reversing through EITHER would be read as
+            # the user's own walk-out (:func:`match_interior`).
+            gap = nearest_spawn_gap(
+                position, self.candidates.get(self.interior or "") or ()
+            )
+            if gap is not None and gap <= self.doormat_keepout:
                 stop = True
         if not stop:
             return BACK_OFF

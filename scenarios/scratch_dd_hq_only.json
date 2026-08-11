@@ -1,0 +1,14 @@
+{
+    "_about": "Donald's Dock playground, one task only (--inject-task reloads after every ack, so a multi-task file re-runs card 1 forever). Walk to Toon Headquarters. This is the leg the water-sliver fix is supposed to unblock: before the fix the toon wedged at (58.6, 111.7) against donalds_dock/fence_collision_2, a fence the region had deleted, six unstick rounds, twice.",
+    "_run": "python navigate_mission.py --inject-task scenarios/scratch_dd_hq_only.json --record",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Toon Headquarters",
+                "playground": "Donald's Dock"
+            },
+            "slot": 1
+        }
+    ]
+}

@@ -32,5 +32,12 @@ SPAWNS_JSON = DATA / "street_cog_spawns.json"
 FILTERS_JSON = DATA / "filters.json"
 AFFINE_TRANSFORMS_JSON = DATA / "affine_transforms.json"
 
+# Extracted from the game's own DNA, offline, once per patch
+# (``tools/extract_world.py``): one ``<graph key>.json`` per zone and interior.
+# ``navigation.world_region`` spells this itself because it predates the anchor;
+# any reader that must stay free of cv2/numpy -- ``task_missions`` reading an
+# interior's ``door_origins`` -- imports it from here.
+WORLD_DIR = DATA / "world"
+
 # Local-only, gitignored, regenerated per run.
 RECORDINGS = REPO_ROOT / "recordings"

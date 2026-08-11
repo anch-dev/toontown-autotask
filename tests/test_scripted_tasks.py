@@ -374,3 +374,289 @@ class TheWarnHookTests(unittest.TestCase):
         said: list = []
         st.tasks_from_document({"tasks": [{"kind": "VISIT"}]}, warn=said.append)
         self.assertEqual(said, [])
+
+
+class TheProviderIsNeverFalsy(unittest.TestCase):
+    """The 2026-08-10 "an injected task replays for ever" regression.
+
+    ``MissionRunner.__init__`` keeps its provider as
+    ``task_provider or NullTaskProvider()``.  A ScriptedTaskProvider does not
+    read its file until the first ``poll()``, so at construction time its queue
+    is empty -- and with only ``__len__`` defined, that made it FALSY and the
+    ``or`` silently threw it away.  Nothing then polled the injected file all
+    run: the queue stayed empty, so every ``ack`` fell out of its empty-queue
+    guard without popping, renaming or saying anything, and the picker (which
+    lists the file through a second, throwaway provider) offered the same card
+    lap after lap.  ``runs/dg_maze_north.log`` is three laps of it.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+
+    def tearDown(self):
+        for f in self.dir.glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            self.dir.rmdir()
+        except OSError:
+            pass
+
+    def test_a_provider_that_has_not_read_its_file_yet_is_truthy(self):
+        _write(self.path, {"kind": "VISIT"}, 1_000)
+        provider = st.ScriptedTaskProvider(self.path)
+        self.assertEqual(len(provider), 0)      # nothing loaded yet...
+        self.assertTrue(provider)               # ...and still a provider
+
+    def test_the_or_null_idiom_keeps_it(self):
+        """The exact expression MissionRunner.__init__ uses."""
+        from ttbot.tasks.task_provider import NullTaskProvider
+
+        _write(self.path, {"kind": "VISIT"}, 1_000)
+        provider = st.ScriptedTaskProvider(self.path)
+        self.assertIs(provider or NullTaskProvider(), provider)
+
+    def test_an_empty_static_provider_is_truthy_too(self):
+        from ttbot.tasks.task_provider import NullTaskProvider, StaticTaskProvider
+
+        provider = StaticTaskProvider()
+        self.assertIs(provider or NullTaskProvider(), provider)
+
+    def test_the_live_runner_actually_polls_the_injected_file(self):
+        """End to end through the real MissionRunner, which is where it broke.
+
+        One IDLE tick is all it takes: the runner polls in IDLE and nowhere
+        else, so a provider it quietly replaced is a file nobody ever reads.
+        """
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_navigate_mission import loopylane_loop
+
+        import ttbot.mission.navigate_mission as nm
+
+        _write(self.path, {"kind": "VISIT",
+                           "location": {"building": "Mom and Pop Corn",
+                                        "street": "Elm Street"}}, 1_000)
+        provider = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        runner = nm.MissionRunner(loopylane_loop(), start_idle=True,
+                                  task_provider=provider)
+        self.assertIs(runner.task_provider, provider)
+        runner.update(nm.Observation(now=1.0, coordinates_ready=False))
+        self.assertEqual(len(provider), 1)
+        self.assertEqual(getattr(runner.current_task, "kind", None), "VISIT")
+
+
+class AnAckedInjectionIsNeverServedAgain(unittest.TestCase):
+    """The live loop, and the same loop with the rename refused.
+
+    A rename is what the NEXT run sees; the in-memory record is what this run
+    obeys.  The old code had only the rename -- and ``_quarantine`` answered an
+    OSError with a bare ``None`` that the caller neither logged nor acted on,
+    then cleared ``_loaded_mtime_ns`` anyway, forcing a reload of the very file
+    it had failed to retire.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+        self.said = []
+
+    def tearDown(self):
+        for f in self.dir.glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            self.dir.rmdir()
+        except OSError:
+            pass
+
+    def _one_task_provider(self):
+        _write(self.path, {"kind": "VISIT",
+                           "location": {"building": "Mom and Pop Corn",
+                                        "street": "Elm Street"}}, 1_000)
+        return st.ScriptedTaskProvider(self.path, log=self.said.append)
+
+    def test_poll_ack_poll_is_the_end_of_it(self):
+        provider = self._one_task_provider()
+        task = provider.poll()
+        self.assertIsNotNone(task)
+        provider.ack(task)
+        self.assertIsNone(provider.poll())
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.dir / "inject.json.consumed").exists())
+        self.assertTrue(any("is finished" in line for line in self.said),
+                        self.said)
+
+    def test_a_rebuilt_instance_ends_it_too(self):
+        """The live shape: the picker acks a task parsed by another provider."""
+        provider = self._one_task_provider()
+        provider.poll()
+        rebuilt = st.tasks_from_document(
+            json.loads(self.path.read_text(encoding="utf-8"))
+        )[0]
+        provider.ack(rebuilt)
+        self.assertIsNone(provider.poll())
+
+    def test_a_refused_rename_still_ends_it_and_says_so(self):
+        provider = self._one_task_provider()
+        provider._quarantine = lambda *a, **k: None      # the rename fails
+        provider._quarantine_error = "PermissionError('locked')"
+        provider.ack(provider.poll())
+        self.assertTrue(self.path.exists())              # still on disk
+        self.assertIsNone(provider.poll())               # and never re-served
+        self.assertTrue(
+            any("could NOT be renamed" in line for line in self.said),
+            self.said,
+        )
+
+    def test_a_refused_rename_does_not_force_a_reload(self):
+        """``_loaded_mtime_ns = None`` on the failure path was backwards."""
+        provider = self._one_task_provider()
+        provider._quarantine = lambda *a, **k: None
+        provider.ack(provider.poll())
+        loads = [line for line in self.said if "loaded" in line]
+        for _ in range(5):
+            provider.poll()
+        self.assertEqual([line for line in self.said if "loaded" in line],
+                         loads, "the un-retired file was re-read")
+
+    def test_even_a_touched_file_is_not_re_served(self):
+        """Memory is the authority: a new mtime does not resurrect it."""
+        provider = self._one_task_provider()
+        provider._quarantine = lambda *a, **k: None
+        provider.ack(provider.poll())
+        os.utime(self.path, ns=(9_000, 9_000))           # something touched it
+        self.assertIsNone(provider.poll())
+        self.assertTrue(
+            any("already finished this run" in line for line in self.said),
+            self.said,
+        )
+
+    def test_a_different_task_dropped_at_the_same_path_still_runs(self):
+        """Retirement is per task, not a latch on the path."""
+        provider = self._one_task_provider()
+        provider.ack(provider.poll())
+        _write(self.path, {"kind": "DEFEAT_COG", "cog": "Yesman"}, 2_000)
+        got = provider.poll()
+        self.assertIsNotNone(got)
+        self.assertEqual(got.cog, "Yesman")
+
+    def test_an_ack_with_nothing_queued_says_so(self):
+        """Silence here is what cost a whole live run."""
+        provider = st.ScriptedTaskProvider(self.path, log=self.said.append)
+        provider.ack(Task(kind="VISIT"))
+        self.assertTrue(
+            any("empty queue" in line for line in self.said), self.said
+        )
+
+    def test_an_ack_that_matches_nothing_says_so(self):
+        provider = self._one_task_provider()
+        provider.poll()
+        provider.ack(Task(kind="RECOVER"))
+        self.assertEqual(len(provider), 1)
+        self.assertTrue(
+            any("matches nothing queued" in line for line in self.said),
+            self.said,
+        )
+
+
+class TheTwoProvidersOverOneFileAgree(unittest.TestCase):
+    """A live run reads the injection file through TWO providers.
+
+    ``navigate_mission`` builds a throwaway ``ScriptedTaskProvider`` in
+    ``_json_tasks()`` on every INIT survey, purely to LIST the file for the
+    picker; a separate long-lived one drives and is the only one the executor
+    acks.  So a retirement the driving provider kept to itself would be
+    invisible to the thing that decides what to offer -- and on 2026-08-10 the
+    picker re-offered the same VISIT on every lap for exactly that shape of
+    reason.  Retirement is therefore per path and per process.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.path = self.dir / "inject.json"
+        st.forget_retired_tasks(self.path)
+
+    def tearDown(self):
+        st.forget_retired_tasks(self.path)
+        for f in self.dir.glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            self.dir.rmdir()
+        except OSError:
+            pass
+
+    def _write_visit(self, mtime_ns=1_000):
+        _write(self.path, {"kind": "VISIT",
+                           "location": {"building": "Mom and Pop Corn",
+                                        "street": "Elm Street"}}, mtime_ns)
+
+    def test_the_picker_stops_offering_what_the_driver_acked(self):
+        self._write_visit()
+        driving = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        # The picker's throwaway provider, exactly as _json_tasks() builds it.
+        picker = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        picker._reload()
+        self.assertEqual(len(picker.pending()), 1)
+
+        driving.ack(driving.poll())
+
+        # Next survey: a brand new throwaway provider over the same path.
+        again = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        again._reload()
+        self.assertEqual(again.pending(), [])
+
+    def test_it_holds_when_the_rename_was_refused(self):
+        """The file survives on disk and the picker still must not offer it."""
+        self._write_visit()
+        driving = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        driving._quarantine = lambda *a, **k: None
+        driving.ack(driving.poll())
+        self.assertTrue(self.path.exists())
+
+        said = []
+        picker = st.ScriptedTaskProvider(self.path, log=said.append)
+        picker._reload()
+        self.assertEqual(picker.pending(), [])
+        self.assertTrue(
+            any("already finished this run" in line for line in said), said
+        )
+
+    def test_forget_puts_it_back(self):
+        self._write_visit()
+        provider = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        provider._quarantine = lambda *a, **k: None
+        provider.ack(provider.poll())
+        st.forget_retired_tasks(self.path)
+        fresh = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        self.assertIsNotNone(fresh.poll())
+
+    def test_a_consumed_file_is_not_reported_as_unreadable(self):
+        """Once retired, the picker's per-survey _reload must not cry wolf.
+
+        A mistyped path must still say "could not read" (that is the whole of
+        the 2026-08-07 invisible-flag fix), so the two are told apart by the
+        retirement record rather than by the missing file.
+        """
+        self._write_visit()
+        driving = st.ScriptedTaskProvider(self.path, log=lambda _m: None)
+        driving.ack(driving.poll())
+        self.assertFalse(self.path.exists())
+
+        said = []
+        picker = st.ScriptedTaskProvider(self.path, log=said.append)
+        picker._reload()
+        self.assertEqual(picker.pending(), [])
+        self.assertFalse(any("could not read" in line for line in said), said)
+        self.assertTrue(
+            any("finished earlier this run" in line for line in said), said
+        )

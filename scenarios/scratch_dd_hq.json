@@ -1,0 +1,7 @@
+{
+    "_about": "Scratch run 2: the known Donald's Dock playground case -- walking to Toon HQ from the Pet Shop side, i.e. round (or through) the bay. Then a Barnacle Boulevard door for street stability.",
+    "tasks": [
+        {"kind": "VISIT", "location": {"building": "Toon Headquarters", "playground": "Donald's Dock"}, "slot": 1},
+        {"kind": "VISIT", "location": {"building": "Every Little Bait", "street": "Barnacle Boulevard"}, "slot": 1}
+    ]
+}

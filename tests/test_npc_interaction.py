@@ -26,10 +26,17 @@ class _Reading:
         self.kind = kind
         self.dialogue = (_Dialogue(point, button)
                          if kind == npc.UI_DIALOGUE else None)
+        # `UiReading.click_point` -- the one field both single-click kinds
+        # answer, so the relay to the mouse is the same for either.
+        self.click_point = (
+            point if kind in (npc.UI_DIALOGUE, npc.UI_DISMISSABLE) else None)
 
 
 NONE = _Reading(npc.UI_NONE)
 DIALOGUE = _Reading(npc.UI_DIALOGUE)
+# A screen `indoor_ui` cannot NAME, carrying the game's cancel disc (FM-92) --
+# the Pet Shop's "Adopt a Doodle" menu is the one a visit actually raises.
+DISMISSABLE = _Reading(npc.UI_DISMISSABLE, point=(308, 337))
 # The LAST line of a conversation: a red cross where the arrow would be.  It is
 # still just a click as far as this module is concerned, and that is the point
 # -- the machine must not need to know which glyph it is looking at.
@@ -258,6 +265,79 @@ class ExpectationTests(unittest.TestCase):
         """It is a hint for the detector order and nothing more."""
         machine = npc.NpcInteraction(expect=npc.UI_GAG_SHOP)
         self.assertEqual(machine.update(0.0, PANEL), npc.CHOOSE_TASK)
+
+
+class DismissableScreenTests(unittest.TestCase):
+    """FM-92: an unnameable screen is not an empty screen.
+
+    Live 2026-08-09, the Pet Shop: the toon bumped the clerk and got the
+    "Adopt a Doodle" menu instead of a conversation.  `indoor_ui` names three
+    UIs and that is not one of them, so it read as NOTHING on screen -- the
+    quiet clock ran under a panel covering the whole HUD, and everything the
+    visit needed next (the coordinate readout, the exit, the book's corner)
+    was behind it.
+    """
+
+    def test_a_screen_with_a_cancel_disc_is_clicked(self) -> None:
+        machine = npc.NpcInteraction()
+        self.assertEqual(machine.update(0.0, DISMISSABLE),
+                         npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.click_point, (308, 337))
+        self.assertEqual(machine.dismissals, 1)
+
+    def test_it_counts_as_something_seen(self) -> None:
+        """The half that matters most: a panel on screen must stop the quiet
+        clock, or the visit reports the conversation over behind it."""
+        machine = npc.NpcInteraction(quiet_hold_s=3.0)
+        machine.update(0.0, DISMISSABLE)
+        self.assertTrue(machine.seen_any)
+        for t in (1.0, 2.0, 3.0, 4.0, 5.0):
+            self.assertNotEqual(machine.update(t, DISMISSABLE), npc.DONE)
+        self.assertFalse(machine.finished)
+
+    def test_the_conversation_still_ends_once_the_screen_goes(self) -> None:
+        machine = npc.NpcInteraction(quiet_hold_s=3.0)
+        machine.update(0.0, DISMISSABLE)
+        machine.update(1.0, NONE)
+        self.assertEqual(machine.update(5.0, NONE), npc.DONE)
+
+    def test_the_cap_is_tight_and_ends_in_a_stand_down(self) -> None:
+        """This machine does not know what it is closing, so an unbounded
+        retry would be it clicking hopefully for three minutes.  Past the cap
+        the honest answer is the one every other give-up here reaches: park,
+        and let the user walk the toon out."""
+        machine = npc.NpcInteraction(act_cooldown_s=0.0, max_dismissals=3)
+        for t in range(3):
+            self.assertEqual(machine.update(float(t), DISMISSABLE),
+                             npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.update(4.0, DISMISSABLE), npc.GIVE_UP)
+        self.assertTrue(machine.stood_down)
+        self.assertIn("cannot name", machine.reason)
+
+    def test_the_cooldown_between_attempts_is_the_heavy_one(self) -> None:
+        """Closing a screen swaps the whole screen out, like a Choose or a
+        purchase -- not like paging a line of dialogue."""
+        machine = npc.NpcInteraction(act_cooldown_s=2.0)
+        self.assertEqual(machine.update(0.0, DISMISSABLE),
+                         npc.ADVANCE_DIALOGUE)
+        self.assertEqual(machine.update(0.9, DISMISSABLE), npc.WAIT)
+        self.assertEqual(machine.update(2.5, DISMISSABLE),
+                         npc.ADVANCE_DIALOGUE)
+
+    def test_a_reading_with_no_point_is_waited_out(self) -> None:
+        machine = npc.NpcInteraction()
+        self.assertEqual(
+            machine.update(0.0, _Reading(npc.UI_DISMISSABLE, point=None)),
+            npc.WAIT)
+        self.assertEqual(machine.dismissals, 0)
+
+    def test_a_real_panel_still_outranks_it(self) -> None:
+        """`indoor_ui` reports DISMISSABLE only for a frame no named reader
+        claimed, so this machine never has to choose -- but if a task panel
+        does arrive it is answered as a task panel, not as a screen to close."""
+        machine = npc.NpcInteraction()
+        machine.update(0.0, DISMISSABLE)
+        self.assertEqual(machine.update(5.0, PANEL), npc.CHOOSE_TASK)
 
 
 if __name__ == "__main__":

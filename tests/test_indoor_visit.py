@@ -104,6 +104,115 @@ class MatchInteriorTests(unittest.TestCase):
         self.assertIn("no graphed interior", why)
 
 
+class TwoDoorInteriorTests(unittest.TestCase):
+    """A ROOM MAY HAVE MORE THAN ONE DOOR INTO IT, and Toon HQ does.
+
+    ``HQ_interior`` -- the shell behind all 47 extracted Toon HQ doors -- ships
+    two ``door_origin`` nodes at opposite ends of an 86-unit hall, and the
+    extractor writes ONE ``expected-spawn``.  So a toon that came in through
+    the other door read **76.4 units** off it and the FM-67 sanity check
+    refused the building the toon was standing in the middle of: measured live
+    in Daisy Gardens, Donald's Dock and Toontown Central, each time parking the
+    visit, spending a reset and losing the task.
+
+    The candidates come from ``task_missions.world_interior_spawns``; here the
+    only question is that an interior is scored by its NEAREST spawn, and that
+    a one-door interior -- a bare point -- behaves exactly as it always did.
+    """
+
+    # The two derived from `data/world/toonhq.json`'s own door origins.
+    HQ_DOOR_0 = (-3.81, -8.18)
+    HQ_DOOR_1 = (-6.19, 68.18)
+    HQ = {"toonhq": (HQ_DOOR_0, HQ_DOOR_1)}
+
+    def test_the_pose_the_live_runs_read_is_accepted(self) -> None:
+        """(-6.200, 68.180), read in three hoods and refused every time."""
+        key, why = match_interior((-6.200, 68.180), self.HQ)
+        self.assertEqual(key, "toonhq")
+        self.assertIn("toonhq", why)
+
+    def test_the_first_doorway_still_matches(self) -> None:
+        key, _why = match_interior(self.HQ_DOOR_0, self.HQ)
+        self.assertEqual(key, "toonhq")
+
+    def test_a_pose_far_from_BOTH_doorways_is_still_not_that_building(self):
+        """FM-67 is not softened: the extra spawn buys a doorway, not slack.
+
+        A tunnel crossing that looked like a door entry has to keep failing --
+        it is the one thing standing between a mis-read black screen and an
+        indoor mission driven in the wrong zone.
+        """
+        key, why = match_interior((-53.8, -59.9), self.HQ)
+        self.assertIsNone(key)
+        self.assertIn("not that building", why)
+
+    def test_a_bare_point_is_scored_exactly_as_before(self) -> None:
+        """Every hand-built stock and ``graph_io.interior_candidates`` still
+        hand over ``{key: point}``, and must need no adapter."""
+        for key, spawn in LAYOUTS.items():
+            with self.subTest(key=key):
+                self.assertEqual(match_interior(spawn, LAYOUTS)[0], key)
+
+    def test_the_runner_up_is_measured_against_the_nearest_of_each(self) -> None:
+        """Mixed shapes in one pool: the margin is over per-interior minima."""
+        pool = {"one": ((0.0, 0.0), (100.0, 0.0)), "two": (9.0, 0.0)}
+        key, why = match_interior((1.0, 0.0), pool)
+        self.assertEqual(key, "one")
+        self.assertIn("1.0", why)
+        # ...and from the far doorway the same pool names `one` again, on the
+        # other point, rather than the interior that happens to be listed as a
+        # plain one.
+        self.assertEqual(match_interior((99.0, 0.0), pool,
+                                        max_distance=12.0)[0], "one")
+
+    def test_an_empty_entry_is_no_evidence_rather_than_the_origin(self) -> None:
+        """A candidate with no spawn must not read as one standing at (0, 0)."""
+        self.assertEqual(
+            match_interior((0.0, 0.0), {"gone": (), "here": (3.0, 0.0)})[0],
+            "here",
+        )
+        key, why = match_interior((0.0, 0.0), {"gone": None})
+        self.assertIsNone(key)
+        self.assertIn("no graphed interior", why)
+
+    def test_spawn_points_normalises_both_shapes(self) -> None:
+        self.assertEqual(indoor_visit.spawn_points((1.0, 2.0)), ((1.0, 2.0),))
+        self.assertEqual(indoor_visit.spawn_points([(1, 2), (3, 4)]),
+                         ((1.0, 2.0), (3.0, 4.0)))
+        # The genuinely ambiguous shape: a ONE-element list of points is a set
+        # of points, not a point, and it is told apart by what is INSIDE the
+        # first element rather than by the length of the outer sequence.
+        self.assertEqual(indoor_visit.spawn_points([(1, 2)]), ((1.0, 2.0),))
+        self.assertEqual(indoor_visit.spawn_points(()), ())
+        self.assertEqual(indoor_visit.spawn_points(None), ())
+        # Not a spawn at all, and nothing here may raise on the driving path.
+        self.assertEqual(indoor_visit.spawn_points("ab"), ())
+        self.assertEqual(indoor_visit.spawn_points(5), ())
+
+    def test_the_reverse_stops_short_of_EITHER_doormat(self) -> None:
+        """FM-80's bump, in a room with two doors.
+
+        The reverse out of a silent NPC is bounded by the interior's spawn
+        because reversing THROUGH a door is indistinguishable from the user
+        walking out -- and it would ack a task the toon never did.  A second
+        doorway is a second way to do that, so the bound is the nearest of
+        them.
+        """
+        visit = IndoorVisit(self.HQ, outside_graph="ttc")
+        visit.phase = indoor_visit.AT_NPC
+        visit.interior = "toonhq"
+        visit._at_npc_since = 0.0
+        visit._backing_since = 0.0
+        visit._backing_from = (-11.0, 22.0)
+        # Reversing toward the SECOND doorway: 2 units off its spawn, well
+        # inside the 6-unit keepout, and nowhere near the first.
+        self.assertEqual(
+            visit.update(0.3, coords_ready=True, black_screen=False,
+                         position=(-6.19, 66.18)),
+            APPROACH,
+        )
+
+
 class NpcInteractionWatcherTests(unittest.TestCase):
     """The UI is up when the coordinate panel it covers stops reading."""
 
