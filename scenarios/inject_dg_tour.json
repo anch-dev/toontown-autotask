@@ -1,0 +1,29 @@
+{
+    "_about": "Quick QA tour of Daisy Gardens: one VISIT per street (Elm -> Maple -> Oak). All three doors resolve against the extracted world (fuzzy 100); none of the three streets has a hand graph, so every DG leg drives on the extracted region -- expect 'nav: <zone> has no hand graph' three times. First live drive of any DG zone.",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Petals",
+                "street": "Elm Street"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Silly Statues",
+                "street": "Maple Street"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Snail Mail",
+                "street": "Oak Street"
+            },
+            "slot": 1
+        }
+    ]
+}
