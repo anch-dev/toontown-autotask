@@ -1,0 +1,14 @@
+{
+    "_about": "First drive of Minnie's Melodyland, a playground no bot has ever entered. From Daisy Gardens this is five crossings -- DG -> Elm Street -> Silly Street -> TTC -> Loopy Lane -> Alto Avenue -> Minnie's Melodyland -- so the run tests the cross-hood router as well as the destination. The Clothing Shop rather than the Gag Shop or Toon HQ: MML ships TWO Toon Headquarters doors (the shared HQ_interior has two door origins, which is its own open bug), and a Gag Shop was the pocketed door in Daisy Gardens. Watch for the maze-class defect -- a playground barrier the camera-mask rule dropped -- and for MML's own modal ground being low (its modal walkable z is -14.60, which is why the WATER_Z threshold rule was rejected).",
+    "_run": "python navigate_mission.py --inject-task scenarios/mml_clothing.json",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Clothing Shop",
+                "playground": "Minnie's Melodyland"
+            },
+            "slot": 1
+        }
+    ]
+}

@@ -457,6 +457,147 @@ class ButtonHueBandTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Golden: the cancel disc (FM-92)
+# ---------------------------------------------------------------------------
+
+@needs_refs
+class CancelButtonTests(unittest.TestCase):
+    """Three live screens nothing can name, and the one control they share.
+
+    Live 2026-08-09: Daisy Gardens' Party Planner gazebo dialog (four
+    occurrences, the worst a 135 s stall), the Pet Shop's "Adopt a Doodle"
+    panel (6 991 consecutive ticks, ending in a `lag_hold` give-up) and the
+    Clothing Shop's dressing screen.  Each covers the HUD including the
+    Shticker book's corner, so `book_reset.corner_serves_book` refuses, the
+    reset DEFERs, and nothing ever clears the screen.
+
+    What this asks is deliberately NOT "which screen is this".  It is "is
+    there a way out", and the answer is a click point.
+    """
+
+    WITH_A_DISC = ("npc_panel_party_gate.png",
+                   "npc_panel_pet_shop_doodle.png",
+                   "npc_panel_pet_shop_doodle_2.png")
+
+    def test_the_panels_that_carry_a_cancel_disc_are_dismissable(self) -> None:
+        for name in self.WITH_A_DISC:
+            with self.subTest(name):
+                frame = _load(INDOOR / name)
+                state = ui.detect_cancel_button(frame)
+                self.assertTrue(state.present, state.describe())
+                self.assertGreaterEqual(state.score,
+                                        ui.CANCEL_MATCH_THRESHOLD)
+                reading = ui.identify(frame)
+                self.assertEqual(reading.kind, ui.UI_DISMISSABLE)
+                self.assertEqual(reading.click_point, state.point)
+
+    def test_the_click_lands_on_the_disc_the_eye_reads(self) -> None:
+        """Hand-read off the captures: the doodle panel's close button sits at
+        (308, 337) and the party dialog's "No" at (433, 372), 800x600."""
+        for name, want in (("npc_panel_pet_shop_doodle.png", (308, 337)),
+                           ("npc_panel_pet_shop_doodle_2.png", (308, 337)),
+                           ("npc_panel_party_gate.png", (433, 372))):
+            with self.subTest(name):
+                point = ui.detect_cancel_button(_load(INDOOR / name)).point
+                self.assertIsNotNone(point)
+                self.assertLess(abs(point[0] - want[0]), 4, point)
+                self.assertLess(abs(point[1] - want[1]), 4, point)
+
+    def test_the_clothing_shop_dressing_screen_has_no_way_out_on_it(self) -> None:
+        """The KNOWN GAP, pinned so it cannot be mistaken for a regression.
+
+        ``npc_panel_clothing_shop.png`` is the third live screen and it draws
+        no cancel disc anywhere the capture can see -- an opaque grey slab over
+        the right quarter of the frame, the book corner inside it, and no
+        control on it at all.  So this one is not closed by anything here and
+        wants a live run (or a capture of the dressing GUI's own buttons)
+        before it can be.  Asserted so that a future widening of the bands has
+        to come back and change this line on purpose.
+        """
+        frame = _load(INDOOR / "npc_panel_clothing_shop.png")
+        self.assertFalse(ui.detect_cancel_button(frame).present)
+        self.assertEqual(ui.identify(frame).kind, ui.UI_NONE)
+
+    def test_the_toons_own_laff_meter_is_not_a_cancel_disc(self) -> None:
+        """The impostor that decided CANCEL_MAX_W_FRAC.
+
+        The laff meter is a red circle with white in the middle of it, it is on
+        EVERY frame in the game, and it passes every shape gate here --
+        roundness 1.01-1.04, red share 0.76, pale fraction 0.17-0.19, against
+        the doodle disc's 1.01 / 0.76 / 0.27.  Only the size separates them, so
+        the meter must be absent from the candidate list of the very frames the
+        real discs are found on.
+        """
+        for name in self.WITH_A_DISC:
+            with self.subTest(name):
+                frame = _load(INDOOR / name)
+                h, w = frame.shape[:2]
+                for x, y, bw, bh, _pale in ui._cancel_candidates(frame):
+                    self.assertFalse(
+                        x < 0.15 * w and y > 0.85 * h,
+                        f"the laff meter got through at ({x},{y},{bw},{bh})")
+
+    def test_the_letter_O_is_not_a_cancel_disc(self) -> None:
+        """The impostor that set CANCEL_TEMPLATE_MASK_FRAC and the threshold.
+
+        The game's red slab display font draws an **O** as a red ring with a
+        pale hole in it, and it clears every shape gate this detector has.
+        ``cancel_impostor_red_letters.png`` is the Daisy Gardens gazebo's own
+        "COME ON IN!" sign -- the very scene FM-92 happens in, so this is not a
+        hypothetical -- and the second is the same font elsewhere.  The dark
+        RIM is what separates them, which is why the template mask is the whole
+        inscribed circle rather than the disc alone: over the 43 716-frame
+        sweep the O's top out at 0.8461 and the worst real disc scores 0.8802.
+        """
+        for name in ("cancel_impostor_red_letters.png",
+                     "cancel_impostor_red_letters_2.png"):
+            with self.subTest(name):
+                frame = _load(INDOOR / name)
+                self.assertFalse(ui.detect_cancel_button(frame).present)
+                # ...and the SHAPE gates let them through, which is the point:
+                # the template is doing this work, not the colour geometry.
+                self.assertTrue(ui._cancel_candidates(frame))
+
+    def test_no_other_reference_capture_carries_one(self) -> None:
+        """The negative goldens: every UI the module CAN name, plus the book
+        pages, the Settings panel and the coordinate captures.  A disc found
+        here would be a click into a screen that has its own reader."""
+        quiet = [INDOOR / n for n in (
+            "gag_selection_ui.png", "task_selection_screen.png",
+            "return_task_screen.png", "dialogue_bubble_example.png",
+            "dialogue_bubble_close_button.png",
+            "dialogue_bubble_close_hover.png",
+            "dialogue_bubble_with_coord_bubble.png",
+            "dialogue_bubble_three_lines.png", "dialogue_bubble_one_word.png",
+        )]
+        quiet += sorted((REF / "return_to_pg").glob("*.png"))
+        quiet += sorted((REF / "interior").glob("*.png"))
+        quiet += sorted((REF / "coords").glob("*.png"))
+        quiet += [REF / "settings_page.png", REF / "gag_page_schticker_book.png"]
+        seen = 0
+        for path in quiet:
+            frame = cv.imread(str(path))
+            if frame is None:
+                continue
+            seen += 1
+            with self.subTest(path.name):
+                self.assertFalse(ui.detect_cancel_button(frame).present, path)
+        self.assertGreater(seen, 10, "the negative set did not load")
+
+    def test_bad_frames_answer_absent_rather_than_raising(self) -> None:
+        self.assertFalse(ui.detect_cancel_button(None).present)
+        self.assertFalse(ui.detect_cancel_button(
+            np.zeros((0, 0, 3), np.uint8)).present)
+        self.assertFalse(ui.detect_cancel_button(
+            np.zeros((600, 800, 3), np.uint8)).present)
+
+    def test_want_cancel_false_turns_the_whole_thing_off(self) -> None:
+        frame = _load(INDOOR / "npc_panel_pet_shop_doodle.png")
+        self.assertEqual(ui.identify(frame, want_cancel=False).kind,
+                         ui.UI_NONE)
+
+
+# ---------------------------------------------------------------------------
 # Golden: the gag shop
 # ---------------------------------------------------------------------------
 

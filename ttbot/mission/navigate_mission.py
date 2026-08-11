@@ -4724,16 +4724,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tab",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="press Tab to change the camera on the way into a building and "
-        "back on the way out -- 5 in, 3 out, completing the client's 8-cycle "
-        "(default: on). `--no-tab` presses neither, for the whole visit and "
-        "for the reset teardown that would otherwise owe the 3 back. The "
-        "presses exist because the default indoor angle reads the F1 "
-        "coordinate panel badly, and that pose is what identifies which "
-        "building the toon walked into, so turning them off makes the LOCATING "
-        "step's evidence worse -- which is exactly what a run with --no-tab is "
-        "measuring, tabbing being on the way out",
+        "back on the way out -- 5 in, 3 out, completing the client's 8-cycle. "
+        "**DEFAULT OFF since 2026-08-10** (the user's call): the bot then "
+        "never has to know which of the 8 angles it is on, and the failure "
+        "mode of a camera cycle is a HALF-WALKED one -- a run that sends five "
+        "and dies owes three, a press dropped into a load screen leaves the "
+        "angle one step out, and the exit's restore lands somewhere else "
+        "again. `--tab` restores the presses. The cost is that the default "
+        "indoor angle reads the F1 coordinate panel badly, and that pose is "
+        "what identifies which building the toon walked into, so LOCATING has "
+        "weaker evidence -- `indoor_visit.WIGGLE` is what pays for it, "
+        "turning the toon on the spot until the oversized bubble reads",
     )
     parser.add_argument(
         "--fishing-drag-gain",

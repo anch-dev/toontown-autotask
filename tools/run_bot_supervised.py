@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -122,6 +123,13 @@ TOON_CARD_FRAC = (0.1813, 0.3417)
 LAUNCHER_TITLE = "Toontown Rewritten Launcher"
 # The launcher's GO, as a fraction of ITS window (900x680 live).
 GO_BUTTON_FRAC = (0.8733, 0.5588)
+# Where the launcher lives, so a supervisor that has closed it can put it back
+# (see :func:`start_launcher`).  ``TTR_LAUNCHER`` overrides for an install
+# somewhere else; the list is tried in order and the first that exists wins.
+LAUNCHER_EXES = (
+    r"C:\Program Files (x86)\Toontown Rewritten\Launcher.exe",
+    r"C:\Program Files\Toontown Rewritten\Launcher.exe",
+)
 # The disconnect-modal rule (see dialog_ok_point, and the module docstring
 # for the sweep). Fractions of the frame / of the frame width.
 DIALOG_BOX_AREA = (0.06, 0.35)
@@ -403,10 +411,32 @@ def dismiss_launcher_crash_dialog(log=print) -> bool:
     window forever, which reads exactly like "the launcher is up and the client
     just will not start" (met by hand, 2026-08-05).
 
-    It is a Win32 message box rather than anything drawn by the game, so it is
-    answered the Win32 way: find the dialog by title, find its Yes button by
-    text, and post the click to the button.  No mouse, no coordinates, nothing
-    to re-measure if the launcher window moves.
+    It is not anything drawn by the game, so it is answered the Win32 way:
+    find the dialog by title, find its Yes button by text, and post the click
+    to the button.  No mouse, no coordinates, nothing to re-measure if the
+    launcher window moves.
+
+    **IT IS A QT DIALOG, NOT A MESSAGE BOX, AND IT HAS NO BUTTON TO FIND**
+    (2026-08-10, measured on the live dialog).  The comment above used to say
+    "a Win32 message box"; it is class ``Qt5152QWindowIcon`` and
+    ``EnumChildWindows`` returns **zero** children, because Qt PAINTS its
+    buttons instead of giving each one an HWND.  So the button search can never
+    succeed, and what it did instead was log ``crash dialog is up but has no
+    Yes button`` and return False -- every poll, for the whole
+    ``ensure_playable`` timeout, while the modal went on disabling GO.  Met
+    live twice on 2026-08-10, the second time costing the full 420 s.
+
+    The fallback is ``WM_CLOSE`` posted at the dialog, which does clear it.
+    What it also does -- and this is the half that has to be handled rather
+    than discovered -- is **take the launcher with it**: the dialog is OWNED by
+    the launcher window, and after the post both HWNDs are gone.  So this
+    reports success and :func:`ensure_playable` puts the launcher back
+    (:func:`start_launcher`), which is why "no game AND no launcher" is no
+    longer a dead end there.
+
+    The button path is kept ahead of it and costs one enumeration: it is the
+    right answer if TTR ever ships a native box, and unlike ``WM_CLOSE`` it
+    does not cost a launcher restart.
     """
     import win32con
     import win32gui
@@ -429,13 +459,60 @@ def dismiss_launcher_crash_dialog(log=print) -> bool:
         win32gui.EnumChildWindows(hwnd, _child, None)
     except Exception as exc:                       # pragma: no cover - defensive
         log(f"supervisor: could not read the crash dialog ({exc!r})")
+        found = []
+    if found:
+        win32gui.SendMessage(found[0], win32con.BM_CLICK, 0, 0)
+        log("supervisor: answered the launcher's crash dialog (log in again)")
+        return True
+
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    time.sleep(2.0)
+    if win32gui.FindWindow(None, CRASH_DIALOG_TITLE):
+        log("supervisor: the crash dialog ignored WM_CLOSE -- a human is needed")
         return False
-    if not found:
-        log("supervisor: crash dialog is up but has no Yes button")
-        return False
-    win32gui.SendMessage(found[0], win32con.BM_CLICK, 0, 0)
-    log("supervisor: answered the launcher's crash dialog (log in again)")
+    log("supervisor: closed the launcher's crash dialog (no button to click; "
+        "Qt paints them)")
     return True
+
+
+def launcher_exe() -> str | None:
+    """The Launcher.exe to start, or None if this machine hides it somewhere."""
+    for path in (os.environ.get("TTR_LAUNCHER"), *LAUNCHER_EXES):
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def start_launcher(log=print, timeout: float = 60.0) -> bool:
+    """Start the launcher and wait for its window.
+
+    Needed because the only way to clear the crash dialog closes the launcher
+    too (:func:`dismiss_launcher_crash_dialog`), which used to leave
+    :func:`ensure_playable` in its one branch with nothing to do -- "no game
+    AND no launcher - a human is needed", polled every 20 s until the timeout.
+    A supervisor that can kill the client but not start the thing that starts
+    it is a supervisor that gives up on the failure it exists for.
+    """
+    exe = launcher_exe()
+    if exe is None:
+        log("supervisor: cannot find Launcher.exe (set TTR_LAUNCHER) - "
+            "a human is needed")
+        return False
+    try:
+        subprocess.Popen([exe], cwd=os.path.dirname(exe))
+    except Exception as exc:                       # pragma: no cover - defensive
+        log(f"supervisor: could not start the launcher ({exc!r})")
+        return False
+    log(f"supervisor: started {exe}")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if launcher_hwnd() is not None:
+            # The window exists well before it is ready to be clicked.
+            time.sleep(5.0)
+            return True
+        time.sleep(1.0)
+    log(f"supervisor: the launcher did not appear within {timeout:.0f}s")
+    return False
 
 
 def click_launcher_go(log=print) -> bool:
@@ -451,7 +528,22 @@ def click_launcher_go(log=print) -> bool:
     # modal is what a killed client leaves behind.
     if dismiss_launcher_crash_dialog(log=log):
         time.sleep(3.0)
-    rect = win32gui.GetWindowRect(hwnd)
+    # **RE-FIND THE WINDOW AFTER DISMISSING, AND TOLERATE IT BEING GONE.**
+    # Clearing the crash dialog is what CLOSES the launcher (the dialog owns
+    # it), so the handle read above is stale by the time we get here -- live
+    # 2026-08-10 this raised ``(1400, 'GetWindowRect', 'Invalid window
+    # handle')`` straight out of ``ensure_playable``.  More generally a window
+    # found is not a window still there: never carry an HWND across a sleep
+    # without re-checking it.  Returning False lets the caller's next lap take
+    # the "no launcher" branch, which starts one.
+    hwnd = launcher_hwnd()
+    if hwnd is None:
+        return False
+    try:
+        rect = win32gui.GetWindowRect(hwnd)
+    except Exception as exc:
+        log(f"supervisor: the launcher window went away ({exc!r})")
+        return False
     try:
         win32gui.SetForegroundWindow(hwnd)
     except Exception as exc:
@@ -692,6 +784,13 @@ def ensure_playable(log=print, timeout: float = 420.0) -> bool:
             time.sleep(8.0)
         elif what == "no-window":
             if launcher_hwnd() is not None:
+                click_launcher_go(log=log)
+                time.sleep(20.0)
+            elif dismiss_launcher_crash_dialog(log=log):
+                # The dialog outlives its launcher: closing it is what took the
+                # launcher away, so the next lap starts one.
+                time.sleep(2.0)
+            elif start_launcher(log=log):
                 click_launcher_go(log=log)
                 time.sleep(20.0)
             else:

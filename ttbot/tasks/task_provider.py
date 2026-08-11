@@ -11,6 +11,14 @@ Contract (:class:`TaskProvider`):
     provider never loses a task if the runner is busy when it first appears.
   * ``ack(task) -> None`` - the runner consumed ``task``; do not deliver it
     again (advance to the next one).
+  * **A provider is always TRUTHY.**  Callers select one with
+    ``provider or NullTaskProvider()`` (``MissionRunner.__init__`` does), so a
+    provider that defines ``__len__`` and happens to be holding nothing is
+    thrown away as if it had never been passed -- which is exactly what
+    happened live on 2026-08-10, when a ``ScriptedTaskProvider`` that had not
+    yet read its file was replaced by a Null one and the injected task replayed
+    for the whole run.  Any provider with a ``__len__`` MUST therefore also
+    define ``__bool__``; ``__len__`` means queue depth and nothing else.
 
 Only trivial implementations live here.  The live End-key reader provider and
 the scripted-JSON provider are the task-pipeline agent's files.
@@ -71,6 +79,10 @@ class StaticTaskProvider:
     def ack(self, task: "Task") -> None:
         if self._queue and self._queue[0] is task:
             self._queue.popleft()
+
+    def __bool__(self) -> bool:
+        """Truthy however empty -- see the module docstring's contract note."""
+        return True
 
     def __len__(self) -> int:
         return len(self._queue)

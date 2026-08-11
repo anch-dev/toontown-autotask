@@ -7,7 +7,7 @@ import math
 import tempfile
 import unittest
 
-from ttbot.paths import GRAPHS_JSON
+from ttbot.paths import GRAPHS_JSON, WORLD_DIR
 from pathlib import Path
 from typing import NamedTuple
 
@@ -933,6 +933,136 @@ class WorldInteriorSpawnTests(unittest.TestCase):
         self.assertNotEqual(extracted, graphed)
         self.assertGreater(math.dist(extracted, graphed), 2.0)
         self.assertLess(math.dist(extracted, graphed), 3.0)
+
+
+class TwoDoorInteriorSpawnTests(unittest.TestCase):
+    """A ROOM MAY HAVE MORE THAN ONE DOOR, and ``HQ_interior`` has two.
+
+    The extractor writes a single ``expected-spawn``, derived from the first
+    ``door_origin``.  Toon HQ's two origins sit 86 units apart at opposite ends
+    of the hall, so a toon that comes in through the other one reads **76.4
+    units** from the only recorded spawn and ``match_interior``'s FM-67 sanity
+    check refuses the building the toon is standing in the middle of -- observed
+    live in three hoods (Daisy Gardens 2026-08-10, Donald's Dock 2026-08-09,
+    Toontown Central 2026-08-05), each time costing the task.
+
+    Nothing needs re-extracting for it: the payload already ships both origins
+    and the two offsets a spawn is derived from, so the second point is
+    arithmetic on data that has always been there.
+    """
+
+    def setUp(self):
+        from ttbot.navigation.world_region import available_zones
+        if "toonhq" not in available_zones():
+            self.skipTest("no data/world interiors (run tools.extract_world)")
+        self.payload = json.loads(
+            (WORLD_DIR / "toonhq.json").read_text(encoding="utf-8"))
+
+    def _offsets(self):
+        source = self.payload["source"]
+        return source["spawn_inward"], source["spawn_right"]
+
+    def test_the_shipped_spawn_is_the_FIRST_origin_derived(self) -> None:
+        """The arithmetic, checked against the extractor's own output.
+
+        ``door_origin_0`` faces 180 -- i.e. -Y -- so the room is at GREATER y
+        and the derived point must reproduce ``labels['expected-spawn']``.
+        """
+        inward, right = self._offsets()
+        origin = self.payload["door_origins"][0]
+        self.assertEqual(origin["node"], "door_origin_0")
+        self.assertEqual(origin["heading"], 180.0)
+        derived = tm.derived_spawn((origin["x"], origin["y"]),
+                                   origin["heading"], inward, right)
+        shipped = tuple(self.payload["labels"]["expected-spawn"])
+        self.assertGreater(derived[1], origin["y"], "inward must be +y at h=180")
+        self.assertLess(math.dist(derived, shipped), 0.01)
+
+    def test_the_second_origin_derives_a_spawn_no_file_records(self) -> None:
+        """(-6.19, 68.18) -- and the live reads are (-6.200, 68.180).
+
+        ``door_origin_1`` faces 0, i.e. +Y, so inward is -Y and its spawn is at
+        LESSER y than the origin: the mirror of the first door, which is the
+        one thing about the convention that is easy to get backwards.
+        """
+        inward, right = self._offsets()
+        origin = self.payload["door_origins"][1]
+        self.assertEqual(origin["heading"], 0.0)
+        derived = tm.derived_spawn((origin["x"], origin["y"]),
+                                   origin["heading"], inward, right)
+        self.assertLess(derived[1], origin["y"], "inward must be -y at h=0")
+        # The pose three separate live runs read, off the F1 panel.
+        self.assertLess(math.dist(derived, (-6.200, 68.180)), 0.02)
+        shipped = tuple(self.payload["labels"]["expected-spawn"])
+        self.assertGreater(math.dist(derived, shipped), 70.0)
+
+    def test_toon_hq_offers_both_doorways(self) -> None:
+        points = tm.world_spawn_candidates("toonhq")
+        self.assertEqual(len(points), 2)
+        spawns = tm.world_interior_spawns({"toonhq": (-5.0, -11.5)})["toonhq"]
+        self.assertEqual(tuple(spawns), points)
+
+    def test_a_one_door_interior_is_byte_identical(self) -> None:
+        """Six of the seven shells have one doorway and must not change shape.
+
+        A bare POINT, not a one-element sequence: everything downstream of a
+        one-door interior -- the plan, the visit, the doormat keepout -- keeps
+        working on exactly the value it always had.
+        """
+        from ttbot.navigation.world_region import available_zones, load_region
+
+        for key in ("indoor0", "indoor1", "indoor2", "gagshop", "petshop"):
+            if key not in available_zones():
+                continue
+            with self.subTest(key=key):
+                value = tm.world_interior_spawns({key: (999.0, 999.0)})[key]
+                self.assertEqual(
+                    value, load_region(key).point_by_label("expected-spawn"))
+                self.assertEqual(len(tm.world_spawn_candidates(key)), 1)
+
+    def test_the_derived_duplicate_is_deduplicated_away(self) -> None:
+        """The shipped label IS the first origin's spawn; it may appear once."""
+        points = tm.world_spawn_candidates("toonhq")
+        for left in range(len(points)):
+            for right in range(left + 1, len(points)):
+                self.assertGreater(math.dist(points[left], points[right]),
+                                   tm.SPAWN_DEDUPE_UNITS)
+
+    def test_the_extra_candidates_move_no_interior_closer_to_another(self) -> None:
+        """The invariant: adding spawns may only make identification HARDER.
+
+        Measured on the shipped payloads, the closest UNNAMED pair is
+        ``indoor0`` <-> ``indoor1`` at 4.14 units, which is what
+        ``DEFAULT_SPAWN_MARGIN`` (2.0) has to fit inside -- about 1.07 units of
+        read-error budget.  Every extra candidate is a new chance to erode it,
+        so the whole table is asserted rather than that one pair: a future shell
+        with a second doorway that lands beside another room's spawn has to fail
+        HERE rather than as a mis-identified building live.
+        """
+        from ttbot.indoor.indoor_visit import DEFAULT_SPAWN_MARGIN
+        from ttbot.navigation.graph_io import named_interiors
+        from ttbot.navigation.world_region import available_zones
+
+        claimed = named_interiors(Path(GRAPHS_JSON))
+        keys = [k for k in available_zones()
+                if json.loads((WORLD_DIR / f"{k}.json").read_text(
+                    encoding="utf-8")).get("kind") == "interior"]
+        self.assertIn("toonhq", keys)
+        pool = {k: tm.world_spawn_candidates(k) for k in keys
+                if k not in claimed}
+        pool = {k: v for k, v in pool.items() if v}
+        self.assertGreaterEqual(len(pool), 2)
+        gap, left, right = min(
+            (min(math.dist(a, b) for a in pool[left] for b in pool[right]),
+             left, right)
+            for left in pool for right in pool if left < right)
+        self.assertGreater(
+            gap, DEFAULT_SPAWN_MARGIN,
+            f"{left} and {right} now spawn {gap:.2f} units apart -- "
+            "match_interior can never call that")
+        # The measured floor, so an erosion that still clears the margin is
+        # loud too: it is the read-error budget that is being spent.
+        self.assertGreaterEqual(round(gap, 2), 4.14)
 
 
 class InteriorFromZoneTests(unittest.TestCase):

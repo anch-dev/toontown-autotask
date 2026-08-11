@@ -29,6 +29,18 @@ radius costs 0.3% and is where the game actually stops the toon.
 positions, containment holds flat to ~1.2 and falls off a cliff by 1.5 --
 that cliff is the toon's collision sphere, and TOON_RADIUS sits just under it.
 
+*Geometry finer than the file's own resolution is arithmetic, not the game,
+and it is DANGEROUS rather than merely useless.*  ``region_to_json`` rounds to
+2 dp, and rounding pulls vertices across their own edges -- **29 of the 31
+outdoor payloads shipped a self-intersecting ring**, and ``cv2.fillPoly`` is
+EVEN-ODD, so a bowtie punched a hole in the mask the bot steers on (Daisy
+Gardens 43,681 cells against 46,025 square units of polygon).  A hairline the
+other way round is just as bad: a hole thinner than the raster's cell is drawn
+as a 1-cell LINE.  So the region is snapped to the grid it is written at and
+holes the mask cannot hold are dropped, before anything reads it --
+:func:`snap_to_grid` and :func:`drop_subcell_holes`, both 2026-08-10, both
+measured there and NEITHER DRIVEN LIVE.
+
 *A floor is not automatically somewhere to walk.*  The ponds are floors like
 any other and the toon wades straight into them.  **The game NAMES its water**
 and since 2026-08-09 the extractor cuts it out of the region --
@@ -71,7 +83,7 @@ from panda3d.core import (  # noqa: E402
     CollisionCapsule, CollisionNode, CollisionPolygon, CollisionSphere,
     Filename, Loader, NodePath, VirtualFileSystem, get_model_path,
 )
-from shapely import make_valid  # noqa: E402
+from shapely import make_valid, set_precision  # noqa: E402
 from shapely.geometry import LineString, Point, Polygon  # noqa: E402
 from shapely.ops import unary_union  # noqa: E402
 
@@ -393,8 +405,9 @@ CAMERA_MASK = 0x04
 
 # Words that exempt a camera-masked wall polygon from the drop, matched
 # case-insensitively against ``<dna code>/<node name>``.  See
-# :func:`is_camera_wall_kept` -- one word so far, and it is a whole fence set.
-CAMERA_WALL_KEEP = ("fence",)
+# :func:`is_camera_wall_kept` -- two words, and each of them is a whole set of
+# barriers the art draws solid and the camera bit hides.
+CAMERA_WALL_KEEP = ("fence", "maze")
 
 
 def is_camera_wall_kept(code: str, node_name: str) -> bool:
@@ -457,6 +470,42 @@ def is_camera_wall_kept(code: str, node_name: str) -> bool:
     Central's names it in the CODE (``prop_wood_fence/coll``), so a node-only
     rule misses 20 units of real fence in the playground the whole bot was
     calibrated in and a code-only rule misses 2,700 units of pond railing.
+
+    **A HEDGE MAZE IS A WALL TOO, and Daisy Gardens is mostly hedge**
+    (2026-08-10).  ``daisys_garden/maze_collisions`` is 121 polygons and
+    1,491.3 units of barrier, every one a full-height quad running z 0.00 to
+    11.52, and it is the maze that fills the middle of that playground.  It
+    wears ``0x5`` like a baffle, so the drop took all of it and the region came
+    out as one unbroken 46,868 sq unit slab: ``boundary_margin((68.7, 95.2))``
+    read **16.39** with the toon's nose in a hedge on camera, and the flow
+    field routed straight through.  Live 2026-08-09 that is two wedges of 65
+    and 68 seconds at (67.8, 94.7) and (30.5, 91.0), on ground the region
+    called open by 12-16 units and calls solid once the maze is back.
+
+    **The recorded poses do not merely permit it, they draw it.**  Of the 2,262
+    distinct poses in the maze footprint **1,244 sit between 1.30 and 1.50
+    units** of these lines and only **21** are nearer than ``TOON_RADIUS`` --
+    the same cliff the radius was measured on, i.e. this node is where the game
+    stops the toon.  All 21 exceptions are FM-76 ring-digit misreads of one
+    digit, and two have the frame still on disk
+    (``20260809-231632-flight/rec_30138640.jpg`` reads ``68.012`` against a
+    recorded 88.012, ``rec_30139671.jpg`` reads ``62.476`` against 82.478);
+    correcting the tens digit puts **21 of 21** back inside the restored region
+    with 1.3-6.0 units of clearance and removes a 16-unit teleport from the raw
+    sequence.  So the cut costs no pose anybody walked.
+
+    ``maze`` matches ONE node in the whole game, so every other zone comes out
+    byte-identical.  ``hedge`` was measured too and is deliberately NOT here:
+    it would also restore ``toontown_central/coll_hedges``, which the BAFFLES
+    table below rests on -- and that table's pose count for it is itself
+    suspect (9 of its 11 poses read ``Zone: 695177``, the estate, mislabelled
+    ``graph_name: "ttc"``), so the TTC hedge wants its own measurement rather
+    than a word that sweeps it up.  That also leaves
+    ``daisys_garden/outer_hedges_collisions`` (36 polygons, 555.3 units, 0
+    poses and 0 crossings, i.e. a barrier by the same test) still dropped:
+    restoring it splits the playground's main body 46,868 -> 26,885, and no
+    recorded pose goes anywhere near the skirt outside it, so it needs a frame
+    of that ground before anyone decides.
 
     **What it deliberately does NOT restore is the wall next door.**
     ``donalds_dock/donalds_dock_wall_collisions`` is the largest dropped node
@@ -806,6 +855,25 @@ WATER_NOT = {
 # per-zone table.
 WATER_MARGIN = TOON_RADIUS
 
+# The smallest piece of exposed water that is really water.
+#
+# Subtracting the dry floors off the ponds leaves SLIVERS wherever a bank
+# polygon and its bed almost coincide -- floating-point crumbs along a shared
+# edge, not puddles.  Donald's Dock is where they matter: ``water_surface``
+# returns **147** parts there, of which one is the harbour (14,287.73 sq units)
+# and **146** are slivers totalling 0.0066 sq units, the biggest 0.00056.  They
+# are invisible in the water report and expensive twice over -- buffered by
+# ``WATER_MARGIN`` they paint thousands of square units of phantom keep-out
+# through the playground, and the shoreline rule below drops any fence within
+# ``water_margin`` of "water", which discarded 6 of Donald's Dock's 26 fence
+# segments against crumbs 46 units from the harbour.
+#
+# Measured over every zone the extractor writes: the largest part below this
+# line is **0.056** (Daisy Gardens) and the smallest genuine one above it is
+# **0.81** (Maple Street), so 0.1 sits in open space with no water in the game
+# anywhere near it.
+WATER_MIN_PART = 0.1
+
 
 def water_surface(waters, floors):
     """The named water that is actually EXPOSED: nothing is stacked over it.
@@ -820,6 +888,9 @@ def water_surface(waters, floors):
     own polygons are excluded by identity rather than by height (a pond whose
     rim rises above its neighbour's bank -- ``collision_MMpd_pond`` runs
     -2.50..1.50 -- must not subtract itself).
+
+    Parts under :data:`WATER_MIN_PART` are dropped: what that subtraction
+    leaves along a shared edge is arithmetic, not a pond.
     """
     if not waters:
         return None
@@ -828,7 +899,14 @@ def water_surface(waters, floors):
     dry = [p for _z, p in floors if id(p) not in ids]
     if dry:
         wet = wet.difference(unary_union(dry))
-    return wet if not wet.is_empty else None
+    whole = list(getattr(wet, "geoms", [wet]))
+    parts = [p for p in whole if p.area >= WATER_MIN_PART]
+    if not parts:
+        return None
+    # Re-unioned only when something was actually dropped: the union re-nodes
+    # the coordinates, and a zone that loses no sliver must write the same
+    # bytes it wrote before.
+    return wet if len(parts) == len(whole) else unary_union(parts)
 
 
 _WATER_WORDS = ("pond", "water", "lake", "river", "sea_", "harbour", "harbor")
@@ -1128,6 +1206,148 @@ def keep_reachable(ground, barrier, seeds, throats=None, verbose=True):
               f"-> {len(list(getattr(region, 'geoms', [region])))} "
               f"after dropping sub-{MIN_FRAGMENT_AREA:g} fragments")
     return region
+
+
+# The resolution the region is SHIPPED at: ``region_to_json`` rounds every
+# coordinate to 2 dp, and ``extract_zone`` already simplifies at 0.01.
+REGION_GRID = 0.01
+
+# The resolution the region is STEERED at: ``WalkableRegion.DEFAULT_CELL``.
+# Kept as its own number rather than imported, because this is the extractor
+# asserting what it believes the consumer's cell to be, and a silent change on
+# the other side should show up as a stale comment here rather than as a
+# quietly different payload.
+RASTER_CELL = 1.0
+
+
+def snap_to_grid(region, grid=REGION_GRID, verbose=True):
+    """Snap the region to the grid it is WRITTEN at, before anything reads it.
+
+    ``region_to_json`` rounds every coordinate to 2 dp and nothing checks what
+    that does to the ring.  What it does is pull vertices across their own
+    edges: measured 2026-08-10 over all 31 outdoor payloads, the region is
+    VALID at full precision in every zone and **29 of the 31 shipped payloads
+    carry at least one self-intersecting ring** once rounded -- Toontown
+    Central 1 exterior and 135 holes, The Brrrgh 6 and 118, Daisy Gardens 2
+    and 1.
+
+    That is not cosmetic, because ``WalkableRegion.__init__`` fills those rings
+    with ``cv2.fillPoly``, **which is EVEN-ODD**: a bowtie punches a HOLE in
+    the mask the flow field and ``GapPlanner`` actually steer on.  Daisy
+    Gardens rasterised **43,681 cells against 46,025 square units of polygon**,
+    and the missing 2,504 of them are one blob spanning x -80.6..82.4,
+    y 63.2..161.2 -- most of the middle of the playground.  Its cause is one
+    pinch in part 11's exterior ring, where the rounding put two vertices on
+    the same point and the ring runs out to (13.05, 201.51) and straight back
+    along (1.42, 206.36): even-odd then reads everything enclosed by the
+    returning lobe as outside.  Snapped, the same zone rasterises 46,002.
+
+    ``set_precision`` and NOT a morphological close.  Snapping to the grid the
+    file is written at is a statement about RESOLUTION and moves nothing that
+    survives the write; ``buffer(+e).buffer(-e)`` moves every vertex in the
+    zone to close one seam, and rounds every corner it passes on the way.
+
+    It also dissolves the hairline SEAMS that ``ground.difference(barrier)``
+    leaves where two barriers meet exactly -- ground either side joined by a
+    coincident boundary and no area.  Shapely is right to call that two
+    components and the follower never saw it (the 1-unit raster closes it), but
+    everything that reads COMPONENTS believes shapely: :func:`main_body` picks
+    one of them, :func:`resolve_approaches` prefers a standoff on it, and
+    ``validate_world`` reports the rest as walled-off pockets a door cannot be
+    reached through.  Daisy Gardens' Gag Shop was reported behind a pocket
+    **0.000018 units wide**, against the 2.390-2.400 of every real severance in
+    that zone -- which is ``2 * TOON_RADIUS``, i.e. a wall.  Components fall
+    where seams were fake and nowhere else: Daisy Gardens 16 -> 12, The Brrrgh
+    23 -> 10, Donald's Dreamland 36 -> 20.
+
+    **What it does NOT fix is a hole thinner than the raster's own cell** --
+    see :func:`drop_subcell_holes`, which is applied straight after this and is
+    the other half of the same resolution argument.
+    """
+    snapped = set_precision(region, grid)
+    if verbose:
+        before = len(list(getattr(region, "geoms", [region])))
+        after = len(list(getattr(snapped, "geoms", [snapped])))
+        if after != before or abs(snapped.area - region.area) > 1e-9:
+            print(f"    snapped to the {grid:g}-unit grid: {before} -> {after} "
+                  f"components, {snapped.area - region.area:+,.2f} sq units")
+    return snapped
+
+
+def drop_subcell_holes(region, cell=RASTER_CELL, verbose=True):
+    """Delete holes the mask cannot hold: they are drawn as LINES, not holes.
+
+    A hole whose bounding box is thinner than one raster cell has every vertex
+    rounded onto the same row by ``WalkableRegion._to_px``, so ``fillPoly``
+    gets a degenerate ring and draws the LINE it collapses to -- filled with
+    0, because it is a hole.  A 0.02-unit-tall crumb therefore blanks a
+    1-cell-wide, 20-cell-long slit through open ground, which is not a
+    coarser version of the hole, it is a shape that is not there at all.
+
+    **This is what the loopylane slit at y=25, x -235..-216 is** (2026-08-10),
+    and it is the reason this function exists rather than a footnote: with
+    :func:`snap_to_grid` alone that slit appears in open ground 20 cells long,
+    and a fix that opens a hole in the middle of a street by a mechanism
+    nobody has named is the defect it is meant to remove.  Named: the region
+    carries an outward SPIKE there, the ring running west along y=25.00099 to
+    x=-235, out to y=25.01663, and straight back at y=25.0 -- 0.19 square
+    units of hairline that ``ground.difference(barrier)`` left behind.  A
+    zero-area spike in an EXTERIOR fills nothing and costs nothing; snapped,
+    its two sides land on different grid rows (25.00 and 25.02) and it becomes
+    a legal, valid HOLE, which costs 20 cells.  64 recorded Loopy Lane poses
+    sit within a unit of that line.
+
+    **The mechanism is PRE-EXISTING and the snap makes it 22x rarer.**
+    Measured by rasterising every zone twice, once as written and once with
+    the sub-cell holes dropped: today's shipped payloads lose **2,770 cells**
+    across the game to this (Donald's Dreamland 634, loopylane 368, Bossbot HQ
+    345), and after the snap the same measurement is **126**.  Sub-cell holes
+    go 554 -> 10; sub-square-unit holes 1,117 -> 14.  So the slit is not a new
+    class of defect, it is a survivor of an old one -- and dropping them takes
+    the remaining 126 as well.
+
+    **The threshold is REPRESENTABILITY, and the populations do not touch.**
+    Over all 854 holes surviving the snap, every hole narrower than 2.0 units
+    has an area of at most 1.53 square units and the next-thinnest hole is
+    **2.39** with an area of 22.6 -- a 15x gap in both, with nothing in
+    between.  That gap is not luck: ``barrier`` is built by buffering the
+    game's collision segments by ``TOON_RADIUS``, so a real obstacle punches a
+    hole at least ``2 * TOON_RADIUS`` = **2.40** wide, which is the number
+    every real severance in Daisy Gardens measured.  A cell of 1.0 therefore
+    sits deep inside the gap, and NOTHING the game draws is dropped by it.
+    No recorded pose lies inside any of the 10 holes this removes.
+
+    Two alternatives were considered and are wrong for stated reasons.
+    **Snapping on a grid offset from the raster's row centres does not help**:
+    the hole is thinner than the cell, so every offset still rounds both of
+    its sides onto one row -- the problem is the hole's size, not its phase.
+    **And it is not a fill-RULE problem**, so no other call fixes it: even-odd
+    is what makes a bowtie a hole (:func:`snap_to_grid`), while here the ring
+    is simple and valid and ``fillPoly`` is drawing exactly what it was given.
+
+    NOT VERIFIED LIVE.  Every number here is offline geometry against the
+    recordings on disk.
+    """
+    out, dropped = [], 0
+    for g in getattr(region, "geoms", [region]):
+        if g.geom_type != "Polygon":
+            continue
+        keep = []
+        for r in g.interiors:
+            x0, y0, x1, y1 = r.bounds
+            if min(x1 - x0, y1 - y0) >= cell:
+                keep.append(r)
+            else:
+                dropped += 1
+        out.append(Polygon(g.exterior, keep) if len(keep) != len(g.interiors)
+                   else g)
+    if not out:
+        return region
+    filled = unary_union(out) if len(out) > 1 else out[0]
+    if verbose and dropped:
+        print(f"    dropped {dropped} hole(s) thinner than the {cell:g}-unit "
+              f"raster cell, {filled.area - region.area:+,.2f} sq units")
+    return filled
 
 
 # The waterline, read off the toon rather than chosen.  The F1 panel's third
@@ -1887,6 +2107,12 @@ def extract_zone(spec, resolver, scene, verbose=True, names=None):
     seeds += [Point(d["x"], d["y"]) for d in doors]
     region = keep_reachable(ground, barrier, seeds, throats, verbose=verbose)
     region = region.simplify(0.01, preserve_topology=True)
+    # BEFORE anything reads the region, and before it is written: everything
+    # downstream -- the body, the approaches, the tunnel step-back, the mask
+    # the bot steers on -- asks questions this file cannot answer at a finer
+    # resolution than it ships at.
+    region = snap_to_grid(region, verbose=verbose)
+    region = drop_subcell_holes(region, verbose=verbose)
 
     # TUNNELS BEFORE THE BODY, and the body before the approaches.  A tunnel
     # approach is the one anchor already stepped onto walkable ground, so it is

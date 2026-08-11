@@ -50,6 +50,11 @@ def _region(spec, resolver, scene, names, margin):
     seeds += [Point(d["x"], d["y"]) for d in doors]
     region = ew.keep_reachable(ground, barrier, seeds, throats, verbose=False)
     region = region.simplify(0.01, preserve_topology=True)
+    # This function replicates ``extract_zone``'s region build, so it has to
+    # replicate all of it: a sweep measured on unsnapped geometry would be
+    # counting components and pockets the payload does not have.
+    region = ew.snap_to_grid(region, verbose=False)
+    region = ew.drop_subcell_holes(region, verbose=False)
     body = ew.main_body(region)
     ew.resolve_approaches(doors, region, body, verbose=False)
     tunnels = ew.extract_tunnels(scene, resolver, region)

@@ -1,0 +1,14 @@
+{
+    "_about": "Force a NORTHBOUND crossing of the Daisy Gardens hedge maze. The 2026-08-10 run reached Daisy Gardens by BOOK TELEPORT (leg 3 of a cross-hood route is 'drive through (book teleport)'), which lands the toon at the playground centre and so skipped the maze entirely -- 43 poses in the maze band out of 2224. A leg OUT of the playground is walked, not teleported, so target a street building instead: the Elm Street tunnel approach is (74.96, 184.48) and the maze spans x -81.5..82.5, y 61.9..179.6, so the walk from anywhere in the south of the playground has to cross it. One task per file (--inject-task reloads after every ack).",
+    "_run": "python navigate_mission.py --inject-task scenarios/dg_maze_north.json --no-tab",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Mom and Pop Corn",
+                "street": "Elm Street"
+            },
+            "slot": 1
+        }
+    ]
+}

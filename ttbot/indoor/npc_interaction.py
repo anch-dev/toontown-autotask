@@ -49,6 +49,16 @@ been *off* the screen, and there is a hard cap on top of that -- which is the
 same asymmetry `indoor_ui_actions.buy` is built on: an under-click costs a
 retry, an over-click spends something that cannot be got back.
 
+**An unnameable screen is not an empty screen.**  `indoor_ui` names three UIs
+and the Pet Shop's "Adopt a Doodle" menu is none of them, so until FM-92 a
+panel covering the whole HUD counted here as *nothing on screen*: the quiet
+clock ran under it and the visit reported the conversation over while the
+readout, the exit and the Shticker book's corner were all still behind a
+panel.  :data:`UI_DISMISSABLE` is the reader saying "some screen is up and it
+is carrying the game's cancel disc"; :meth:`NpcInteraction._step_dismiss`
+clicks it, under a much tighter cap than anything else here, because it is the
+one action this machine takes without knowing what it is acting on.
+
 **Giving up is not failing.**  Nothing here can fail a task.  Every exhausted
 cap and the overall timeout stand the machine down (:attr:`stood_down`), and
 the caller falls back to what it did before this module existed: park, watch
@@ -80,8 +90,9 @@ UI_NONE = "NONE"
 UI_GAG_SHOP = "GAG_SHOP"
 UI_TASK_PANEL = "TASK_PANEL"
 UI_DIALOGUE = "DIALOGUE"
+UI_DISMISSABLE = "DISMISSABLE"
 
-ACTIONABLE = (UI_GAG_SHOP, UI_TASK_PANEL, UI_DIALOGUE)
+ACTIONABLE = (UI_GAG_SHOP, UI_TASK_PANEL, UI_DIALOGUE, UI_DISMISSABLE)
 
 # Nothing actionable for this long, having seen something, ends the
 # conversation.  Generous on purpose: it has to span the gap between clicking
@@ -98,6 +109,13 @@ DEFAULT_ACT_COOLDOWN_S = 2.0
 DEFAULT_MAX_ADVANCES = 60
 DEFAULT_MAX_CHOOSES = 3
 DEFAULT_MAX_BUYS = 2
+# ...and how many screens this machine will try to click AWAY (FM-92).  Much
+# tighter than the dialogue cap, because a dismissal is a guess: this machine
+# does not know what it is closing, only that the reader found the game's
+# cancel disc on something it could not name.  Three covers a panel stacked on
+# a panel; past that the screen is not going and the stand-down -- park, let
+# the user walk the toon out -- is the honest answer.
+DEFAULT_MAX_DISMISSALS = 3
 DEFAULT_TIMEOUT_S = 180.0
 
 
@@ -122,6 +140,7 @@ class NpcInteraction:
         max_advances: int = DEFAULT_MAX_ADVANCES,
         max_chooses: int = DEFAULT_MAX_CHOOSES,
         max_buys: int = DEFAULT_MAX_BUYS,
+        max_dismissals: int = DEFAULT_MAX_DISMISSALS,
         timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> None:
         self.expect = expect
@@ -131,6 +150,7 @@ class NpcInteraction:
         self.max_advances = max_advances
         self.max_chooses = max_chooses
         self.max_buys = max_buys
+        self.max_dismissals = max_dismissals
         self.timeout_s = timeout_s
 
         self.seen_any = False           # has ANY UI been recognised here?
@@ -146,6 +166,7 @@ class NpcInteraction:
         self.advances = 0
         self.chooses = 0
         self.buys = 0
+        self.dismissals = 0
 
         self._started: Optional[float] = None
         self._quiet_since: Optional[float] = None
@@ -173,6 +194,8 @@ class NpcInteraction:
             return "at the NPC - reading the task panel"
         if self.last_kind == UI_DIALOGUE:
             return "at the NPC - listening"
+        if self.last_kind == UI_DISMISSABLE:
+            return "at the NPC - closing a screen I cannot name"
         if self.seen_any:
             return "at the NPC - waiting for the next screen"
         return "at the NPC - waiting for them to say something"
@@ -209,6 +232,8 @@ class NpcInteraction:
         self._quiet_since = None
         if kind == UI_DIALOGUE:
             return self._step_dialogue(now, reading)
+        if kind == UI_DISMISSABLE:
+            return self._step_dismiss(now, reading)
         if kind == UI_TASK_PANEL:
             return self._step_panel(now)
         return self._step_shop(now)
@@ -240,6 +265,46 @@ class NpcInteraction:
             return WAIT
         self.click_point = tuple(point)
         self.advances += 1
+        self._last_act = now
+        return ADVANCE_DIALOGUE
+
+    def _step_dismiss(self, now: float, reading: Any) -> str:
+        """A screen nobody can name, carrying the game's cancel disc: close it.
+
+        FM-92.  The Pet Shop's "Adopt a Doodle" panel is the one an NPC visit
+        can raise -- the toon bumps the clerk and gets a minigame menu instead
+        of a conversation -- and until this existed it was simply invisible to
+        this machine: an unnameable screen counts as NOTHING on screen, so the
+        quiet clock ran under it and the visit "finished" behind a panel that
+        was still covering the HUD, the coordinate readout and the exit.
+
+        Relayed as :data:`ADVANCE_DIALOGUE`, which is not a fudge: that action
+        means *click ``click_point`` once*, which is exactly the errand, and
+        every relay between here and the mouse already carries it.  What is
+        different is the CAP -- see :data:`DEFAULT_MAX_DISMISSALS` -- because
+        this machine does not know what it is closing, so an unbounded retry
+        would be a machine clicking hopefully at the screen for three minutes.
+
+        Both panel latches are released for the same reason
+        :meth:`_step_dialogue` releases them: whatever was up is gone, or this
+        would not be the frame's answer.
+        """
+        self._panel_open = False
+        self._shop_open = False
+        self._chose_this_panel = False
+        self._bought_this_shop = False
+        point = getattr(reading, "click_point", None)
+        if point is None:
+            return WAIT
+        if self.dismissals >= self.max_dismissals:
+            return self._stand_down(
+                f"a screen I cannot name is still up after "
+                f"{self.dismissals} attempts to close it"
+            )
+        if not self._cooled(now, self.act_cooldown_s):
+            return WAIT
+        self.click_point = tuple(point)
+        self.dismissals += 1
         self._last_act = now
         return ADVANCE_DIALOGUE
 
@@ -319,6 +384,8 @@ class NpcInteraction:
             bits.append(f"{self.chooses} pick(s)")
         if self.buys:
             bits.append(f"{self.buys} purchase(s)")
+        if self.dismissals:
+            bits.append(f"{self.dismissals} screen(s) closed")
         return ", ".join(bits) or "nothing"
 
     def _stand_down(self, reason: str) -> str:

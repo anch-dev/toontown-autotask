@@ -1662,8 +1662,14 @@ class TaskExecutor:
         # is "I could not place it" the list is half of what has to be checked
         # -- and an empty one (a door with nothing graphed behind it) otherwise
         # looks identical to a coordinate panel that never read.
+        # A value is a point, or SEVERAL for a room the game opens more than
+        # one door into (`indoor_visit.Spawns` -- Toon HQ), so every doorway is
+        # named: which one the toon came in through is exactly what a refusal
+        # here would be about.
         offered = ", ".join(
-            f"{key} at ({spawn[0]:.1f}, {spawn[1]:.1f})"
+            f"{key} at "
+            + " or ".join(f"({x:.1f}, {y:.1f})"
+                          for x, y in indoor_visit.spawn_points(spawn))
             for key, spawn in sorted(self._indoor.candidates.items())
         )
         self.log(

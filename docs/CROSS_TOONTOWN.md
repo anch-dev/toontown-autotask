@@ -1,6 +1,6 @@
 # Walking across Toontown
 
-**Where we are (2026-08-09).** The bot plans routes across the whole game. All
+**Where we are (2026-08-10).** The bot plans routes across the whole game. All
 thirty outdoor zones are extracted, the four tables that said "the playground is
 Toontown Central" are derived rather than listed, routing reads the extracted
 world beside `graphs.json`, and `task_missions._prefix`'s fifth case — the toon
@@ -19,12 +19,20 @@ walkable region, so they are a hole in the mask exactly like a wall.
 `evaluate_field_nav` goes **1 243 → 1 245 of 1 269** and Donald's Dock itself
 **24/32 → 26/32**, with every Toontown Central zone unchanged.
 
-**DRIVEN LIVE 2026-08-09 and it held**: over 1 690 Donald's Dock ticks the bot
-never drove into the harbour — every wet tick is in RESET, after a human took
-the controls. The run found and fixed one real regression (a pinched-off shore
-strip the planner could not snap off) and then hit a blocker that is **not
-water at all**: whole buildings come out non-solid, because their only wall
-collision is camera-masked. Barnacle Boulevard loses **19 of 20**. Read §8
+**DRIVEN LIVE 2026-08-09, and only the OUTER half of it held.** The two runs of
+§8 do not drive off the dock lip, which is what the cut was built to stop. But
+a fuller evening on the same zone put the toon in the water repeatedly, and the
+water it swims is the harbour floor **under** the dock — 4 977.6 sq units of
+`low_ground`, all of it inside the walkable region, lying across the middle of
+the playground. **FM-90.** *Believed: "the water cut held" for these legs.
+Measured: 783 DRIVING and 50 ENTERING TUNNEL ticks reading z < -5 across the
+2026-08-09 Donald's Dock recordings.* §8 is corrected in place below.
+
+Two more blockers in the same zone, neither of them water: whole buildings come
+out non-solid because their only wall collision is camera-masked (Barnacle
+Boulevard loses **19 of 20**), and 146 floating-point water crumbs were fencing
+the playground off from itself and eating six real fences (**FM-89**, fixed
+offline, not driven). Read §8 and "What the live runs of 2026-08-09/10 found"
 before working this zone.
 
 **Transport is WALKING.** Toontown is one connected walking graph — every hood,
@@ -430,15 +438,29 @@ itself rather than ground anybody chose to stand on.)
 * 3 296 unit tests, no new failures. `tests/test_world_region.WaterTests` holds
   the six invariants, including the frozen pond staying walkable.
 
-**One limit, documented rather than fixed.** Of the 269 recorded poses whose
-panel read z ≈ -12.31, the cut removes 268. The survivor is `(-96.941,
--58.727)` — the pose the run froze at — and it is **11.1 units in from the
-water's edge, genuinely on dry region with 6.2 units of clearance**, because
-the harbour floor runs UNDER the dock there. A plan-view mask can stop a toon
-walking IN; it cannot represent one that is already beneath the floor. The
-size of that blind spot is `low_ground`'s new reading for the zone: **23 pools,
-4,978 sq units, all at -12.33**, which is harbour still under walkable dock.
+**One limit, documented rather than fixed — and it turned out to be the whole
+of the remaining problem.** Of the 269 recorded poses whose panel read
+z ≈ -12.31, the cut removes 268. The survivor is `(-96.941, -58.727)` — the
+pose the run froze at — and it is **11.1 units in from the water's edge,
+genuinely on dry region with 6.2 units of clearance**, because the harbour
+floor runs UNDER the dock there. A plan-view mask can stop a toon walking IN;
+it cannot represent one that is already beneath the floor. The size of that
+blind spot is `low_ground`'s reading for the zone: **23 pools, 4,978 sq units,
+all at -12.33**, which is harbour still under walkable dock.
 `WaterTests.DROWNED_UNREACHABLE` asserts it so the limit stays written down.
+
+> **Corrected 2026-08-10 (FM-90).** This paragraph was written as a residual —
+> one surviving pose, a blind spot with a size. It is not residual. All 4 977.6
+> sq units are inside the walkable region, the four largest pools span
+> `x -97.6..53.7, y -31.4..73.2` — across the middle of the playground, between
+> its centre and the Toon Headquarters approaches at `y ≈ 104` — and over the
+> 2026-08-09 recordings the toon is in that water for **783 DRIVING and 50
+> ENTERING TUNNEL ticks**, plus one 6 001-tick episode healing underwater.
+> Nothing consumes `low_ground`, the cost-weight approach was already tried and
+> reverted for a structural reason (a cost shapes the field's route; water was
+> never cut from the mask `GapPlanner` reads), and whether to cut it from the
+> mask is **open** — the dock is walkable ground stacked on the same polygon,
+> so an answer has to say what happens to the dock first.
 
 **Two ponds are deliberately NOT cut**, because the DNA does not name them:
 Toontown Central's (baked into `toontown_central/coll_mainFoolr`, sic) and
@@ -535,20 +557,29 @@ calibrated on. §6 is downgraded below accordingly — five hoods still unmeasur
 Toon HQ | Donald's Dock / Toon Headquarters"`, resolved off the extracted door
 on the second spelling.
 
-### §8 DRIVEN LIVE, 2026-08-09 — the water held, and it uncovered the real blocker
+### §8 DRIVEN LIVE, 2026-08-09 — the LIP held, the under-dock water did not
 
 Two runs from the Donald's Dock playground, both `--record`, both aimed at the
 same VISIT (Punchline Place / Zippy's Zingers) so the first leg is exactly the
 one that drowned. Recordings `20260809-005141` and `20260809-011919`.
 
-**The water cut held. The bot never drove into the harbour.** Over the second
+**On these two runs the bot never drove into the harbour.** Over the second
 run's 1 690 Donald's Dock ticks with a real `z`, the median is **3.280** (the
 dock) and every one of the **121** ticks reading `z = -12.308` is in state
 **RESET** — not one while DRIVING, ACQUIRING or recovering. And those 121 are
 not the bot's doing either: the user was watching, took manual control to help
-the toon past an obstacle, and **that** is what put it over the side. So the
-one thing this section set out to prove is proved, and the toon still ended up
-wet — for a reason with nothing to do with the mask.
+the toon past an obstacle, and **that** is what put it over the side.
+
+> **Corrected 2026-08-10 (FM-90).** *Believed on the strength of these two
+> runs: the cut holds, and every wet tick is a human's.* **Measured over the
+> rest of the evening on the same zone: it does not generalise.** Across the
+> 2026-08-09 Donald's Dock recordings, ticks reading `z < -5` fall **783 in
+> DRIVING and 50 in ENTERING TUNNEL** beside 1 009 in RESET, with three
+> independent drownings visible on the storyboard frames. What these two runs
+> proved is narrower than what was written: the toon does not walk off the
+> **dock lip**, which is the edge the cut severs. The water it does get into is
+> the harbour floor UNDER the dock, which the cut cannot reach and which
+> nothing in the driving path consumes. Two runs of one leg are not a zone.
 
 **Run 1 found a real regression in the cut, now fixed.** The leg failed to plan
 at all: `cannot plan donaldsdock -> the tunnel to barnacleboulevard`. The pose
@@ -617,8 +648,94 @@ bigger than water.
   ever**, at tick rate. `auto: standing down` is printed once and the loop
   carries on.
 
+### What the live runs of 2026-08-09/10 found
+
+Nine `--record` runs over Donald's Dock and Daisy Gardens, all storyboarded
+(`recordings/*/watch/storyboard/`), driving the first hood the walk reaches and
+the first hood with a split-level playground. **Every conclusion below was
+scored off the FRAMES.** Three of them were scored off `telemetry.jsonl` first
+and the frames disagreed — one "run" that reported 6 752 ticks in
+`seaweedstreet`, two leg failures and a 180 s book park had gone to a black
+screen at +62 s and taken the disconnect modal at +113 s, and measures nothing
+(commit `1ee1bd0`).
+
+**Donald's Dock: 146 water crumbs were fencing the playground off from itself
+— FM-89, fixed offline, NOT DRIVEN.** `water_surface()` returns **147** parts
+for the zone: one harbour of 14 287.73 sq units and **146 slivers totalling
+0.0066**. The shoreline rule drops any fence within `WATER_MARGIN` of water, so
+`donalds_dock/fence_collision_2` was discarded against a crumb it is 0.000
+units from and 46 units from real water — **6 of 26 fences** went that way —
+while the crumbs' own buffers painted ~4 235 sq units of phantom keep-out and
+shattered the region into **44 components**. That is what `validate_world` had
+been reporting as *Toon Headquarters is in a walled-off pocket*, and it had
+been read as the pocketed-door defect of §7. Live it is a wedge with no
+obstacle: `(58.6, 111.6)`, the region calling it open ground with 2.2 units of
+clearance, six unstick rounds and an escalation, twice. `WATER_MIN_PART` 0.1
+fixes it — region **40 871 → 44 511**, components **44 → 21**, dry-pose recall
+**84.5% → 92.0%**, fences dropped **6/26 → 0/26** — and the threshold sits in
+open space (largest part below it 0.056, smallest genuine one above it 0.81).
+
+**Donald's Dock: the harbour under the dock is walkable and the toon swims it —
+FM-90, OPEN.** The §8 correction above has the numbers. Nothing consumes
+`low_ground`; the cost-weight approach was already tried and reverted for a
+structural reason; cutting it from the mask is an open question this doc does
+not answer.
+
+**Daisy Gardens: the hedge maze is not in the model at all — FM-91, OPEN.**
+Over `x -80..80, y 60..150` the region has **zero obstacles**: at
+`(68.7, 95.2)`, with the toon pressed into a hedge on camera, `contains` is
+True with **16.39** units of clearance, and dead centre at `(0, 110)` it is
+**44.2**. Two independent wedges (`20260809-222333-flight` at `(67.8, 94.7)`,
+`20260809-230843-flight` at `(30.5, 91.0)`) each ran `unstick_recovery` out to
+`still stuck after 6 unstick rounds` and then failed the escalated book reset
+too. **Unlike the fence there is nothing to restore** — the hedges are not in
+the payload, so no filter or mask bit recovers them; they have to be found in
+the DNA and added, and that is running separately.
+
+**Daisy Gardens' RAMPS are not the blocker, and the number that said they were
+is withdrawn.** The playground is split-level and the obvious suspicion was
+that the field cannot climb. It was scored "6 climbed, 0 ramp-stalls" off
+`telemetry.jsonl` alone, by watching `z` flip between decks — which counts
+traverses that never touched a ramp at all (`20260809-225916`'s first frame is
+the toon already on the terrace at z = 10.029, 20 units from the door). On the
+storyboards there are **3-4 observed walked climbs**, not 6, and the
+correction matters more than the number: a climb is a thing you see, not a `z`
+that changed. `tools/ramp_repeat.py` alternates a high target (Gag Shop,
+z 10.03) and a low one (Pet Shop, z 0.03), one run per traverse, and that
+sampling design is sound; **`tools/ramp_score.py`'s "crossings" are not** —
+read the sheets.
+
+**An NPC screen nobody can name parks the run for good — FM-92, OPEN.** The
+Daisy Gardens Party Planner gazebo (four occurrences, worst a **135 s** stall
+at `(-56, 209)`), the Pet Shop's *Adopt a Doodle* panel (**6 991** consecutive
+`petshop` ticks ending in a `lag_hold` give-up) and the Clothing Shop's
+dressing panel are screens `indoor_ui` cannot name. They cover the HUD
+including the book corner, so `corner_serves_book` never passes, the reset
+DEFERs for ever, and FM-87's clock parks the run reporting *the book icon is
+not in its corner* — the lag watchdog firing on something that is not lag.
+
+**A building with two doors accuses itself — FM-93, OPEN.** Donald's Dock's
+Toon Headquarters has two doorways **18.3 units apart, both leading into Toon
+Headquarters**, and `task_missions.wrong_door_reason` compares POINTS with a
+6.0-unit margin, so entering at one while the plan named the other is a wrong
+door: walk in, dwell, walk out, do not ack. `entry_check` has had the rule
+since FM-86 — *the target is an IDENTITY, not a point* — and this path does not.
+
+**Donald's Dock's Toon HQ interior is unmodelled.** The visit gets inside and
+then `indoor visit stuck (spawned 67.1 units from the nearest known interior)`
+— `20260809-195759-flight`. `extract_world.INTERIORS` covers five shells keyed
+on graphs.json; this hood's Toon HQ is not one of them, so the spawn match has
+nothing near enough to name and the visit escalates into a reset.
+
+**One task per `--inject-task` file.** `ScriptedTaskProvider` re-reads its
+document after every ack, so a scenario holding several cards re-runs **card 1
+for ever** rather than advancing. Split the scenario; the `.consumed` rename
+covers a file the run finished with, not a card.
+
 ### What the next live run should do
 
+0. **Donald's Dock with the fence back** (FM-89) — the fix is offline-only so
+   far, and the wedge at `(58.6, 111.6)` not happening is the whole test.
 1. **The camera-masked buildings**, §8's table. Nothing else in Donald's Dock
    or Barnacle Boulevard can be trusted until a building is solid again: the
    toon walks into shopfronts the region calls open ground, and 19 of Barnacle
@@ -635,6 +752,10 @@ bigger than water.
    streets in the bot all had their pond cut this change (~1,200 sq units
    each), and while `evaluate_field_nav` is 100% on all three, the only live
    ticks against the new mask so far are Donald's Dock's.
+6. **Daisy Gardens once the hedges are in** (FM-91). Nothing in that
+   playground's centre can be trusted before then — the region calls the maze
+   44 units of open ground — and the ramps, which were the first suspicion, are
+   not what is wrong with it.
 
 ---
 

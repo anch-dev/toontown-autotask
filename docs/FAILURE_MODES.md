@@ -28,6 +28,523 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-95: Donald's Dock's Toon HQ has two doors and the bot picks the one that does not open — OPEN 2026-08-10
+
+**Live, `recordings/20260810-161450-flight`, sheet 3.** The injected VISIT to
+Donald's Dock's Toon Headquarters drives to `door_origin_0` and **cannot get
+in**. The toon reaches `(-25.75, 100.35, -1.42)` at `+109.1s`, enters
+`ENTERING TUNNEL | TO STANDOFF`, and holds there — `+109.1s`, `+114.2s`,
+`+119.2s`, pose frozen to the third decimal, `gap 5s: quiet` — for the full
+**20 s** the state allows, then `+124.2s` **FAILED**: *"tunnel entry never
+produced a zone transition on leg 4/4"*.
+
+**The frames say why and the numbers alone never would.** That standoff is not
+in front of a doorway: the toon is standing on the **wooden pier**, water
+underneath it (hence z −1.42, against the playground's ordinary 0.025), with a
+mooring **piling** filling the frame where a door should be. It is holding
+forward into a post.
+
+`data/world/donaldsdock.json` gives Toon Headquarters two door approaches,
+`(-22.18, 104.15)` and `(-3.90, 104.15)`, 18.3 units apart — the pair FM-93 is
+about. **The second one works first time**: after the reset the run drives to
+`(-4.6, 102.6)`, reports `ENTERING TUNNEL | PUSHING IN` and is inside within
+three seconds. So this is not "the HQ is hard to enter", it is one specific
+door origin whose derived approach lands on the pier.
+
+Cost as observed: a 20 s blind hold, a `FAILED`, a ~19 s book reset and a
+re-drive — about **70 s**, and it burns one of `max_wrong_door_visits`. It is
+also silent: the only console line is the generic mission failure, which reads
+like a door that was busy rather than a door that is in the wrong place.
+
+**What to check before fixing.** `resolve_approaches` prefers the outward
+standoff and the zone's largest walkable component; neither test knows about
+height, and the pier is walkable region at a lower z. Whether the answer is to
+score approaches by the door's own floor height, to prefer the approach whose
+`door_throat` actually opens, or simply to try the *other* door origin when an
+entry times out — that last being cheap, bounded and door-agnostic — is
+undecided.
+
+> **DO NOT MERGE THIS WITH THE OTHER TOON HQ FAILURES. There are four, and
+> they have four mechanisms** (user, 2026-08-10, correcting exactly this entry
+> after it had been generalised on a guess):
+>
+> 1. **This one — the approach lands on the pier.** Donald's Dock,
+>    `door_origin_0`. The toon holds forward into a mooring piling at z −1.42
+>    and never reaches a door plane. A *placement* bug.
+> 2. **Clipped into the CORNER of the door instead of the middle.** Toontown
+>    Central's `hqTT`, the `door_throats` family: the free span across that
+>    doorway measured **0.75 units at 1.0 out** and blocked at the plane, and
+>    over 179 recorded door-leg episodes Toon HQ's `door_origin_0` had a median
+>    lateral offset of **+4.86 and never crossed the door plane**. Addressed by
+>    `DOOR_THROAT_RADIUS` — offline only, **never driven live**. A *geometry*
+>    bug, and the toon does reach the door.
+> 3. **Neither of the above — an OSCILLATION 150 units away.** Daisy Gardens,
+>    `recordings/20260810-181652-flight`. The leg fails
+>    `no progress for 20s`, and the pose trace shows why: the toon shuttles
+>    between `(-38.9, 193.0)` and `(-29.4, 196.9)` for 25 seconds — a ~10-unit
+>    back-and-forth at **y ≈ 193-197**, while both Toon HQ approaches are at
+>    y **30.36** and **48.04**. `97 units gross, 2 units net`. It is on the
+>    north terrace, has not begun to approach a door, and is not wedged against
+>    anything — it is looping. A *steering* bug, and the only detector that
+>    ever notices is the leg's own no-progress timeout.
+> 4. **The two-door SPAWN refusal**, FM-93 and the `expected-spawn` list —
+>    which happens **after a completely successful entry** and is about
+>    identifying the interior, not reaching it.
+>
+> The fix in flight for (4) — deriving one spawn per `door_origin` — accounts
+> for **none of (1), (2) or (3)**. Do not let a green test on the spawn fix be
+> read as a Toon HQ that works.
+
+**Then it took 182 s to render.** From `+165.9s` the run sits in `DONE`,
+`inside - settling`, with the screen **black for 145 s straight** and the pose
+`unchanged for 149.6s`; the Toon HQ interior (zone 1507, toon at
+`(-6.200, 64.120)`) finally draws at `+347.6s`, on the last cell of the last
+sheet. Live I sampled that stretch twice, got black frames with a 0.0
+interframe difference, and called the client hung — the recording shows it came
+back, so that call was wrong or at best unproven. Whether 145 s of black is the
+client, the server or a load is **not established**; it is the next thing to
+watch on a Donald's Dock HQ entry.
+
+## FM-94: the toon goes SAD, and the run spends the rest of its life against a modal — OPEN 2026-08-10
+
+**Found by WATCHING a run that had already been mined for two other facts.**
+`recordings/20260809-203232-flight` was read for its fence wedges and its wet
+poses out of `telemetry.jsonl`; the storyboard was not opened until the
+enforcement hook refused a third telemetry read. Four things were in it that no
+query had asked for, and this is the worst of them.
+
+The last **75 seconds** of that 1 071 s run are the toon standing in the
+Donald's Dock playground behind *"The Cogs took all your gags! You are sad. You
+may not leave the playground until you are happy."* — a cream modal with a
+single OK, on sheets 11 and 12 from `+996.0s` to the final tick. The bot is in
+RESET for all of it (`RESETTING - RETURN TO PLAYGROUND`), the pose is
+`unchanged for 36.6s`, and the run simply ends there.
+
+How it got sad is on the sheets too, and it is a chain rather than one bug: a
+Seaweed Street battle at `+185s` that the handler **ran away** from, laff down
+to 8, a 202-second heal, then a 171-second battle inside a cog building
+(`indoor2`) that ends `BattleHandler/BATTLE->ESCALATE: ran away (0 cog(s))` at
+`+950s` — a fight lost with the gag pouch emptied.
+
+Two things make this its own failure mode rather than "the toon lost a fight":
+
+* **Nothing in the bot can dismiss that modal.** It is the same class as FM-92 —
+  a screen the bot cannot name sitting over the HUD — and the OK disc may or may
+  not be reachable by `detect_cancel_button`; that is untested. Being sad also
+  changes the RULES (the toon may not leave the playground), which no state in
+  the FSM models.
+* **The run's zone belief was wrong throughout.** Every one of those cells is
+  labelled `indoor2` while the frames show the Donald's Dock playground, and the
+  map caption reads `pose off walkable - wrong zone?` for the whole stretch. So
+  a reset that "returns to the playground" was already there and could not tell.
+
+Unmeasured: how often this happens, and whether the supervisor's stand-down
+watchdog eventually restarts out of it (the run was killed before that clock
+would have run out). Do NOT reach for the battle policy first — the interesting
+question is what the bot should do once sad, and it currently has no answer.
+
+## FM-93: a building with two doors accuses itself — Donald's Dock's Toon HQ is its own wrong door — OPEN 2026-08-10
+
+**Seen live, Donald's Dock, 2026-08-09.** A visit to **Toon Headquarters**
+arrives at a doorway, the run calls it the wrong door, and the executor's
+wrong-door branch takes over — walk in, dwell, walk out, **do not ack**. The
+toon went into Toon Headquarters and came back out of Toon Headquarters with
+the task unfinished.
+
+**The arithmetic is correct and the question is wrong.**
+`task_missions.wrong_door_reason` (`ttbot/mission/task_missions.py:304`)
+compares **points**: the nearest door in the zone's extracted table against the
+door the plan named, accused when the gap between them clears
+`WRONG_DOOR_MARGIN` (6.0). `data/world/donaldsdock.json` carries **two** doors
+with `building: "Toon Headquarters"`, approaches `(-22.18, 104.15)` and
+`(-3.90, 104.15)` — **18.3 units apart, both leading into Toon Headquarters**.
+Enter at either one while the plan named the other and the nearest gap is ~0,
+the target gap 18.3, and 18.3 clears 6.0 comfortably. Every part of that is
+working as written.
+
+**The rule that fixes it already exists one module over and this path never got
+it.** FM-86 states it for `entry_check`: **the target is an IDENTITY, not a
+point** — Toontown Central's Toon HQ has two door origins 26 units apart, both
+leading into Toon HQ, and a nearest-point comparison calls **14** of its own
+arrivals on disk a wrong door. The extracted table carries `building` beside
+the approach, so the question `wrong_door_reason` wants to ask is *does the
+door I crossed at lead where the task named*, with the point as the tie-break
+inside a building rather than the whole test.
+
+**And 18.3 is the number the margin's own justification leans on**, which is
+why this looked safe. FM-83's `WRONG_DOOR_MARGIN` paragraph (and CLAUDE.md's)
+cite the tightest extracted pair in the game as 18.3 units and conclude that a
+wrong verdict needs the toon standing on the neighbour's doormat. That is true
+of the *arithmetic* — no legitimate arrival at one BUILDING is 18.3 units from
+another BUILDING's door — and it is silent about the case where the tightest
+pair is one building's two doorways, which is exactly what the tightest pair
+in the game turns out to be. FM-83 is corrected in place below.
+
+**Not fixed**, and the shape of the fix is not a bigger margin: widening it
+past 18.3 would blind the check on every genuine neighbour it exists for.
+Recordings `20260809-195759-flight`, `20260809-203232-flight`.
+
+## FM-92: an NPC screen nobody can name covers the HUD, and every escape is behind it — OPEN 2026-08-10
+
+> **It is not a Daisy Gardens problem, it is a Party Planner problem, and it
+> reproduced in DONALD'S DOCK on 2026-08-10** (`recordings/20260810-163821-flight`).
+> The toon walked into Donald's Dock's Party Planner on an ordinary drive to
+> the Seaweed Street tunnel and got the full-screen **"Public Parties"** panel:
+> a hosts/activities list with `Go to Party!` and a red close disc at the top
+> right, covering the F1 panel and the book corner. The run logged
+> `Options phone in the book corner (battle forming?): the book cannot be
+> opened yet` **1,935 times** and could not start the reset it had already
+> decided to take. One click on the panel's own close disc cleared it and the
+> run recovered by itself — reset, re-localized, resumed, and went on to finish
+> the leg. So the panel is dismissable and the bot simply cannot see it.
+>
+> Two live corollaries worth writing down. The playground gazebos are **on the
+> route**, not off it, so this is not a rare event. And two OTHER unnameable
+> screens cost hand-clicks in the same session: the mailbox/cattlelog
+> **"A new delivery has arrived"** modal, which is up after most logins, and a
+> real player's **friend-request panel with SpeedChat open**. Neither is an NPC
+> building screen, so a fix scoped to `indoor_ui` will not cover them.
+
+
+**Three live screens, 2026-08-09, all the same closed loop.** The Daisy Gardens
+**Party Planner** gazebo dialog (four occurrences; the worst a **135 s** stall
+with the pose pinned at `(-56, 209)`, `20260809-231130-flight`), the Pet Shop's
+**"Adopt a Doodle"** panel (`20260809-230013-flight`: **6 991** consecutive
+`petshop` ticks, ending in a `lag_hold` give-up at 180 s) and the Clothing
+Shop's dressing panel.
+
+**`indoor_ui.identify` names three things** — the gag shop counter, the task
+panel and the dialogue balloon — and none of these is any of them. What they
+have in common is not that they are unreadable, it is **where they are drawn**:
+they cover the HUD, including the Shticker book's corner. So
+
+* `corner_serves_book` never matches the book icon (FM-43's positive gate),
+* `BookResetMachine` returns `DEFER` rather than clicking (FM-58, correctly —
+  nothing has been touched),
+* the anomaly re-fires, the reset defers again, and
+* `DeferralWatch` (FM-87) parks the run after `--lag-hold` seconds reporting
+  **`the book icon is not in its corner`**.
+
+That last line is the tell and it is why this hid inside FM-87 for a day: the
+lag clock is doing exactly what it was built to do, on a state that is not lag
+and that no amount of waiting clears. A connection stall ends on its own; a
+panel does not.
+
+**FM-73 is the same loop through a screen the readers CAN name** — an NPC panel
+left up by a killed run, where `indoor_ui` recognises it and nothing is wired
+to click its Cancel. This is the harder half: the recognisers would have to
+learn three more screens first, and the third of them (the dressing panel) is a
+minigame UI rather than a conversation. FM-43's aftermath is still the
+precedent for the shape — **dismiss, do not wait out** — and FM-73's note about
+where it belongs (the live loop, where the mouse already lives, handing the
+reset a "screen cleared" edge) applies unchanged.
+
+**What is NOT yet measured** is which of the three the toon can be put in
+front of unattended. The gazebo is outdoors in the playground and the bot
+walked into it while merely routing past, which is the worst case; the Pet Shop
+and Clothing Shop need a door the run entered on purpose or by FM-86's mistake.
+
+## FM-91: Daisy Gardens' hedge maze is not in the model at all — FIXED offline 2026-08-10, THE MAZE ITSELF STILL NOT DRIVEN
+
+> **Fixed the same day, and it was one word.** The maze is
+> `daisys_garden/maze_collisions`: **121 polygons, 1,491 units** of barrier,
+> every one a full-height quad from z 0.00 to 11.52. It wears mask `0x5`, so
+> the camera-baffle rule dropped all of it —
+> `CAMERA_WALL_KEEP = ("fence", "maze")` restores it, and `maze` matches ONE
+> node in the whole game, so every other zone re-extracts byte-identical.
+> `is_camera_wall_kept`'s docstring carries the evidence: of the 2,262 recorded
+> poses in the maze footprint, **1,244 sit between 1.30 and 1.50 units** of
+> these lines — the toon's own collision stand-off — and all 21 that are nearer
+> than `TOON_RADIUS` are FM-76 ring-digit misreads of one digit, with two
+> frames on disk proving it.
+>
+> Offline: daisygardens 49,582 -> 46,027 sq units, `evaluate_field_nav` 21/21
+> both ways with ticks-outside-the-region **92 -> 38**, effective recall
+> unchanged at 99.6%. All four live wedge points flip to `contains=False`.
+>
+> **THE MAZE HAS STILL NOT BEEN DRIVEN, and the first attempt to say otherwise
+> was scored wrongly — read this before trusting any traverse number.**
+> `recordings/20260810-165808-flight` was an injected VISIT from the Daisy
+> Gardens playground out to Elm Street, chosen because a leg OUT of a
+> playground is walked rather than book-teleported. It was scored from
+> `telemetry.jsonl` as "204 poses in the maze footprint, median clearance 3.00,
+> 105 of them within 3 units of a hedge" and written up as a traverse. Reading
+> the storyboard shows it never entered the maze at all. Three errors, each
+> worth knowing:
+>
+> * **The footprint test was PLAN-VIEW and Daisy Gardens is SPLIT-LEVEL.** Of
+>   the 204 poses, only **52** are at ground level (z < 5, the maze floor); the
+>   other **147 sit on the upper terrace at z ≈ 10**, above and beside the
+>   hedges. Pooling them produced the 3.00 median. The ground-level figure is
+>   median **1.40** — barely over `TOON_RADIUS` — which reads like a tight
+>   traverse and is not one either, see below.
+> * **The 52 are not a traverse, they are two corner-clips.** Two poses at
+>   `(82.2-82.4, 69-70)`, grazing the box's eastern edge, and the rest at
+>   `y ≈ 148-152` where the toon turned west and climbed a ramp (z 0.03 → 4.12
+>   over eight poses). The northbound run itself happened at **x 84-93 — 266
+>   poses EAST of the maze box entirely**. The toon went AROUND the maze, up
+>   the east side, then onto the upper deck.
+> * **A pose count in a bounding box is not a path.** Order the poses by time
+>   and the shape is obvious; count them and it is invisible.
+>
+> What the run does support, weakly: the field ROUTED AROUND the restored maze
+> instead of through it, and there were **zero `RECOVER STUCK`** entries — which
+> is what a correct region should produce, and is consistent with the fix
+> without demonstrating a traverse. What it does not support is any claim about
+> steering inside the maze corridors.
+>
+> **The test that would settle it** has to start and end on opposite sides of
+> the hedges at GROUND level, and be checked by ordering the poses in time and
+> reading the storyboard — a leg from the south of the playground (Toon HQ,
+> y ≈ 30, or the Pet Shop, y ≈ 16) to something that can only be reached
+> through the middle. Note the two failure modes already burned: a cross-hood
+> route reaches the playground by **book teleport** (leg 3 is `drive through
+> (book teleport)`), which lands at the centre and skips everything — 43 band
+> poses out of 2,224 in `20260810-163821-flight` — and an eastern target lets
+> the field go round the outside.
+
+*(The original entry, as written before the fix:)*
+
+
+**The playground centre is one unbroken slab.** Over `x -80..80, y 60..150` —
+the hedge maze, plainly on screen, walls the toon walks into — the extracted
+region has **zero obstacles**. Measured against
+`WalkableRegion.load("daisygardens")`:
+
+| pose | `contains` | clearance |
+|---|---|---|
+| **(68.7, 95.2)** — toon pressed into a hedge on camera | True | **16.39** |
+| (67.8, 94.7) — wedge 1 | True | 16.2 |
+| (30.5, 91.0) — wedge 2 | True | 12.39 |
+| (0, 110) — dead centre of the maze | True | **44.2** |
+
+44 units of clearance is the region saying *there is nothing within 44 units of
+here*, in the middle of a hedge maze.
+
+**Two independent wedges, and both ran the whole recovery chain out.**
+`20260809-222333-flight` holds within 1.5 units of `(67.8, 94.7)` for 90 s and
+`20260809-230843-flight` holds `(30.5, 91.0)` for 66 s; each climbs
+`unstick_recovery`'s ladder to `still stuck after 6 unstick rounds`, escalates,
+and then the book reset ALSO fails — `book reset failed: could not reach map
+page` — so the episode ends with nothing recovered.
+
+**Unlike FM-89 there is nothing to restore.** The Donald's Dock fence exists in
+the DNA and was thrown away by a rule; the hedges are not in the payload at
+all, so no filter, mask bit or margin recovers them. They have to be found in
+the DNA and added, and that investigation is running separately. Until then
+Daisy Gardens' playground is drivable only in the sense that a route plans:
+`evaluate_field_nav` cannot see the difference, because it drives the same
+region the bot does.
+
+## FM-90: the harbour is walkable in the model, and the toon swims across it — OPEN 2026-08-10
+
+**This is the half of the water work that did not land, and docs/CROSS_TOONTOWN.md
+§8 previously claimed it had.** The named-water cut (§8) removes the EXPOSED
+harbour — the part with no floor over it — and that cut held: the bot does not
+walk off the dock lip any more. What it cannot remove is the harbour floor that
+runs **UNDER** the dock, and that is not a rounding error:
+
+* `data/world/donaldsdock.json` carries **23 `low_ground` pools summing to
+  4 977.6 sq units, every one at depth -12.33**, and **all of it is inside the
+  walkable region** (dissolved, the union intersects `walkable` to within 0.2
+  sq units of itself);
+* the four largest span `x -97.6..53.7, y -31.4..73.2` — an apron across the
+  middle of the playground, between the centre and the Toon Headquarters
+  approaches at `y ≈ 104`. It is not a corner of the map, it is on the way.
+
+**So the toon swims it.** Three independent drownings are visible on the
+storyboard frames. Counted over every `donaldsdock` tick in `recordings/` dated
+2026-08-09 or later whose panel read `z < -5`:
+
+| state | wet ticks |
+|---|---|
+| RECOVER LAFF | 6 001 |
+| RESET | 1 009 |
+| **DRIVING** | **783** |
+| RECOVER STUCK | 249 |
+| ACQUIRING | 56 |
+| **ENTERING TUNNEL** | **50** |
+| IDLE | 22 |
+
+The 240 the storyboards attribute to legs with nobody at the controls is the
+subset that cannot be explained by a human helping the toon; the rest of the
+DRIVING and ENTERING TUNNEL count is the same behaviour with the run's
+provenance less certain. RECOVER LAFF's 6 001 is one episode of a toon healing
+underwater — which it does, because Donald's Dock is a playground.
+
+**Nothing consumes `low_ground` today, and the obvious fix has already been
+tried and reverted.** CLAUDE.md records it: `field_planner.low_ground_cost` /
+`WATER_WEIGHT` and `WalkableRegion.low_mask` shipped and were deleted, and the
+reason is structural rather than a matter of tuning — a cost shapes the FIELD's
+chosen route, water was deliberately never cut from the walkable MASK, and the
+mask is what `GapPlanner` reads. So water is not an obstacle to the avoider,
+and nothing pushes the toon back out once a cog, a wedge or the follower's
+ordinary ±15-20 unit wander (FM-72) has displaced it in. A dry route the toon
+does not stay on is not a dry toon. (The numbers published for that attempt
+were fabricated; CLAUDE.md carries the correction. Do not cite them.)
+
+**The open question is whether the under-dock water should be cut from the mask
+too, and this entry does not answer it.** What is known: a plan-view mask
+cannot represent a toon already BENEATH a floor (§8's documented limit), the
+dock is walkable ground stacked on top of the same polygon, and cutting by
+depth is the threshold rule §8 measured and rejected across the whole game.
+Whoever takes it needs to say what happens to the dock above the cut before
+writing any code.
+
+> **Corrected 2026-08-10, and the correction changes what to build.** The
+> paragraphs above read the `low_ground`-inside-`walkable` overlap as the thing
+> the toon drowns in. It is not. Asked of the POSES rather than of the polygons
+> — every `donaldsdock` tick in `recordings/` whose panel read `z < -5`, tested
+> against the region one at a time — **34 of 1 199 wet poses are inside the
+> walkable region**, and the deep settled ones at −12.31 are all outside it.
+> The only clean dry→wet transition on disk, `(-53.3, -68.0)` z −0.6 →
+> `(-52.9, -68.2)` z −11.77, is already outside the region on BOTH samples. So
+> the mask is not routing the toon into water: the exposed cut holds, and the
+> overlap the tables above count is the harbour bed under the dock DECK, which
+> is walkable ground and correctly so.
+>
+> **Corrected AGAIN, later the same day, and this time by the crossing test.**
+> The paragraph that used to stand here said the toon "falls over a pinched
+> shore" — that the route ran within `WALL_COMFORT` of the water because
+> FM-89's phantom keep-out had squeezed the corridor, and that widening it
+> would end the drownings. The prediction came true and **the mechanism was
+> still wrong**, which is exactly the trap this file exists to record: a
+> confirmed prediction is not a confirmed explanation.
+>
+> **Donald's Dock's playground centre is a genuine ISLAND.** Union every dry
+> floor in the zone — everything except `underwater_floor_coll` — and it is
+> exactly two land masses, **46,898.9** sq units of mainland and **3,043.6** of
+> `donalds_dock/island_floor_coll`, and they never touch. The narrowest
+> walkable gap is **15.57 units**; between the floors themselves it is 37.33;
+> above the DNA's own waterline (`water_camera_collision`, a single plane at
+> z = 1.67) it is 42.55. There is no bridge, ramp, gangplank or boardwalk deck
+> anywhere in the DNA to have been pinched or dropped — the full node listing
+> has no candidate, and along the gap line the topmost floor is the harbour bed
+> at z −12.333 at every sample. The region is RIGHT.
+>
+> **The crossing test is decisive**: over 20 recordings, 99,176 real poses and
+> **98,953 consecutive steps ≤ 6 units, island ↔ mainland crossings = 0**
+> (6,573 island poses, 43,269 mainland). Of 237 contiguous episodes, none
+> touches both. And the frames say it plainly — `20260810-163821-flight/
+> rec_9490796.jpg` is the toon on a grassy island ringed by water with the
+> Clothing Shop and Toon HQ across it, and `20260809-203232-flight/
+> rec_20734484.jpg` is the same toon on the sea floor among seaweed with a fish
+> going past. The exit is one continuous slide down the island's own submerged
+> shelf, `5.763 → 4.430 → 2.118 → −0.491 → −6.755 → −12.308`, not a fall off a
+> lip.
+>
+> **So the bug is the SNAP, and the belief written into it.**
+> `navigate_mission` seeds the field with `FlowField.nearest_reachable`, whose
+> `SNAP_RADIUS` is **60.0** — raised from 30 for this very island, on the
+> reasoning that it "recovers an OCR wobble or a wedge" over "ground the region
+> got wrong". The region did not get it wrong. What the snap does is move the
+> plan **44.80 units across open water** and drive the toon at it: live,
+> `snapped (-21.009, 15.186) -> (-52.710, 46.850)`, a route built from the far
+> shore, first heading due west, and ~40 poses later the toon is on the sea
+> floor. It reached the tunnel by walking the harbour bottom and up the far
+> bank — the wade is traversable, but nothing chose it.
+>
+> **And this is where `Back to Playground` lands in Donald's Dock**, on two
+> independent sources: the `SNAP_RADIUS` comment's own `(-22.0, 13.0)` and
+> recorded reset landings at `(-21.0, 15.2)`, `(-22.6, 11.7)`, `(-28.7, -1.1)`
+> across six recordings. So the universal reset drops the run on an island it
+> cannot legitimately route out of, and the *cheapest* consequence is a 44-unit
+> lie in the plan.
+>
+> **Nothing offline can see any of this.** No door, tunnel, fishing board or
+> hazard is on the island, so `evaluate_field_nav` never simulates a drive from
+> it (donaldsdock 32/32) and `validate_world` counts island poses as inside the
+> region. The 2026-08-10 Toon HQ run measured 0 wet reads and it is not
+> evidence either way: that run arrived on the MAINLAND — **0 island poses, min
+> z −2.22** — so it never faced the question.
+>
+> What to fix is BEHAVIOUR, not geometry: bound the snap by MEANING rather than
+> distance (a 44-unit snap is not an OCR wobble, it is "the toon is not
+> anywhere this run can drive from", and belongs in `plan_failure` or an
+> anomaly instead of a log line the run drives past), and give the Donald's
+> Dock landing an answer of its own. Do NOT cut the under-dock water to chase
+> this: it would make the island *more* isolated, not less.
+>
+> One measurement to inherit rather than repeat: `low_ground`'s `depth` is the
+> deepest floor INTERSECTING a part, so all 18 Donald's Dock pools report
+> −12.33 whether they are the harbour or a shelf just under the surface — and
+> one 1,416.7 sq unit pool sits on the island, whose top is +5.74. Nothing
+> consumes `low_ground`, so it costs nothing today; do not read those depths as
+> surface heights.
+
+## FM-89: 146 water crumbs fenced Donald's Dock off from itself — FIXED and DRIVEN LIVE 2026-08-10
+
+> **DRIVEN LIVE the same evening** (`recordings/20260810-161450-flight`, an
+> injected VISIT to Donald's Dock's Toon Headquarters, walked from Toontown
+> Central). Scored over the run's own telemetry, **1,603 Donald's Dock reads
+> with a full x/y/z**: **0 wet** (against 392 across the five runs of
+> 2026-08-09, with three drownings visible on frames) and **0 poses within 8
+> units of the wedge point (58.6, 111.7)**, where it had jammed six unstick
+> rounds, twice. So the restored fence is steered around, and FM-90's
+> correction holds: widening the shore removed the drownings and **no water
+> code was written**.
+>
+> The same run also drove `donaldsdock has no hand graph; driving it on the
+> extracted world` — the first live exercise of an ungraphed zone on the flow
+> field.
+>
+> **What it also exposed**: the planner logged `model nav: snapped
+> (-21.009, 15.186) -> (-52.710, 46.850)`, a 44-unit snap of a point that IS
+> walkable. The Donald's Dock playground centre — where the toon stands after
+> every relogin — is on a 2,661 sq unit island, not the 37,939 main body, so
+> the field cannot seed a route from the toon's real position. Pre-existing and
+> far worse before this fix (that point was in a **29.5** sq unit fragment out
+> of 44 components); the fix took it to 2,661 out of 21 and moved Toon HQ onto
+> the main body, which is why the pocket warning cleared. Not finished.
+
+**Seen live first, as a wedge with no obstacle.** The toon jams at
+`(58.6, 111.6)` on the north side of the Donald's Dock playground, against a
+fence that is plainly on screen and that the region calls open ground with
+**2.2 units of clearance**. `unstick_recovery` runs its ladder out —
+`still stuck after 6 unstick rounds` — and escalates into a book reset, twice,
+in `20260809-195759-flight` and `20260809-203232-flight` (and a fifth-round
+escape in `20260809-181803-flight`).
+
+**The fence is in the DNA and the extractor threw it away.**
+`extract_world.water_surface()` returns **147 parts** for `donaldsdock`, of
+which exactly **one** is the harbour (14 287.73 sq units) and **146 are
+slivers totalling 0.0066 sq units**, the biggest 0.00056 — floating-point
+crumbs left along shared edges where a bank polygon and its bed almost
+coincide, not puddles. The shoreline rule drops any fence within
+`WATER_MARGIN` (`TOON_RADIUS`, 1.2) of water, and
+`donalds_dock/fence_collision_2` — mask `0x5`, a polygon spanning z 3.25..18.00
+on the segment `(36.84, 118.71) -> (59.60, 112.89)` — is **0.000 units from a
+crumb and 46 units from real water**. Six of Donald's Dock's 26 fence segments
+go the same way.
+
+**And the crumbs cost twice.** Buffered by `WATER_MARGIN` they paint about
+**4 235 sq units of phantom keep-out** through the playground, shattering the
+region into **44 components** — which is what `validate_world --zone
+donaldsdock` was reporting as *Toon Headquarters is in a walled-off pocket, not
+the main walkable body*, a line that had been read as the pocketed-door defect
+(§7) and is a different bug wearing its clothes.
+
+**The fix is an area filter, and its threshold sits in open space.**
+`WATER_MIN_PART` 0.1: over every zone the extractor writes, the largest part
+below the line is **0.056** (Daisy Gardens) and the smallest genuine one above
+it is **0.81** (Maple Street), so there is no water in the game anywhere near
+it. Measured over Donald's Dock:
+
+| | before | after |
+|---|---|---|
+| walkable area | 40 871 | **44 511** |
+| components | 44 | **21** |
+| dry-pose recall | 84.5% | **92.0%** |
+| fences dropped by the shoreline rule | 6 of 26 | **0 of 26** |
+
+Confirmed against the payload on disk: `boundary_margin(58.6, 111.6)` reads
+**1.0** where it read 2.2, and both endpoints of `fence_collision_2` now answer
+`contains=False` — the fence the toon was wedged against is solid again.
+
+**NOT DRIVEN LIVE.** Everything above is the extractor and the region; no run
+has yet driven that corner of the playground with the fence back. The wedge is
+the thing to watch for, and its absence is the whole test.
+
 ## FM-88: every cast pressed the toon's SHOE, and the backend got the blame — FIXED and verified live 2026-08-08
 
 **The symptom was "fishing does not work", and it had been read as an INPUT
@@ -860,7 +1377,20 @@ i.e. standing at it. The legitimate case cannot reach that: a street leg
 arrives within 7.0 units of its node, and a toon 7 units off *toward* the
 neighbour on that same tightest pair still has the target 7.0 away against the
 neighbour's 8.1, a difference of 1.1. A regression test asserts that no door in
-`graphs.json` can accuse itself. Silence is the default for every kind of
+`graphs.json` can accuse itself.
+
+> **Corrected 2026-08-10 (FM-93).** The pair-distance argument above, and the
+> "tightest pair in the game is 18.3 units" version of it in CLAUDE.md, is
+> sound for the ARITHMETIC and does not cover the case it turns out to be
+> measuring. Donald's Dock's Toon Headquarters has **two doorways 18.3 units
+> apart, both leading into Toon Headquarters**, so the tightest pair anywhere
+> is one building's two doors rather than two buildings — and the margin
+> therefore does not protect that visit, it guarantees the accusation. It was
+> believed that clearing 6.0 units means standing on a NEIGHBOUR's doormat;
+> live, it meant standing at the same building's other door. The fix is
+> `entry_check`'s identity rule, not a wider margin.
+
+Silence is the default for every kind of
 not-knowing — no checker, no pre-blackout pose, no door node, a raise — because
 a false positive turns a real visit into a walk in and straight back out, which
 costs the task, while a false negative costs one round trip and the book still

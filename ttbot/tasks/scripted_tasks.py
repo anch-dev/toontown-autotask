@@ -81,6 +81,23 @@ File lifecycle
 * Rewriting the file (new mtime) while un-acked tasks remain REPLACES the
   queue with the new contents.
 
+**THE RENAME IS A CONVENIENCE; MEMORY IS THE AUTHORITY.**  An acked task is
+recorded in ``_RETIRED_BY_PATH`` and filtered out of every later load, so a
+task served and acked can never be served again in the same run -- whether or
+not the file was successfully renamed, and whether or not something touched its
+mtime.  The record is per PATH and per PROCESS, not per provider object,
+because a live run reads one file through two providers (the driving one and
+the throwaway the picker lists with).  The rename only decides what the NEXT
+run sees; ``forget_retired_tasks`` is the way back for a caller that means it.
+That split exists because the old code had it exactly backwards: retirement
+lived entirely in the rename, ``_quarantine`` returned None on ``OSError``
+without a word, and the caller then cleared ``_loaded_mtime_ns`` regardless --
+forcing a reload of the very file it had just failed to retire.  A failed
+rename now keeps the loaded mtime pinned (nothing is re-read) and SAYS SO.
+
+A provider is also **always truthy**, however empty its queue is; see
+:meth:`ScriptedTaskProvider.__bool__`, which is the 2026-08-10 live bug.
+
 Import discipline: ``task_reader`` (which drags in cv2/PIL) is imported lazily
 inside the parsing helpers, so merely constructing the provider stays light and
 never touches paddle/torch.
@@ -108,6 +125,39 @@ _TASK_FIELDS = frozenset({
 })
 _LOCATION_FIELDS = frozenset({"building", "street", "playground",
                               *_LOCATION_FLAGS})
+
+# Tasks finished in THIS PROCESS, keyed on the resolved injection path.
+#
+# Process-wide rather than per-provider because a live run has TWO providers
+# over one file and always has: `navigate_mission` builds a fresh throwaway
+# `ScriptedTaskProvider` in `_json_tasks()` on every INIT survey purely to LIST
+# the file for the picker, while a second, long-lived one drives and is the
+# only one anybody acks.  A retirement the driving provider kept to itself
+# would therefore be invisible to the thing that decides what to offer, and the
+# card would go on being offered for as long as the file survived on disk --
+# which is the failure this whole module was re-read for.  The run is the
+# scope: a new process starts with nothing retired, which is what makes
+# `<file>.consumed` (and renaming it back) still mean what it says.
+_RETIRED_BY_PATH: "dict[Path, list[tuple]]" = {}
+
+
+def forget_retired_tasks(path: "str | Path | None" = None) -> None:
+    """Drop the retirement record (all of it, or one path's).
+
+    For tests and for any caller that deliberately wants to re-serve a task it
+    has already finished in this process.
+    """
+    if path is None:
+        _RETIRED_BY_PATH.clear()
+    else:
+        _RETIRED_BY_PATH.pop(_retirement_key(path), None)
+
+
+def _retirement_key(path: "str | Path") -> Path:
+    try:
+        return Path(path).resolve()
+    except OSError:                       # pragma: no cover - defensive
+        return Path(path).absolute()
 
 
 def unknown_keys(data: Any, *, prefix: str = "") -> list[str]:
@@ -284,6 +334,39 @@ class ScriptedTaskProvider:
         self.log = log
         self._queue: "deque[Task]" = deque()
         self._loaded_mtime_ns: int | None = None
+        # Identity of every task SERVED and acked for this path in this run --
+        # process-wide (see _RETIRED_BY_PATH), because the picker reads the
+        # same file through a provider of its own.
+        self._retired: "list[tuple]" = _RETIRED_BY_PATH.setdefault(
+            _retirement_key(path), []
+        )
+        # Why the last _quarantine returned None: None = there was nothing to
+        # move, a string = the rename raised and this is what it said.
+        self._quarantine_error: str | None = None
+
+    def __bool__(self) -> bool:
+        """A provider is a provider even with nothing queued yet.
+
+        **This is the whole of the 2026-08-10 "an injected task replays for
+        ever" bug and it is worth being specific.**  ``MissionRunner.__init__``
+        stores its provider as ``task_provider or NullTaskProvider()``, and a
+        freshly constructed ``ScriptedTaskProvider`` has an EMPTY queue -- the
+        file is not read until the first ``poll()`` -- so ``__len__`` returned
+        0, the ``or`` took it for "no provider given", and the runner silently
+        drove the whole run against a ``NullTaskProvider``.
+
+        Nothing then ever polled the injected file, so this provider's queue
+        stayed empty for the run; ``ack`` (which the executor DOES call on the
+        real provider) hit its empty-queue guard and did nothing at all -- no
+        pop, no rename, not one word on the console -- while the picker kept
+        re-reading the untouched file through a second, throwaway provider and
+        offering the same card, lap after lap.
+
+        So truthiness must describe *what this object is*, never how much work
+        it happens to be holding.  ``__len__`` stays as the queue depth, which
+        is what its callers actually want.
+        """
+        return True
 
     # -- internal ----------------------------------------------------------
     def _current_mtime_ns(self) -> int | None:
@@ -302,6 +385,18 @@ class ScriptedTaskProvider:
         ``--inject-task inject_10_cogs_punchline.json`` for a file that lives
         in ``scenarios/``).  There is no such thing as a quiet miss here.
         """
+        if not self.path.exists() and self._retired:
+            # Absent because WE retired it, not because the path was wrong.
+            # ``poll`` never reaches here (a missing file returns early), but
+            # the picker's throwaway provider calls _reload directly on every
+            # survey, and telling it "could not read" once per lap for the
+            # rest of the run reads like a failure. It knows the difference
+            # because the retirement record is per PATH, not per provider.
+            self.log(f"inject: {self.path.name} was finished earlier this run "
+                     "- nothing left to offer")
+            self._queue.clear()
+            self._loaded_mtime_ns = None
+            return
         try:
             doc = json.loads(self.path.read_text(encoding="utf-8"))
             tasks = tasks_from_document(
@@ -309,19 +404,40 @@ class ScriptedTaskProvider:
             )
         except (OSError, ValueError) as exc:
             moved = self._quarantine(".invalid", exc)
-            self.log(
-                f"inject: could not read {self.path} - {exc!r}"
-                + (f"; moved to {moved.name}" if moved is not None else "")
-            )
+            if moved is not None:
+                tail = f"; moved to {moved.name}"
+            elif self._quarantine_error is not None:
+                tail = (f"; AND could not move it aside "
+                        f"({self._quarantine_error})")
+            else:
+                tail = ""
+            self.log(f"inject: could not read {self.path} - {exc!r}{tail}")
             self._queue.clear()
             self._loaded_mtime_ns = None
             return
-        self._queue = deque(tasks)
+        # A task already acked in this run may not come back, however it got
+        # here -- the file never renamed, an editor touching the mtime, a
+        # deliberate re-drop of the same document. Retirement is remembered,
+        # not inferred from the filesystem.
+        fresh = [task for task in tasks if not self._is_retired(task)]
+        self._queue = deque(fresh)
         self._loaded_mtime_ns = self._current_mtime_ns()
-        self.log(f"inject: loaded {len(tasks)} task(s) from {self.path}")
+        retired = len(tasks) - len(fresh)
+        self.log(f"inject: loaded {len(fresh)} task(s) from {self.path}"
+                 + (f" ({retired} already finished this run and were NOT "
+                    "re-served)" if retired else ""))
 
     def _quarantine(self, suffix: str, reason: object | None = None) -> Path | None:
-        """Rename the backing file out of the way (consumed / invalid)."""
+        """Rename the backing file out of the way (consumed / invalid).
+
+        Returns the new path, or None -- and ``_quarantine_error`` is what
+        separates the two ways of getting None: it stays None when there was
+        simply nothing to move, and carries the exception when the rename was
+        REFUSED (a file held open, a read-only directory).  Callers must say
+        which happened; a silent failure here is what let an injected task
+        replay for a whole live run.
+        """
+        self._quarantine_error = None
         if not self.path.exists():
             return None
         target = self.path.with_name(self.path.name + suffix)
@@ -331,9 +447,52 @@ class ScriptedTaskProvider:
             counter += 1
         try:
             self.path.replace(target)
-        except OSError:
+        except OSError as exc:
+            self._quarantine_error = repr(exc)
             return None
         return target
+
+    # Fields that NAME an injected task, as opposed to describing how well it
+    # was read. Confidence / raw_lines / raw_fields are deliberately absent:
+    # the acked instance has usually been rebuilt by the picker round trip and
+    # carries different ones (the same reason _same_task exists).
+    _IDENTITY_FIELDS = ("kind", "location", "npc", "cog", "item", "activity",
+                        "count", "min_level", "dept")
+
+    @classmethod
+    def _signature(cls, task: "Task") -> tuple:
+        return tuple(getattr(task, name, None) for name in cls._IDENTITY_FIELDS)
+
+    def _is_retired(self, task: "Task") -> bool:
+        signature = self._signature(task)
+        return any(signature == known for known in self._retired)
+
+    def _retire_file(self) -> None:
+        """The queue has drained: put the backing file beyond reload.
+
+        Never fatal and never silent.  A successful rename clears the loaded
+        mtime, which is what lets a genuinely FRESH drop at the same path be
+        picked up.  A failed one deliberately does NOT: re-reading a file we
+        could not retire is precisely the infinite replay this method exists
+        to end, and ``_retired`` has the task recorded anyway, so the reload
+        would serve nothing.
+        """
+        if not self.path.exists():
+            # Already gone -- a hand-edit, or a previous retire. Nothing owed.
+            self._loaded_mtime_ns = None
+            return
+        moved = self._quarantine(".consumed")
+        if moved is not None:
+            self.log(f"inject: {self.path.name} is finished - renamed to "
+                     f"{moved.name} (rename it back to run it again)")
+            self._loaded_mtime_ns = None
+            return
+        self.log(
+            f"inject: {self.path.name} is finished but could NOT be renamed "
+            f"({self._quarantine_error or 'unknown error'}); it stays on disk "
+            "and will not be served again this run - delete or edit it before "
+            "the next run"
+        )
 
     # -- TaskProvider ------------------------------------------------------
     def poll(self) -> "Optional[Task]":
@@ -378,35 +537,46 @@ class ScriptedTaskProvider:
         kind of job is the case that was looping.  A task of a different kind
         entirely is still a no-op, which is the older guarantee and worth
         keeping: that one really is a foreign ack.
+
+        **Every no-op says so.**  An ack this provider cannot act on used to
+        return in silence, and on 2026-08-10 that silence WAS the bug: the
+        runner had been handed a ``NullTaskProvider`` instead of this one (see
+        ``__bool__``), so the queue was empty, every ack fell straight out of
+        the guard below, and an injected VISIT ran three times without one
+        line of console to say the provider had never been asked for it.
         """
         if not self._queue:
+            self.log(
+                f"inject: ack of {getattr(task, 'kind', '?')} with an empty "
+                f"queue - {self.path.name} was never served by this provider, "
+                "so there is nothing to retire"
+            )
             return
         if self._same_task(self._queue[0], task):
-            self._queue.popleft()
+            done = self._queue.popleft()
         else:
             for index, queued in enumerate(self._queue):
                 if self._same_task(queued, task):
+                    done = queued
                     del self._queue[index]
                     break
             else:
                 head = self._queue[0]
                 if getattr(head, "kind", None) == getattr(task, "kind", None):
-                    self._queue.popleft()
+                    done = self._queue.popleft()
                 else:
+                    self.log(
+                        f"inject: ack of {getattr(task, 'kind', '?')} matches "
+                        f"nothing queued (head is "
+                        f"{getattr(head, 'kind', '?')}) - ignored"
+                    )
                     return
+        # Remember what was SERVED, not what was handed back: the ack may be a
+        # rebuilt instance, and the kind-only fallback above can pop a head the
+        # acked object only loosely resembles.
+        self._retired.append(self._signature(done))
         if not self._queue:
-            # Whole file consumed: retire it so it is not reloaded and a
-            # fresh drop at the same path is noticed on the next poll.
-            #
-            # SAY SO. This renames the user's file -- including a checked-in
-            # `scenarios/*.json` -- so the same command run a second time finds
-            # nothing there, which reads as "injection stopped working" and is
-            # otherwise entirely silent.
-            moved = self._quarantine(".consumed")
-            if moved is not None:
-                self.log(f"inject: {self.path.name} is finished - renamed to "
-                         f"{moved.name} (rename it back to run it again)")
-            self._loaded_mtime_ns = None
+            self._retire_file()
 
     def pending(self) -> "list[Task]":
         """Every un-acked task, without consuming any (dashboard listing).

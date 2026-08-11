@@ -1,0 +1,15 @@
+{
+    "_about": "Two tests in one leg. (1) THE MAZE, properly: the Daisy Gardens Gag Shop sits at (-14.23, 220.38) on the far NORTH terrace, and the playground's book-teleport landing and its Oak Street tunnel are both in the SOUTH (y 0..70), so a walked leg has to cross y 62..180 near x = -14 -- the middle of the hedge maze, at ground level. The 2026-08-10 attempt targeted Elm Street in the south-EAST and the field correctly went round the outside (266 poses at x 84..93, east of the maze box), which proved nothing about steering between hedges. Score this one by ORDERING the poses in time and reading the storyboard, never by counting poses in a bounding box. (2) THE GAG SHOP POCKET: validate_world calls this door walled-off, but the severance measured 0.000018 units -- floating-point, not a wall -- so the prediction is that it routes and arrives normally.",
+    "_run": "python navigate_mission.py --inject-task scenarios/dg_gagshop.json",
+    "_watch": "inject: <file> is finished - renamed to <file>.consumed exactly once (the ScriptedTaskProvider falsiness fix); zero RECOVER STUCK in the maze band; and whether the party gate's Public Parties panel comes up, which would exercise the new cancel-disc dismiss.",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Gag Shop",
+                "playground": "Daisy Gardens"
+            },
+            "slot": 1
+        }
+    ]
+}

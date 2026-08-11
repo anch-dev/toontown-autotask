@@ -34,6 +34,23 @@ Three UIs are covered, because three are what the reference captures show
                 and the CLOSE cross in its rollover colour; between them they
                 are FM-41.
 
+A fourth reader answers a different question -- not *what is this* but *is
+there a way out of it* -- and it exists because three live screens turned out
+to be none of the above and to have no way out at all:
+
+  CANCEL DISC   ``npc_panel_party_gate.png`` (Daisy Gardens' Party Planner
+                gazebo, "Would you like to plan a new party right now?"),
+                ``npc_panel_pet_shop_doodle.png`` / ``_2.png`` (the Pet Shop's
+                "Adopt a Doodle" menu) and ``npc_panel_clothing_shop.png``
+                (the Clothing Shop's dressing screen, which has NO disc and is
+                the golden that must not match), plus
+                ``cancel_impostor_red_letters.png`` / ``_2.png``, which are
+                the letter **O** in the game's red display font and are the
+                only thing on disk that clears the shape gates without being a
+                button.  All three panels cover the HUD including the Shticker
+                book's corner, which is FM-92 -- see
+                :func:`detect_cancel_button` and the constants above it.
+
 Why the dialogue balloon had to become a real detector
 ------------------------------------------------------
 It replaces the signal `indoor_visit` used to end a conversation on: the F1
@@ -178,6 +195,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2 as cv
 import numpy as np
 
+from ttbot.paths import REFERENCE_UI
+
 # The frame every fraction below was measured in.
 REF_W, REF_H = 800, 600
 
@@ -189,6 +208,11 @@ UI_NONE = "NONE"              # no indoor UI detected (the world is visible)
 UI_GAG_SHOP = "GAG_SHOP"
 UI_TASK_PANEL = "TASK_PANEL"  # an NPC's ToonTask panel (choice or return)
 UI_DIALOGUE = "DIALOGUE"      # an NPC speech balloon
+# A screen this module cannot NAME but can positively see a way OUT of: some
+# panel is up and it is carrying the game's standard cancel disc.  See
+# :func:`detect_cancel_button` -- the whole point is that it says nothing about
+# which screen this is.
+UI_DISMISSABLE = "DISMISSABLE"
 UI_UNKNOWN = "UNKNOWN"        # something is up that this module cannot name
 
 # What a task panel turned out to BE, once its cards have been looked at.  The
@@ -484,6 +508,129 @@ COORD_PANEL_MIN_CONFIDENCE = 0.35
 
 
 # ---------------------------------------------------------------------------
+# The cancel disc -- the one control every one of these screens shares
+# ---------------------------------------------------------------------------
+#
+# FM-92.  Three live screens this module cannot name -- Daisy Gardens' Party
+# Planner gazebo dialog, the Pet Shop's "Adopt a Doodle" panel, the Clothing
+# Shop's dressing screen -- each of which covers the HUD *including the
+# Shticker book's corner*, so `book_reset.corner_serves_book` refuses (FM-43,
+# correctly), the reset DEFERs (FM-58, correctly), and nothing ever clears the
+# screen: `lag_hold.DeferralWatch` parks the run three minutes later reporting
+# LAG, which it is not.  A connection stall ends by itself; a panel does not.
+#
+# **This does not name the screen and is not trying to.**  Naming three panels
+# buys three detectors that go stale the next time TTR redraws one, and it does
+# not generalise to the fourth.  What all of them have in common is the way
+# OUT: Toontown draws one cancel control everywhere -- a red disc with a white
+# X, the artwork on the party dialog's "No", on the doodle panel's close
+# button, on `book_reset`'s reconnect modals and, ten times smaller, as the
+# dialogue balloon's own CLOSE cross.  Finding it is finding the click, which
+# is the only thing a stuck reset actually needs.
+#
+# It is a POSITIVE test, because FM-43's whole lesson is that the corner may
+# only be clicked on positive evidence and a click made on the absence of
+# evidence is how the Settings panel gets opened.  So the disc must be FOUND,
+# and the click goes to the disc that was found -- never to a remembered
+# fraction, since these panels are drawn wherever their owner puts them (the
+# doodle panel's disc sits at (308, 337), the party dialog's at (433, 372)).
+#
+# Two stages, the same shape `_find_button` uses for the balloon's page button
+# and `book_reset.book_icon_score` uses for the corner: a cheap SHAPE reject
+# that leaves a handful of candidates, then a MASKED template match on each
+# candidate at its own size.  The shape gates are what make the template
+# affordable; the template is what makes the shape gates safe.
+CANCEL_TEMPLATE_PATH = str(REFERENCE_UI / "indoor_ui" / "cancel_button.png")
+# The disc's red, measured on both captures: hue 6 (median) at sat 161 (party,
+# drawn over a dimmed world) and 210 (doodle panel), val 155-174.  The band
+# wraps the origin, like BALLOON_BUTTON_CLOSE_HUE, and for the same reason --
+# it is the same paint.
+CANCEL_HUE = (168, 8)
+CANCEL_MIN_SAT = 100
+CANCEL_MIN_VAL = 70
+# ...and then the blob's OWN MEDIAN hue must be that red, which is a different
+# and much sharper question -- `_find_button`'s rule, for the same reason: the
+# mask has to be wide enough to hold the disc's anti-aliased skirt, and a wide
+# band admits neighbours of the colour it is centred on.  Measured as signed
+# distance from pure red: every real cancel disc on disk sits at **0.0** (the
+# party dialog's No, the doodle panel's close, the Sell Fish panel's Cancel,
+# two more off unrelated recordings), and the only non-disc that has ever
+# reached the template stage -- a magenta party balloon on Punchline Place,
+# which scores 0.869 -- sits at **10.0**.
+CANCEL_MEDIAN_HUE_TOLERANCE = 5
+# Size, as a fraction of frame WIDTH.  Measured 24 px (party) and 29 px
+# (doodle) at 800x600, i.e. 0.030 and 0.036.  **The ceiling is load-bearing and
+# it is not about panels at all**: the toon's own LAFF METER, bottom left of
+# every frame in the game, is a red circle with white in the middle of it and
+# it passes every other gate here -- roundness 1.01-1.04, red share 0.76, pale
+# fraction 0.17-0.19 against the doodle disc's 1.01 / 0.76 / 0.27.  Nothing in
+# the shape separates them; the SIZE does, 51-60 px against 22-30, and it
+# separates them by 1.7x.  A positional exclusion was the obvious alternative
+# and is worse: the meter's slot moves with what else is stacked in the corner,
+# and a rule that says "not in the bottom left" would refuse a real panel that
+# happened to put its cancel there.
+CANCEL_MIN_W_FRAC = 0.022      # 17.6 px at 800 wide
+CANCEL_MAX_W_FRAC = 0.045      # 36 px -- the laff meter starts at 51
+CANCEL_ASPECT = (0.78, 1.28)   # measured 1.00 and 1.04
+# How much of its own bounding ellipse the filled blob covers: a disc is 1.0, a
+# nametag arrow or a sliver of scenery is not.  Measured 1.01 / 0.94.
+CANCEL_ROUNDNESS = (0.80, 1.25)
+# How much of the filled disc is still red once the X is punched out of it.
+# Measured 0.76 (doodle) and 0.93 (party -- its X is thinner and the dimmed
+# render blurs it into the disc).
+CANCEL_MIN_RED_SHARE = 0.55
+# The X itself, as a share of the filled disc: pixels well below the disc's own
+# median saturation.  RELATIVE, not an absolute white band, because the party
+# dialog is drawn over a dimmed world and its X reads val ~174 grey where the
+# doodle panel's is near-white.  Measured 0.267 (doodle) and 0.059 (party).
+CANCEL_PALE_SAT_RATIO = 0.55
+CANCEL_PALE_MIN_VAL = 110
+CANCEL_PALE_FRAC = (0.03, 0.45)
+# ...and it is an X, so it sits in the MIDDLE of the disc.  Measured centroids
+# (0.51, 0.44) and (0.46, 0.49) of the box; 0.22 leaves room for the shadow the
+# disc is drawn with.
+CANCEL_PALE_CENTRE_TOLERANCE = 0.22
+# Masked SQDIFF against ``cancel_button.png``, scored 1 - TM_SQDIFF_NORMED over
+# a circular mask -- `book_reset.book_icon_score`'s measure, for the same
+# reason: the disc is drawn on whatever the panel behind it is, so an unmasked
+# correlation scores the backdrop as hard as the button.
+#
+# **The mask radius is the whole inscribed circle, and that is a MEASUREMENT
+# rather than a default.**  The one thing on disk that clears the shape gates
+# and is NOT a disc is the letter **O** in the game's red slab display font
+# ("COME ON IN!", and every sign like it) -- a red ring with a pale hole in
+# it, which is very nearly the description this detector starts from.  What an
+# O does not have is the dark RIM the button is drawn with, so the mask has to
+# be wide enough to include it.  Swept over the real discs on disk against the
+# five recorded O's, (worst real - best O): 0.34 -> **-0.0001** (they cross),
+# 0.42 -> 0.0120, 0.46 -> 0.0165, **0.50 -> 0.0340**, 0.54 -> 0.0266,
+# 0.58 -> -0.0008, where the rim has begun to cost the real ones more than it
+# costs the letters.
+CANCEL_TEMPLATE_MASK_FRAC = 0.50
+CANCEL_TEMPLATE_PAD = 3
+# ...and the threshold splits that gap.  Measured over **43 716 recorded
+# frames** -- every recording on disk, every fourth frame -- with each distinct
+# claim CLUSTER read by eye:
+#
+#   accepted   11 clusters / 2 795 frames, scoring 0.8802 .. 0.9779, and all
+#              eleven are genuine Toontown cancel discs: the doodle panel's
+#              close, the party dialog's No, the Sell Fish panel's Cancel, the
+#              "your bucket is full" Exit, the reconnect modal's Cancel and
+#              five more.  They are not false positives -- the reader finds
+#              exactly what it says it finds, and which of them may be CLICKED
+#              is `book_reset.dismissable_screen`'s question, not this one's.
+#   refused    6 clusters / 67 frames, 0.8088 .. 0.8461, every one a letter O.
+#
+# So the live separation is 0.8461 -> 0.8802 and 0.863 sits in the middle of
+# it.  One real disc does fall through: a 2026-08-10 session draws its Cancel a
+# shade smaller and blurrier and flickers 0.8292 .. 0.8825 over its own frames.
+# That is the SAFE failure -- a missed disc waits, exactly as the corner guard
+# has always waited, and the screen is re-read every tick until one frame
+# clears -- which is why this is a threshold and not an argmax.
+CANCEL_MATCH_THRESHOLD = 0.863
+
+
+# ---------------------------------------------------------------------------
 # Readings
 # ---------------------------------------------------------------------------
 
@@ -687,6 +834,28 @@ class DialogueState:
 
 
 @dataclass
+class CancelButtonState:
+    """The game's standard cancel disc, and where to click it.
+
+    ``point`` is the disc that was FOUND, in frame pixels -- never a
+    remembered fraction.  These panels are drawn wherever their owner puts
+    them, and a click aimed at yesterday's panel is exactly the unconfirmed
+    click FM-43 is about.
+    """
+
+    present: bool
+    point: Optional[Tuple[int, int]] = None
+    box: Optional[Tuple[int, int, int, int]] = None   # x0, y0, x1, y1
+    score: float = 0.0                                # masked template match
+    pale: float = 0.0                                 # evidence, for the log
+
+    def describe(self) -> str:
+        if not self.present:
+            return "cancel button: none"
+        return f"cancel button at {self.point} ({self.score:.3f})"
+
+
+@dataclass
 class UiReading:
     """What :func:`identify` made of one frame.
 
@@ -700,6 +869,17 @@ class UiReading:
     gag_shop: Optional[GagShopState] = None
     task_panel: Optional[TaskPanelState] = None
     dialogue: Optional[DialogueState] = None
+    cancel: Optional[CancelButtonState] = None
+
+    @property
+    def click_point(self) -> Optional[Tuple[int, int]]:
+        """Where a caller with a mouse should click, for the two kinds that
+        are answered by ONE click: a page button, or a cancel disc."""
+        if self.kind == UI_DIALOGUE and self.dialogue is not None:
+            return self.dialogue.click_point
+        if self.kind == UI_DISMISSABLE and self.cancel is not None:
+            return self.cancel.point
+        return None
 
     def describe(self) -> str:
         if self.kind == UI_GAG_SHOP and self.gag_shop is not None:
@@ -708,6 +888,8 @@ class UiReading:
             return self.task_panel.describe()
         if self.kind == UI_DIALOGUE and self.dialogue is not None:
             return self.dialogue.describe()
+        if self.kind == UI_DISMISSABLE and self.cancel is not None:
+            return f"a screen I cannot name, with a {self.cancel.describe()}"
         return f"ui: {self.kind.lower()}"
 
 
@@ -1471,6 +1653,143 @@ def detect_dialogue(frame: Optional[np.ndarray], *,
 
 
 # ---------------------------------------------------------------------------
+# The cancel disc
+# ---------------------------------------------------------------------------
+
+_cancel_template: Any = None
+
+
+def _cancel_templates() -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """(template, circular mask) for the cancel disc, loaded once.
+
+    None when the asset is missing, which degrades the whole feature to "no
+    dismissable screen was ever seen" -- i.e. exactly the behaviour before
+    FM-92 -- rather than to a wrong answer.
+    """
+    global _cancel_template
+    if _cancel_template is None:
+        img = cv.imread(CANCEL_TEMPLATE_PATH)
+        if img is None or not img.size:                # pragma: no cover
+            _cancel_template = False
+        else:
+            th, tw = img.shape[:2]
+            mask = np.zeros((th, tw), np.uint8)
+            cv.circle(mask, (tw // 2, th // 2),
+                      int(min(th, tw) * CANCEL_TEMPLATE_MASK_FRAC), 255, -1)
+            _cancel_template = (img, mask)
+    return _cancel_template or None
+
+
+def _cancel_candidates(frame: np.ndarray) -> List[Tuple[int, int, int, int, float]]:
+    """Round red blobs of button size, with pale ink centred in them.
+
+    (x, y, w, h, pale_fraction) each.  This is the cheap half: it exists to
+    hand the template a handful of boxes instead of a whole frame, and every
+    gate in it was measured against the real discs on disk AND against the two
+    impostors that matter -- the toon's own laff meter (see CANCEL_MAX_W_FRAC)
+    and the magenta party balloon (see CANCEL_MEDIAN_HUE_TOLERANCE).  The
+    third, the letter O, deliberately survives to the template: nothing about
+    its colour or its shape is wrong (see CANCEL_TEMPLATE_MASK_FRAC).
+    """
+    h, w = frame.shape[:2]
+    hsv = _hsv(frame)
+    hue = hsv[:, :, 0].astype(np.int16)
+    sat, val = hsv[:, :, 1], hsv[:, :, 2]
+    red = (((hue >= CANCEL_HUE[0]) | (hue <= CANCEL_HUE[1]))
+           & (sat > CANCEL_MIN_SAT) & (val > CANCEL_MIN_VAL)).astype(np.uint8)
+    red = cv.morphologyEx(red, cv.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, labels, stats, _ = cv.connectedComponentsWithStats(red)
+    lo, hi = CANCEL_MIN_W_FRAC * w, CANCEL_MAX_W_FRAC * w
+    out: List[Tuple[int, int, int, int, float]] = []
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if not (lo <= bw <= hi and lo <= bh <= hi):
+            continue
+        if not CANCEL_ASPECT[0] <= bw / float(bh) <= CANCEL_ASPECT[1]:
+            continue
+        # The FILLED blob: the white X is a hole in the red, so the raw
+        # component is a ring and its own area says nothing about the shape.
+        blob = labels[y:y + bh, x:x + bw] == i
+        solid, outer = _filled(blob.astype(np.uint8))
+        if outer is None:
+            continue
+        inside = solid > 0
+        filled_area = int(inside.sum())
+        if filled_area <= 0:
+            continue
+        roundness = filled_area / (np.pi * (bw / 2.0) * (bh / 2.0))
+        if not CANCEL_ROUNDNESS[0] <= roundness <= CANCEL_ROUNDNESS[1]:
+            continue
+        if area / float(filled_area) < CANCEL_MIN_RED_SHARE:
+            continue
+        # SIGNED before the median, because this band wraps the origin: a
+        # disc's pixels sit at 176..179 and 0..6 at once, and the median of
+        # that as raw 0..179 is meaningless.
+        hues = hue[y:y + bh, x:x + bw][blob].astype(np.float64)
+        hues = np.where(hues > 90, hues - 180, hues)
+        if abs(float(np.median(hues))) > CANCEL_MEDIAN_HUE_TOLERANCE:
+            continue                          # magenta, not the disc's red
+        sat_in = sat[y:y + bh, x:x + bw][inside]
+        val_in = val[y:y + bh, x:x + bw][inside]
+        pale = ((sat_in < CANCEL_PALE_SAT_RATIO * float(np.median(sat_in)))
+                & (val_in > CANCEL_PALE_MIN_VAL))
+        pale_frac = float(pale.mean())
+        if not CANCEL_PALE_FRAC[0] <= pale_frac <= CANCEL_PALE_FRAC[1]:
+            continue
+        where = np.zeros((bh, bw), bool)
+        where[inside] = pale
+        ys, xs = np.nonzero(where)
+        cx, cy = float(xs.mean()) / bw, float(ys.mean()) / bh
+        if (abs(cx - 0.5) > CANCEL_PALE_CENTRE_TOLERANCE
+                or abs(cy - 0.5) > CANCEL_PALE_CENTRE_TOLERANCE):
+            continue
+        out.append((x, y, bw, bh, pale_frac))
+    return out
+
+
+def detect_cancel_button(frame: Optional[np.ndarray]) -> CancelButtonState:
+    """Find Toontown's standard cancel disc, wherever a panel has put it.
+
+    See the constants block above for what this is for (FM-92) and why it is
+    deliberately not a detector for any particular screen.  The answer is a
+    CLICK POINT and nothing else: which panel is up is a question this cannot
+    answer and does not need to.
+    """
+    if not _usable(frame):
+        return CancelButtonState(present=False)
+    assert frame is not None
+    pair = _cancel_templates()
+    if pair is None:                                   # pragma: no cover
+        return CancelButtonState(present=False)
+    template, mask = pair
+    h, w = frame.shape[:2]
+    best: Optional[CancelButtonState] = None
+    for x, y, bw, bh, pale_frac in _cancel_candidates(frame):
+        tmpl = cv.resize(template, (bw, bh))
+        msk = cv.resize(mask, (bw, bh), interpolation=cv.INTER_NEAREST)
+        pad = CANCEL_TEMPLATE_PAD
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
+        crop = frame[y0:y1, x0:x1]
+        if crop.shape[0] < bh or crop.shape[1] < bw:
+            continue
+        res = cv.matchTemplate(crop, tmpl, cv.TM_SQDIFF_NORMED, mask=msk)
+        res = np.nan_to_num(res, nan=1.0, posinf=1.0, neginf=1.0)
+        score = float(1.0 - res.min())
+        if score < CANCEL_MATCH_THRESHOLD:
+            continue
+        if best is None or score > best.score:
+            best = CancelButtonState(
+                present=True,
+                point=(x + bw // 2, y + bh // 2),
+                box=(x, y, x + bw, y + bh),
+                score=score,
+                pale=pale_frac,
+            )
+    return best if best is not None else CancelButtonState(present=False)
+
+
+# ---------------------------------------------------------------------------
 # "What am I looking at?"
 # ---------------------------------------------------------------------------
 
@@ -1480,7 +1799,8 @@ GAG_SHOP_ACCEPT = MIN_TRACK_BARS / float(len(GAG_TRACKS))
 
 def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
              parse_tasks: bool = False, reader: Any = None,
-             want_dialogue: bool = True) -> UiReading:
+             want_dialogue: bool = True,
+             want_cancel: bool = True) -> UiReading:
     """Name the UI on screen, cheaply.
 
     ``expect`` is what the caller believes is about to appear -- the bot knows
@@ -1498,6 +1818,12 @@ def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
     against a panel, and it is only scanned for once neither panel matched.
     That also makes the ordering above cheap: the balloon scan is the one that
     walks every white blob in the frame.
+
+    **And the cancel disc ranks below everything**, because it is the weakest
+    claim this module makes: :data:`UI_DISMISSABLE` says a screen is up and
+    there is a way out of it, and nothing at all about which screen (FM-92).
+    Every reader that could name one has already refused by the time it is
+    asked.  ``want_cancel=False`` turns it off.
     """
     if not _usable(frame):
         return UiReading(kind=UI_NONE)
@@ -1534,7 +1860,19 @@ def identify(frame: Optional[np.ndarray], *, expect: Optional[str] = None,
     if dialogue is not None and dialogue.present and dialogue.has_button:
         return UiReading(kind=UI_DIALOGUE, confidence=dialogue.confidence,
                          dialogue=dialogue)
-    return UiReading(kind=UI_NONE, dialogue=dialogue)
+
+    # LAST, and only for a frame nothing above claimed: some screen this module
+    # cannot NAME is up, and it is carrying the game's cancel disc (FM-92).
+    # Last because it is the weakest statement here -- it says a way out exists
+    # and nothing whatever about what it is a way out OF -- and because the
+    # three panels that motivated it are none of the three above, so a frame
+    # that reached this line has already been refused by every reader that
+    # could have identified the screen properly.
+    cancel = detect_cancel_button(frame) if want_cancel else None
+    if cancel is not None and cancel.present:
+        return UiReading(kind=UI_DISMISSABLE, confidence=cancel.score,
+                         dialogue=dialogue, cancel=cancel)
+    return UiReading(kind=UI_NONE, dialogue=dialogue, cancel=cancel)
 
 
 # ---------------------------------------------------------------------------
@@ -1572,6 +1910,10 @@ def main() -> None:
             print(f"    button={d.button_point} ({d.button_kind}) "
                   f"ink={d.ink:.3f} ring={d.ring_dark:.2f} "
                   f"coord={d.coord_confidence:.3f}")
+        if reading.cancel is not None and reading.cancel.present:
+            c = reading.cancel
+            print(f"    cancel={c.point} box={c.box} score={c.score:.3f} "
+                  f"pale={c.pale:.3f}")
 
 
 if __name__ == "__main__":
