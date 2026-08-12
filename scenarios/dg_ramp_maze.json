@@ -1,0 +1,29 @@
+{
+    "_about": "The traverse that settles FM-91 (the hedge maze) and FM-96 (the outer hedge), and shows the west ramp working: Gag Shop -> Oak Street -> Gag Shop. Both legs are WALKED, not book-teleported (a leg OUT of a playground always is), both cross the maze band at ground level, and both change deck over the ramp at (-76, 147) -- street_floor_collisions, z 4.94, spanning z 0 to 10. The Gag Shop door is on the upper terrace at (-14.23, 220.38, z 10.03); the Oak Street tunnel mouth is at (-0.12, 0.18) at ground level, dead south. The Salad Bar is the first building inside Oak Street (-65.26, -72.99), ~40 units from the tunnel, so the street half is short and the playground half is the test.",
+    "_watch": [
+        "The toon is never inside a hedge corridor. Offline, 0 of 56 anchor-pair routes enter one; the route runs OUTSIDE the spiral, down the west side.",
+        "A climb and a descent you can SEE on the sheets. A z that changed is not a climb (docs/CROSS_TOONTOWN.md, and tools/ramp_score.py's 'crossings' are withdrawn).",
+        "The hedge gate at (-61, 160): the tightest point of the whole route at 1.0 units of slack, nine path points, and it survives every wall_comfort/wall_weight setting tried. If the toon wedges anywhere, expect it here.",
+        "The Oak tunnel throat at (0, 0): before FM-96 the field cut the corner diagonally through the hedge flanking the mouth. It should now approach straight down the throat.",
+        "The party gate disc is at (-54.03, 224.78) r 16, cut from the mask -- but its real trigger caught poses 44 units away (OPEN issue 2). A Public Parties board on screen is that, not the maze."
+    ],
+    "_run": "python tools/run_bot_supervised.py -- --inject-task scenarios/dg_ramp_maze.json --record",
+    "tasks": [
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "The Salad Bar",
+                "street": "Oak Street"
+            },
+            "slot": 1
+        },
+        {
+            "kind": "VISIT",
+            "location": {
+                "building": "Gag Shop",
+                "playground": "Daisy Gardens"
+            },
+            "slot": 1
+        }
+    ]
+}

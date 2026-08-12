@@ -279,6 +279,24 @@ went sad, and lost every gag. Two separable defects:
 
 ## 13. Daisy Gardens has a hedge maze in the middle of the playground
 
+> **ANSWERED 2026-08-12 — the session drove a mask that was already
+> superseded, and there was a SECOND hedge nobody had put back.** The maze
+> restore (FM-91) landed on `main` in `3f645e1` at **18:29**; this session ran
+> at 14:41–15:10 against `8a3e96d`, whose `data/world/daisygardens.json` is
+> **49,581.7** sq units against the restored **46,027.4**. So the wedge at
+> (−69, 88) is evidence about a file that no longer exists, and the "open
+> question" below was already closed — by a cut, done from the DNA node name,
+> exactly as the paragraph asked.
+>
+> What was still missing is `daisys_garden/outer_hedges_collisions`, the hedge
+> round the OUTSIDE of the playground: 36 polygons, 555.3 units, every quad
+> 48.04 units tall, wearing `0x5` like the maze did, and **28 of 56 planned
+> routes crossed it** — the corner-cut into the Oak Street tunnel throat
+> worst. Restored 2026-08-12 (FM-96): 46,027 → 44,762 sq units, every door and
+> tunnel approach unchanged, 56/56 pairs still routing, 0 of 56 routes now
+> entering a maze corridor. Neither fix has been DRIVEN; the traverse that
+> settles both is Gag Shop ↔ Oak Street.
+
 The extracted `daisygardens` mask includes the maze, so field routes plan
 straight through it. Evidence, both from `recordings\20260811-134511`:
 
@@ -299,6 +317,32 @@ polygon named from DNA, never inferred from geometry (the baffle rule).
 The 2026-08-10 judge trial already logged a storyboard misread ("a maze
 traverse that went around the maze") — the maze fools readers as well as
 planners.
+
+---
+
+## 14. A split-level playground has DROPS, and the region cannot say so — STRUCTURAL, and the one observation of it is WITHDRAWN
+
+**The evidence is withdrawn; the gap is not.** While verifying FM-96/FM-97 I
+read `recordings/20260812-135207-flight` W001 as the bot walking off the Daisy
+Gardens terrace: on the deck at z ≈ 10.02 at (−58, 164), then at +45 s on the
+playground floor at **(−18, 196) z = 0.025**, then 406 units walked for 4 units
+net to climb back via the east ramp. The user was **hand-driving the toon at
+the time**, stress-testing whether the Gag Shop would enter before the bot got
+there — so that drop is a human at the keyboard, not a leg, and nothing should
+be concluded from it. Screen ground truth cuts both ways: the frames show a
+drop happened, and they cannot show *whose keys* caused it.
+
+What survives is a statement about the model rather than a sighting. A
+plan-view mask has **one bit per cell**, and a ledge is **asymmetric** —
+passable downward, solid upward. The mask can say "wall" (both ways, which
+fences the toon off an edge it is allowed to step off) or "open" (neither way,
+which is today). Neither is the truth. FM-97 fixed the half where the toon
+steered INTO the retaining wall; this is the half the geometry cannot
+represent at all.
+
+**Unmeasured, and it needs a leg nobody was driving by hand.** Daisy Gardens
+is the first split-level zone the bot has driven, and no unattended run has
+yet been seen to fall off anything.
 
 ## What was NOT reached
 

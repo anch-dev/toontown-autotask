@@ -681,16 +681,25 @@ FM-90, OPEN.** The §8 correction above has the numbers. Nothing consumes
 structural reason; cutting it from the mask is an open question this doc does
 not answer.
 
-**Daisy Gardens: the hedge maze is not in the model at all — FM-91, OPEN.**
-Over `x -80..80, y 60..150` the region has **zero obstacles**: at
-`(68.7, 95.2)`, with the toon pressed into a hedge on camera, `contains` is
-True with **16.39** units of clearance, and dead centre at `(0, 110)` it is
-**44.2**. Two independent wedges (`20260809-222333-flight` at `(67.8, 94.7)`,
-`20260809-230843-flight` at `(30.5, 91.0)`) each ran `unstick_recovery` out to
-`still stuck after 6 unstick rounds` and then failed the escalated book reset
-too. **Unlike the fence there is nothing to restore** — the hedges are not in
-the payload, so no filter or mask bit recovers them; they have to be found in
-the DNA and added, and that is running separately.
+**Daisy Gardens: BOTH hedge nodes are in the model now — FM-91 and FM-96,
+fixed offline, still not driven.** The maze went in on 2026-08-10
+(`maze_collisions`, 121 polygons, 1,491.3 units) and the playground's outer
+boundary on 2026-08-12 (`outer_hedges_collisions`, 36 polygons, 555.3 units,
+every quad 48.04 units tall). The four live wedge points all read
+`contains=False` now, `(0, 110)` — dead centre of the spiral — is 565 units of
+threading from the Oak tunnel rather than a 44-unit-clearance open slab, and
+**0 of 56 anchor-pair routes enter a maze corridor**. Restoring the outer
+hedge took the main body 40,601 → 26,885 sq units and left two skirts (6,666
+west, 5,991 east) as their own unreachable components; nothing the DNA
+declares is in them.
+
+Two things that were true when this doc said the hedges were unrecoverable and
+are worth keeping straight: **the 2026-08-11 afternoon session drove the
+PRE-FIX mask** (main was at `8a3e96d` at 14:05, the restore landed at 18:29;
+the file it ran was 49,581.7 sq units against today's 44,762), so OPEN issue
+13's wedge at `(−69, 88)` is not evidence about the current model. And the
+hedges were never "not in the payload" — they were in the DNA all along,
+wearing `0x5`, and the camera-baffle rule was taking them.
 
 **Daisy Gardens' RAMPS are not the blocker, and the number that said they were
 is withdrawn.** The playground is split-level and the obvious suspicion was
@@ -752,10 +761,20 @@ covers a file the run finished with, not a card.
    streets in the bot all had their pond cut this change (~1,200 sq units
    each), and while `evaluate_field_nav` is 100% on all three, the only live
    ticks against the new mask so far are Donald's Dock's.
-6. **Daisy Gardens once the hedges are in** (FM-91). Nothing in that
-   playground's centre can be trusted before then — the region calls the maze
-   44 units of open ground — and the ramps, which were the first suspicion, are
-   not what is wrong with it.
+6. ~~**Daisy Gardens**~~ — **DONE 2026-08-12.** Both hedges are in (FM-91,
+   FM-96), the maze was crossed four times live without a tick inside a
+   corridor, the Oak tunnel is entered down its own throat, and **the climb is
+   on a storyboard** — `recordings/20260812-134759-flight` W000 +32..+34s,
+   (−89, 133) z 0.025 → (−72, 153) z 4.312 → (−55, 163) z 10.026, the toon
+   visibly on the ramp. The two cases those runs could not reach — starting
+   INSIDE the maze and walking out, and driving the ramp DOWN — were both
+   tested by the user the same day and both worked.
+
+   Note FM-97 when reading anything older: until it was fixed that day, a leg
+   whose goal was on the deck steered the toon into the retaining wall
+   instead, so **every pre-2026-08-12 conclusion about these ramps was
+   measured through that bug** — including the withdrawn "6 climbed, 0
+   ramp-stalls".
 
 ---
 

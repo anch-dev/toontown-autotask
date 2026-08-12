@@ -295,6 +295,45 @@ class FlowField:
             return UNREACHABLE
         return float(self.length[row, col])
 
+    def _ray_is_clear(self, origin, ux, uy, length) -> bool:
+        """Is EVERY step of this ray on walkable ground?
+
+        **Two point tests cannot see a wall thinner than the gap between
+        them, and Toontown is built out of walls that thin** (2026-08-12,
+        live).  This used to ask ``contains`` at the ring point and at the
+        midpoint, and claim from that that "a bearing is never chosen across a
+        building".  With ``lookahead`` 10 that leaves two unsampled 5-unit
+        gaps, and the Daisy Gardens terrace wall is about **3** units thick in
+        plan: standing under it at ``(-14, 198)``, the point 10 units north is
+        the Gag Shop deck (walkable, and 13 units of cost from the goal) and so
+        is the midpoint, so the ring answered **north, straight into the
+        wall**, while the field's own gradient pointed away from it.
+
+        `recordings/20260812-132600-flight` W008 +306..324s is what that looks
+        like: the toon face-first in the tan retaining wall, shuttling between
+        ``x = -17`` and ``x = +9`` at a pose pinned to ``y = 198.3``, its
+        commanded heading swinging 150 degrees a tick, through all six
+        ``unstick_recovery`` rounds and into *no progress for 20s*.  A second
+        instance the same run at ``(-82.4, 152.0)``, across a 2-3 unit hedge
+        arm of the maze.  The zone is split-level and the region is a
+        plan-view union, so above and below the wall are the same cells --
+        which is exactly the case the ray has to walk rather than sample.
+
+        Stepped at the region's own cell size, so the test cannot miss a
+        barrier the mask can represent: 72 bearings x 10 steps of a mask
+        lookup, against a tick budget of 10-27 ms.  The Dijkstra field was
+        never wrong here -- cell-to-cell adjacency cannot cross a blocked
+        cell; only this ring could.
+        """
+        step = max(getattr(self.region, "cell", self.cell), 0.5)
+        count = max(2, int(math.ceil(length / step)))
+        for i in range(1, count + 1):
+            distance = length * i / count
+            if not self.region.contains((origin[0] + distance * ux,
+                                         origin[1] + distance * uy)):
+                return False
+        return True
+
     def bearing_at(self, point, lookahead: float = 10.0, samples: int = 72,
                    prefer: float | None = None, tie_tolerance: float | None = None):
         """Math-convention bearing (degrees, +X = 0, CCW) to walk from here.
@@ -302,9 +341,9 @@ class FlowField:
         Sampled on a ring rather than read off the 8-neighbour gradient: the
         ring gives a continuous bearing instead of one of eight, and a
         lookahead the size of the corridor probe naturally rounds corners
-        instead of aiming at the inside of them.  Ring points must be walkable
-        AND have a walkable midpoint, so a bearing is never chosen across a
-        building.
+        instead of aiming at the inside of them.  The whole RAY to a ring
+        point must be walkable (:meth:`_ray_is_clear`), so a bearing is never
+        chosen across a wall.
 
         ``prefer`` breaks ties toward a heading (the toon's current facing).
         Without it the ring's argmax flip-flops on a plateau -- two directions
@@ -328,8 +367,7 @@ class FlowField:
             angle = math.radians(bearing)
             ux, uy = math.cos(angle), math.sin(angle)
             end = (point[0] + lookahead * ux, point[1] + lookahead * uy)
-            mid = (point[0] + 0.5 * lookahead * ux, point[1] + 0.5 * lookahead * uy)
-            if not (self.region.contains(end) and self.region.contains(mid)):
+            if not self._ray_is_clear(point, ux, uy, lookahead):
                 continue
             cost = self.cost_at(end)
             if not math.isfinite(cost):
