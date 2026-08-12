@@ -28,6 +28,132 @@ surface them; close them with a mitigation and how it was verified.
 > Per-FM notes below. Validation: full unit suite + `--rerun` counters on
 > the recorded fatals; live re-validation pending.
 
+## FM-97: the steering ring looked STRAIGHT THROUGH a wall three units thick, and drove the toon into it — FIXED 2026-08-12
+
+**`FlowField.bearing_at` asked two point tests and claimed a guarantee they
+cannot give.** It sampled a ring of 72 bearings at `lookahead` (10 units), kept
+a bearing when `region.contains` was true at the ring point AND at the
+midpoint, and its docstring said "so a bearing is never chosen across a
+building". That leaves two unsampled 5-unit gaps on every ray, so **any wall
+thinner than half the lookahead is invisible to it** — and Toontown is built
+out of walls that thin: hedges, fences, retaining walls, façades.
+
+**Daisy Gardens is where it bites, because the zone is SPLIT-LEVEL and the
+region is a plan-view union** (`build_region`: `ground = unary_union([p for
+_z, p in floors])`, z discarded). The Gag Shop terrace at z≈10 stands over the
+playground floor at z=0, and the retaining wall between them is about **3
+units** thick in plan (solid y 200–202 across x −22..+20). Standing under it
+at (−14, 198), the point 10 units north is the deck — walkable, and 13 units
+of cost from the goal — and so is the midpoint. So the ring answered **north,
+into the wall**, while the field's own gradient pointed away from it.
+
+| where | `bearing_at` before | after | (90° = north, into the wall) |
+|---|---|---|---|
+| (−17, 198.3) | **75°** | 205° | |
+| (−14, 198.3) | **85°** | 195° | |
+| (−10, 198.3) | **115°** | 235° | |
+| (+5, 198.3) | **125°** | 175° | |
+
+**Live, `recordings/20260812-132600-flight`.** W008 +306..324s is the toon
+face-first in the tan retaining wall — flowerbeds along its base filling the
+frame — shuttling between x = −17 and x = +9 with its pose pinned at
+y = 198.3, commanded heading swinging 150° a tick. It ran all six
+`unstick_recovery` rounds, failed with *no progress for 20s on leg 1/1
+(daisygardens -> Gag Shop)*, reset, and did it again. A second instance the
+same run at **(−82.4, 152.0)**, across a 2–3 unit hedge arm of the maze.
+
+Note what was NOT wrong: the Dijkstra field. Cell-to-cell adjacency cannot
+cross a blocked cell, so the field correctly costed the wall and had a
+158-unit route round it (up the opening at x ≈ −30..−24). Only the ring could
+see through the wall, and the ring is what steers.
+
+**Fix**: `FlowField._ray_is_clear` walks the whole ray at the region's own
+cell size, so the test cannot miss a barrier the mask can represent. Cost
+**0.253 ms** per call against a 10–27 ms tick. `evaluate_field_nav`
+**1269/1269 (100%)** across all 30 zones, unchanged; full suite green but for
+the three known-broken inherited failures.
+
+**Verified live the same hour**, `recordings/20260812-134759-flight`, the same
+leg from the same playground:
+
+| | before | after |
+|---|---|---|
+| `ANOMALY STALLED` on the run | 5 | **0** |
+| poses in the trap band (y 195–200, x −22..+20) | the whole episode | **none** — it crossed at x = −38 and −57, the opening |
+| the leg | failed, reset, failed again | **completed first attempt** |
+
+And the climb is on the storyboard rather than in a `z` column — W000
++32..+34s, three consecutive frames at **(−89, 133) z 0.025 → (−72, 153)
+z 4.312 → (−55, 163) z 10.026**, the middle one showing the toon on the ramp
+surface between its low walls. That is the Daisy Gardens ramp working, which
+docs/CROSS_TOONTOWN.md had asked for as something you SEE.
+
+**Why this outlived so much driving**: it needs cheap ground on the far side
+of a thin wall, which a street does not have (past a façade is a building,
+cost `inf`, so the ring rejected it for the cost test rather than the
+walkability one). A split-level playground is the first geometry that puts a
+low-cost cell 10 units through a wall — and Daisy Gardens is the first
+split-level zone the bot has driven.
+
+## FM-96: Daisy Gardens' playground has a hedge around the OUTSIDE too, and half its routes drove through it — FIXED and DRIVEN LIVE 2026-08-12
+
+**This is FM-91's other half, and it hid behind FM-91's own write-up.** The
+maze restore (FM-91) put `daisys_garden/maze_collisions` back and left a second
+node in the same model still dropped:
+`daisys_garden/outer_hedges_collisions`, **36 polygons, 555.3 units**, the
+hedge that runs round the outside of the whole playground.
+`is_camera_wall_kept`'s docstring named it, called it "a barrier by the same
+test", and held it back for want of a frame of the ground outside it.
+
+**Measured 2026-08-12, and the reasons to hold it were the reasons to restore
+it.** Three numbers about the node itself, none of them a pose count:
+
+* **Every polygon is 48.04 units tall.** The maze's are 11.52 and a landmark's
+  camera baffle is the height of its building. Nothing in Toontown draws a
+  48-unit quad to keep a camera out of a hedge.
+* **It closes**, and its only openings are the three tunnel throats and the
+  north terrace. The 12,657 sq units it cuts off are two skirts (6,666 west,
+  5,991 east) OUTSIDE that ring, and the DNA declares nothing in them — all 89
+  points (door origins, tunnel mouths, suit points, props) stay inside, every
+  door and tunnel approach is unchanged and still walkable, and **56 of 56
+  anchor pairs still route** (they did before, too, so nothing was severed).
+* **28 of those 56 planned routes CROSSED it.** The worst is the Oak Street
+  tunnel: the field cut the corner diagonally through the hedge flanking the
+  mouth, on the one leg every south-bound task in that hood drives.
+
+A barrier no route crosses can wait for a frame. One that half the zone's
+routes drive through is FM-91 again, and FM-91's price was two wedges that ran
+`unstick_recovery` out to *still stuck after 6 unstick rounds* and then failed
+the escalated book reset too.
+
+Offline: `CAMERA_WALL_KEEP = ("fence", "maze", "outer_hedge")`; daisygardens
+**46,027 → 44,762 sq units**, main body **40,601 → 26,885**, the skirt
+surviving as its own components — unreachable from the body, which is what
+unreachable ground should look like. `evaluate_field_nav` 21/21 both ways.
+`outer_hedge` matches ONE node in the whole game: re-extracting all 30 zones
+changes daisygardens by the 1,264.2 sq units of the ring and every other zone
+by **0.0 sq units of geometry** (the committed files and a fresh extraction on
+this machine differ only in how the same shape decomposes into polygons).
+
+**DRIVEN, `recordings/20260812-132600-flight` and `-134759-flight`.** Four
+Daisy Gardens crossings across the two runs, on three different lines (the
+west side, the east side, and the diagonal from the reset landing at
+(−64, 65)). **Not one tick inside a maze corridor**, the F1 bubble legible
+throughout — no camera buried in a hedge, which is what OPEN issue 13 predicted
+would happen inside the maze. The Oak Street tunnel is now entered **straight
+down the throat** — `-132600` W004 +147s, ENTER-TUN at **(−3, −1)** — where
+before the fix the field cut the corner diagonally through the flanking hedge.
+
+The **hedge gate at (−61, 160)** — the tightest point of the route at 1.0
+units of slack, and the thing this was most worried about — was crossed
+without a stall.
+
+**Both remaining gaps closed by the user the same day** (user-reported, not
+read off sheets here): the toon was put INSIDE the maze and walked out, and
+the ramp was driven DOWN. Every descent in the two recordings above began at
+ground level after a teleport, so those two cases were the ones the runs could
+not reach.
+
 ## FM-95: Donald's Dock's Toon HQ has two doors and the bot picks the one that does not open — OPEN 2026-08-10
 
 **Live, `recordings/20260810-161450-flight`, sheet 3.** The injected VISIT to

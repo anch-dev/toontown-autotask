@@ -405,9 +405,9 @@ CAMERA_MASK = 0x04
 
 # Words that exempt a camera-masked wall polygon from the drop, matched
 # case-insensitively against ``<dna code>/<node name>``.  See
-# :func:`is_camera_wall_kept` -- two words, and each of them is a whole set of
-# barriers the art draws solid and the camera bit hides.
-CAMERA_WALL_KEEP = ("fence", "maze")
+# :func:`is_camera_wall_kept` -- three words, and each of them is a whole set
+# of barriers the art draws solid and the camera bit hides.
+CAMERA_WALL_KEEP = ("fence", "maze", "outer_hedge")
 
 
 def is_camera_wall_kept(code: str, node_name: str) -> bool:
@@ -500,12 +500,36 @@ def is_camera_wall_kept(code: str, node_name: str) -> bool:
     table below rests on -- and that table's pose count for it is itself
     suspect (9 of its 11 poses read ``Zone: 695177``, the estate, mislabelled
     ``graph_name: "ttc"``), so the TTC hedge wants its own measurement rather
-    than a word that sweeps it up.  That also leaves
-    ``daisys_garden/outer_hedges_collisions`` (36 polygons, 555.3 units, 0
-    poses and 0 crossings, i.e. a barrier by the same test) still dropped:
-    restoring it splits the playground's main body 46,868 -> 26,885, and no
-    recorded pose goes anywhere near the skirt outside it, so it needs a frame
-    of that ground before anyone decides.
+    than a word that sweeps it up.
+
+    **AND THE HEDGE ROUND THE OUTSIDE IS THE EDGE OF THE PLAYGROUND**
+    (2026-08-12).  ``daisys_garden/outer_hedges_collisions`` is 36 polygons and
+    555.3 units, and it was held back here on the grounds that restoring it
+    splits the playground's main body 46,868 -> 26,885 and that no recorded
+    pose goes near the skirt outside it.  Both halves reproduce -- the body
+    goes **40,601 -> 26,885** against the current extraction -- and they argue
+    the other way round.  What settles it is not the pose count but three
+    measurements of the node itself:
+
+    * **Every polygon is 48.04 units tall.**  The maze's are 11.52 and a
+      landmark's camera baffle is the height of its building.  Nothing in
+      Toontown draws a 48-unit quad to keep a camera out of a hedge; that is
+      the height of a wall the art means as the edge of the world.
+    * **It CLOSES**, and its openings are exactly the ways out.  The 12,657
+      square units it cuts off are two skirts (6,666 west, 5,991 east) outside
+      a ring whose only gaps are the three tunnel throats and the north
+      terrace.  Every door approach, every tunnel approach and all 89
+      DNA-declared points stay inside, all 8 anchors stay in one body, and
+      **56 of 56 anchor pairs still route** (they did before too).
+    * **28 of those 56 planned routes CROSSED it** -- the corner-cut into the
+      Oak Street tunnel throat worst of all, where the field ran diagonally
+      through the hedge flanking the mouth.  A barrier no route crosses can
+      wait for a frame; one that half the zone's routes drive through is the
+      FM-91 shape again, and FM-91's cost was two unrecoverable wedges.
+
+    So it is restored on the same test as the fence and the maze, and the
+    skirt survives as its own component: unreachable from the body, which is
+    what unreachable ground should look like.
 
     **What it deliberately does NOT restore is the wall next door.**
     ``donalds_dock/donalds_dock_wall_collisions`` is the largest dropped node

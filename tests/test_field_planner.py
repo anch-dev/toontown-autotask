@@ -116,6 +116,43 @@ class FieldTests(unittest.TestCase):
         self.assertTrue(field.reachable((30.0, 20.0)))
         self.assertFalse(field.reachable((80.0, 20.0)))
 
+    def test_the_ring_never_aims_across_a_thin_wall(self):
+        """A split-level playground in miniature, and the live bug it caused.
+
+        Daisy Gardens' Gag Shop terrace stands over the playground floor, so
+        the plan-view region has cheap ground on BOTH sides of a 3-unit
+        retaining wall.  Asking ``contains`` only at the ring point and its
+        midpoint sees straight over a wall that thin, so the ring answered
+        "north" and the toon ground into the wall for six unstick rounds
+        (`recordings/20260812-132600-flight` W008 +306..324s).
+
+        The bearing from below must run ALONG the wall toward the way round,
+        never into it.
+        """
+        below = {"exterior": [[0, 0], [100, 0], [100, 20], [0, 20]], "holes": []}
+        above = {"exterior": [[0, 23], [100, 23], [100, 60], [0, 60]], "holes": []}
+        # The one way up, at the far west end -- as the DG ramp is.
+        ramp = {"exterior": [[0, 20], [8, 20], [8, 23], [0, 23]], "holes": []}
+        region = WalkableRegion("terrace", [below, above, ramp],
+                                [0, 0, 100, 60])
+        field = FlowField(region, (60.0, 45.0))
+        for x in (30.0, 50.0, 70.0):
+            bearing = field.bearing_at((x, 17.0))
+            self.assertIsNotNone(bearing)
+            north = abs((bearing - 90.0 + 180) % 360 - 180)
+            self.assertGreater(north, 60.0,
+                               f"x={x} steered {bearing:.0f} deg, into the wall")
+
+    def test_a_ray_stops_at_the_first_blocked_step(self):
+        poly_a = {"exterior": [[0, 0], [49, 0], [49, 40], [0, 40]], "holes": []}
+        poly_b = {"exterior": [[51, 0], [100, 0], [100, 40], [51, 40]], "holes": []}
+        region = WalkableRegion("thinwall", [poly_a, poly_b], [0, 0, 100, 40])
+        field = FlowField(region, (20.0, 20.0))
+        # Due east from x=45 crosses the 2-unit wall at x=49..51; due west
+        # does not.  Both endpoints and both midpoints are walkable.
+        self.assertFalse(field._ray_is_clear((45.0, 20.0), 1.0, 0.0, 10.0))
+        self.assertTrue(field._ray_is_clear((45.0, 20.0), -1.0, 0.0, 10.0))
+
     def test_coarsening_never_invents_a_passage(self):
         # A one-unit wall between two rooms must survive down-sampling: a
         # plain stride would sample past it and connect the rooms.
