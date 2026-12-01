@@ -19,6 +19,7 @@ import cv2
 class IOSDeviceHub:
     def __init__(self, host: str = "0.0.0.0", port: int = 8765, token: str = ""):
         self.host, self.port, self.token = host, int(port), token
+        self.bound_port = int(port)
         self._loop = None
         self._thread = None
         self._ready = threading.Event()
@@ -55,6 +56,11 @@ class IOSDeviceHub:
             site = web.TCPSite(runner, self.host, self.port)
             loop.run_until_complete(site.start())
             self._runner = runner
+            # Expose the actual port when port=0 is used by integration tests
+            # or by callers that need an OS-assigned free port.
+            sockets = getattr(getattr(site, "_server", None), "sockets", None) or []
+            if sockets:
+                self.bound_port = int(sockets[0].getsockname()[1])
             self._ready.set()
             loop.run_forever()
             loop.run_until_complete(runner.cleanup())
@@ -80,7 +86,9 @@ class IOSDeviceHub:
                 if message.type == web.WSMsgType.BINARY:
                     encoded = np.frombuffer(message.data, dtype=np.uint8)
                     frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-                    if frame is not None and frame.ndim == 3 and frame.shape[0] >= 120 and frame.shape[1] >= 160:
+                    if (frame is not None and frame.ndim == 3
+                            and 120 <= frame.shape[0] <= 4096
+                            and 160 <= frame.shape[1] <= 4096):
                         with self._lock:
                             self._frame = np.ascontiguousarray(frame)
                             self._frame_stamp = time.perf_counter()
