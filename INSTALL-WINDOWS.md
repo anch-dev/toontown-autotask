@@ -104,3 +104,49 @@ the current Toontown: Anywhere release:
 A CI build cannot prove the live client's UI/input compatibility. Until the
 above live test passes, treat the ZIP as a candidate build, not a verified
 release.
+
+ 
+## Browser / CDP mode (recommended for Toontown: Anywhere)
+
+Toontown: Anywhere is an Electron/Chromium client. AutoTask can connect to its
+game tab through Chromium DevTools Protocol instead of locating a Windows game
+window. The browser backend captures the tab viewport and sends keyboard/mouse
+events to that same tab; the existing vision, OCR and navigation pipeline is
+unchanged.
+
+1. Install Chrome or Edge.
+2. Run `Launch-Toontown-Browser.ps1` from the extracted AutoTask folder. It
+   starts a **separate browser profile** with CDP bound only to
+   `127.0.0.1:9222`.
+3. Log in to Toontown in that browser tab and wait until the game has loaded.
+4. Start AutoTask with `Launch-AutoTask.bat`. The portable launcher selects
+   `--capture-backend browser --input-backend browser` and connects to
+   `http://127.0.0.1:9222`.
+
+For a source checkout, the equivalent command is:
+
+```powershell
+python navigate_mission.py --window "Toontown: Anywhere" --capture-backend browser --input-backend browser --cdp-url http://127.0.0.1:9222
+```
+
+The browser profile is stored in `Toontown-CDP-Profile` beside the script.
+It is intentionally separate from your normal browser profile. CDP grants
+control over every page in that browser, so **do not bind the debugging port
+to a network interface or expose it to the internet**. Close the dedicated
+browser when AutoTask is finished.
+
+The first browser implementation still reads the rendered viewport with
+computer vision and OCR. It does not introspect Toontown's private game state
+or bypass its normal client; browser mode is a different capture/input
+transport, not a replacement for the existing perception system.
+
+### Browser-mode limitations
+
+- Keep the game tab open and the browser running. The tab must not be closed
+  or navigated away during a run.
+- The viewport screenshot uses browser CSS-pixel coordinates. Avoid changing
+  zoom or resizing the browser while a mission is running.
+- This CDP path is an initial integration. A successful Python import or
+  portable build does not establish that live game input, frame timing,
+  fishing drags, or every UI interaction has been validated. Those require a
+  live Toontown smoke test.
