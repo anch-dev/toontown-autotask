@@ -9,8 +9,8 @@ Toontown: Anywhere's Windows app is an Electron wrapper around its browser/WebAs
 The integration defaults are specific to this client:
 
 - Window title: `Toontown: Anywhere` (the Electron window title in the Windows release).
-- Capture: Windows.Graphics.Capture (WGC), targeting that window's own frames.
-- Input: foreground/desktop input. The existing posted-message backend is designed around a native Panda3D game HWND and is not assumed to work through Electron/Chromium.
+- Recommended capture: Chromium DevTools Protocol (CDP), reading the game tab viewport. WGC remains available for native-window fallback testing.
+- Recommended input: Playwright keyboard/mouse events routed through the same CDP tab. Native WGC/foreground capture remains available for fallback testing; posted Win32 messages are not assumed to work through Electron/Chromium.
 - The AutoTask navigation graphs, OCR templates and ONNX models are bundled with AutoTask, separately from the TTAnywhere app.
 - The NVIDIA profile accelerates AutoTask's ONNX model inference. It is separate from Electron's WebGL rendering, which uses the normal NVIDIA graphics driver.
 
