@@ -8419,6 +8419,20 @@ def main() -> None:
         # run stopped.
         back_key.release(dry_run=args.dry_run)
         turn_key.release(dry_run=args.dry_run)
+        # The iPhone backend owns remote held-key state and a LAN WebSocket
+        # server. Always release remote keys and tear the server down, even
+        # when a mission exits through an exception or user cancellation.
+        if ios_hub is not None:
+            try:
+                from ttbot.remote.ios_hub import install_hub
+                remote_input = input_backends.current()
+                if hasattr(remote_input, "release_all"):
+                    remote_input.release_all()
+            except Exception as cleanup_error:
+                print(f"iOS input cleanup warning: {cleanup_error}")
+            finally:
+                install_hub(None)
+                ios_hub.close()
         capture.stop_stream()
         if recorder is not None:
             recorder.close()
