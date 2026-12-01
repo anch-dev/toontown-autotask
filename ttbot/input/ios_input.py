@@ -2,6 +2,22 @@
 from __future__ import annotations
 from ttbot.remote.ios_hub import active_hub
 
+_KEY_NAMES = {
+    "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft",
+    "right": "ArrowRight", "ctrl": "Control", "ctrlleft": "Control",
+    "control": "Control", "shift": "Shift", "alt": "Alt",
+    "esc": "Escape", "escape": "Escape", "enter": "Enter",
+    "return": "Enter", "space": " ", "pageup": "PageUp",
+    "pagedown": "PageDown", "backspace": "Backspace",
+}
+
+def _key_name(key: str) -> str:
+    value = str(key).lower()
+    if value in _KEY_NAMES: return _KEY_NAMES[value]
+    if len(value) == 1: return value.upper()
+    if value.startswith("f") and value[1:].isdigit(): return value.upper()
+    return str(key)
+
 class IOSInput:
     needs_foreground = False
     def __init__(self, hwnd=None, *, dry_run: bool = False):
@@ -13,13 +29,15 @@ class IOSInput:
     def _send(self, action, **values):
         if not self.dry_run: self.hub.send({"type":"input","action":action,**values})
     def key_down(self, key: str, *, repeat: bool = False):
-        if key in self._held: return
-        self._send("keyDown", key=key); self._held.add(key)
+        name = _key_name(key)
+        if name in self._held: return
+        self._send("keyDown", key=name); self._held.add(name)
     def key_up(self, key: str):
-        if key in self._held: self._send("keyUp", key=key)
-        self._held.discard(key)
+        name = _key_name(key)
+        if name in self._held: self._send("keyUp", key=name)
+        self._held.discard(name)
     def press(self, key: str) -> bool:
-        self._send("keyPress", key=key); return True
+        self._send("keyPress", key=_key_name(key)); return True
     def _css_point(self, x, y):
         css_w, css_h = self.hub.coordinate_size()
         if css_w and css_h:
