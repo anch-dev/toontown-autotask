@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Protocol
 
 #: ``--input-backend`` choices.
-BACKENDS = ("posted", "foreground")
+BACKENDS = ("posted", "foreground", "browser")
 
 #: The default.  Posted messages reach the game whatever holds the foreground,
 #: which is the whole point; ``foreground`` is the retreat and is what every
