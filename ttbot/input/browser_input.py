@@ -1,7 +1,7 @@
 """Playwright input backend for Chromium-hosted Toontown clients."""
 from __future__ import annotations
 
-from ttbot.capture.browser_capture import active_page
+from ttbot.capture.browser_session import active_session
 
 
 _KEY_NAMES = {
@@ -17,11 +17,17 @@ _KEY_NAMES = {
 
 def _key_name(key: str) -> str:
     value = str(key).lower()
-    return _KEY_NAMES.get(value, value.upper() if len(value) == 1 else value)
+    if value in _KEY_NAMES:
+        return _KEY_NAMES[value]
+    if len(value) == 1:
+        return value.upper()
+    if value.startswith("f") and value[1:].isdigit():
+        return value.upper()
+    return value
 
 
 class BrowserInput:
-    """InputBackend implementation sending events to the active game tab."""
+    """InputBackend implementation routing all events through the CDP thread."""
 
     needs_foreground = False
 
@@ -31,59 +37,52 @@ class BrowserInput:
         self._held = set()
 
     @property
-    def page(self):
-        return active_page()
+    def session(self):
+        return active_session()
 
     def key_down(self, key: str, *, repeat: bool = False) -> None:
         name = _key_name(key)
         if self.dry_run or name in self._held:
             return
-        self.page.keyboard.down(name)
+        self.session.call("key_down", name)
         self._held.add(name)
 
     def key_up(self, key: str) -> None:
         name = _key_name(key)
         if name in self._held and not self.dry_run:
-            self.page.keyboard.up(name)
+            self.session.call("key_up", name)
         self._held.discard(name)
 
     def press(self, key: str) -> bool:
         if not self.dry_run:
-            self.page.keyboard.press(_key_name(key))
+            self.session.call("key_press", _key_name(key))
         return True
 
     def move_to(self, x: int, y: int) -> None:
         self._pointer = (int(x), int(y))
         if not self.dry_run:
-            self.page.mouse.move(*self._pointer)
+            self.session.call("mouse_move", *self._pointer)
 
     def click(self, x: int, y: int) -> bool:
         self._pointer = (int(x), int(y))
         if not self.dry_run:
-            self.page.mouse.click(*self._pointer)
+            self.session.call("mouse_click", *self._pointer)
         return True
 
     def mouse_down(self) -> None:
         if not self.dry_run:
-            self.page.mouse.down()
+            self.session.call("mouse_down")
 
     def mouse_up(self) -> None:
         if not self.dry_run:
-            self.page.mouse.up()
+            self.session.call("mouse_up")
 
     def drag_move(self, x: int, y: int) -> None:
-        self._pointer = (int(x), int(y))
-        if not self.dry_run:
-            self.page.mouse.move(*self._pointer)
+        self.move_to(x, y)
 
     def position(self):
         return self._pointer
 
     def release_all(self) -> None:
-        if not self.dry_run:
-            for key in tuple(self._held):
-                try:
-                    self.page.keyboard.up(key)
-                except Exception:
-                    pass
-        self._held.clear()
+        for key in tuple(self._held):
+            self.key_up(key)
