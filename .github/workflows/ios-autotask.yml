@@ -14,6 +14,7 @@ on:
       - "ios/**"
       - "ttbot/**"
       - "tests/test_ios_bridge.py"
+      - "tests/test_ios_backends.py"
       - ".github/workflows/ios-autotask.yml"
 
 concurrency:
