@@ -17,6 +17,8 @@ class IOSCapture:
     def stop_stream(self): return None
     def get_screenshot(self):
         frame, stamp = self.hub.latest_frame()
+        if stamp is None or time.perf_counter() - stamp > 1.5:
+            raise RuntimeError("iPhone frame stream is stale (>1.5s); stopping automation until fresh frames resume")
         self.h, self.w = frame.shape[:2]
         self.region = (0, 0, self.w, self.h)
         self._stamp = stamp
