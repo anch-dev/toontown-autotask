@@ -84,7 +84,9 @@ def main() -> int:
     command = [
         str(driver),
         "--window", TARGET_WINDOW,
-        "--input-backend", "foreground",
+        "--capture-backend", "browser",
+        "--input-backend", "browser",
+        "--cdp-url", "http://127.0.0.1:9222",
         *args.bot_args,
     ]
     print("Launching AutoTask for Toontown: Anywhere.")
