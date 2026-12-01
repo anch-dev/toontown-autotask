@@ -3,6 +3,9 @@ pillow
 networkx
 pyautogui
 paddleocr
+# PaddleOCR is only an interface package; PaddlePaddle is its required runtime.
+# CPU Paddle is intentional: ONNX Runtime owns NVIDIA GPU inference here.
+paddlepaddle>=3.3.1,<3.4
 thefuzz
 pywin32
 numpy>=2.2,<2.3
