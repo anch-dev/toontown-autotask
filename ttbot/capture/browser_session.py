@@ -63,6 +63,7 @@ class BrowserSession:
                     "https://toontown.puffsco.com/play/?install=0 first."
                 )
             self._page = page
+            page.bring_to_front()
             self._ready.set()
             while True:
                 item = self._queue.get()
