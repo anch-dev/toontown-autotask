@@ -88,7 +88,7 @@ def main() -> int:
         *args.bot_args,
     ]
     print("Launching AutoTask for Toontown: Anywhere.")
-    print("Keep Toontown: Anywhere visible and focused while the bot drives.")
+    print("Open Toontown: Anywhere in the dedicated CDP browser profile before starting AutoTask.")
     print("Press Escape in the game or Ctrl+C here to stop safely.")
     try:
         return subprocess.call(command, cwd=str(runtime_root()), env=env)
