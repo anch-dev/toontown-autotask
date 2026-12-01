@@ -18,3 +18,4 @@ dxcam
 # one-flag retreat and is what every recording on disk was captured through.
 windows-capture>=2.0
 aiohttp>=3.14,<4
+\n# CDP control of Chrome, Edge, and Electron-hosted game tabs.\nplaywright>=1.50,<2\n
