@@ -32,6 +32,10 @@ def create_capture(backend: str, window_name: str | None, *, cdp_url: str = "htt
         from ttbot.capture.wgc_capture import WgcCapture
 
         return WgcCapture(window_name)
+    if backend == "browser":
+        from ttbot.capture.browser_capture import BrowserCapture
+
+        return BrowserCapture(window_name, cdp_url=cdp_url)
     raise ValueError(
         f"unknown capture backend {backend!r}; expected one of "
         + ", ".join(BACKENDS)
