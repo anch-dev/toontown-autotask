@@ -97,9 +97,12 @@ class IOSDeviceHub:
                     try:
                         metadata = json.loads(message.data)
                         if metadata.get("type") == "frameMeta":
-                            with self._lock:
-                                self._css_width = max(1, int(metadata.get("width", 1)))
-                                self._css_height = max(1, int(metadata.get("height", 1)))
+                            width = int(metadata.get("width", 0))
+                            height = int(metadata.get("height", 0))
+                            if 1 <= width <= 8192 and 1 <= height <= 8192:
+                                with self._lock:
+                                    self._css_width = width
+                                    self._css_height = height
                     except (ValueError, TypeError):
                         pass
                 elif message.type in (web.WSMsgType.ERROR, web.WSMsgType.CLOSE):
