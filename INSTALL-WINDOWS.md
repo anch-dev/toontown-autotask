@@ -79,9 +79,10 @@ independently of AutoTask's ONNX inference provider.
 
 ## Troubleshooting
 
-- **Window not found:** start the official Windows TTAnywhere desktop app and verify its title is exactly `Toontown: Anywhere`.
-- **No game frames:** leave the window unminimized; confirm the Windows session is interactive and WGC permissions are available.
-- **Keys/clicks do not reach the game:** keep the TTAnywhere window focused. Do not switch to the posted-input backend; it is intended for the native Panda3D HWND used by other clients.
+- **CDP connection refused:** start the dedicated browser or Electron launcher and confirm `http://127.0.0.1:9222/json/version` responds.
+- **No game tab found:** open Toontown at `https://toontown.puffsco.com/play/?install=0` in the CDP-enabled browser and wait for the game to load.
+- **No game frames:** keep the game tab open; confirm the browser is connected to the same local CDP port configured in AutoTask.
+- **Keys/clicks do not reach the game:** confirm `--input-backend browser` is selected and that the page has finished loading.
 - **Missing DLL / import error:** rebuild in a fresh Python 3.11 x64 environment and retain the full onedir output.
 - **CUDA provider fails to initialize:** update the NVIDIA driver and install the CUDA/cuDNN runtime compatible with the installed ONNX Runtime version.
 - **Missing model/data:** restore the complete extracted AutoTask folder; never copy only the EXE.
@@ -94,9 +95,9 @@ the current Toontown: Anywhere release:
 
 - launcher diagnostics pass;
 - model files load and NVIDIA provider initializes successfully;
-- the `Toontown: Anywhere` window is detected and WGC returns fresh frames;
-- the F1 coordinate panel is opened/read correctly;
-- game controls reach the toon using the foreground backend;
+- the Toontown game tab is detected through CDP and screenshots return fresh frames;
+- the F1 coordinate panel is opened/read correctly from browser screenshots;
+- game controls reach the toon using the browser input backend;
 - dashboard starts and can be stopped safely;
 - one short, supervised task completes without stuck input;
 - the full unit suite passes in the source environment.
