@@ -222,6 +222,85 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     });
 }
 
+- (void)connectBridge {
+    [self.bridgeHost resignFirstResponder];
+    NSString *host = [self.bridgeHost.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!host.length) { self.status.text = @"Enter the Windows PC LAN IP"; return; }
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"ws://%@:8765/device", host]];
+    if (!url) { self.status.text = @"Invalid bridge address"; return; }
+    [self.bridgeSocket cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
+    self.bridgeSession = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.defaultSessionConfiguration delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+    self.bridgeSocket = [self.bridgeSession webSocketTaskWithURL:url];
+    [self.bridgeSocket resume];
+    self.status.text = [NSString stringWithFormat:@"Connecting to PC at %@…", host];
+    [self receiveBridgeMessage];
+}
+- (void)receiveBridgeMessage {
+    NSURLSessionWebSocketTask *socket = self.bridgeSocket;
+    if (!socket) return;
+    __weak typeof(self) weakSelf = self;
+    [socket receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
+        if (error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.status.text = [NSString stringWithFormat:@"Bridge disconnected: %@", error.localizedDescription];
+                [weakSelf.frameTimer invalidate]; weakSelf.frameTimer = nil;
+                [weakSelf releaseAllKeys];
+            });
+            return;
+        }
+        if (message.type == NSURLSessionWebSocketMessageTypeString) {
+            NSData *data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *command = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            [weakSelf applyBridgeCommand:command];
+        }
+        [weakSelf receiveBridgeMessage];
+    }];
+}
+- (void)applyBridgeCommand:(NSDictionary *)command {
+    if (![command[@"type"] isEqual:@"input"]) return;
+    NSString *action = command[@"action"], *key = command[@"key"];
+    if (([action isEqual:@"keyDown"] || [action isEqual:@"keyUp"] || [action isEqual:@"keyPress"]) && key.length) {
+        NSString *down = [NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.key('keydown',%@)", [self jsString:key]];
+        NSString *up = [NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.key('keyup',%@)", [self jsString:key]];
+        if ([action isEqual:@"keyDown"]) [self sendJS:down];
+        else if ([action isEqual:@"keyUp"]) [self sendJS:up];
+        else [self sendJS:[NSString stringWithFormat:@"%@;%@", down, up]];
+    } else if ([action isEqual:@"pointerDown"] || [action isEqual:@"pointerUp"] || [action isEqual:@"pointerMove"] || [action isEqual:@"click"]) {
+        NSNumber *x = command[@"x"] ?: @0, *y = command[@"y"] ?: @0;
+        NSString *type = [action isEqual:@"pointerDown"] ? @"pointerdown" : ([action isEqual:@"pointerUp"] ? @"pointerup" : @"pointermove");
+        [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('%@',%@,%@)", type, x, y]];
+        if ([action isEqual:@"click"]) [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('pointerup',%@,%@)", x, y]];
+    }
+}
+- (void)startFrameStream {
+    if (self.frameTimer) return;
+    self.frameTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(sendBridgeFrame) userInfo:nil repeats:YES];
+}
+- (void)sendBridgeFrame {
+    if (self.snapshotInFlight || !self.bridgeSocket) return;
+    self.snapshotInFlight = YES;
+    WKSnapshotConfiguration *configuration = [WKSnapshotConfiguration new];
+    configuration.afterScreenUpdates = NO;
+    __weak typeof(self) weakSelf = self;
+    [self.web takeSnapshotWithConfiguration:configuration completionHandler:^(UIImage *image, NSError *error) {
+        weakSelf.snapshotInFlight = NO;
+        if (!image || error || !weakSelf.bridgeSocket) return;
+        NSData *jpeg = UIImageJPEGRepresentation(image, 0.62);
+        if (!jpeg) return;
+        [weakSelf.bridgeSocket sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithData:jpeg] completionHandler:^(NSError *sendError) {
+            if (sendError) NSLog(@"AutoTask frame stream: %@", sendError.localizedDescription);
+        }];
+    }];
+}
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
+    self.status.text = @"PC bridge connected · streaming game frames";
+    [self startFrameStream];
+}
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
+    [self.frameTimer invalidate]; self.frameTimer = nil;
+    [self releaseAllKeys];
+    self.status.text = @"PC bridge closed";
+}
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
     if (![message.body isKindOfClass:NSDictionary.class]) return;
     NSDictionary *body = (NSDictionary *)message.body;
@@ -248,6 +327,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
 - (void)applicationWillResignActive:(NSNotification *)note {
     [self releaseAllKeys];
 }
+- (void)dealloc { [self.frameTimer invalidate]; [self.bridgeSocket cancel]; [self.bridgeSession invalidateAndCancel]; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
