@@ -8,7 +8,7 @@ native module -- neither should happen because the other one was asked for.
 from __future__ import annotations
 
 #: ``--capture-backend`` choices, in the order they should be tried.
-BACKENDS = ("wgc", "dxcam", "browser")
+BACKENDS = ("wgc", "dxcam", "browser", "ios")
 
 #: The default.  WGC because it is the one that can read a window with
 #: something on top of it, and because it measured cheaper on both CPU and GPU
@@ -36,6 +36,10 @@ def create_capture(backend: str, window_name: str | None, *, cdp_url: str = "htt
         from ttbot.capture.browser_capture import BrowserCapture
 
         return BrowserCapture(window_name, cdp_url=cdp_url)
+    if backend == "ios":
+        from ttbot.capture.ios_capture import IOSCapture
+
+        return IOSCapture(window_name)
     raise ValueError(
         f"unknown capture backend {backend!r}; expected one of "
         + ", ".join(BACKENDS)
