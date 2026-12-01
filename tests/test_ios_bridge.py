@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import time
+
 import numpy as np
-import pytest
 
 from ttbot.capture.ios_capture import IOSCapture
 from ttbot.input import ios_input
@@ -10,7 +11,7 @@ from ttbot.input import ios_input
 class FakeHub:
     def __init__(self):
         self.frame = np.zeros((600, 800, 3), dtype=np.uint8)
-        self.stamp = 123.0
+        self.stamp = time.perf_counter()
         self.commands = []
     @property
     def connected(self): return True
@@ -27,7 +28,7 @@ def test_ios_capture_exposes_latest_frame(monkeypatch):
     assert frame.shape == (600, 800, 3)
     assert capture.region == (0, 0, 800, 600)
     assert capture.frame_age_ms() is not None
-    assert capture.latest_frame_time() == 123.0
+    assert capture.latest_frame_time() == hub.stamp
     assert capture.focus() and capture.is_foreground()
 
 
