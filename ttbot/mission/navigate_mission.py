@@ -5181,17 +5181,21 @@ def main() -> None:
     if args.capture_backend == "ios" or args.input_backend == "ios":
         if args.capture_backend != "ios" or args.input_backend != "ios":
             parser.error("iOS mode requires both --capture-backend ios and --input-backend ios")
+        import secrets
         from ttbot.remote.ios_hub import IOSDeviceHub, install_hub
+        # Never expose an unauthenticated game-control socket to the LAN.
+        bridge_token = args.ios_bridge_token or secrets.token_urlsafe(24)
         ios_hub = IOSDeviceHub(
             host=args.ios_bridge_host,
             port=args.ios_bridge_port,
-            token=args.ios_bridge_token,
+            token=bridge_token,
         ).start()
         install_hub(ios_hub)
         print(
             f"iOS bridge listening on ws://<this-PC-LAN-IP>:{args.ios_bridge_port}/device"
-            + (" (token required)" if args.ios_bridge_token else "")
         )
+        print(f"PAIRING TOKEN (enter this in the iPhone AutoTask panel): {bridge_token}")
+        print("Keep this token private; anyone holding it can control the connected game.")
         print("Connect AutoTask on the iPhone, then wait for the first game frame…")
     capture = create_capture(args.capture_backend, args.window, cdp_url=args.cdp_url)
     if ios_hub is not None:
