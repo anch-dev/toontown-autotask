@@ -5183,12 +5183,12 @@ def main() -> None:
         bridge_token = args.ios_bridge_token or secrets.token_urlsafe(24)
         ios_hub = IOSDeviceHub(
             host=args.ios_bridge_host,
-            port=args.ios_bridge_port,
+            port=8765,
             token=bridge_token,
         ).start()
         install_hub(ios_hub)
         print(
-            f"iOS bridge listening on ws://<this-PC-LAN-IP>:{args.ios_bridge_port}/device"
+            "iOS bridge listening on ws://<this-PC-LAN-IP>:8765/device"
         )
         print(f"PAIRING TOKEN (enter this in the iPhone AutoTask panel): {bridge_token}")
         print("Keep this token private; anyone holding it can control the connected game.")
