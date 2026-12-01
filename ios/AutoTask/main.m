@@ -10,13 +10,18 @@
 
 static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridgeInstalled)return;window.__autoTaskBridgeInstalled=true;function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}window.__autoTask={key:function(type,key){var el=target();var code=key.length===1?'Key'+key.toUpperCase():key;var ev=new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true,composed:true});document.dispatchEvent(ev);},pointer:function(type,x,y){var el=document.elementFromPoint(x,y)||target();var init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:type==='pointerup'?0:1};try{el.dispatchEvent(new PointerEvent(type,init));}catch(e){}var mouseType=type==='pointerdown'?'mousedown':(type==='pointerup'?'mouseup':'mousemove');el.dispatchEvent(new MouseEvent(mouseType,init));},ready:function(){try{window.webkit.messageHandlers.autotask.postMessage({type:'ready',url:location.href});}catch(e){}}};window.__autoTask.ready();})();";
 
-@interface GameViewController : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
+@interface GameViewController : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSURLSessionWebSocketDelegate>
 @property(nonatomic,strong) WKWebView *web;
 @property(nonatomic,strong) UIView *panel;
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) UIButton *toggle;
 @property(nonatomic,assign) BOOL panelVisible;
 @property(nonatomic,strong) NSMutableSet<NSString *> *heldKeys;
+@property(nonatomic,strong) UITextField *bridgeHost;
+@property(nonatomic,strong) NSURLSession *bridgeSession;
+@property(nonatomic,strong) NSURLSessionWebSocketTask *bridgeSocket;
+@property(nonatomic,strong) NSTimer *frameTimer;
+@property(nonatomic,assign) BOOL snapshotInFlight;
 @end
 
 @implementation GameViewController
@@ -64,7 +69,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.toggle];
 
-    self.panel = [[UIView alloc] initWithFrame:CGRectMake(14, 60, 290, 208)];
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(14, 60, 290, 270)];
     self.panel.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
     self.panel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.92];
     self.panel.layer.cornerRadius = 14;
@@ -79,15 +84,34 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     self.status.numberOfLines = 2;
     [self.panel addSubview:self.status];
 
-    [self addHoldButton:@"↑" key:@"ArrowUp" frame:CGRectMake(64, 54, 48, 42)];
-    [self addHoldButton:@"←" key:@"ArrowLeft" frame:CGRectMake(12, 100, 48, 42)];
-    [self addHoldButton:@"↓" key:@"ArrowDown" frame:CGRectMake(64, 100, 48, 42)];
-    [self addHoldButton:@"→" key:@"ArrowRight" frame:CGRectMake(116, 100, 48, 42)];
-    [self addHoldButton:@"Ctrl" key:@"Control" frame:CGRectMake(204, 72, 60, 42)];
-    [self addHoldButton:@"Shift" key:@"Shift" frame:CGRectMake(204, 120, 60, 42)];
+    self.bridgeHost = [[UITextField alloc] initWithFrame:CGRectMake(12, 42, 180, 32)];
+    self.bridgeHost.placeholder = @"PC LAN IP (e.g. 192.168.1.20)";
+    self.bridgeHost.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    self.bridgeHost.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.bridgeHost.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.bridgeHost.textColor = UIColor.whiteColor;
+    self.bridgeHost.font = [UIFont systemFontOfSize:11];
+    self.bridgeHost.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+    self.bridgeHost.layer.cornerRadius = 6;
+    [self.panel addSubview:self.bridgeHost];
+    UIButton *connect = [UIButton buttonWithType:UIButtonTypeSystem];
+    connect.frame = CGRectMake(198, 42, 78, 32);
+    [connect setTitle:@"Connect" forState:UIControlStateNormal];
+    connect.tintColor = UIColor.whiteColor;
+    connect.backgroundColor = [UIColor colorWithRed:0.12 green:0.35 blue:0.58 alpha:1];
+    connect.layer.cornerRadius = 7;
+    [connect addTarget:self action:@selector(connectBridge) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:connect];
+
+    [self addHoldButton:@"↑" key:@"ArrowUp" frame:CGRectMake(64, 82, 48, 42)];
+    [self addHoldButton:@"←" key:@"ArrowLeft" frame:CGRectMake(12, 128, 48, 42)];
+    [self addHoldButton:@"↓" key:@"ArrowDown" frame:CGRectMake(64, 128, 48, 42)];
+    [self addHoldButton:@"→" key:@"ArrowRight" frame:CGRectMake(116, 128, 48, 42)];
+    [self addHoldButton:@"Ctrl" key:@"Control" frame:CGRectMake(204, 96, 60, 42)];
+    [self addHoldButton:@"Shift" key:@"Shift" frame:CGRectMake(204, 144, 60, 42)];
 
     UIButton *capture = [UIButton buttonWithType:UIButtonTypeSystem];
-    capture.frame = CGRectMake(12, 158, 124, 36);
+    capture.frame = CGRectMake(12, 190, 124, 36);
     [capture setTitle:@"Capture + OCR" forState:UIControlStateNormal];
     capture.tintColor = UIColor.whiteColor;
     capture.backgroundColor = [UIColor colorWithRed:0.12 green:0.35 blue:0.58 alpha:1];
@@ -96,7 +120,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self.panel addSubview:capture];
 
     UIButton *release = [UIButton buttonWithType:UIButtonTypeSystem];
-    release.frame = CGRectMake(146, 158, 118, 36);
+    release.frame = CGRectMake(146, 190, 118, 36);
     [release setTitle:@"Release keys" forState:UIControlStateNormal];
     release.tintColor = UIColor.whiteColor;
     release.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1];
