@@ -46,6 +46,8 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+      - name: Validate Python bridge syntax
+        run: python3 -m compileall -q ttbot
       - name: Build unsigned iOS IPA
         env:
           PAGE_URL: ${{ inputs.game_url || 'https://toontown.puffsco.com/play/?install=0' }}
