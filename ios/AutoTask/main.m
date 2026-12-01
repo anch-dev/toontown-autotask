@@ -262,8 +262,8 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     if (([action isEqual:@"keyDown"] || [action isEqual:@"keyUp"] || [action isEqual:@"keyPress"]) && key.length) {
         NSString *down = [NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.key('keydown',%@)", [self jsString:key]];
         NSString *up = [NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.key('keyup',%@)", [self jsString:key]];
-        if ([action isEqual:@"keyDown"]) [self sendJS:down];
-        else if ([action isEqual:@"keyUp"]) [self sendJS:up];
+        if ([action isEqual:@"keyDown"]) { [self.heldKeys addObject:key]; [self sendJS:down]; }
+        else if ([action isEqual:@"keyUp"]) { [self.heldKeys removeObject:key]; [self sendJS:up]; }
         else [self sendJS:[NSString stringWithFormat:@"%@;%@", down, up]];
     } else if ([action isEqual:@"pointerDown"] || [action isEqual:@"pointerUp"] || [action isEqual:@"pointerMove"] || [action isEqual:@"click"]) {
         NSNumber *x = command[@"x"] ?: @0, *y = command[@"y"] ?: @0;
@@ -287,6 +287,8 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
         if (!image || error || !weakSelf.bridgeSocket) return;
         NSData *jpeg = UIImageJPEGRepresentation(image, 0.62);
         if (!jpeg) return;
+        NSString *meta = [NSString stringWithFormat:@"{\"type\":\"frameMeta\",\"width\":%.0f,\"height\":%.0f}", weakSelf.web.bounds.size.width, weakSelf.web.bounds.size.height];
+        [weakSelf.bridgeSocket sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:meta] completionHandler:nil];
         [weakSelf.bridgeSocket sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithData:jpeg] completionHandler:^(NSError *sendError) {
             if (sendError) NSLog(@"AutoTask frame stream: %@", sendError.localizedDescription);
         }];
