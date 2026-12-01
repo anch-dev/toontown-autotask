@@ -4406,10 +4406,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="LAN interface for the iPhone WebSocket bridge (iOS backend only)",
     )
     parser.add_argument(
-        "--ios-bridge-port", type=int, default=8765,
-        help="LAN WebSocket port for the iPhone bridge (default: 8765)",
-    )
-    parser.add_argument(
         "--ios-bridge-token", default="",
         help="optional shared token required by the iPhone bridge",
     )
