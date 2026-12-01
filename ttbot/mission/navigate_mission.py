@@ -4378,7 +4378,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=BACKENDS,
         default=DEFAULT_BACKEND,
         help=(
-            "how to read the screen (default: %(default)s). 'wgc' captures the "
+            "how to read the screen (default: %(default)s). 'browser' captures the active Chromium tab over CDP; 'wgc' captures the "
             "game window's OWN frames, so it keeps working with other windows "
             "on top of it -- and measured cheaper on CPU and GPU. 'dxcam' "
             "duplicates a rectangle of the desktop and is what every recording "
@@ -4392,7 +4392,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_INPUT_BACKEND,
         help=(
             "how synthetic keys and clicks reach the game (default: "
-            "%(default)s). 'posted' addresses the game's window directly, so "
+            "%(default)s). 'browser' sends events to the active CDP tab; 'posted' addresses the game's window directly, so "
             "the run never has to hold the foreground and you can use the "
             "computer while it plays; 'foreground' is pyautogui, which lands "
             "in whatever window has focus and is what every run before "
