@@ -43,8 +43,9 @@ the phone to connect and send its first frame. Keep the console open.
    Windows process to halt movement.
 
 The bridge listens on `0.0.0.0:8765`. The iPhone UI currently uses this
-default port. Keep it on a trusted private LAN; this initial bridge does not
-yet implement TLS or pairing authentication.
+default port. A fresh pairing token is generated for each Windows run and
+checked by the bridge. Keep it on a trusted private LAN; traffic is not yet
+encrypted with TLS.
 
 ## Important limitations / validation
 
