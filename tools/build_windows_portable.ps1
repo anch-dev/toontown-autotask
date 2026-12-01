@@ -40,6 +40,10 @@ if ($Profile -eq "nvidia") {
 & $Py -m compileall -q ttbot tools navigate_mission.py
 if ($LASTEXITCODE -ne 0) { throw "Python source compilation failed" }
 
+# Focused platform-neutral tests for the iPhone capture/input bridge.
+& $Py -m unittest tests.test_ios_backends
+if ($LASTEXITCODE -ne 0) { throw "iOS bridge adapter tests failed" }
+
 & $Py -m PyInstaller --noconfirm --clean toontown-autotask.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 $Out = Join-Path $Root "dist\ToontownAutoTask"
@@ -56,7 +60,7 @@ Build profile: $Profile
 Built: $(Get-Date -Format o)
 Python: $(& $Py --version 2>&1)
 Client target: Toontown: Anywhere Windows Electron release (v1.3.2+)
-Validation: compileall + packaged launcher preflight
+Validation: compileall + iOS bridge unit tests + packaged launcher preflight
 Full unit suite: not run (known baseline failures; see build workflow notes)
 "@ | Set-Content (Join-Path $Out "BUILD-INFO.txt") -Encoding UTF8
 $Zip = Join-Path $Root "dist\ToontownAutoTask-Windows-$Profile.zip"

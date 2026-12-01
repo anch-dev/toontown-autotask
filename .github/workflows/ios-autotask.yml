@@ -1,0 +1,66 @@
+name: iOS AutoTask prototype
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: "Toontown: Anywhere game page"
+        required: true
+        default: "https://toontown.puffsco.com/play/?install=0"
+  push:
+    branches:
+      - feature/ios-wkwebview
+    paths:
+      - "ios/**"
+      - "ttbot/**"
+      - "tests/test_ios_bridge.py"
+      - "tests/test_ios_backends.py"
+      - "tests/test_ios_hub.py"
+      - ".github/workflows/ios-autotask.yml"
+
+concurrency:
+  group: ios-autotask-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bridge-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install bridge test dependencies
+        run: python -m pip install pytest numpy opencv-python-headless aiohttp
+      - name: Test iOS capture and input adapters
+        run: python -m pytest -q tests/test_ios_bridge.py tests/test_ios_backends.py tests/test_ios_hub.py
+
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Validate Python bridge syntax
+        run: python3 -m compileall -q ttbot
+      - name: Test iOS bridge adapters
+        run: |
+          python3 -m pip install numpy opencv-python-headless aiohttp
+          python3 -m unittest tests.test_ios_backends
+      - name: Build unsigned iOS IPA
+        env:
+          PAGE_URL: ${{ inputs.game_url || 'https://toontown.puffsco.com/play/?install=0' }}
+          APP_BUILD: ${{ github.run_number }}
+        run: bash ios/AutoTask/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoTask-iOS-unsigned
+          path: out/AutoTask-iOS.ipa
+          retention-days: 14

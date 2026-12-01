@@ -4401,6 +4401,14 @@ def build_parser() -> argparse.ArgumentParser:
             "click target out from under a click"
         ),
     )
+    parser.add_argument(
+        "--ios-bridge-host", default="0.0.0.0",
+        help="LAN interface for the iPhone WebSocket bridge (iOS backend only)",
+    )
+    parser.add_argument(
+        "--ios-bridge-token", default="",
+        help="override the automatically generated iPhone bridge pairing token",
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--capture-fps",
@@ -5165,7 +5173,42 @@ def main() -> None:
         mission = STREET_GRAPH_MISSIONS[mission_name](args.street_graph)
     else:
         mission = MISSIONS[mission_name]()
+    ios_hub = None
+    if args.capture_backend == "ios" or args.input_backend == "ios":
+        if args.capture_backend != "ios" or args.input_backend != "ios":
+            parser.error("iOS mode requires both --capture-backend ios and --input-backend ios")
+        import secrets
+        from ttbot.remote.ios_hub import IOSDeviceHub, install_hub
+        # Never expose an unauthenticated game-control socket to the LAN.
+        bridge_token = args.ios_bridge_token or secrets.token_urlsafe(24)
+        ios_hub = IOSDeviceHub(
+            host=args.ios_bridge_host,
+            port=8765,
+            token=bridge_token,
+        ).start()
+        install_hub(ios_hub)
+        print(
+            "iOS bridge listening on ws://<this-PC-LAN-IP>:8765/device"
+        )
+        print(f"PAIRING TOKEN (enter this in the iPhone AutoTask panel): {bridge_token}")
+        print("Keep this token private; anyone holding it can control the connected game.")
+        print("Connect AutoTask on the iPhone, then wait for the first game frame…")
     capture = create_capture(args.capture_backend, args.window, cdp_url=args.cdp_url)
+    if ios_hub is not None:
+        import time as _time
+        deadline = _time.monotonic() + 180
+        while _time.monotonic() < deadline:
+            if ios_hub.connected:
+                try:
+                    capture.get_screenshot()
+                    print("iPhone connected; first frame received.")
+                    break
+                except RuntimeError:
+                    pass
+            _time.sleep(0.25)
+        else:
+            ios_hub.close()
+            parser.error("No iPhone frame received within 180 seconds; check Wi-Fi and Windows Firewall.")
     # One backend per PROCESS: a run that posted its arrow keys and
     # clicked with pyautogui would drive a background window and click
     # at the foreground. Installed here because it needs the hwnd.
@@ -8376,6 +8419,20 @@ def main() -> None:
         # run stopped.
         back_key.release(dry_run=args.dry_run)
         turn_key.release(dry_run=args.dry_run)
+        # The iPhone backend owns remote held-key state and a LAN WebSocket
+        # server. Always release remote keys and tear the server down, even
+        # when a mission exits through an exception or user cancellation.
+        if ios_hub is not None:
+            try:
+                from ttbot.remote.ios_hub import install_hub
+                remote_input = input_backends.current()
+                if hasattr(remote_input, "release_all"):
+                    remote_input.release_all()
+            except Exception as cleanup_error:
+                print(f"iOS input cleanup warning: {cleanup_error}")
+            finally:
+                install_hub(None)
+                ios_hub.close()
         capture.stop_stream()
         if recorder is not None:
             recorder.close()
