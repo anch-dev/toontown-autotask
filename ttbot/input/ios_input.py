@@ -20,12 +20,21 @@ class IOSInput:
         self._held.discard(key)
     def press(self, key: str) -> bool:
         self._send("keyPress", key=key); return True
+    def _css_point(self, x, y):
+        css_w, css_h = self.hub.coordinate_size()
+        if css_w and css_h:
+            frame, _ = self.hub.latest_frame()
+            height, width = frame.shape[:2]
+            return (round(int(x) * css_w / width), round(int(y) * css_h / height))
+        return int(x), int(y)
     def move_to(self, x: int, y: int):
-        self._pointer=(int(x),int(y)); self._send("pointerMove",x=self._pointer[0],y=self._pointer[1])
+        self._pointer=(int(x),int(y)); px,py=self._css_point(*self._pointer); self._send("pointerMove",x=px,y=py)
     def click(self,x:int,y:int)->bool:
-        self._pointer=(int(x),int(y)); self._send("click",x=x,y=y); return True
-    def mouse_down(self): self._send("pointerDown",x=self._pointer[0],y=self._pointer[1])
-    def mouse_up(self): self._send("pointerUp",x=self._pointer[0],y=self._pointer[1])
+        self._pointer=(int(x),int(y)); px,py=self._css_point(x,y); self._send("click",x=px,y=py); return True
+    def mouse_down(self):
+        px,py=self._css_point(*self._pointer); self._send("pointerDown",x=px,y=py)
+    def mouse_up(self):
+        px,py=self._css_point(*self._pointer); self._send("pointerUp",x=px,y=py)
     def drag_move(self,x:int,y:int): self.move_to(x,y)
     def position(self): return self._pointer
     def release_all(self):
