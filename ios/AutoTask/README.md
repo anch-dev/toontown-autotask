@@ -34,10 +34,10 @@ logic and sends input commands back to the phone.
 
    Replace the mission with one appropriate for the toon’s current location.
    The process prints a one-time pairing token and waits up to three minutes for
-the phone to connect and send its first frame. Keep the console open.
+   the phone to connect and send its first frame. Keep the console open.
 6. Open Toontown in AutoTask on the iPhone, open the AutoTask panel, enter the
-   Windows PC's LAN IPv4 address (for example `192.168.1.20`), and tap
-   **Connect**. Accept the iOS Local Network permission prompt.
+   Windows PC's LAN IPv4 address (for example `192.168.1.20`), paste the
+   pairing token printed in the Windows console, and tap **Connect**. Accept the iOS Local Network permission prompt.
 7. Once the Windows console confirms the first frame, the existing mission
    runner can begin. Use the iPhone's **Release keys** control or stop the
    Windows process to halt movement.
