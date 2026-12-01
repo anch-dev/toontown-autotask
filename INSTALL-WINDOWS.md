@@ -123,6 +123,12 @@ unchanged.
    `--capture-backend browser --input-backend browser` and connects to
    `http://127.0.0.1:9222`.
 
+If you prefer the installed Electron app, close it first and run
+`Launch-Toontown-Electron-CDP.ps1 -ElectronPath "C:\\path\\to\\Toontown.exe"`.
+The script starts that executable with the same loopback-only debugging port.
+The app must accept Chromium command-line switches, and its existing
+single-instance process must be closed so the debugging flags are not ignored.
+
 For a source checkout, the equivalent command is:
 
 ```powershell
