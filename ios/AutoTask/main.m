@@ -8,7 +8,7 @@
 #define TTA_PAGE_URL @"https://toontown.puffsco.com/play/?install=0"
 #endif
 
-static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridgeInstalled)return;window.__autoTaskBridgeInstalled=true;function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}window.__autoTask={key:function(type,key){var el=target();var code=key.length===1?'Key'+key.toUpperCase():key;var ev=new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true,composed:true});document.dispatchEvent(ev);},pointer:function(type,x,y){var el=document.elementFromPoint(x,y)||target();var init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:type==='pointerup'?0:1};try{el.dispatchEvent(new PointerEvent(type,init));}catch(e){}var mouseType=type==='pointerdown'?'mousedown':(type==='pointerup'?'mouseup':'mousemove');el.dispatchEvent(new MouseEvent(mouseType,init));},ready:function(){try{window.webkit.messageHandlers.autotask.postMessage({type:'ready',url:location.href});}catch(e){}}};window.__autoTask.ready();})();";
+static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridgeInstalled)return;window.__autoTaskBridgeInstalled=true;function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}window.__autoTask={key:function(type,key){var el=target();var code=key===' '?'Space':(key.length===1?'Key'+key.toUpperCase():key);var ev=new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true,composed:true});document.dispatchEvent(ev);},pointer:function(type,x,y){var el=document.elementFromPoint(x,y)||target();var init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:type==='pointerup'?0:1};try{el.dispatchEvent(new PointerEvent(type,init));}catch(e){}var mouseType=type==='pointerdown'?'mousedown':(type==='pointerup'?'mouseup':'mousemove');el.dispatchEvent(new MouseEvent(mouseType,init));},ready:function(){try{window.webkit.messageHandlers.autotask.postMessage({type:'ready',url:location.href});}catch(e){}}};window.__autoTask.ready();})();";
 
 @interface GameViewController : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSURLSessionWebSocketDelegate>
 @property(nonatomic,strong) WKWebView *web;
@@ -267,9 +267,12 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
         else [self sendJS:[NSString stringWithFormat:@"%@;%@", down, up]];
     } else if ([action isEqual:@"pointerDown"] || [action isEqual:@"pointerUp"] || [action isEqual:@"pointerMove"] || [action isEqual:@"click"]) {
         NSNumber *x = command[@"x"] ?: @0, *y = command[@"y"] ?: @0;
-        NSString *type = [action isEqual:@"pointerDown"] ? @"pointerdown" : ([action isEqual:@"pointerUp"] ? @"pointerup" : @"pointermove");
-        [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('%@',%@,%@)", type, x, y]];
-        if ([action isEqual:@"click"]) [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('pointerup',%@,%@)", x, y]];
+        if ([action isEqual:@"click"]) {
+            [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('pointerdown',%@,%@);window.__autoTask&&window.__autoTask.pointer('pointerup',%@,%@)", x, y, x, y]];
+        } else {
+            NSString *type = [action isEqual:@"pointerDown"] ? @"pointerdown" : ([action isEqual:@"pointerUp"] ? @"pointerup" : @"pointermove");
+            [self sendJS:[NSString stringWithFormat:@"window.__autoTask&&window.__autoTask.pointer('%@',%@,%@)", type, x, y]];
+        }
     }
 }
 - (void)startFrameStream {
