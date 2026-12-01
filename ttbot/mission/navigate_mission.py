@@ -4407,7 +4407,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ios-bridge-token", default="",
-        help="optional shared token required by the iPhone bridge",
+        help="override the automatically generated iPhone bridge pairing token",
     )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
