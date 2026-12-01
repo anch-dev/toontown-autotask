@@ -7,6 +7,7 @@ JSON input commands. No cloud relay or third-party account is involved.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import threading
 import time
 from typing import Any
@@ -65,7 +66,7 @@ class IOSDeviceHub:
     async def _handle_device(self, request):
         from aiohttp import web
         supplied = request.query.get("token", "")
-        if self.token and supplied != self.token:
+        if not self.token or not hmac.compare_digest(supplied, self.token):
             raise web.HTTPUnauthorized(text="Invalid AutoTask bridge token")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
@@ -79,7 +80,7 @@ class IOSDeviceHub:
                 if message.type == web.WSMsgType.BINARY:
                     encoded = np.frombuffer(message.data, dtype=np.uint8)
                     frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-                    if frame is not None:
+                    if frame is not None and frame.ndim == 3 and frame.shape[0] >= 120 and frame.shape[1] >= 160:
                         with self._lock:
                             self._frame = np.ascontiguousarray(frame)
                             self._frame_stamp = time.perf_counter()
