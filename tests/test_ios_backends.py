@@ -71,7 +71,7 @@ class IOSInputTests(unittest.TestCase):
 
     def test_release_all_releases_every_held_key(self):
         hub = FakeHub()
-        with patch("ttbot.remote.ios_hub.active_hub", return_value=hub):
+        with patch("ttbot.input.ios_input.active_hub", return_value=hub):
             backend = IOSInput()
             backend.key_down("left")
             backend.key_down("shift")
