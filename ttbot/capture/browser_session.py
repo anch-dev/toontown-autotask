@@ -87,6 +87,8 @@ class BrowserSession:
     def _dispatch(self, method, args):
         page = self._page
         if method == "screenshot":
+            # Let Chromium paint at least one frame after the caller's input.
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve()))")
             return page.screenshot(type="png", full_page=False, animations="disabled")
         if method == "dimensions":
             return page.evaluate(
