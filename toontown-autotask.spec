@@ -7,7 +7,7 @@ datas, binaries, hiddenimports = [], [], []
 for package in (
     "cv2", "numpy", "networkx", "PIL", "pyautogui", "paddleocr",
     "paddle", "ultralytics", "onnxruntime", "dxcam", "windows_capture",
-    "win32gui", "win32api", "win32con", "aiohttp", "thefuzz",
+    "win32gui", "win32api", "win32con", "aiohttp", "thefuzz", "playwright",
 ):
     try:
         d, b, h = collect_all(package)
