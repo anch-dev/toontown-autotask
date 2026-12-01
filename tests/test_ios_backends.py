@@ -61,7 +61,7 @@ class IOSInputTests(unittest.TestCase):
 
     def test_frame_coordinates_scale_to_webview_css_coordinates(self):
         hub = FakeHub()
-        with patch("ttbot.remote.ios_hub.active_hub", return_value=hub):
+        with patch("ttbot.input.ios_input.active_hub", return_value=hub):
             backend = IOSInput()
             backend.click(320, 240)
         self.assertEqual(
