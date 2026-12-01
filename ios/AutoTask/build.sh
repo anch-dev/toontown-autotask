@@ -34,7 +34,8 @@ cat > "$APP/Info.plist" <<PLIST
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
 <key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
+<key>NSLocalNetworkUsageDescription</key><string>AutoTask connects to your Windows PC on your local Wi-Fi network to send game frames and receive automation controls.</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
 
