@@ -25,6 +25,8 @@ class IOSDeviceHub:
         self._lock = threading.RLock()
         self._frame = None
         self._frame_stamp = None
+        self._css_width = None
+        self._css_height = None
         self._closed = False
         self._startup_error = None
 
@@ -82,8 +84,15 @@ class IOSDeviceHub:
                             self._frame = np.ascontiguousarray(frame)
                             self._frame_stamp = time.perf_counter()
                 elif message.type == web.WSMsgType.TEXT:
-                    # Device telemetry is intentionally informational only.
-                    continue
+                    import json
+                    try:
+                        metadata = json.loads(message.data)
+                        if metadata.get("type") == "frameMeta":
+                            with self._lock:
+                                self._css_width = max(1, int(metadata.get("width", 1)))
+                                self._css_height = max(1, int(metadata.get("height", 1)))
+                    except (ValueError, TypeError):
+                        pass
                 elif message.type in (web.WSMsgType.ERROR, web.WSMsgType.CLOSE):
                     break
         finally:
@@ -102,6 +111,10 @@ class IOSDeviceHub:
             if self._frame is None:
                 raise RuntimeError("No iPhone frame received yet; connect AutoTask on the iPhone first")
             return self._frame.copy(), self._frame_stamp
+
+    def coordinate_size(self):
+        with self._lock:
+            return self._css_width, self._css_height
 
     def send(self, command: dict[str, Any], timeout: float = 2.0):
         with self._lock:
