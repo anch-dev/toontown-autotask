@@ -11,6 +11,9 @@ on:
           - nvidia
           - cpu
         default: nvidia
+  pull_request:
+    branches:
+      - main
   push:
     tags:
       - "v*"
