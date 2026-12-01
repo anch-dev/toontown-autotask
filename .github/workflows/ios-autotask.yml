@@ -48,6 +48,10 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
       - name: Validate Python bridge syntax
         run: python3 -m compileall -q ttbot
+      - name: Test iOS bridge adapters
+        run: |
+          python3 -m pip install numpy opencv-python-headless aiohttp
+          python3 -m unittest tests.test_ios_backends
       - name: Build unsigned iOS IPA
         env:
           PAGE_URL: ${{ inputs.game_url || 'https://toontown.puffsco.com/play/?install=0' }}
