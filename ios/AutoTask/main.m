@@ -8,8 +8,8 @@
 #define TTA_PAGE_URL @"https://toontown.puffsco.com/play/?install=0"
 #endif
 
-static NSString * const kBridgeScript = @
-"(function(){"
+static NSString * const kBridgeScript =
+@"(function(){"
 " if(window.__autoTaskBridgeInstalled)return;"
 " window.__autoTaskBridgeInstalled=true;"
 " function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}"
@@ -42,6 +42,7 @@ static NSString * const kBridgeScript = @
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
     self.heldKeys = [NSMutableSet set];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(applicationWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
 
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.allowsInlineMediaPlayback = YES;
@@ -249,7 +250,6 @@ static NSString * const kBridgeScript = @
 @end
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    [[NSNotificationCenter defaultCenter] addObserver:[GameViewController new] selector:@selector(applicationWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
     return YES;
 }
 @end
