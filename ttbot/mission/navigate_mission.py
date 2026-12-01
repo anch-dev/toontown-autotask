@@ -4368,13 +4368,17 @@ def build_parser() -> argparse.ArgumentParser:
             "(for example: loopylane-new)"
         ),
     )
-    parser.add_argument("--window", default="Toontown Rewritten")
+    parser.add_argument("--window", default="Toontown: Anywhere")
+    parser.add_argument(
+        "--cdp-url", default="http://127.0.0.1:9222",
+        help="Chromium DevTools endpoint for browser mode; keep it on localhost",
+    )
     parser.add_argument(
         "--capture-backend",
         choices=BACKENDS,
         default=DEFAULT_BACKEND,
         help=(
-            "how to read the screen (default: %(default)s). 'wgc' captures the "
+            "how to read the screen (default: %(default)s). 'browser' captures the active Chromium tab over CDP; 'wgc' captures the "
             "game window's OWN frames, so it keeps working with other windows "
             "on top of it -- and measured cheaper on CPU and GPU. 'dxcam' "
             "duplicates a rectangle of the desktop and is what every recording "
@@ -4388,7 +4392,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_INPUT_BACKEND,
         help=(
             "how synthetic keys and clicks reach the game (default: "
-            "%(default)s). 'posted' addresses the game's window directly, so "
+            "%(default)s). 'browser' sends events to the active CDP tab; 'posted' addresses the game's window directly, so "
             "the run never has to hold the foreground and you can use the "
             "computer while it plays; 'foreground' is pyautogui, which lands "
             "in whatever window has focus and is what every run before "
@@ -5161,7 +5165,7 @@ def main() -> None:
         mission = STREET_GRAPH_MISSIONS[mission_name](args.street_graph)
     else:
         mission = MISSIONS[mission_name]()
-    capture = create_capture(args.capture_backend, args.window)
+    capture = create_capture(args.capture_backend, args.window, cdp_url=args.cdp_url)
     # One backend per PROCESS: a run that posted its arrow keys and
     # clicked with pyautogui would drive a background window and click
     # at the foreground. Installed here because it needs the hwnd.
