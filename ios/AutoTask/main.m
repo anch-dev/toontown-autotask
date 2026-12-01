@@ -18,6 +18,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
 @property(nonatomic,assign) BOOL panelVisible;
 @property(nonatomic,strong) NSMutableSet<NSString *> *heldKeys;
 @property(nonatomic,strong) UITextField *bridgeHost;
+@property(nonatomic,strong) UITextField *bridgeToken;
 @property(nonatomic,strong) NSURLSession *bridgeSession;
 @property(nonatomic,strong) NSURLSessionWebSocketTask *bridgeSocket;
 @property(nonatomic,strong) NSTimer *frameTimer;
@@ -69,7 +70,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.toggle];
 
-    self.panel = [[UIView alloc] initWithFrame:CGRectMake(14, 60, 290, 270)];
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(14, 60, 290, 310)];
     self.panel.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
     self.panel.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.92];
     self.panel.layer.cornerRadius = 14;
@@ -103,15 +104,27 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [connect addTarget:self action:@selector(connectBridge) forControlEvents:UIControlEventTouchUpInside];
     [self.panel addSubview:connect];
 
-    [self addHoldButton:@"↑" key:@"ArrowUp" frame:CGRectMake(64, 82, 48, 42)];
-    [self addHoldButton:@"←" key:@"ArrowLeft" frame:CGRectMake(12, 128, 48, 42)];
-    [self addHoldButton:@"↓" key:@"ArrowDown" frame:CGRectMake(64, 128, 48, 42)];
-    [self addHoldButton:@"→" key:@"ArrowRight" frame:CGRectMake(116, 128, 48, 42)];
-    [self addHoldButton:@"Ctrl" key:@"Control" frame:CGRectMake(204, 96, 60, 42)];
-    [self addHoldButton:@"Shift" key:@"Shift" frame:CGRectMake(204, 144, 60, 42)];
+    self.bridgeToken = [[UITextField alloc] initWithFrame:CGRectMake(12, 80, 264, 30)];
+    self.bridgeToken.placeholder = @"Bridge token (shown in Windows console)";
+    self.bridgeToken.secureTextEntry = YES;
+    self.bridgeToken.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.bridgeToken.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.bridgeToken.textColor = UIColor.whiteColor;
+    self.bridgeToken.font = [UIFont systemFontOfSize:11];
+    self.bridgeToken.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+    self.bridgeToken.layer.cornerRadius = 6;
+    self.bridgeToken.textContentType = UITextContentTypePassword;
+    [self.panel addSubview:self.bridgeToken];
+
+    [self addHoldButton:@"↑" key:@"ArrowUp" frame:CGRectMake(64, 116, 48, 42)];
+    [self addHoldButton:@"←" key:@"ArrowLeft" frame:CGRectMake(12, 162, 48, 42)];
+    [self addHoldButton:@"↓" key:@"ArrowDown" frame:CGRectMake(64, 162, 48, 42)];
+    [self addHoldButton:@"→" key:@"ArrowRight" frame:CGRectMake(116, 162, 48, 42)];
+    [self addHoldButton:@"Ctrl" key:@"Control" frame:CGRectMake(204, 130, 60, 42)];
+    [self addHoldButton:@"Shift" key:@"Shift" frame:CGRectMake(204, 178, 60, 42)];
 
     UIButton *capture = [UIButton buttonWithType:UIButtonTypeSystem];
-    capture.frame = CGRectMake(12, 190, 124, 36);
+    capture.frame = CGRectMake(12, 232, 124, 36);
     [capture setTitle:@"Capture + OCR" forState:UIControlStateNormal];
     capture.tintColor = UIColor.whiteColor;
     capture.backgroundColor = [UIColor colorWithRed:0.12 green:0.35 blue:0.58 alpha:1];
@@ -120,7 +133,7 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self.panel addSubview:capture];
 
     UIButton *release = [UIButton buttonWithType:UIButtonTypeSystem];
-    release.frame = CGRectMake(146, 190, 118, 36);
+    release.frame = CGRectMake(146, 232, 118, 36);
     [release setTitle:@"Release keys" forState:UIControlStateNormal];
     release.tintColor = UIColor.whiteColor;
     release.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1];
@@ -226,7 +239,12 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self.bridgeHost resignFirstResponder];
     NSString *host = [self.bridgeHost.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!host.length) { self.status.text = @"Enter the Windows PC LAN IP"; return; }
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"ws://%@:8765/device", host]];
+    NSString *token = [self.bridgeToken.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!token.length) { self.status.text = @"Enter the bridge token shown on Windows"; return; }
+    NSURLComponents *components = [NSURLComponents new];
+    components.scheme = @"ws"; components.host = host; components.port = @8765; components.path = @"/device";
+    components.queryItems = @[[NSURLQueryItem queryItemWithName:@"token" value:token]];
+    NSURL *url = components.URL;
     if (!url) { self.status.text = @"Invalid bridge address"; return; }
     [self.bridgeSocket cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
     self.bridgeSession = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.defaultSessionConfiguration delegate:self delegateQueue:[NSOperationQueue mainQueue]];
