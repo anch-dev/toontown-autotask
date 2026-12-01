@@ -8,12 +8,12 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $Root
-function Invoke-Python([string[]]$Args) {
+function Invoke-Python([string[]]$PythonArgs) {
     $launcher = $Python.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
     $launcherArgs = @()
     if ($launcher.Count -gt 1) { $launcherArgs = @($launcher | Select-Object -Skip 1) }
-    & $launcher[0] @launcherArgs @Args
-    if ($LASTEXITCODE -ne 0) { throw "Python command failed ($LASTEXITCODE): $Args" }
+    & $launcher[0] @launcherArgs @PythonArgs
+    if ($LASTEXITCODE -ne 0) { throw "Python command failed ($LASTEXITCODE): $PythonArgs" }
 }
 if ($Clean) { Remove-Item -Recurse -Force .venv, build, dist -ErrorAction SilentlyContinue }
 if (-not (Test-Path ".venv\Scripts\python.exe")) { Invoke-Python @("-m", "venv", ".venv") }
@@ -31,6 +31,9 @@ if ($Profile -eq "nvidia") {
     & $Py -m pip install --upgrade onnxruntime
     if ($LASTEXITCODE -ne 0) { throw "Could not install CPU onnxruntime" }
 }
+& $Py -m unittest discover -s tests -t .
+if ($LASTEXITCODE -ne 0) { throw "Unit test suite failed" }
+
 & $Py -m PyInstaller --noconfirm --clean toontown-autotask.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 $Out = Join-Path $Root "dist\ToontownAutoTask"
