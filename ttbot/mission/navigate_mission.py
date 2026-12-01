@@ -4401,6 +4401,18 @@ def build_parser() -> argparse.ArgumentParser:
             "click target out from under a click"
         ),
     )
+    parser.add_argument(
+        "--ios-bridge-host", default="0.0.0.0",
+        help="LAN interface for the iPhone WebSocket bridge (iOS backend only)",
+    )
+    parser.add_argument(
+        "--ios-bridge-port", type=int, default=8765,
+        help="LAN WebSocket port for the iPhone bridge (default: 8765)",
+    )
+    parser.add_argument(
+        "--ios-bridge-token", default="",
+        help="optional shared token required by the iPhone bridge",
+    )
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument(
         "--capture-fps",
@@ -5165,7 +5177,38 @@ def main() -> None:
         mission = STREET_GRAPH_MISSIONS[mission_name](args.street_graph)
     else:
         mission = MISSIONS[mission_name]()
+    ios_hub = None
+    if args.capture_backend == "ios" or args.input_backend == "ios":
+        if args.capture_backend != "ios" or args.input_backend != "ios":
+            parser.error("iOS mode requires both --capture-backend ios and --input-backend ios")
+        from ttbot.remote.ios_hub import IOSDeviceHub, install_hub
+        ios_hub = IOSDeviceHub(
+            host=args.ios_bridge_host,
+            port=args.ios_bridge_port,
+            token=args.ios_bridge_token,
+        ).start()
+        install_hub(ios_hub)
+        print(
+            f"iOS bridge listening on ws://<this-PC-LAN-IP>:{args.ios_bridge_port}/device"
+            + (" (token required)" if args.ios_bridge_token else "")
+        )
+        print("Connect AutoTask on the iPhone, then wait for the first game frame…")
     capture = create_capture(args.capture_backend, args.window, cdp_url=args.cdp_url)
+    if ios_hub is not None:
+        import time as _time
+        deadline = _time.monotonic() + 180
+        while _time.monotonic() < deadline:
+            if ios_hub.connected:
+                try:
+                    capture.get_screenshot()
+                    print("iPhone connected; first frame received.")
+                    break
+                except RuntimeError:
+                    pass
+            _time.sleep(0.25)
+        else:
+            ios_hub.close()
+            parser.error("No iPhone frame received within 180 seconds; check Wi-Fi and Windows Firewall.")
     # One backend per PROCESS: a run that posted its arrow keys and
     # clicked with pyautogui would drive a background window and click
     # at the foreground. Installed here because it needs the hwnd.
