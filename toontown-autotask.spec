@@ -17,6 +17,7 @@ for package in (
     except Exception:
         try: hiddenimports += collect_submodules(package)
         except Exception: pass
+hiddenimports += collect_submodules("ttbot")
 for folder in ("assets", "data", "scenarios"):
     source = ROOT / folder
     if source.exists(): datas.append((str(source), folder))
