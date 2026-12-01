@@ -37,7 +37,7 @@ class IOSCaptureTests(unittest.TestCase):
 
     def test_stale_phone_frame_fails_closed(self):
         hub = FakeHub(time.perf_counter() - 2.0)
-        with patch("ttbot.input.ios_input.active_hub", return_value=hub):
+        with patch("ttbot.capture.ios_capture.active_hub", return_value=hub):
             capture = IOSCapture()
             with self.assertRaisesRegex(RuntimeError, "frame stream is stale"):
                 capture.get_screenshot()
@@ -46,7 +46,7 @@ class IOSCaptureTests(unittest.TestCase):
 class IOSInputTests(unittest.TestCase):
     def test_keys_are_forwarded_and_duplicate_holds_are_suppressed(self):
         hub = FakeHub()
-        with patch("ttbot.remote.ios_hub.active_hub", return_value=hub):
+        with patch("ttbot.input.ios_input.active_hub", return_value=hub):
             backend = IOSInput()
             backend.key_down("up")
             backend.key_down("up")
