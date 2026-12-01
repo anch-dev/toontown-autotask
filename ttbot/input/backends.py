@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Protocol
 
 #: ``--input-backend`` choices.
-BACKENDS = ("posted", "foreground", "browser")
+BACKENDS = ("posted", "foreground", "browser", "ios")
 
 #: The default.  Posted messages reach the game whatever holds the foreground,
 #: which is the whole point; ``foreground`` is the retreat and is what every
@@ -76,6 +76,10 @@ def create_input(backend: str, hwnd: int | None, *, dry_run: bool = False):
         from ttbot.input.browser_input import BrowserInput
 
         return BrowserInput(hwnd, dry_run=dry_run)
+    if backend == "ios":
+        from ttbot.input.ios_input import IOSInput
+
+        return IOSInput(hwnd, dry_run=dry_run)
     raise ValueError(
         f"unknown input backend {backend!r}; expected one of "
         + ", ".join(BACKENDS)
