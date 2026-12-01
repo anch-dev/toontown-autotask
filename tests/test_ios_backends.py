@@ -28,7 +28,7 @@ class FakeHub:
 class IOSCaptureTests(unittest.TestCase):
     def test_returns_latest_phone_frame_and_tracks_dimensions(self):
         hub = FakeHub()
-        with patch("ttbot.remote.ios_hub.active_hub", return_value=hub):
+        with patch("ttbot.capture.ios_capture.active_hub", return_value=hub):
             capture = IOSCapture()
             frame = capture.get_screenshot()
         self.assertEqual(frame.shape, (480, 640, 3))
@@ -37,7 +37,7 @@ class IOSCaptureTests(unittest.TestCase):
 
     def test_stale_phone_frame_fails_closed(self):
         hub = FakeHub(time.perf_counter() - 2.0)
-        with patch("ttbot.remote.ios_hub.active_hub", return_value=hub):
+        with patch("ttbot.input.ios_input.active_hub", return_value=hub):
             capture = IOSCapture()
             with self.assertRaisesRegex(RuntimeError, "frame stream is stale"):
                 capture.get_screenshot()
