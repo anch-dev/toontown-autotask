@@ -8,7 +8,7 @@
 #define TTA_PAGE_URL @"https://toontown.puffsco.com/play/?install=0"
 #endif
 
-static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridgeInstalled)return;window.__autoTaskBridgeInstalled=true;function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}window.__autoTask={key:function(type,key){var el=target();var code=key.length===1?'Key'+key.toUpperCase():key;var ev=new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true,composed:true});(el||document).dispatchEvent(ev);if(el!==document)document.dispatchEvent(new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true}));},pointer:function(type,x,y){var el=document.elementFromPoint(x,y)||target();var init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:type==='pointerup'?0:1};try{el.dispatchEvent(new PointerEvent(type,init));}catch(e){}var mouseType=type==='pointerdown'?'mousedown':(type==='pointerup'?'mouseup':'mousemove');el.dispatchEvent(new MouseEvent(mouseType,init));},ready:function(){try{window.webkit.messageHandlers.autotask.postMessage({type:'ready',url:location.href});}catch(e){}}};window.__autoTask.ready();})();";
+static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridgeInstalled)return;window.__autoTaskBridgeInstalled=true;function target(){return document.querySelector('canvas')||document.activeElement||document.body||document;}window.__autoTask={key:function(type,key){var el=target();var code=key.length===1?'Key'+key.toUpperCase():key;var ev=new KeyboardEvent(type,{key:key,code:code,bubbles:true,cancelable:true,composed:true});document.dispatchEvent(ev);},pointer:function(type,x,y){var el=document.elementFromPoint(x,y)||target();var init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:type==='pointerup'?0:1};try{el.dispatchEvent(new PointerEvent(type,init));}catch(e){}var mouseType=type==='pointerdown'?'mousedown':(type==='pointerup'?'mouseup':'mousemove');el.dispatchEvent(new MouseEvent(mouseType,init));},ready:function(){try{window.webkit.messageHandlers.autotask.postMessage({type:'ready',url:location.href});}catch(e){}}};window.__autoTask.ready();})();";
 
 @interface GameViewController : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property(nonatomic,strong) WKWebView *web;
@@ -83,8 +83,8 @@ static NSString * const kBridgeScript = @"(function(){if(window.__autoTaskBridge
     [self addHoldButton:@"←" key:@"ArrowLeft" frame:CGRectMake(12, 100, 48, 42)];
     [self addHoldButton:@"↓" key:@"ArrowDown" frame:CGRectMake(64, 100, 48, 42)];
     [self addHoldButton:@"→" key:@"ArrowRight" frame:CGRectMake(116, 100, 48, 42)];
-    [self addHoldButton:@"A" key:@"Control" frame:CGRectMake(204, 72, 60, 42)];
-    [self addHoldButton:@"B" key:@"Shift" frame:CGRectMake(204, 120, 60, 42)];
+    [self addHoldButton:@"Ctrl" key:@"Control" frame:CGRectMake(204, 72, 60, 42)];
+    [self addHoldButton:@"Shift" key:@"Shift" frame:CGRectMake(204, 120, 60, 42)];
 
     UIButton *capture = [UIButton buttonWithType:UIButtonTypeSystem];
     capture.frame = CGRectMake(12, 158, 124, 36);
