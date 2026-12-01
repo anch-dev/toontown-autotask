@@ -33,10 +33,11 @@ main_exe = EXE(
     name="navigate_mission", debug=False, bootloader_ignore_signals=False,
     strip=False, upx=False, console=True, disable_windowed_traceback=False,
 )
+# The launcher is standard-library-only and checks the main bundle by path.
+# Do not collect the ML/native stack a second time into this executable.
 launcher = Analysis(
     ["tools/portable_launcher.py"], pathex=[str(ROOT)], binaries=[],
-    datas=[], hiddenimports=["onnxruntime", "cv2", "numpy", "networkx", "win32gui"],
-    hookspath=[], hooksconfig={}, runtime_hooks=[],
+    datas=[], hiddenimports=[], hookspath=[], hooksconfig={}, runtime_hooks=[],
     excludes=["tkinter", "pytest", "IPython", "notebook"], noarchive=False,
 )
 launcher_pyz = PYZ(launcher.pure)
