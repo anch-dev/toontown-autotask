@@ -33,8 +33,8 @@ logic and sends input commands back to the phone.
    ```
 
    Replace the mission with one appropriate for the toon’s current location.
-   The process prints the bridge address and waits up to three minutes for the
-   phone to connect and send its first frame.
+   The process prints a one-time pairing token and waits up to three minutes for
+the phone to connect and send its first frame. Keep the console open.
 6. Open Toontown in AutoTask on the iPhone, open the AutoTask panel, enter the
    Windows PC's LAN IPv4 address (for example `192.168.1.20`), and tap
    **Connect**. Accept the iOS Local Network permission prompt.
@@ -57,6 +57,8 @@ yet implement TLS or pairing authentication.
 - The current phone frame stream is 5 FPS. This is adequate for bridge bring-up
   and basic visual diagnostics but slower than the Windows desktop capture
   path. Tune after measuring device thermals, Wi-Fi latency, and game FPS.
+- The bridge refuses missing/incorrect pairing tokens and stops the capture
+  backend if incoming frames become stale for more than 1.5 seconds.
 - The iOS bridge currently supports the standard capture/input interface used
   by the mission runner. Other Windows-only entry points and dashboard actions
   may still require platform-specific adaptation.
